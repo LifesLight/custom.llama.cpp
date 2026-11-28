@@ -1,0 +1,2587 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>llama monitor</title>
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<style>
+:root {
+  --bg: #0e1014;
+  --bg-alt: #12151a;
+  --panel: #161a21;
+  --elev: #1d222c;
+  --elev-hi: #262d3a;
+  --rule: #252b36;
+  --rule-hi: #343d4d;
+  --fg: #dde2ea;
+  --fg-hi: #f5f7fa;
+  --dim: #7f8999;
+  --muted: #586170;
+  --accent: #f0c246;
+  --accent-dim: rgba(240, 194, 70, 0.16);
+  --sel: #ffffff;
+  /* data sources */
+  --gpu: #3ec98c;
+  --ram: #5b9cf6;
+  --ssd: #e59b49;
+  --demand: #ea5d56;
+  --waste: #6c7583;
+  /* lanes */
+  --c-req: #69829e;
+  --c-dec: #a882e8;
+  --c-enc: #dfb95b;
+  --c-full: #7c95b0;
+  --c-img: #d06ca8;
+  --c-ws: #b7aa45;
+  --c-kv: #7b8594;
+  --c-hot: #3ec98c;
+  --st-save: #c6cf5e;
+  --st-rest: #43c3d6;
+  --p-cpu: #e8ecf2;
+  --p-gpu: #3d82dc;
+  --ssd-dim: #7b542f;
+  --gap: #141820;
+  --mono: ui-monospace, "Cascadia Mono", "DejaVu Sans Mono", Menlo, Consolas, monospace;
+  --sans: system-ui, -apple-system, "Segoe UI", Roboto, sans-serif;
+}
+* { box-sizing: border-box; scrollbar-width: thin; scrollbar-color: var(--rule-hi) var(--bg); }
+::-webkit-scrollbar { width: 8px; height: 8px; }
+::-webkit-scrollbar-track { background: var(--bg); }
+::-webkit-scrollbar-thumb { background: var(--rule-hi); border-radius: 4px; border: 2px solid var(--bg); }
+::-webkit-scrollbar-thumb:hover { background: var(--dim); }
+html, body {
+  margin: 0; height: 100%; overflow: hidden;
+  background: var(--bg); color: var(--fg);
+  font: 12px/1.35 var(--sans);
+  -webkit-font-smoothing: antialiased;
+  user-select: none;
+}
+body { display: flex; flex-direction: column; }
+.mono { font-family: var(--mono); font-variant-numeric: tabular-nums; }
+
+/* ---- Top header bar ---- */
+#hdr {
+  height: 36px; flex: 0 0 36px;
+  display: flex; align-items: center; gap: 10px;
+  padding: 0 10px;
+  background: var(--panel);
+  border-bottom: 1px solid var(--rule);
+  overflow: hidden; white-space: nowrap;
+}
+.brand { display: inline-flex; align-items: center; gap: 6px; font-weight: 600; color: var(--fg-hi); }
+.dot { width: 7px; height: 7px; border-radius: 50%; background: var(--dim); flex-shrink: 0; }
+.dot.ok { background: var(--gpu); box-shadow: 0 0 6px rgba(62, 201, 140, 0.55); }
+.dot.err { background: var(--demand); box-shadow: 0 0 6px rgba(234, 93, 86, 0.55); }
+.sep { width: 1px; height: 18px; background: var(--rule); flex-shrink: 0; }
+.pill {
+  display: inline-flex; align-items: center; gap: 5px;
+  padding: 2px 7px; border-radius: 4px;
+  background: var(--elev); border: 1px solid var(--rule);
+  font: 11px/1.2 var(--mono); font-variant-numeric: tabular-nums;
+}
+.pill.live { border-color: rgba(62, 201, 140, 0.45); color: var(--gpu); }
+.pill.prefill { border-color: rgba(223, 185, 91, 0.5); color: var(--c-enc); }
+.pill.decode { border-color: rgba(168, 130, 232, 0.5); color: var(--c-dec); }
+.pill.warn { border-color: rgba(234, 93, 86, 0.5); color: var(--demand); }
+.kv-item { display: inline-flex; align-items: center; gap: 5px; font-size: 11px; }
+.kv-item .k { color: var(--dim); }
+.gauge {
+  display: inline-block; width: 48px; height: 6px;
+  background: var(--bg); border: 1px solid var(--rule-hi); border-radius: 3px;
+  overflow: hidden; position: relative; vertical-align: middle;
+}
+.gauge i { position: absolute; left: 0; top: 0; bottom: 0; background: var(--ram); }
+.gauge.ctx i { background: var(--gpu); }
+#hdr-metrics { display: flex; align-items: center; gap: 10px; min-width: 0; overflow: hidden; flex: 1; }
+.seg {
+  display: inline-flex; background: var(--bg); border: 1px solid var(--rule);
+  border-radius: 5px; padding: 2px; gap: 2px; flex-shrink: 0;
+}
+.seg button, .tbtn {
+  background: transparent; border: 1px solid transparent; color: var(--dim);
+  font: 11px/1 var(--sans); font-weight: 500;
+  padding: 4px 8px; border-radius: 3px; cursor: pointer;
+  display: inline-flex; align-items: center; gap: 4px; white-space: nowrap;
+}
+.seg button:hover, .tbtn:hover { color: var(--fg-hi); background: var(--elev); }
+.seg button.on { color: var(--fg-hi); background: var(--elev-hi); border-color: var(--rule-hi); }
+.tbtn { border-color: var(--rule); background: var(--elev); }
+.tbtn.on { color: var(--accent); border-color: rgba(240, 194, 70, 0.45); background: var(--accent-dim); }
+.tbtn.live-pulse { color: var(--gpu); border-color: rgba(62, 201, 140, 0.5); background: rgba(62, 201, 140, 0.12); }
+.tbtn.icon { padding: 4px 6px; font-family: var(--mono); }
+.tbtn:disabled { opacity: 0.4; cursor: default; }
+
+/* ---- Main workspace ---- */
+#workspace { flex: 1; min-height: 0; display: flex; overflow: hidden; position: relative; }
+#stage { flex: 1; min-width: 0; min-height: 0; display: flex; flex-direction: column; overflow: hidden; }
+.pane { min-width: 0; min-height: 0; display: flex; flex-direction: column; overflow: hidden; position: relative; }
+.pane.hidden { display: none !important; }
+
+/* ---- Splitters ---- */
+.hsplit {
+  height: 5px; flex: 0 0 5px; cursor: row-resize;
+  background: var(--bg); border-top: 1px solid var(--rule); border-bottom: 1px solid var(--rule);
+  position: relative; z-index: 5;
+}
+.hsplit:hover, .hsplit.drag { background: var(--accent-dim); border-color: var(--accent); }
+.hsplit::after {
+  content: ""; position: absolute; left: 50%; top: 1px; width: 32px; height: 2px;
+  transform: translateX(-50%); background: var(--rule-hi); border-radius: 1px;
+}
+.vsplit {
+  width: 5px; flex: 0 0 5px; cursor: col-resize;
+  background: var(--bg); border-left: 1px solid var(--rule); border-right: 1px solid var(--rule);
+  position: relative; z-index: 5;
+}
+.vsplit:hover, .vsplit.drag { background: var(--accent-dim); border-color: var(--accent); }
+
+/* ---- NLE Timeline Transport Bar ---- */
+#tl-bar {
+  height: 32px; flex: 0 0 32px;
+  display: flex; align-items: center; gap: 6px;
+  padding: 0 8px;
+  background: var(--bg-alt); border-bottom: 1px solid var(--rule);
+  overflow: hidden; white-space: nowrap;
+}
+#tl-bar select {
+  background: var(--elev); color: var(--fg); border: 1px solid var(--rule);
+  border-radius: 3px; padding: 2px 4px; font: 11px var(--mono); cursor: pointer;
+}
+.zoom-ctl { display: inline-flex; align-items: center; gap: 4px; }
+#zoom-slider {
+  width: 92px; height: 4px; accent-color: var(--accent); cursor: pointer;
+}
+#zoom-readout { font: 11px var(--mono); color: var(--dim); min-width: 68px; text-align: right; }
+.bar-sp { flex: 1; min-width: 4px; }
+
+/* ---- Timeline Canvas Stack (Sticky Ruler / Scrollable Tracks / Splitter / Full-Height Graphs / Sticky Minimap) ---- */
+#tl-ruler-wrap { height: 26px; flex: 0 0 26px; position: relative; border-bottom: 1px solid var(--rule); background: var(--bg-alt); }
+#tl-tracks-wrap {
+  flex: 0 0 auto; min-height: 70px; overflow-y: auto; overflow-x: hidden;
+  position: relative; background: var(--bg);
+}
+#tl-graphs-wrap {
+  flex: 1 1 180px; min-height: 110px; overflow-y: auto; overflow-x: hidden;
+  position: relative; background: var(--bg);
+}
+#tl-ov-wrap {
+  height: 44px; flex: 0 0 44px; position: relative;
+  border-top: 1px solid var(--rule); background: var(--bg-alt);
+}
+canvas { display: block; }
+#tl-ruler, #tl-tracks, #tl-graphs, #tl-ov { width: 100%; }
+
+/* ---- Floating Tooltip & Help Popover ---- */
+#tip {
+  position: fixed; pointer-events: none; z-index: 60;
+  background: rgba(20, 24, 31, 0.96);
+  border: 1px solid var(--rule-hi); border-radius: 5px;
+  padding: 6px 8px; max-width: 380px;
+  box-shadow: 0 8px 24px rgba(0, 0, 0, 0.55);
+  font: 11px/1.4 var(--mono); color: var(--fg);
+  display: none; white-space: pre-wrap;
+}
+#tip .th { color: var(--fg-hi); font-weight: 600; margin-bottom: 2px; font-family: var(--sans); font-size: 12px; }
+#tip .td { color: var(--dim); }
+#help-pop {
+  position: fixed; right: 12px; top: 72px; z-index: 70;
+  background: var(--panel); border: 1px solid var(--rule-hi); border-radius: 6px;
+  padding: 10px 12px; width: 310px;
+  box-shadow: 0 12px 32px rgba(0, 0, 0, 0.65);
+  display: none; font-size: 11px;
+}
+#help-pop h4 { margin: 0 0 6px; font-size: 12px; color: var(--fg-hi); display: flex; justify-content: space-between; }
+#help-pop table { width: 100%; border-collapse: collapse; }
+#help-pop td { padding: 2px 0; }
+#help-pop td:first-child { font-family: var(--mono); color: var(--accent); padding-right: 10px; white-space: nowrap; }
+#help-pop td:last-child { color: var(--fg); }
+
+/* ---- Collapsible Resizable Inspector Drawer ---- */
+#insp-split { display: none; }
+#insp-split.on { display: block; }
+#insp {
+  width: 340px; flex: 0 0 auto; display: none; flex-direction: column;
+  background: var(--panel); overflow: hidden; min-width: 240px; max-width: 580px;
+}
+#insp.on { display: flex; }
+#insp-hdr {
+  height: 32px; flex: 0 0 32px;
+  display: flex; align-items: center; justify-content: space-between; gap: 6px;
+  padding: 0 8px 0 10px;
+  background: var(--bg-alt); border-bottom: 1px solid var(--rule);
+}
+#insp-title { font-weight: 600; font-size: 12px; color: var(--fg-hi); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+#insp-body { flex: 1; min-height: 0; overflow-y: auto; padding: 8px 10px; user-select: text; }
+.cards { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 6px; margin-bottom: 8px; }
+.card {
+  background: var(--bg-alt); border: 1px solid var(--rule); border-radius: 4px;
+  padding: 5px 7px;
+}
+.card .ck { font-size: 10px; color: var(--dim); text-transform: uppercase; letter-spacing: 0.04em; }
+.card .cv { font: 600 13px/1.25 var(--mono); color: var(--fg-hi); margin-top: 2px; }
+.sec-h {
+  font-size: 10px; font-weight: 600; text-transform: uppercase; letter-spacing: 0.05em;
+  color: var(--dim); margin: 10px 0 4px; padding-bottom: 2px; border-bottom: 1px solid var(--rule);
+}
+.kv-tbl { width: 100%; border-collapse: collapse; font: 11px/1.45 var(--mono); }
+.kv-tbl td { padding: 1.5px 4px 1.5px 0; vertical-align: top; }
+.kv-tbl td:first-child { color: var(--dim); white-space: nowrap; width: 42%; }
+.kv-tbl td:last-child { color: var(--fg); overflow-wrap: anywhere; text-align: right; }
+.io-bar { display: flex; height: 6px; border-radius: 3px; overflow: hidden; background: var(--bg); margin: 4px 0 6px; }
+.insp-actions { display: flex; gap: 6px; margin: 6px 0 8px; flex-wrap: wrap; }
+#uh-wrap { position: relative; margin-top: 4px; }
+#uh { width: 100%; image-rendering: pixelated; border: 1px solid var(--rule); border-radius: 3px; cursor: crosshair; }
+#uh-readout { font: 11px var(--mono); color: var(--dim); margin-top: 3px; min-height: 15px; }
+.note { color: var(--dim); font-size: 11px; margin-top: 6px; }
+
+/* ---- Layers View ---- */
+#ly-bar {
+  height: 30px; flex: 0 0 30px;
+  display: flex; align-items: center; gap: 10px; padding: 0 10px;
+  background: var(--bg-alt); border-bottom: 1px solid var(--rule);
+  font-size: 11px; overflow: hidden; white-space: nowrap;
+}
+.leg { display: inline-flex; align-items: center; gap: 10px; }
+.leg span { display: inline-flex; align-items: center; gap: 4px; color: var(--dim); }
+.leg i { display: inline-block; width: 8px; height: 8px; border-radius: 2px; }
+#ly-body { flex: 1; min-height: 0; display: flex; overflow: hidden; }
+#lyl { flex: 1 1 58%; min-width: 220px; overflow-y: auto; overflow-x: hidden; position: relative; background: var(--bg); }
+#lyc { width: 100%; cursor: crosshair; }
+#lyd { flex: 0 0 38%; min-width: 240px; overflow-y: auto; padding: 8px 10px; background: var(--panel); user-select: text; }
+.ex-grid { display: grid; gap: 2px; margin-top: 8px; }
+.ex-cell {
+  aspect-ratio: 1; border-radius: 2px; cursor: pointer; position: relative;
+  transition: transform 0.06s;
+}
+.ex-cell:hover { transform: scale(1.22); z-index: 2; box-shadow: 0 0 0 1px #fff; }
+.ex-cell.dim { opacity: 0.14; }
+.top-list { display: flex; flex-wrap: wrap; gap: 4px; margin-top: 6px; }
+.top-chip {
+  font: 11px var(--mono); padding: 2px 6px; border-radius: 3px;
+  background: var(--bg-alt); border: 1px solid var(--rule);
+  display: inline-flex; align-items: center; gap: 4px;
+}
+.top-chip i { width: 6px; height: 6px; border-radius: 50%; display: inline-block; }
+#empty-overlay {
+  position: absolute; inset: 0; display: none; align-items: center; justify-content: center;
+  pointer-events: none; color: var(--dim); font-size: 13px;
+}
+</style>
+</head>
+<body>
+
+<div id="hdr">
+  <span class="brand"><span id="conn-dot" class="dot"></span><span id="hdr-arch">llama monitor</span></span>
+  <span id="hdr-phase" class="pill">idle</span>
+  <div class="sep"></div>
+  <div id="hdr-metrics"></div>
+  <div class="sep"></div>
+  <div class="seg" id="view-seg" title="Switch layout (1: Timeline, 2: Split, 3: Layers)">
+    <button data-v="timeline">Timeline</button>
+    <button data-v="split">Split</button>
+    <button data-v="layers">Layers</button>
+  </div>
+  <button id="btn-insp" class="tbtn" title="Toggle Inspector (I)">Inspector</button>
+  <button id="btn-clear" class="tbtn" title="Clear recorded client events">Clear</button>
+</div>
+
+<div id="workspace">
+  <div id="stage">
+    <!-- TIMELINE PANE -->
+    <div id="p-timeline" class="pane" style="flex: 1 1 60%">
+      <div id="tl-bar">
+        <div class="seg" title="Timeline tracking mode">
+          <button id="m-all" title="Fit entire history (F / 0)">All</button>
+          <button id="m-follow" title="Follow live tail (L)">Live</button>
+          <button id="m-hold" title="Freeze viewport (Space)">Hold</button>
+        </div>
+        <select id="follow-win" title="Live follow window width">
+          <option value="10000">10s</option>
+          <option value="30000">30s</option>
+          <option value="60000" selected>60s</option>
+          <option value="180000">3m</option>
+          <option value="600000">10m</option>
+        </select>
+        <div class="sep"></div>
+        <button id="btn-gap" class="tbtn on" title="Collapse idle spans longer than 1.5s (G)">Skip Idle</button>
+        <button id="btn-steps" class="tbtn" title="Expand decode runs into individual steps (E)">Steps</button>
+        <button id="btn-tool" class="tbtn" title="Toggle Left-Drag mode: Pan vs Box-Zoom (Shift+Drag always Box-Zooms)">Pan</button>
+        <button id="btn-zback" class="tbtn icon" title="Undo Zoom (Z)" disabled>↶</button>
+        <div class="bar-sp"></div>
+        <div class="zoom-ctl">
+          <button id="btn-zout" class="tbtn icon" title="Zoom Out (−)">−</button>
+          <input id="zoom-slider" type="range" min="0" max="1000" value="0" title="Zoom level">
+          <button id="btn-zin" class="tbtn icon" title="Zoom In (+)">+</button>
+          <span id="zoom-readout">-</span>
+        </div>
+        <button id="btn-help" class="tbtn icon" title="Controls & shortcuts (?)">?</button>
+      </div>
+
+      <div id="tl-ruler-wrap"><canvas id="tl-ruler"></canvas></div>
+      <div id="tl-tracks-wrap"><canvas id="tl-tracks"></canvas><div id="empty-overlay">Waiting for events…</div></div>
+      <div id="tl-io-split" class="hsplit" title="Drag to resize Tracks / Expert I/O Graphs"></div>
+      <div id="tl-graphs-wrap"><canvas id="tl-graphs"></canvas></div>
+      <div id="tl-ov-wrap"><canvas id="tl-ov"></canvas></div>
+    </div>
+
+    <div id="main-split" class="hsplit" style="display:none" title="Drag to resize Timeline / Layers"></div>
+
+    <!-- LAYERS PANE -->
+    <div id="p-layers" class="pane hidden" style="flex: 1 1 40%">
+      <div id="ly-bar">
+        <span id="ly-summary" class="mono" style="color:var(--fg)">No MoE data yet</span>
+        <div class="bar-sp"></div>
+        <div class="leg" id="ly-leg"></div>
+        <div class="sep"></div>
+        <div class="seg" title="Heatmap color scaling">
+          <button id="sc-global" class="on">Global scale</button>
+          <button id="sc-layer">Per-layer</button>
+        </div>
+      </div>
+      <div id="ly-body">
+        <div id="lyl"><canvas id="lyc"></canvas></div>
+        <div id="ly-vsplit" class="vsplit" title="Drag to resize Layer list / Expert grid"></div>
+        <div id="lyd"></div>
+      </div>
+    </div>
+  </div>
+
+  <div id="insp-split" class="vsplit" title="Drag to resize Inspector"></div>
+  <div id="insp">
+    <div id="insp-hdr">
+      <span id="insp-title">Inspector</span>
+      <button id="insp-close" class="tbtn icon" title="Close (Esc)">✕</button>
+    </div>
+    <div id="insp-body"><div class="note">Click any block on the timeline to inspect its timings, expert I/O, and layer heatmap.</div></div>
+  </div>
+</div>
+
+<div id="tip"></div>
+<div id="help-pop">
+  <h4>Timeline Controls <button id="help-close" class="tbtn icon">✕</button></h4>
+  <table>
+    <tr><td>Drag</td><td>Pan timeline (or Box-Zoom if Box tool on)</td></tr>
+    <tr><td>Shift+Drag / Right-Drag</td><td>Box-Zoom &amp; measure range</td></tr>
+    <tr><td>Wheel / Pinch</td><td>Zoom smoothly around cursor</td></tr>
+    <tr><td>Shift+Wheel / Horiz</td><td>Pan left / right</td></tr>
+    <tr><td>Alt+Wheel / Left col</td><td>Scroll tracks vertically</td></tr>
+    <tr><td>Drag Time Ruler</td><td>Scrub golden playhead</td></tr>
+    <tr><td>Bottom Minimap</td><td>Drag thumb to pan, edges to resize, dbl-click to Fit</td></tr>
+    <tr><td>Click block</td><td>Inspect &amp; highlight span across I/O graphs</td></tr>
+    <tr><td>Double-click block</td><td>Zoom to fit clip (or expand decode steps)</td></tr>
+    <tr><td>W / S or + / −</td><td>Zoom in / out</td></tr>
+    <tr><td>A / D or ← / →</td><td>Pan left / right</td></tr>
+    <tr><td>F or 0 / L / Space</td><td>Fit All / Follow Live / Hold</td></tr>
+    <tr><td>G / E / Z / I</td><td>Skip Idle / Steps / Undo Zoom / Inspector</td></tr>
+    <tr><td>1 / 2 / 3</td><td>Timeline / Split / Layers view</td></tr>
+  </table>
+</div>
+
+<script>
+"use strict";
+const T = {
+  UBATCH: 1, PREFILL: 2, WORKSPACE: 3, KV_GROW: 4, CED_DEC: 5,
+  MOE: 6, MEDIA: 7, STATE: 8, UPLOAD: 9, REQUEST: 10, HOT: 11, RUN: 100
+};
+const TRIG = ["output needed", "state read (checkpoint/save)", "full-model batch"];
+const STK  = ["ctx checkpoint save", "ctx checkpoint restore", "slot file save", "slot file restore", "prompt cache save"];
+const STL  = ["ckpt save", "ckpt rest", "disk save", "disk rest", "ram save"];
+const $    = (id) => document.getElementById(id);
+const CSSV = {};
+const css  = (n) => CSSV[n] || (CSSV[n] = getComputedStyle(document.documentElement).getPropertyValue(n).trim());
+const clamp = (v, a, b) => Math.max(a, Math.min(b, v));
+const pad   = (v, n = 2) => String(v).padStart(n, "0");
+const fmtB  = (b) => b >= 2**30 ? (b / 2**30).toFixed(2) + " GiB" : b >= 2**20 ? (b / 2**20).toFixed(1) + " MiB" : b >= 1024 ? (b / 1024).toFixed(1) + " KiB" : Math.round(b) + " B";
+const fmtMs = (ms) => ms >= 60000 ? (ms / 60000).toFixed(2) + " min" : ms >= 1000 ? (ms / 1000).toFixed(2) + " s" : ms >= 1 ? ms.toFixed(1) + " ms" : (ms * 1000).toFixed(0) + " us";
+const fmtRate = (b, ms) => (b / 1e9 / Math.max(ms / 1000, 1e-4)).toFixed(2);
+const esc = (s) => String(s).replace(/[&<>"]/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;" }[c]));
+
+const SECTIONS = [
+  ["SERVER",  [["req", "requests", "--c-req"], ["state", "state", "--st-save"]]],
+  ["COMPUTE", [["dec", "decoder", "--c-dec"], ["enc", "encoder", "--c-enc"], ["full", "full model", "--c-full"], ["img", "media", "--c-img"]]],
+  ["MEMORY",  [["ws", "gpu bufs", "--c-ws"], ["hot", "gpu tier", "--c-hot"], ["kv", "kv cells", "--c-kv"]]],
+];
+const LANES = SECTIONS.flatMap((s) => s[1]);
+const LANE_COLOR = Object.fromEntries(LANES.map(([k, , c]) => [k, c]));
+
+const HEAT = ["#161a22", "#263c68", "#227a8a", "#65be6c", "#f0e356"].map((s) => [
+  parseInt(s.slice(1, 3), 16), parseInt(s.slice(3, 5), 16), parseInt(s.slice(5, 7), 16)
+]);
+function heatCol(v) {
+  v = clamp(v, 0, 1);
+  const p = v * (HEAT.length - 1), i = Math.min(Math.floor(p), HEAT.length - 2), f = p - i;
+  const a = HEAT[i], b = HEAT[i + 1];
+  return `rgb(${Math.round(a[0] + (b[0] - a[0]) * f)},${Math.round(a[1] + (b[1] - a[1]) * f)},${Math.round(a[2] + (b[2] - a[2]) * f)})`;
+}
+const WCOL  = ["--ssd-dim", "--ram", "--gpu"];
+const WNAME = ["SSD", "RAM cache", "GPU tier"];
+
+const IDLE_MS = 1500;
+const GAP_U   = 600;
+const LW      = 124; // left track header width
+const MIN_VIEW_U = 5;
+
+const qParam = new URLSearchParams(location.search);
+const S = {
+  layout: null, ev: [], gr: [],
+  now: 0, wall: null, mem: [], cells: -1, dropped: 0, tFirst: null,
+  ced: false, has: {}, lastG: null, pendG: null, run: null,
+  acc: [], pendUb: [],
+  heat: [], where: [], lstat: [], lprev: null, hm: [],
+  selLayer: -1, lyFilter: -1, lyPerLayer: false, lyHover: null,
+  view: "timeline", inspOpen: false, sel: null,
+  mode: qParam.get("view") ? "follow" : "all",
+  followU: 1000 * (+qParam.get("view") || 60),
+  collapseIdle: true, expandSteps: false, boxTool: false,
+  u0: 0, u1: 1000, zoomStack: [],
+  playheadT: null,
+  cur: null, // { zone, x, y, t, u }
+  drag: null, // active pointer drag state
+  warp: null, warpVer: -1, dataVer: 0,
+  tracksRatio: null, // user-set tracks px height
+  connState: "connecting",
+  unseenNew: false,
+};
+
+const clock = (t, frac = 0) => {
+  const base = S.wall !== null ? S.wall : Date.now();
+  const d = new Date(base + t);
+  const s = `${pad(d.getHours())}:${pad(d.getMinutes())}:${pad(d.getSeconds())}`;
+  return frac ? s + "." + pad(d.getMilliseconds(), 3).slice(0, frac) : s;
+};
+const dur = (e) => e.open ? Math.max(0, S.now - e.t) : e.d;
+const isStep = (e) => e.ty === T.UBATCH && e.k === 0 && e.n[1] === e.n[0] && e.n[0] <= 16;
+
+function laneOf(e) {
+  switch (e.ty) {
+    case T.UBATCH:    return e.k === 2 ? "dec" : e.k === 1 ? "enc" : "full";
+    case T.RUN:       return "full";
+    case T.CED_DEC:   return "dec";
+    case T.MEDIA:     return "img";
+    case T.STATE:     return "state";
+    case T.WORKSPACE: return "ws";
+    case T.KV_GROW:   return "kv";
+    case T.REQUEST:   return "req";
+    case T.HOT:       return "hot";
+  }
+  return null;
+}
+function evColor(e, key) {
+  if (e.ty === T.STATE) return css(e.k === 1 || e.k === 3 ? "--st-rest" : "--st-save");
+  return css(LANE_COLOR[key] || "--dim");
+}
+
+// ---- Events & Stream ----
+function mkEv(a) {
+  return {
+    ty: a[0], k: a[1], seq: a[2], t: a[3], d: a[4],
+    n: [a[5], a[6], a[7], a[8]], x: [a[9], a[10], a[11]],
+    fl: a.length > 12 ? a[12] : 0,
+  };
+}
+function onEvent(e) {
+  if (S.tFirst === null || e.t < S.tFirst) S.tFirst = e.t;
+  if (e.t + e.d > S.now) S.now = e.t + e.d;
+  S.dataVer++;
+  switch (e.ty) {
+    case T.UBATCH:
+      if (e.n[2] >= 0) S.cells = e.n[2];
+      if (e.k === 1 || e.k === 2) S.ced = true;
+      if (S.lastG && S.lastG.t >= e.t - 5 && S.lastG.t <= e.t + e.d + 5) e.g = S.lastG;
+      if (isStep(e)) {
+        const r = S.run;
+        if (r && e.t - (r.t + r.d) < 1500) {
+          r.steps.push(e);
+          r.d = Math.max(r.d, e.t + e.d - r.t);
+        } else {
+          S.run = { ty: T.RUN, k: 0, t: e.t, d: e.d, steps: [e], n: [0, 0, 0, 0], x: [0, 0, 0], fl: 0 };
+          S.ev.push(S.run);
+          S.has.full = true;
+        }
+        S.pendUb.push(S.run);
+        return;
+      }
+      S.ev.push(e);
+      S.pendUb.push(e);
+      S.has[laneOf(e)] = true;
+      return;
+    case T.MOE:
+      S.pendG = {
+        t: e.t, d: Math.max(e.d, 0.5), tokens: e.n[0], cpuL: e.n[1], gpuL: e.n[2],
+        used: e.x[0], demand: e.x[1], wasted: e.x[2], slot: 0, res: 0, stall: 0, miss: 0, need: 0, done: 0
+      };
+      return;
+    case T.UPLOAD:
+      if (S.pendG && Math.abs(S.pendG.t - e.t) < 2) {
+        const g = S.pendG;
+        g.miss = e.n[0]; g.need = e.n[1]; g.done = e.n[2];
+        g.slot = e.x[0]; g.res = e.x[1]; g.stall = e.x[2] / 1000;
+        S.gr.push(g); S.lastG = g; S.pendG = null;
+      }
+      return;
+    case T.REQUEST: {
+      if (e.k === 0) {
+        let o = null;
+        for (let i = S.ev.length - 1; i >= 0; i--) {
+          const q = S.ev[i];
+          if (q.ty === T.REQUEST && q.open && ((q.fl === e.fl && Math.abs(q.t - e.t) < 1) || Math.abs(q.t - e.t) < 0.02)) {
+            o = q; break;
+          }
+        }
+        if (o) Object.assign(o, e, { open: false });
+        else { e.open = false; S.ev.push(e); }
+      } else {
+        e.open = true;
+        S.ev.push(e);
+      }
+      S.has.req = true;
+      return;
+    }
+    case T.PREFILL:
+      return;
+  }
+  S.ev.push(e);
+  const key = laneOf(e);
+  if (key) S.has[key] = true;
+}
+
+function onExperts(ex) {
+  const nl = ex.l.length, ne = S.layout ? S.layout.n_expert : 0;
+  if (!S.heat.length && nl && ne) S.heat = Array.from({ length: nl }, () => new Float32Array(ne));
+  if (ex.w) S.where = ex.w;
+  const prev = S.lprev;
+  S.lstat = ex.l;
+  for (let il = 0; il < nl; il++) {
+    const h = S.heat[il], row = ex.h && ex.h[il];
+    if (h) for (let e = 0; e < ne; e++) h[e] = h[e] * 0.9 + (row ? row[e] : 0);
+    if (row && ne) {
+      const a = S.acc[il] || (S.acc[il] = new Float32Array(ne));
+      for (let e = 0; e < ne; e++) a[e] += row[e];
+    }
+  }
+  if (S.pendUb.length && ne) {
+    let tgt = S.pendUb[0];
+    for (const u of S.pendUb) {
+      if ((u.ty === T.RUN ? 1 : u.n[0]) >= (tgt.ty === T.RUN ? 1 : tgt.n[0])) tgt = u;
+    }
+    if (!tgt.heat) tgt.heat = [];
+    S.acc.forEach((a, il) => {
+      if (!a) return;
+      const h = tgt.heat[il] || (tgt.heat[il] = new Float32Array(ne));
+      for (let e = 0; e < ne; e++) h[e] += a[e];
+    });
+    S.acc = []; S.pendUb = [];
+  }
+  if (prev) {
+    for (let il = 0; il < nl; il++) {
+      const a = ex.l[il], b = prev[il];
+      if (!a || !b) continue;
+      const hg = a[1] - b[1], hr = a[2] - b[2], ms = a[3] - b[3];
+      if (hg + hr + ms > 0) {
+        const o = S.hm[il] || (S.hm[il] = [0, 0, 0]);
+        o[0] = o[0] * 0.7 + hg; o[1] = o[1] * 0.7 + hr; o[2] = o[2] * 0.7 + ms;
+      }
+    }
+  }
+  S.lprev = ex.l;
+}
+
+function trim() {
+  let trimmed = false;
+  if (S.ev.length > 120000) { S.ev.splice(0, S.ev.length - 100000); trimmed = true; }
+  if (S.gr.length > 120000) { S.gr.splice(0, S.gr.length - 100000); trimmed = true; }
+  if (trimmed) {
+    let tf = Infinity;
+    if (S.ev.length) tf = Math.min(tf, S.ev[0].t);
+    if (S.gr.length) tf = Math.min(tf, S.gr[0].t);
+    S.tFirst = Number.isFinite(tf) ? tf : null;
+    S.dataVer++;
+  }
+}
+
+let es = null;
+function connect() {
+  if (es) es.close();
+  S.connState = "connecting";
+  es = new EventSource("/api/stream?topics=timeline,experts");
+  es.onopen = () => { S.connState = "ok"; dirty = true; };
+  es.onerror = () => { S.connState = "err"; dirty = true; };
+  es.onmessage = (m) => {
+    const d = JSON.parse(m.data);
+    S.connState = "ok";
+    if (d.now != null) {
+      S.now = Math.max(S.now, d.now);
+      const w = Date.now() - d.now;
+      if (S.wall === null || Math.abs(w - S.wall) > 500) S.wall = w;
+    }
+    if (d.mem) S.mem = d.mem;
+    if (d.dropped) S.dropped += d.dropped;
+    const hadNew = d.ev && d.ev.length > 0;
+    if (hadNew) {
+      for (const a of d.ev) onEvent(mkEv(a));
+      if (S.mode === "hold" && !d.history) S.unseenNew = true;
+    }
+    if (d.history) S.pendUb = [];
+    if (d.ex) onExperts(d.ex);
+    trim();
+    dirty = true;
+  };
+}
+
+// ---- Global Piecewise-Linear Warped Time Coordinate U(t) ----
+// Invariant to pan & zoom so cursor-anchored wheel zoom and dragging never jump!
+function ensureWarp() {
+  const nowBucket = Math.floor(S.now / 100);
+  const key = `${S.dataVer}:${S.collapseIdle ? 1 : 0}:${nowBucket}`;
+  if (S.warp && S.warpVer === key) return S.warp;
+  S.warpVer = key;
+
+  if (S.tFirst === null) {
+    S.warp = {
+      segs: [], uMin: 0, uMax: 1000, tMin: 0, tMax: 1000,
+      U: (t) => t, invU: (u) => u,
+    };
+    return S.warp;
+  }
+  const tMin = S.tFirst;
+  const tMax = Math.max(tMin + 100, S.now);
+
+  if (!S.collapseIdle) {
+    const segs = [{ a: tMin, b: tMax, u0: tMin, u1: tMax, gap: false }];
+    S.warp = {
+      segs, uMin: tMin, uMax: tMax, tMin, tMax,
+      U: (t) => t, invU: (u) => u,
+    };
+    return S.warp;
+  }
+
+  // Gather busy intervals across full history
+  const busy = [];
+  for (const e of S.ev) {
+    if (e.ty === T.REQUEST || e.ty === T.HOT) continue;
+    if (e.ty === T.RUN) {
+      for (const s of e.steps) busy.push([s.t, s.t + Math.max(s.d, 1)]);
+      continue;
+    }
+    busy.push([e.t, e.t + Math.max(dur(e), 1)]);
+  }
+  for (const g of S.gr) busy.push([g.t, g.t + Math.max(g.d, 1)]);
+  busy.sort((a, b) => a[0] - b[0]);
+
+  const segs = [];
+  let cur = tMin, segStart = tMin, u = 0;
+  const pushSeg = (a, b, gap) => {
+    if (b <= a) return;
+    const du = gap ? GAP_U : (b - a);
+    segs.push({ a, b, u0: u, u1: u + du, gap });
+    u += du;
+  };
+  for (const [a, b] of busy) {
+    if (b <= tMin) continue;
+    const ca = Math.max(a, tMin);
+    if (ca - cur > IDLE_MS) {
+      pushSeg(segStart, cur, false);
+      pushSeg(cur, ca, true);
+      segStart = ca;
+    }
+    if (b > cur) cur = b;
+  }
+  if (tMax - cur > IDLE_MS) {
+    pushSeg(segStart, cur, false);
+    pushSeg(cur, tMax, true);
+  } else {
+    pushSeg(segStart, tMax, false);
+  }
+  if (!segs.length) pushSeg(tMin, tMax, false);
+
+  const uMin = 0, uMax = Math.max(u, 100);
+  const U = (t) => {
+    if (t <= segs[0].a) return segs[0].u0 + (t - segs[0].a);
+    const last = segs[segs.length - 1];
+    if (t >= last.b) return last.u1 + (t - last.b);
+    let lo = 0, hi = segs.length - 1;
+    while (lo <= hi) {
+      const mid = (lo + hi) >> 1, s = segs[mid];
+      if (t < s.a) hi = mid - 1;
+      else if (t > s.b) lo = mid + 1;
+      else return s.u0 + (s.b > s.a ? (t - s.a) / (s.b - s.a) : 0) * (s.u1 - s.u0);
+    }
+    return uMax;
+  };
+  const invU = (uv) => {
+    if (uv <= segs[0].u0) return segs[0].a + (uv - segs[0].u0);
+    const last = segs[segs.length - 1];
+    if (uv >= last.u1) return last.b + (uv - last.u1);
+    let lo = 0, hi = segs.length - 1;
+    while (lo <= hi) {
+      const mid = (lo + hi) >> 1, s = segs[mid];
+      if (uv < s.u0) hi = mid - 1;
+      else if (uv > s.u1) lo = mid + 1;
+      else return s.a + (s.u1 > s.u0 ? (uv - s.u0) / (s.u1 - s.u0) : 0) * (s.b - s.a);
+    }
+    return tMax;
+  };
+  S.warp = { segs, uMin, uMax, tMin, tMax, U, invU };
+  return S.warp;
+}
+
+// ---- Viewport Control ----
+let lastZoomPushAt = 0;
+function pushZoom(debounceMs = 0) {
+  if (!S.warp) return;
+  const now = performance.now();
+  if (debounceMs > 0 && now - lastZoomPushAt < debounceMs) {
+    lastZoomPushAt = now;
+    return;
+  }
+  lastZoomPushAt = now;
+  const top = S.zoomStack[S.zoomStack.length - 1];
+  if (top && Math.abs(top.u0 - S.u0) < 0.5 && Math.abs(top.u1 - S.u1) < 0.5 && top.mode === S.mode) return;
+  S.zoomStack.push({ u0: S.u0, u1: S.u1, mode: S.mode });
+  if (S.zoomStack.length > 40) S.zoomStack.shift();
+  $("btn-zback").disabled = S.zoomStack.length === 0;
+}
+function popZoom() {
+  if (!S.zoomStack.length) return;
+  const z = S.zoomStack.pop();
+  S.u0 = z.u0; S.u1 = z.u1;
+  setMode(z.mode, true);
+  $("btn-zback").disabled = S.zoomStack.length === 0;
+  dirty = true;
+}
+function setMode(m, keepRange = false) {
+  S.mode = m;
+  if (m !== "hold") S.unseenNew = false;
+  for (const k of ["all", "follow", "hold"]) $("m-" + k).classList.toggle("on", k === m);
+  if (m === "follow" && !keepRange) {
+    const W = ensureWarp();
+    S.u1 = W.uMax;
+    S.u0 = W.uMax - S.followU;
+  }
+  dirty = true;
+}
+function clampView(W) {
+  const total = Math.max(100, W.uMax - W.uMin);
+  const maxSpan = total * 1.06;
+  let span = clamp(S.u1 - S.u0, MIN_VIEW_U, Math.max(MIN_VIEW_U, maxSpan));
+  let u0 = S.u0;
+  if (span >= total) {
+    const pad = (span - total) * 0.5;
+    u0 = W.uMin - pad;
+  } else {
+    u0 = clamp(u0, W.uMin - span * 0.08, W.uMax - span * 0.92);
+  }
+  S.u0 = u0;
+  S.u1 = u0 + span;
+}
+function syncViewport() {
+  const W = ensureWarp();
+  if (S.tFirst === null) { S.u0 = 0; S.u1 = 1000; return W; }
+  const total = Math.max(100, W.uMax - W.uMin);
+  if (S.mode === "all") {
+    S.u0 = W.uMin;
+    S.u1 = W.uMin + total * 1.015;
+  } else if (S.mode === "follow") {
+    const span = Math.min(S.followU, total * 1.015);
+    S.u1 = W.uMax + span * 0.01;
+    S.u0 = S.u1 - span;
+  } else {
+    clampView(W);
+  }
+  updateZoomSlider(W);
+  return W;
+}
+function zoomAround(uCenter, rFrac, factor) {
+  const W = ensureWarp();
+  if (S.tFirst === null) return;
+  pushZoom(500);
+  const total = Math.max(100, W.uMax - W.uMin);
+  const curSpan = Math.max(MIN_VIEW_U, S.u1 - S.u0);
+  const nextSpan = clamp(curSpan * factor, MIN_VIEW_U, total * 1.04);
+  S.u0 = uCenter - rFrac * nextSpan;
+  S.u1 = S.u0 + nextSpan;
+  setMode("hold", true);
+  clampView(W);
+  dirty = true;
+}
+function zoomToRealRange(tA, tB, padFrac = 0.08) {
+  const W = ensureWarp();
+  if (S.tFirst === null) return;
+  pushZoom();
+  let uA = W.U(Math.min(tA, tB)), uB = W.U(Math.max(tA, tB));
+  const span = Math.max(MIN_VIEW_U, uB - uA);
+  S.u0 = uA - span * padFrac;
+  S.u1 = uB + span * padFrac;
+  setMode("hold", true);
+  clampView(W);
+  dirty = true;
+}
+function updateZoomSlider(W) {
+  const total = Math.max(MIN_VIEW_U * 2, (W.uMax - W.uMin) * 1.02);
+  const span = clamp(S.u1 - S.u0, MIN_VIEW_U, total);
+  const ratio = Math.log(total / span) / Math.log(total / MIN_VIEW_U);
+  $("zoom-slider").value = Math.round(clamp(ratio, 0, 1) * 1000);
+  const realSpan = Math.max(0, W.invU(S.u1) - W.invU(S.u0));
+  $("zoom-readout").textContent = S.collapseIdle && Math.abs(realSpan - span) > 1000
+    ? `${fmtMs(span)} (${fmtMs(realSpan)})`
+    : fmtMs(realSpan);
+  $("m-follow").classList.toggle("live-pulse", S.mode === "hold" && S.unseenNew);
+}
+
+// ---- Header & Live Telemetry Summary ----
+function detectPhase() {
+  const last = S.ev.length ? S.ev[S.ev.length - 1] : null;
+  const age = last ? S.now - (last.t + dur(last)) : 1e9;
+  for (let i = S.ev.length - 1; i >= 0 && i > S.ev.length - 60; i--) {
+    const e = S.ev[i];
+    if (e.ty === T.RUN && S.now - (e.t + e.d) < 1500) {
+      return ["decode", `${(e.steps.length / Math.max(e.d / 1000, 0.25)).toFixed(1)} step/s`, "decode"];
+    }
+    if (e.ty === T.UBATCH && S.now - (e.t + e.d) < 1500) {
+      let n = 0, t0 = e.t;
+      for (let j = i; j >= 0 && S.ev[j].t > S.now - 5000; j--) {
+        if (S.ev[j].ty === T.UBATCH && S.ev[j].k !== 2) { n += S.ev[j].n[0]; t0 = S.ev[j].t; }
+      }
+      return ["prefill", `${(n / Math.max((S.now - t0) / 1000, 0.25)).toFixed(0)} tok/s`, "prefill"];
+    }
+  }
+  return age < 1500 ? ["busy", "", "live"] : ["idle", "", ""];
+}
+
+let lastHdrAt = 0;
+function drawHeader(force = false) {
+  const nowMs = performance.now();
+  if (!force && nowMs - lastHdrAt < 100) return;
+  lastHdrAt = nowMs;
+
+  const dot = $("conn-dot");
+  dot.className = "dot" + (S.connState === "ok" ? " ok" : S.connState === "err" ? " err" : "");
+  const L = S.layout;
+  if (L) {
+    $("hdr-arch").textContent = L.arch || "llama";
+    $("hdr-arch").title = `${L.model || ""}\nlayers: ${L.n_layer} (${L.n_moe_layer} MoE), experts: ${L.n_expert} (top-${L.n_expert_used})\nctx: ${L.n_ctx}, batch: ${L.n_batch}, ubatch: ${L.n_ubatch}`;
+  }
+  const [ph, rate, cls] = detectPhase();
+  const phEl = $("hdr-phase");
+  phEl.textContent = rate ? `${ph} · ${rate}` : ph;
+  phEl.className = "pill" + (cls ? " " + cls : "");
+
+  let h = "";
+  if (L && L.n_ctx > 0) {
+    const used = S.cells >= 0 ? S.cells : 0;
+    const pct = clamp(100 * used / L.n_ctx, 0, 100);
+    h += `<span class="kv-item mono"><span class="k">ctx</span><span class="gauge ctx"><i style="width:${pct.toFixed(1)}%"></i></span>${S.cells >= 0 ? used : "-"} / ${L.n_ctx}</span>`;
+  }
+  for (const [name, used, total] of S.mem) {
+    const pct = total > 0 ? clamp(100 * used / total, 0, 100) : 0;
+    h += `<span class="kv-item mono"><span class="k">${esc(name)}</span><span class="gauge"><i style="width:${pct.toFixed(1)}%"></i></span>${(used / 2**30).toFixed(1)}/${(total / 2**30).toFixed(1)}G</span>`;
+  }
+  // Aggregate I/O hit rate over visible window
+  if (S.warp && S.gr.length) {
+    const vt0 = S.warp.invU(S.u0), vt1 = S.warp.invU(S.u1);
+    let used = 0, dem = 0, stall = 0, nG = 0;
+    for (const g of S.gr) {
+      if (g.t + g.d < vt0 || g.t > vt1) continue;
+      used += g.used; dem += g.demand; stall += g.stall; nG++;
+    }
+    if (nG) {
+      const hit = used + dem > 0 ? `${Math.round(100 * used / (used + dem))}%` : "-";
+      h += `<span class="kv-item mono"><span class="k">RA hit</span>${hit}</span>`;
+      if (stall > 0) h += `<span class="kv-item mono"><span class="k">stalls</span>${fmtMs(stall)}</span>`;
+    }
+  }
+  if (S.dropped) {
+    h += `<span class="pill warn">dropped ${S.dropped}</span>`;
+  }
+  $("hdr-metrics").innerHTML = h;
+}
+
+// ---- Timeline Layout & Rendering ----
+const TL = {
+  rects: [], // [x, y, w, h, ev, stepOrNull]
+  lanes: {}, // key -> { y, h, name }
+  graphBoxes: [], // [{ title, y0, h, kind }]
+  ov: null,
+  tracksH: 0,
+};
+
+function labelOf(e, short) {
+  switch (e.ty) {
+    case T.UBATCH:  return short ? String(e.n[0]) : `${e.n[0]} tok` + (e.d > 0 ? ` · ${(e.n[0] / Math.max(e.d / 1000, 1e-3)).toFixed(0)}/s` : "");
+    case T.CED_DEC: return short ? `${e.n[0]}r` : `CED dec ${e.n[0]} rows (${e.n[1]} chunks)`;
+    case T.MEDIA:   return short ? `${e.n[0]}t` : `${["img", "vid", "aud"][e.k] || "media"} ${e.n[0]} tok`;
+    case T.RUN:     return short ? `${e.steps.length}st` : `decode · ${e.steps.length} steps (${(e.steps.length / Math.max(e.d / 1000, 1e-3)).toFixed(1)}/s)`;
+    case T.REQUEST: {
+      const sl = e.fl ? `[s${e.fl}] ` : "";
+      if (e.open) return short ? `${sl}${e.n[0]}…` : `${sl}${e.n[0]} tok · running`;
+      const dr = e.x[0] ? ` · draft ${Math.round(100 * e.n[3] / e.x[0])}%` : "";
+      return short ? `${sl}${e.n[0]}+${e.n[1]}→${e.n[2]}` : `${sl}${e.n[0]} new + ${e.n[1]} cached → ${e.n[2]} out${dr}`;
+    }
+    case T.STATE:     return `${STL[e.k] || "state"} ${fmtB(e.x[0])}`;
+    case T.WORKSPACE: return e.k ? `prefill (${e.n[0]})` : `decode (${e.n[0]})`;
+    case T.HOT: {
+      const mib = (b) => (b / 2**20).toFixed(0) + "M";
+      const mv = e.x[0] ? mib(e.x[0]) + "↑" : e.x[1] ? mib(e.x[1]) + "↓" : mib(e.x[2]) + " rd";
+      return short ? mv : (e.n[0] ? `${e.n[0]} exp · ` : "") + mv;
+    }
+  }
+  return "";
+}
+
+function sizeCanvas(c, w, h) {
+  const dpr = window.devicePixelRatio || 1;
+  if (c.style.height !== h + "px") c.style.height = h + "px";
+  const rw = Math.max(1, Math.round(w * dpr)), rh = Math.max(1, Math.round(h * dpr));
+  if (c.width !== rw || c.height !== rh) { c.width = rw; c.height = rh; }
+  const g = c.getContext("2d");
+  g.setTransform(dpr, 0, 0, dpr, 0, 0);
+  return g;
+}
+
+// Compute tick marks for ruler & grid
+function computeTicks(W, pw) {
+  const u0 = S.u0, u1 = S.u1, viewU = u1 - u0;
+  const k = pw / Math.max(viewU, 1e-6); // px per u-ms
+  const steps = [1, 2, 5, 10, 20, 50, 100, 200, 500, 1000, 2000, 5000, 10000, 15000, 30000, 60000, 120000, 300000, 600000, 1800000];
+  const step = steps.find((s) => s * k >= 84) || 3600000;
+  const ticks = [];
+  const gaps = [];
+  const xOfU = (u) => LW + (u - u0) * k;
+
+  for (const sg of W.segs) {
+    if (sg.u1 < u0 || sg.u0 > u1) continue;
+    const sx0 = xOfU(sg.u0), sx1 = xOfU(sg.u1);
+    if (sg.gap) {
+      gaps.push({ x: sx0, w: sx1 - sx0, dur: sg.b - sg.a, a: sg.a, b: sg.b });
+      continue;
+    }
+    const va = Math.max(sg.a, W.invU(u0));
+    const vb = Math.min(sg.b, W.invU(u1));
+    let lastX = -1e9;
+    for (let t = Math.ceil(va / step) * step; t <= vb; t += step) {
+      const x = xOfU(W.U(t));
+      if (x < LW - 1 || x > LW + pw + 1) continue;
+      if (x - lastX >= 68) {
+        ticks.push({ x, t, lab: clock(t, step < 1000 ? 3 : 0), major: true });
+        lastX = x;
+      } else {
+        ticks.push({ x, t, lab: "", major: false });
+      }
+    }
+  }
+  return { ticks, gaps, k, xOfU, xOfT: (t) => xOfU(W.U(t)) };
+}
+
+function drawRuler(W, tk, w) {
+  const h = 26, g = sizeCanvas($("tl-ruler"), w, h);
+  g.fillStyle = css("--bg-alt"); g.fillRect(0, 0, w, h);
+  g.font = `11px ${css("--mono")}`; g.textBaseline = "middle";
+
+  // Left corner label
+  g.fillStyle = css("--dim");
+  g.fillText("TIME", 10, h / 2);
+  g.strokeStyle = css("--rule");
+  g.beginPath(); g.moveTo(LW - 0.5, 0); g.lineTo(LW - 0.5, h); g.stroke();
+
+  g.save(); g.beginPath(); g.rect(LW, 0, w - LW, h); g.clip();
+  // Ticks
+  g.strokeStyle = css("--rule-hi");
+  g.fillStyle = css("--dim");
+  g.beginPath();
+  for (const t of tk.ticks) {
+    const rx = Math.round(t.x) + 0.5;
+    g.moveTo(rx, t.major ? 14 : 19); g.lineTo(rx, h);
+    if (t.lab) g.fillText(t.lab, rx + 4, 9);
+  }
+  g.stroke();
+
+  // Idle gaps drawn over ticks so adjacent tick text never bleeds into gap badges
+  for (const gp of tk.gaps) {
+    g.fillStyle = "#1a1f2a";
+    g.fillRect(gp.x, 0, Math.max(2, gp.w), h);
+    g.strokeStyle = "rgba(255,255,255,0.06)";
+    g.beginPath();
+    for (let dx = -h; dx < gp.w + h; dx += 8) {
+      g.moveTo(gp.x + dx, h); g.lineTo(gp.x + dx + h, 0);
+    }
+    g.stroke();
+    g.strokeStyle = css("--rule-hi");
+    g.beginPath();
+    g.moveTo(gp.x + 0.5, 0); g.lineTo(gp.x + 0.5, h);
+    g.moveTo(gp.x + gp.w - 0.5, 0); g.lineTo(gp.x + gp.w - 0.5, h);
+    g.stroke();
+    const lab = "⋯ " + fmtMs(gp.dur).replace(" ", "");
+    const lw = g.measureText(lab).width;
+    if (gp.w > lw + 8) {
+      g.fillStyle = css("--dim");
+      g.fillText(lab, gp.x + (gp.w - lw) / 2, h / 2);
+    }
+  }
+
+  // Selected event span badge in ruler
+  if (S.sel) {
+    const sx0 = tk.xOfT(S.sel.t), sx1 = tk.xOfT(S.sel.t + dur(S.sel));
+    g.fillStyle = "rgba(240, 194, 70, 0.22)";
+    g.fillRect(sx0, 0, Math.max(2, sx1 - sx0), h);
+    g.fillStyle = css("--accent");
+    g.fillRect(sx0, h - 2, Math.max(2, sx1 - sx0), 2);
+  }
+
+  // Box-zoom brush range in ruler
+  if (S.drag && S.drag.kind === "brush") {
+    const a = Math.min(S.drag.x0, S.drag.x1), b = Math.max(S.drag.x0, S.drag.x1);
+    g.fillStyle = "rgba(240, 194, 70, 0.25)";
+    g.fillRect(a, 0, b - a, h);
+    const dt = Math.abs(W.invU(S.u0 + (b - LW) / tk.k) - W.invU(S.u0 + (a - LW) / tk.k));
+    const lbl = "Δ " + fmtMs(dt);
+    const tw = g.measureText(lbl).width + 10;
+    const lx = clamp((a + b - tw) / 2, LW + 2, w - tw - 2);
+    g.fillStyle = css("--accent"); g.fillRect(lx, 3, tw, 18);
+    g.fillStyle = "#0e1014"; g.fillText(lbl, lx + 5, 12);
+  }
+
+  // Pinned golden NLE playhead cap
+  if (S.playheadT !== null) {
+    const px = tk.xOfT(S.playheadT);
+    if (px >= LW - 8 && px <= w + 8) {
+      g.fillStyle = css("--accent");
+      g.beginPath();
+      g.moveTo(px - 6, 0); g.lineTo(px + 6, 0); g.lineTo(px + 6, 12); g.lineTo(px, 20); g.lineTo(px - 6, 12);
+      g.closePath(); g.fill();
+    }
+  }
+
+  // Live hover time pill
+  if (S.cur && S.cur.x >= LW && !(S.drag && S.drag.kind === "brush")) {
+    const lbl = clock(S.cur.t, 2);
+    const tw = g.measureText(lbl).width + 10;
+    const lx = clamp(S.cur.x - tw / 2, LW + 2, w - tw - 2);
+    g.fillStyle = css("--elev-hi"); g.fillRect(lx, 3, tw, 19);
+    g.strokeStyle = css("--rule-hi"); g.strokeRect(lx + 0.5, 3.5, tw - 1, 18);
+    g.fillStyle = css("--fg-hi"); g.fillText(lbl, lx + 5, 13);
+  }
+  g.restore();
+}
+
+// Assign sub-rows to avoid overlapping bars in the same lane
+function packSubRows(list, maxRows = 4) {
+  const ends = [];
+  const out = [];
+  for (const e of list) {
+    const t0 = e.t, t1 = e.t + Math.max(dur(e), 0.1);
+    let r = 0;
+    while (r < ends.length && ends[r] > t0 + 0.05 && r < maxRows - 1) r++;
+    ends[r] = Math.max(ends[r] || -Infinity, t1);
+    out.push([e, r]);
+  }
+  return { items: out, nRows: Math.max(1, ends.length) };
+}
+
+function drawGridAndOverlays(g, tk, w, h, W) {
+  // Idle gap columns
+  for (const gp of tk.gaps) {
+    g.fillStyle = css("--gap");
+    g.fillRect(gp.x, 0, Math.max(2, gp.w), h);
+    g.strokeStyle = "rgba(255,255,255,0.04)";
+    g.beginPath();
+    g.moveTo(gp.x + 0.5, 0); g.lineTo(gp.x + 0.5, h);
+    g.moveTo(gp.x + gp.w - 0.5, 0); g.lineTo(gp.x + gp.w - 0.5, h);
+    g.stroke();
+  }
+  // Vertical gridlines
+  g.strokeStyle = "rgba(255,255,255,0.045)";
+  g.beginPath();
+  for (const t of tk.ticks) {
+    if (!t.major) continue;
+    const rx = Math.round(t.x) + 0.5;
+    g.moveTo(rx, 0); g.lineTo(rx, h);
+  }
+  g.stroke();
+
+  // Selected event span highlight band
+  if (S.sel) {
+    const sx0 = tk.xOfT(S.sel.t), sx1 = tk.xOfT(S.sel.t + dur(S.sel));
+    g.fillStyle = "rgba(240, 194, 70, 0.08)";
+    g.fillRect(sx0, 0, Math.max(2, sx1 - sx0), h);
+  }
+}
+
+function drawCrosshairAndBrush(g, tk, w, h) {
+  if (S.drag && S.drag.kind === "brush") {
+    const a = Math.min(S.drag.x0, S.drag.x1), b = Math.max(S.drag.x0, S.drag.x1);
+    g.fillStyle = "rgba(240, 194, 70, 0.14)";
+    g.fillRect(a, 0, b - a, h);
+    g.strokeStyle = css("--accent");
+    g.beginPath(); g.moveTo(a + 0.5, 0); g.lineTo(a + 0.5, h); g.moveTo(b + 0.5, 0); g.lineTo(b + 0.5, h); g.stroke();
+  }
+  if (S.playheadT !== null) {
+    const px = Math.round(tk.xOfT(S.playheadT)) + 0.5;
+    if (px >= LW && px <= w) {
+      g.strokeStyle = css("--accent"); g.globalAlpha = 0.8;
+      g.beginPath(); g.moveTo(px, 0); g.lineTo(px, h); g.stroke();
+      g.globalAlpha = 1;
+    }
+  }
+  if (S.cur && S.cur.x >= LW) {
+    const cx = Math.round(S.cur.x) + 0.5;
+    g.strokeStyle = "rgba(255, 255, 255, 0.3)";
+    g.beginPath(); g.moveTo(cx, 0); g.lineTo(cx, h); g.stroke();
+  }
+}
+
+function drawTracks(W, tk, w, evs) {
+  const wrap = $("tl-tracks-wrap");
+  const pw = w - LW;
+  const vt0 = W.invU(S.u0), vt1 = W.invU(S.u1);
+
+  const by = {};
+  for (const e of evs) {
+    const k = laneOf(e);
+    if (k) (by[k] || (by[k] = [])).push(e);
+  }
+
+  // Layout sections & lanes with sub-row stacking
+  const SH = 18, BASE_LH = 22, PAD = 4;
+  let y = 4;
+  const secY = [], laneInfo = {};
+  const packed = {};
+
+  for (const [sec, lanes] of SECTIONS) {
+    const shown = lanes.filter((l) => S.has[l[0]] && ((l[0] !== "enc" && l[0] !== "dec") || S.ced));
+    if (!shown.length) continue;
+    secY.push([sec, y]); y += SH;
+    for (const [key, name] of shown) {
+      let lh = BASE_LH;
+      if (key === "full" && S.expandSteps) {
+        lh = 56;
+      } else if (key === "dec") {
+        // Parent CED_DEC bar on top (18px) + child UBATCH chunk strip below (8px)
+        const hasChunks = (by.dec || []).some((e) => e.ty === T.UBATCH);
+        lh = hasChunks ? 28 : BASE_LH;
+      } else if (key === "req" || key === "state" || key === "hot" || key === "img") {
+        const list = (by[key] || []).slice().sort((a, b) => a.t - b.t);
+        const pk = packSubRows(list, 3);
+        packed[key] = pk;
+        lh = pk.nRows > 1 ? pk.nRows * 18 + (pk.nRows - 1) * 2 : BASE_LH;
+      }
+      laneInfo[key] = { y, h: lh, name };
+      y += lh + PAD;
+    }
+    y += 4;
+  }
+  TL.lanes = laneInfo;
+  TL.tracksH = Math.max(y + 4, 60);
+
+  // Auto-size tracks pane cleanly if user hasn't dragged the splitter
+  const tlPane = $("p-timeline");
+  const availBody = Math.max(180, tlPane.clientHeight - 32 - 26 - 44 - 5);
+  if (S.tracksRatio === null) {
+    const targetH = clamp(TL.tracksH, 74, Math.floor(availBody * 0.52));
+    wrap.style.height = targetH + "px";
+  } else {
+    wrap.style.height = clamp(Math.round(availBody * S.tracksRatio), 70, availBody - 110) + "px";
+  }
+
+  const h = Math.max(wrap.clientHeight, TL.tracksH);
+  const g = sizeCanvas($("tl-tracks"), w, h);
+  g.fillStyle = css("--bg"); g.fillRect(0, 0, w, h);
+  g.font = `11px ${css("--mono")}`; g.textBaseline = "middle";
+
+  $("empty-overlay").style.display = (!S.ev.length && !S.gr.length) ? "flex" : "none";
+
+  // Plot area
+  g.save(); g.beginPath(); g.rect(LW, 0, pw, h); g.clip();
+  drawGridAndOverlays(g, tk, w, h, W);
+
+  // Section header bands
+  for (const [sec, sy] of secY) {
+    g.fillStyle = "rgba(255,255,255,0.02)";
+    g.fillRect(LW, sy, pw, SH - 1);
+    g.strokeStyle = css("--rule");
+    g.beginPath(); g.moveTo(LW, sy + 0.5); g.lineTo(w, sy + 0.5); g.stroke();
+    if (sec === "COMPUTE") {
+      const items = [["CPU experts", css("--p-cpu")], ["GPU uploaded", css("--p-gpu")]];
+      let lx = w - 8;
+      for (let i = items.length - 1; i >= 0; i--) {
+        const [txt, col] = items[i];
+        const tw = g.measureText(txt).width;
+        lx -= tw;
+        g.fillStyle = css("--dim"); g.fillText(txt, lx, sy + SH / 2);
+        lx -= 12;
+        g.fillStyle = col; g.fillRect(lx, sy + SH / 2 - 2, 8, 4);
+        lx -= 12;
+      }
+    }
+  }
+
+  // Lane separator lines & bars
+  TL.rects = [];
+  const cpuCol = css("--p-cpu"), gpuCol = css("--p-gpu");
+
+  for (const key of Object.keys(laneInfo)) {
+    const { y: ly, h: lh } = laneInfo[key];
+    g.fillStyle = "rgba(255,255,255,0.012)";
+    g.fillRect(LW, ly, pw, lh);
+
+    if (key === "kv") {
+      drawKvLane(g, by.kv || [], ly, lh, tk, vt0, vt1);
+      continue;
+    }
+
+    const items = packed[key]
+      ? packed[key].items
+      : (by[key] || []).slice().sort((a, b) => (b.ty === T.CED_DEC) - (a.ty === T.CED_DEC) || a.t - b.t).map((e) => [e, 0]);
+    const subH = packed[key] && packed[key].nRows > 1 ? 18 : lh;
+
+    for (const [e, row] of items) {
+      const x1 = tk.xOfT(e.t), x2 = tk.xOfT(e.t + dur(e));
+      const bw = Math.max(2, x2 - x1);
+      const isChunk = key === "dec" && e.ty === T.UBATCH;
+      const by0 = isChunk ? ly + lh - 8 : ly + row * 20;
+      const bh  = isChunk ? 7 : (key === "dec" && lh > BASE_LH ? 18 : subH);
+
+      g.fillStyle = evColor(e, key);
+
+      if (e.ty === T.RUN && S.expandSteps) {
+        // Container bar + individual clickable steps
+        g.globalAlpha = 0.18;
+        g.fillRect(x1, by0, bw, bh);
+        g.globalAlpha = 1;
+        g.strokeStyle = evColor(e, key);
+        g.globalAlpha = 0.45;
+        g.strokeRect(x1 + 0.5, by0 + 0.5, Math.max(1, bw - 1), bh - 1);
+        g.globalAlpha = 1;
+
+        const mx = Math.max(...e.steps.map((s) => s.n[0]), 1);
+        TL.rects.push([x1, by0, Math.max(bw, 4), bh, e, null]);
+        for (const s of e.steps) {
+          const sx = tk.xOfT(s.t), sw = Math.max(1.5, tk.xOfT(s.t + s.d) - sx - 0.8);
+          const sh = Math.max(4, (bh - 14) * s.n[0] / mx);
+          const sy0 = by0 + bh - sh - 1;
+          g.fillStyle = S.sel === s ? css("--accent") : evColor(e, key);
+          g.fillRect(sx, sy0, sw, sh);
+          if (sw > 14) {
+            g.fillStyle = "#0e1014";
+            g.fillText(String(s.n[0]), sx + 2, sy0 + Math.min(8, sh / 2));
+          }
+          TL.rects.push([sx, sy0, Math.max(sw, 3), sh, s, e]);
+        }
+        // Sticky header label at top of expanded decode run
+        const vx = Math.max(LW, x1), vw = Math.min(w, x1 + bw) - vx;
+        const lbl = labelOf(e, false);
+        if (vw > 40) {
+          g.fillStyle = css("--fg");
+          g.fillText(vw > g.measureText(lbl).width + 8 ? lbl : labelOf(e, true), vx + 4, by0 + 7);
+        }
+      } else {
+        if (e.open || e.ty === T.HOT) g.globalAlpha = 0.62;
+        g.fillRect(x1, by0, bw, bh);
+        g.globalAlpha = 1;
+
+        // Running request animated-style end cap
+        if (e.open) {
+          g.strokeStyle = css("--fg-hi"); g.setLineDash([3, 3]);
+          g.strokeRect(x1 + 0.5, by0 + 0.5, Math.max(1, bw - 1), bh - 1);
+          g.setLineDash([]);
+        }
+        // Subtle 1px dark border between adjacent ubatches so boundaries stay crisp
+        if (bw > 4 && !isChunk) {
+          g.strokeStyle = "rgba(14, 16, 20, 0.55)";
+          g.strokeRect(x1 + 0.5, by0 + 0.5, bw - 1, bh - 1);
+        }
+        // Expert path indicator strip (CPU vs GPU upload)
+        if (e.ty === T.UBATCH && !isChunk && e.g && e.g.cpuL + e.g.gpuL > 0) {
+          const sh = e.g.cpuL / (e.g.cpuL + e.g.gpuL);
+          g.fillStyle = cpuCol; g.fillRect(x1, by0 + bh - 3, bw * sh, 3);
+          g.fillStyle = gpuCol; g.fillRect(x1 + bw * sh, by0 + bh - 3, bw * (1 - sh), 3);
+        }
+        // Sticky clamped clip label (never overflows past right edge of its own bar!)
+        if (!isChunk) {
+          const vx = Math.max(LW, x1), vw = Math.min(w, x1 + bw) - vx;
+          if (vw > 18) {
+            let txt = labelOf(e, false), tw = g.measureText(txt).width;
+            if (vw < tw + 10) { txt = labelOf(e, true); tw = g.measureText(txt).width; }
+            if (txt && vw >= tw + 8) {
+              g.fillStyle = (e.open || e.ty === T.HOT) ? css("--fg-hi") : "#0e1014";
+              g.fillText(txt, vx + 4, by0 + bh / 2);
+            }
+          }
+        }
+        TL.rects.push([x1, by0, Math.max(bw, 4), bh, e, null]);
+      }
+
+      if (S.sel === e) {
+        g.strokeStyle = css("--sel"); g.lineWidth = 1.5;
+        g.strokeRect(x1 + 0.5, by0 + 0.5, Math.max(bw, 3) - 1, bh - 1);
+        g.lineWidth = 1;
+      }
+    }
+  }
+  drawCrosshairAndBrush(g, tk, w, h);
+  g.restore();
+
+  // Left Track Header Column (NLE style)
+  g.fillStyle = css("--bg-alt"); g.fillRect(0, 0, LW - 1, h);
+  g.strokeStyle = css("--rule"); g.beginPath(); g.moveTo(LW - 0.5, 0); g.lineTo(LW - 0.5, h); g.stroke();
+  for (const [sec, sy] of secY) {
+    g.font = `600 9px ${css("--sans")}`;
+    g.fillStyle = css("--muted");
+    g.fillText(sec, 8, sy + SH / 2);
+  }
+  g.font = `11px ${css("--sans")}`;
+  for (const key of Object.keys(laneInfo)) {
+    const { y: ly, h: lh, name } = laneInfo[key];
+    g.fillStyle = css(LANE_COLOR[key] || "--dim");
+    g.fillRect(0, ly + 2, 3, lh - 4);
+    g.fillStyle = css("--fg");
+    g.fillText(name, 10, ly + lh / 2);
+    if (key === "full") {
+      const badge = S.expandSteps ? "−" : "+";
+      g.fillStyle = css("--elev-hi"); g.fillRect(LW - 22, ly + lh / 2 - 8, 16, 16);
+      g.strokeStyle = css("--rule-hi"); g.strokeRect(LW - 21.5, ly + lh / 2 - 7.5, 15, 15);
+      g.fillStyle = css("--fg"); g.font = `11px ${css("--mono")}`;
+      g.fillText(badge, LW - 17, ly + lh / 2);
+      g.font = `11px ${css("--sans")}`;
+    }
+  }
+}
+
+function drawKvLane(g, evs, ly, lh, tk, vt0, vt1) {
+  const ub = S.ev.filter((e) => e.ty === T.UBATCH && e.n[2] >= 0 && e.t + e.d >= vt0 - 60000 && e.t <= vt1);
+  let max = 1;
+  for (const e of ub) max = Math.max(max, e.n[2], e.x[1]);
+  g.fillStyle = css("--dim"); g.globalAlpha = 0.35;
+  let prev = null;
+  g.beginPath(); g.moveTo(tk.xOfT(vt0), ly + lh);
+  for (const e of ub) {
+    const yy = ly + lh - (e.n[2] / max) * lh;
+    g.lineTo(tk.xOfT(e.t), prev === null ? ly + lh : prev);
+    g.lineTo(tk.xOfT(e.t), yy);
+    prev = yy;
+  }
+  g.lineTo(tk.xOfT(vt1), prev === null ? ly + lh : prev);
+  g.lineTo(tk.xOfT(vt1), ly + lh); g.closePath(); g.fill();
+  g.globalAlpha = 1;
+  for (const e of evs) {
+    g.fillStyle = css(e.k ? "--demand" : "--gpu");
+    const x = tk.xOfT(e.t), bw = Math.max(3, tk.xOfT(e.t + e.d) - x);
+    g.fillRect(x, ly, bw, lh);
+    TL.rects.push([x, ly, Math.max(4, bw), lh, e, null]);
+  }
+}
+
+function drawGraphs(W, tk, w, evs, gv) {
+  const wrap = $("tl-graphs-wrap");
+  const pw = w - LW;
+  const HDR_H = 19, GAP_Y = 6;
+  const availH = wrap.clientHeight;
+  const GH = Math.max(54, Math.floor((availH - 10 - 3 * (HDR_H + GAP_Y)) / 3));
+  const totalH = Math.max(availH, 8 + 3 * (GH + HDR_H + GAP_Y));
+  const g = sizeCanvas($("tl-graphs"), w, totalH);
+  g.fillStyle = css("--bg"); g.fillRect(0, 0, w, totalH);
+  g.font = `11px ${css("--mono")}`; g.textBaseline = "middle";
+
+  const hot = evs.filter((e) => e.ty === T.HOT);
+  const rate = (b, d) => b / 1e9 / Math.max(d / 1000, 1e-3);
+
+  // Graph definitions
+  const defs = [
+    {
+      title: "SSD → RAM", unit: "GB/s", kind: "ssd",
+      series: [["used", "--ssd", "RA used"], ["demand", "--demand", "demand"], ["wasted", "--waste", "RA wasted"]],
+    },
+    {
+      title: "RAM → GPU", unit: "GB/s", kind: "gpu",
+      series: [["slot", "--ssd", "read bufs"], ["res", "--ram", "RAM cache"], ["hot", "--gpu", "GPU tier"]],
+    },
+    {
+      title: "WAIT & HIT", unit: "ms", kind: "wait",
+      series: [["stall", "--demand", "read stall (ms)"], ["hit", "--fg-hi", "RA hit %", true]],
+    },
+  ];
+
+  // Event under hover cursor for inline readout
+  let hovG = null;
+  if (S.cur && S.cur.x >= LW) {
+    const ht = S.cur.t;
+    for (const ev of gv) {
+      if (ht >= ev.t - 2 && ht <= ev.t + ev.d + 2) { hovG = ev; break; }
+    }
+  }
+
+  TL.graphBoxes = [];
+  let y = 4;
+
+  for (const def of defs) {
+    const yHdr = y, y0 = y + HDR_H;
+    TL.graphBoxes.push({ title: def.title, y0, h: GH, kind: def.kind });
+
+    // Header strip across plot
+    g.fillStyle = css("--bg-alt");
+    g.fillRect(LW, yHdr, pw, HDR_H);
+    g.strokeStyle = css("--rule");
+    g.beginPath(); g.moveTo(0, yHdr + 0.5); g.lineTo(w, yHdr + 0.5); g.stroke();
+
+    // Compute max
+    let max = def.kind === "wait" ? 1 : 0.05;
+    if (def.kind === "wait") {
+      for (const ev of gv) max = Math.max(max, ev.stall);
+    } else {
+      for (const ev of gv) {
+        const sum = def.series.reduce((a, s) => a + (s[0] === "hot" ? 0 : rate(ev[s[0]], ev.d)), 0);
+        if (sum > max) max = sum;
+      }
+      if (def.kind === "gpu") for (const e of hot) max = Math.max(max, rate(e.x[0], e.d));
+    }
+
+    // Legend in header strip
+    let lx = LW + 8;
+    for (const [, col, lbl, isLine] of def.series) {
+      g.fillStyle = css(col);
+      if (isLine) g.fillRect(lx, yHdr + HDR_H / 2 - 1, 10, 2);
+      else g.fillRect(lx, yHdr + HDR_H / 2 - 4, 8, 8);
+      g.fillStyle = css("--dim");
+      g.fillText(lbl, lx + 13, yHdr + HDR_H / 2);
+      lx += g.measureText(lbl).width + 26;
+    }
+
+    // Inline cursor readout (if space permits)
+    let readout = "";
+    if (hovG) {
+      if (def.kind === "ssd") readout = `used ${rate(hovG.used, hovG.d).toFixed(2)} · dem ${rate(hovG.demand, hovG.d).toFixed(2)} · waste ${rate(hovG.wasted, hovG.d).toFixed(2)} GB/s`;
+      else if (def.kind === "gpu") readout = `buf ${rate(hovG.slot, hovG.d).toFixed(2)} · ram ${rate(hovG.res, hovG.d).toFixed(2)} GB/s`;
+      else {
+        const tot = hovG.used + hovG.demand;
+        readout = `stall ${hovG.stall.toFixed(1)} ms · RA hit ${tot ? Math.round(100 * hovG.used / tot) + "%" : "-"}`;
+      }
+    }
+    const maxTxt = def.kind === "wait" ? `${max.toFixed(0)} ms max` : `${max.toFixed(2)} ${def.unit} max`;
+    const maxW = g.measureText(maxTxt).width;
+    if (readout && lx + g.measureText(readout).width + maxW + 30 < w) {
+      g.fillStyle = css("--accent");
+      g.fillText(readout, w - maxW - g.measureText(readout).width - 24, yHdr + HDR_H / 2);
+    }
+    g.fillStyle = css("--dim");
+    g.fillText(maxTxt, w - maxW - 8, yHdr + HDR_H / 2);
+
+    // Plot box
+    g.save(); g.beginPath(); g.rect(LW, y0, pw, GH); g.clip();
+    drawGridAndOverlays(g, tk, w, totalH, W);
+    // Horizontal 50% guideline
+    g.strokeStyle = "rgba(255,255,255,0.05)";
+    g.setLineDash([3, 4]);
+    g.beginPath(); g.moveTo(LW, Math.round(y0 + GH / 2) + 0.5); g.lineTo(w, Math.round(y0 + GH / 2) + 0.5); g.stroke();
+    g.setLineDash([]);
+
+    if (def.kind === "wait") {
+      for (const ev of gv) {
+        const x = tk.xOfT(ev.t), bw = Math.max(1.5, tk.xOfT(ev.t + ev.d) - x);
+        const hh = (ev.stall / max) * (GH - 3);
+        g.fillStyle = css("--demand"); g.globalAlpha = 0.85;
+        g.fillRect(x, y0 + GH - 1 - hh, bw, hh);
+      }
+      g.globalAlpha = 1;
+      // Read-ahead hit % line
+      g.strokeStyle = css("--fg-hi"); g.lineWidth = 1.4; g.beginPath();
+      let pen = false;
+      for (const ev of gv) {
+        const tot = ev.used + ev.demand;
+        if (!tot) { pen = false; continue; }
+        const yy = y0 + GH - 2 - (ev.used / tot) * (GH - 5);
+        const x = tk.xOfT(ev.t), x2 = Math.max(tk.xOfT(ev.t + ev.d), x + 1);
+        if (!pen) { g.moveTo(x, yy); pen = true; } else g.lineTo(x, yy);
+        g.lineTo(x2, yy);
+      }
+      g.stroke(); g.lineWidth = 1;
+    } else {
+      if (def.kind === "gpu") {
+        for (const e of hot) {
+          const x = tk.xOfT(e.t), bw = Math.max(1.5, tk.xOfT(e.t + e.d) - x);
+          const hh = (rate(e.x[0], e.d) / max) * (GH - 3);
+          g.fillStyle = css("--gpu"); g.globalAlpha = 0.55;
+          g.fillRect(x, y0 + GH - 1 - hh, bw, hh);
+        }
+        g.globalAlpha = 1;
+      }
+      for (const ev of gv) {
+        const x = tk.xOfT(ev.t), bw = Math.max(1.5, tk.xOfT(ev.t + ev.d) - x);
+        let base = 0;
+        for (const [field, col] of def.series) {
+          if (field === "hot") continue;
+          const hh = (rate(ev[field], ev.d) / max) * (GH - 3);
+          if (hh <= 0.1) continue;
+          g.fillStyle = css(col);
+          g.fillRect(x, y0 + GH - 1 - base - hh, bw, hh);
+          base += hh;
+        }
+      }
+    }
+
+    drawCrosshairAndBrush(g, tk, w, totalH);
+    g.restore();
+
+    // Bottom rule of plot
+    g.strokeStyle = css("--rule");
+    g.beginPath(); g.moveTo(LW, y0 + GH + 0.5); g.lineTo(w, y0 + GH + 0.5); g.stroke();
+
+    // Left label column for this graph
+    g.fillStyle = css("--bg-alt");
+    g.fillRect(0, yHdr + 1, LW - 1, HDR_H + GH);
+    g.font = `600 10px ${css("--sans")}`;
+    g.fillStyle = css("--fg");
+    g.fillText(def.title, 10, yHdr + HDR_H / 2 + 1);
+    g.font = `10px ${css("--mono")}`;
+    g.fillStyle = css("--dim");
+    g.fillText(def.kind === "wait" ? `${max.toFixed(0)} ms` : `${max.toFixed(1)} ${def.unit}`, 10, y0 + 10);
+    g.fillText(def.kind === "wait" ? "0 ms / 0%" : "0", 10, y0 + GH - 8);
+    g.font = `11px ${css("--mono")}`;
+
+    y = y0 + GH + GAP_Y;
+  }
+  g.strokeStyle = css("--rule");
+  g.beginPath(); g.moveTo(LW - 0.5, 0); g.lineTo(LW - 0.5, totalH); g.stroke();
+}
+
+// ---- Sticky Bottom NLE Overview Minimap ----
+// Rendered in the same U-space as the main timeline so the viewport thumb stays constant width while dragging!
+function drawOverview(W, w) {
+  const h = 44, pw = w - LW - 8;
+  const g = sizeCanvas($("tl-ov"), w, h);
+  g.fillStyle = css("--bg-alt"); g.fillRect(0, 0, w, h);
+  g.font = `600 10px ${css("--sans")}`; g.textBaseline = "middle";
+  g.fillStyle = css("--dim"); g.fillText("NAVIGATOR", 10, 15);
+  g.font = `10px ${css("--mono")}`; g.fillStyle = css("--muted");
+  const spanReal = S.tFirst !== null ? Math.max(0, S.now - S.tFirst) : 0;
+  g.fillText(S.tFirst !== null ? fmtMs(spanReal) : "empty", 10, 30);
+
+  g.strokeStyle = css("--rule");
+  g.beginPath(); g.moveTo(LW - 0.5, 0); g.lineTo(LW - 0.5, h); g.stroke();
+
+  if (S.tFirst === null || S.now <= S.tFirst) { TL.ov = null; return; }
+  const uMin = W.uMin, uMax = Math.max(W.uMax, uMin + 100);
+  const uSpan = uMax - uMin;
+  const oxU = (u) => LW + 4 + clamp((u - uMin) / uSpan, 0, 1) * pw;
+  const oxT = (t) => oxU(W.U(t));
+
+  // Background track area
+  g.fillStyle = css("--bg");
+  g.fillRect(LW + 4, 4, pw, h - 16);
+
+  // Shade idle gaps subtly (matching main timeline)
+  for (const sg of W.segs) {
+    if (!sg.gap) continue;
+    const gx0 = oxU(sg.u0), gx1 = oxU(sg.u1);
+    g.fillStyle = "rgba(255,255,255,0.05)";
+    g.fillRect(gx0, 4, Math.max(1.5, gx1 - gx0), h - 16);
+  }
+
+  // Miniature event stripes
+  const rowOf = { req: 0, dec: 1, enc: 1, full: 2, img: 1 };
+  for (const e of S.ev) {
+    const k = laneOf(e), r = rowOf[k];
+    if (r === undefined) continue;
+    g.fillStyle = evColor(e, k);
+    const x0 = oxT(e.t), x1 = oxT(e.t + dur(e));
+    g.fillRect(x0, 7 + r * 7, Math.max(1.2, x1 - x0), 5);
+  }
+
+  // Current viewport bracket (in U-space: constant width during pan!)
+  let vx0 = oxU(S.u0), vx1 = oxU(S.u1);
+  if (vx1 - vx0 < 18) {
+    const mid = (vx0 + vx1) / 2;
+    vx0 = clamp(mid - 9, LW + 4, LW + 4 + pw - 18);
+    vx1 = vx0 + 18;
+  }
+  const vw = vx1 - vx0;
+  TL.ov = { uMin, uMax, uSpan, x0: LW + 4, pw, vx0, vx1 };
+
+  // Dimmed outside masks
+  g.fillStyle = "rgba(8, 10, 14, 0.55)";
+  g.fillRect(LW + 4, 4, Math.max(0, vx0 - (LW + 4)), h - 16);
+  g.fillRect(vx1, 4, Math.max(0, LW + 4 + pw - vx1), h - 16);
+
+  // Viewport thumb & golden resize handles
+  g.fillStyle = "rgba(240, 194, 70, 0.08)";
+  g.fillRect(vx0, 4, vw, h - 16);
+  g.strokeStyle = css("--accent");
+  g.lineWidth = 1.5;
+  g.strokeRect(vx0 + 0.5, 4.5, vw - 1, h - 17);
+  g.lineWidth = 1;
+  g.fillStyle = css("--accent");
+  g.fillRect(vx0, 4, 4, h - 16);
+  g.fillRect(vx1 - 4, 4, 4, h - 16);
+
+  // Playhead marker in overview
+  if (S.playheadT !== null) {
+    const px = oxT(S.playheadT);
+    g.fillStyle = "#fff";
+    g.fillRect(px - 0.5, 4, 1.5, h - 16);
+  }
+
+  // Start / end clock labels
+  g.fillStyle = css("--dim"); g.font = `10px ${css("--mono")}`;
+  g.fillText(clock(W.tMin), LW + 6, h - 5);
+  const endLbl = clock(W.tMax);
+  g.fillText(endLbl, LW + 4 + pw - g.measureText(endLbl).width - 2, h - 5);
+}
+
+function drawTimeline() {
+  const W = syncViewport();
+  const w = $("tl-ruler-wrap").clientWidth;
+  if (w <= LW + 10) return;
+  const pw = w - LW;
+  const tk = computeTicks(W, pw);
+  const vt0 = W.invU(S.u0), vt1 = W.invU(S.u1);
+  const vis = (e) => e.t + dur(e) >= vt0 && e.t <= vt1;
+  const evs = S.ev.filter(vis);
+  const gv  = S.gr.filter((e) => e.t + e.d >= vt0 && e.t <= vt1);
+
+  drawRuler(W, tk, w);
+  drawTracks(W, tk, w, evs);
+  drawGraphs(W, tk, w, evs, gv);
+  drawOverview(W, w);
+  TL.lastTk = tk;
+  TL.lastGv = gv;
+}
+
+// ---- Inspector Drawer ----
+function ioOf(t0, t1) {
+  const s = { used: 0, demand: 0, wasted: 0, slot: 0, res: 0, stall: 0, cpuL: 0, gpuL: 0, n: 0 };
+  for (const g of S.gr) {
+    if (g.t + g.d < t0 - 1 || g.t > t1 + 1) continue;
+    for (const k of ["used", "demand", "wasted", "slot", "res", "stall", "cpuL", "gpuL"]) s[k] += g[k];
+    s.n++;
+  }
+  return s;
+}
+function reqOf(t) { return S.ev.find((q) => q.ty === T.REQUEST && t >= q.t - 1 && t <= q.t + dur(q) + 1); }
+function sumHeat(list) {
+  const ne = S.layout ? S.layout.n_expert : 0, out = [];
+  for (const e of list) if (e.heat) e.heat.forEach((a, il) => {
+    if (!a) return;
+    const o = out[il] || (out[il] = new Float32Array(ne));
+    for (let i = 0; i < ne; i++) o[i] += a[i];
+  });
+  return out.length ? out : null;
+}
+
+function setInspectorOpen(open) {
+  S.inspOpen = open;
+  const show = open && S.view !== "layers";
+  $("insp").classList.toggle("on", show);
+  $("insp-split").classList.toggle("on", show);
+  $("btn-insp").classList.toggle("on", show);
+  dirty = true;
+}
+
+function inspectEvent(e, parentRun = null) {
+  S.sel = e;
+  setInspectorOpen(true);
+  const d = dur(e);
+  const io = ioOf(e.t, e.t + d);
+  let title = "Event";
+  let cards = [["Duration", fmtMs(d)], ["Start", clock(e.t, 2)]];
+  let rows = [];
+  let actions = `<button class="tbtn" id="act-zoom">Zoom to Fit</button>`;
+
+  switch (e.ty) {
+    case T.UBATCH: {
+      title = parentRun ? "Decode Step" : ["Prefill Ubatch (Full)", "Prefill Ubatch (CED Enc)", "CED Decoder Chunk", "Encode Ubatch"][e.k] || "Ubatch";
+      const tps = e.n[0] / Math.max(d / 1000, 1e-4);
+      cards.push(["Tokens", `${e.n[0]} (${e.n[1]} out)`], ["Throughput", `${tps.toFixed(1)} tok/s`]);
+      rows.push(["Positions", `${e.x[0]} .. ${e.x[0] + e.n[0] - 1}`]);
+      if (e.n[2] >= 0) rows.push(["KV cells used", `${e.n[2]}${e.x[1] ? " / " + e.x[1] + " mapped" : ""}`]);
+      rows.push(["Graph reused", e.n[3] ? "yes" : "no"]);
+      if (parentRun) actions += `<button class="tbtn" id="act-parent">Select Parent Run</button>`;
+      break;
+    }
+    case T.RUN: {
+      title = "Decode Run";
+      const q = reqOf(e.t);
+      const toks = e.steps.reduce((a, s) => a + s.n[0], 0);
+      cards.push(["Steps", `${e.steps.length} (${(e.steps.length / Math.max(d / 1000, 1e-3)).toFixed(1)}/s)`], ["Verified / step", (toks / Math.max(e.steps.length, 1)).toFixed(2)]);
+      rows.push(["Total tokens verified", String(toks)]);
+      if (q && !q.open) {
+        rows.push(["Request generated", `${q.n[2]} tokens`]);
+        if (q.x[0]) rows.push(["Drafts accepted", `${q.n[3]} / ${q.x[0]} (${Math.round(100 * q.n[3] / q.x[0])}%)`]);
+      }
+      actions += `<button class="tbtn" id="act-expand">${S.expandSteps ? "Collapse Steps" : "Expand Steps"}</button>`;
+      break;
+    }
+    case T.CED_DEC:
+      title = "CED Decoder Pass";
+      cards.push(["Rows", String(e.n[0])], ["Chunks", String(e.n[1])]);
+      rows.push(["Trigger", TRIG[e.k] || String(e.k)]);
+      break;
+    case T.REQUEST: {
+      title = (e.open ? "Running Request" : "Request") + (e.fl ? ` (Slot ${e.fl})` : "");
+      cards.push(["Prompt", e.open ? `${e.n[0]} tok` : `${e.n[0]} + ${e.n[1]} cache`]);
+      cards.push(["Generated", e.open ? "running…" : `${e.n[2]} tok`]);
+      if (!e.open && e.x[0]) rows.push(["Drafts accepted", `${e.n[3]} / ${e.x[0]} (${Math.round(100 * e.n[3] / e.x[0])}%)`]);
+      break;
+    }
+    case T.STATE:
+      title = STK[e.k] || "State Op";
+      cards.push(["Size", fmtB(e.x[0])], ["Rate", d > 0 ? fmtB(e.x[0] / (d / 1000)) + "/s" : "-"]);
+      rows.push(["Tokens", String(e.n[0])]);
+      if (e.k === 0 && S.ced) rows.push(["Includes", "CED decoder flush"]);
+      break;
+    case T.WORKSPACE:
+      title = "GPU Buffers → " + (e.k ? "Prefill" : "Decode");
+      cards.push(["Batch size", `${e.n[0]} tok`]);
+      [1, 2, 3].filter((i) => e.n[i]).forEach((i) => rows.push([`Device ${i - 1}`, `${e.n[i]} MiB`]));
+      break;
+    case T.KV_GROW:
+      title = e.k ? "KV Cells Unmapped" : "KV Cells Mapped";
+      cards.push(["Cells", `${e.n[0]} → ${e.n[1]}`]);
+      break;
+    case T.MEDIA:
+      title = (["Image", "Video", "Audio"][e.k] || "Media") + " Encoded";
+      cards.push(["Tokens", String(e.n[0])], ["Chunks", String(e.n[1])]);
+      rows.push(["Positions", `${e.x[0]} .. ${e.x[1]}`]);
+      break;
+    case T.HOT:
+      title = "GPU Tier Refills";
+      cards.push(["Promoted", `${e.n[0]} (${e.n[1]} fail)`], ["RAM → GPU", fmtB(e.x[0])]);
+      rows.push(["GPU → RAM", fmtB(e.x[1])], ["SSD → RAM", fmtB(e.x[2])], ["Upload rate", fmtB(e.x[0] / Math.max(d / 1000, 1e-3)) + "/s"]);
+      break;
+  }
+
+  $("insp-title").textContent = title;
+  let html = `<div class="insp-actions">${actions}</div>`;
+  html += `<div class="cards">${cards.map(([k, v]) => `<div class="card"><div class="ck">${esc(k)}</div><div class="cv">${esc(v)}</div></div>`).join("")}</div>`;
+
+  if (rows.length) {
+    html += `<div class="sec-h">Details</div><table class="kv-tbl">${rows.map(([a, b]) => `<tr><td>${esc(a)}</td><td>${esc(b)}</td></tr>`).join("")}</table>`;
+  }
+
+  if (io.n > 0) {
+    const ssdTot = io.used + io.demand + io.wasted;
+    const gpuTot = io.slot + io.res;
+    const raHit = io.used + io.demand > 0 ? Math.round(100 * io.used / (io.used + io.demand)) + "%" : "-";
+    html += `<div class="sec-h">Expert I/O (${io.n} graph${io.n > 1 ? "s" : ""})</div>`;
+    if (ssdTot > 0) {
+      html += `<div class="io-bar" title="SSD→RAM breakdown: used / demand / wasted">`
+        + `<span style="width:${(100 * io.used / ssdTot).toFixed(1)}%;background:var(--ssd)"></span>`
+        + `<span style="width:${(100 * io.demand / ssdTot).toFixed(1)}%;background:var(--demand)"></span>`
+        + `<span style="width:${(100 * io.wasted / ssdTot).toFixed(1)}%;background:var(--waste)"></span></div>`;
+    }
+    const ioRows = [
+      ["SSD → RAM total", `${fmtB(ssdTot)} (${fmtRate(ssdTot, d)} GB/s)`],
+      ["  read-ahead used", fmtB(io.used)],
+      ["  on demand", fmtB(io.demand)],
+      ["  read-ahead wasted", fmtB(io.wasted)],
+      ["Read-ahead hit", raHit],
+      ["RAM → GPU upload", `${fmtB(gpuTot)} (${fmtRate(gpuTot, d)} GB/s)`],
+      ["Waited for reads", `${fmtMs(io.stall)} (${d > 0 ? Math.round(100 * io.stall / d) : 0}%)`],
+    ];
+    if (io.cpuL + io.gpuL) ioRows.push(["Layer paths", `${io.cpuL} CPU · ${io.gpuL} GPU`]);
+    html += `<table class="kv-tbl">${ioRows.map(([a, b]) => `<tr><td>${esc(a)}</td><td>${esc(b)}</td></tr>`).join("")}</table>`;
+  }
+
+  // Decode run tokens/step mini sparkline
+  if (e.ty === T.RUN && e.steps.length > 1) {
+    html += `<div class="sec-h">Tokens per Step (${e.steps.length})</div><canvas id="run-spark" height="36" style="width:100%"></canvas>`;
+  }
+
+  // Per-ubatch/run/pass expert heatmap
+  const heat = e.ty === T.CED_DEC
+    ? sumHeat(S.ev.filter((u) => u.ty === T.UBATCH && u.k === 2 && u.t >= e.t - 1 && u.t <= e.t + d + 1))
+    : e.ty === T.REQUEST
+      ? sumHeat(S.ev.filter((u) => (u.ty === T.UBATCH || u.ty === T.RUN) && u.t >= e.t - 1 && u.t <= e.t + d + 1))
+      : (e.heat || null);
+
+  if (heat && S.layout) {
+    html += `<div class="sec-h">Experts Used (Layer × Expert)</div><div id="uh-wrap"><canvas id="uh"></canvas><div id="uh-readout">Hover heatmap for layer/expert counts</div></div>`;
+  } else if (e.ty === T.UBATCH || e.ty === T.RUN) {
+    html += `<div class="note">No per-expert counts recorded (page was closed during this batch).</div>`;
+  }
+
+  $("insp-body").innerHTML = html;
+
+  $("act-zoom").onclick = () => zoomToRealRange(e.t, e.t + Math.max(d, 5), 0.12);
+  if ($("act-expand")) $("act-expand").onclick = () => { toggleSteps(); inspectEvent(e); };
+  if ($("act-parent") && parentRun) $("act-parent").onclick = () => inspectEvent(parentRun);
+
+  if (e.ty === T.RUN && e.steps.length > 1) drawRunSpark($("run-spark"), e);
+  if (heat && S.layout) drawInspectorHeat($("uh"), heat);
+  dirty = true;
+}
+
+function drawRunSpark(c, run) {
+  const w = c.clientWidth || 300, h = 36;
+  const g = sizeCanvas(c, w, h);
+  g.fillStyle = css("--bg-alt"); g.fillRect(0, 0, w, h);
+  const n = run.steps.length, mx = Math.max(...run.steps.map((s) => s.n[0]), 1);
+  const bw = w / n;
+  g.fillStyle = css("--c-full");
+  for (let i = 0; i < n; i++) {
+    const sh = Math.max(2, (h - 4) * run.steps[i].n[0] / mx);
+    g.fillRect(i * bw, h - 2 - sh, Math.max(1, bw - 0.5), sh);
+  }
+}
+
+function drawInspectorHeat(c, heat) {
+  const L = S.layout, ne = L.n_expert, nl = L.n_layer;
+  const cw = Math.max(180, c.parentElement.clientWidth || 300), rh = nl > 64 ? 3 : 4;
+  const bin = Math.max(1, Math.ceil(ne / cw)), cols = Math.ceil(ne / bin);
+  c.width = cols; c.height = nl * rh;
+  c.style.width = cw + "px"; c.style.height = (nl * rh) + "px";
+  const g = c.getContext("2d");
+  g.fillStyle = css("--bg"); g.fillRect(0, 0, cols, nl * rh);
+  for (let il = 0; il < nl; il++) {
+    const row = heat[il];
+    if (!row) continue;
+    let m = 0;
+    for (let i = 0; i < ne; i++) if (row[i] > m) m = row[i];
+    if (!m) continue;
+    for (let col = 0; col < cols; col++) {
+      let v = 0;
+      for (let i = col * bin; i < Math.min(ne, (col + 1) * bin); i++) if (row[i] > v) v = row[i];
+      if (!v) continue;
+      g.fillStyle = heatCol(Math.sqrt(v / m));
+      g.fillRect(col, il * rh, 1, Math.max(1, rh - 1));
+    }
+  }
+  c.onmousemove = (ev) => {
+    const rect = c.getBoundingClientRect();
+    const il = clamp(Math.floor((ev.clientY - rect.top) / rh), 0, nl - 1);
+    const col = clamp(Math.floor((ev.clientX - rect.left) / rect.width * cols), 0, cols - 1);
+    const e0 = col * bin, e1 = Math.min(ne - 1, (col + 1) * bin - 1);
+    const row = heat[il];
+    let v = 0;
+    if (row) for (let i = e0; i <= e1; i++) v += row[i];
+    $("uh-readout").textContent = `Layer ${il} · Expert ${e0 === e1 ? e0 : e0 + "–" + e1}: ${Math.round(v)} selections`;
+  };
+  c.onmouseleave = () => { $("uh-readout").textContent = "Hover heatmap for layer/expert counts"; };
+}
+
+// ---- Layers View ----
+let lastLyDetailKey = "";
+function drawLayers() {
+  const L = S.layout;
+  if (!L) return;
+  const wrap = $("lyl"), c = $("lyc");
+  const w = wrap.clientWidth;
+  if (w < 60) return;
+
+  // Legend
+  if (!$("ly-leg").innerHTML) {
+    $("ly-leg").innerHTML = WNAME.map((n, i) => `<span><i style="background:${css(WCOL[i])}"></i>${n}</span>`).join("");
+  }
+
+  // Global summary
+  let totGpu = 0, totRam = 0, totSsd = 0, shG = 0, shR = 0, shS = 0;
+  for (let il = 0; il < L.n_layer; il++) {
+    const wh = S.where[il];
+    if (wh && L.layers[il] && L.layers[il][0]) {
+      for (let e = 0; e < wh.length; e++) {
+        const v = wh.charCodeAt(e) - 48;
+        if (v === 2) totGpu++; else if (v === 1) totRam++; else totSsd++;
+      }
+    }
+    const hm = S.hm[il];
+    if (hm) { shG += hm[0]; shR += hm[1]; shS += hm[2]; }
+  }
+  const totEx = totGpu + totRam + totSsd;
+  const totH = shG + shR + shS;
+  $("ly-summary").textContent = `${L.n_moe_layer}/${L.n_layer} MoE layers · ${L.n_expert} exp/layer`
+    + (totEx ? ` · placed GPU ${totGpu} / RAM ${totRam} / SSD ${totSsd}` : "")
+    + (totH ? ` · served ${Math.round(100 * shG / totH)}% GPU / ${Math.round(100 * shR / totH)}% RAM / ${Math.round(100 * shS / totH)}% SSD` : "");
+
+  // Dynamic row height to make great use of vertical space
+  const availH = wrap.clientHeight;
+  const RH = clamp(Math.floor((availH - 22) / Math.max(L.n_layer, 1)), 12, 22);
+  const h = Math.max(availH, L.n_layer * RH + 22);
+  const g = sizeCanvas(c, w, h);
+  g.fillStyle = css("--bg"); g.fillRect(0, 0, w, h);
+  g.font = `11px ${css("--mono")}`; g.textBaseline = "middle";
+
+  const ne = L.n_expert, x0 = 34, barW = Math.min(130, Math.max(70, Math.floor(w * 0.22))), bx = w - barW - 8, sw = bx - x0 - 8;
+  let globalMax = 1;
+  for (const row of S.heat) if (row) for (let e = 0; e < ne; e++) if (row[e] > globalMax) globalMax = row[e];
+
+  g.fillStyle = css("--dim");
+  g.fillText("#", 6, 10); g.fillText("recent expert selections & placement", x0, 10); g.fillText("served from", bx, 10);
+
+  for (let il = 0; il < L.n_layer; il++) {
+    const y = 20 + il * RH, row = S.heat[il];
+    g.fillStyle = il === S.selLayer ? css("--accent") : css("--dim");
+    g.fillText(String(il), 6, y + RH / 2);
+    const lay = L.layers[il];
+    if (!lay || !lay[0]) {
+      g.fillStyle = css("--rule"); g.fillRect(x0, y + RH / 2, sw, 1); continue;
+    }
+    let rowMax = globalMax;
+    if (S.lyPerLayer && row) {
+      rowMax = 1;
+      for (let e = 0; e < ne; e++) if (row[e] > rowMax) rowMax = row[e];
+    }
+    const cw = sw / Math.max(ne, 1);
+    const barH = Math.max(4, RH - 4);
+    for (let e = 0; e < ne; e++) {
+      g.fillStyle = heatCol(row ? Math.sqrt(row[e] / rowMax) : 0);
+      g.fillRect(x0 + e * cw, y, Math.ceil(cw), barH);
+    }
+    const wh = S.where[il];
+    if (wh) {
+      for (let e = 0; e < ne; e++) {
+        g.fillStyle = css(WCOL[wh.charCodeAt(e) - 48] || "--ssd-dim");
+        g.fillRect(x0 + e * cw, y + barH, Math.ceil(cw), 2);
+      }
+    }
+    const [hg, hr, ms] = S.hm[il] || [0, 0, 0];
+    const tot = hg + hr + ms;
+    if (tot > 0) {
+      const sh = Math.max(4, RH - 6);
+      g.fillStyle = css("--gpu"); g.fillRect(bx, y + 2, barW * hg / tot, sh);
+      g.fillStyle = css("--ram"); g.fillRect(bx + barW * hg / tot, y + 2, barW * hr / tot, sh);
+      g.fillStyle = css("--ssd"); g.fillRect(bx + barW * (hg + hr) / tot, y + 2, barW * ms / tot, sh);
+    }
+    if (il === S.selLayer) {
+      g.strokeStyle = css("--accent"); g.strokeRect(0.5, y - 0.5, w - 1, RH - 1);
+    }
+  }
+  c._meta = { RH, x0, sw, bx, barW, ne };
+  drawLayerDetail();
+}
+
+function drawLayerDetail() {
+  const L = S.layout, box = $("lyd");
+  if (!L) return;
+  if (S.selLayer < 0) {
+    // Auto-select first MoE layer so the right pane is immediately useful!
+    const firstMoe = L.layers.findIndex((l) => l && l[0]);
+    if (firstMoe >= 0) S.selLayer = firstMoe;
+  }
+  const il = S.selLayer;
+  if (il < 0) {
+    box.innerHTML = `<div class="note">No tracked MoE layers in this model.</div>`;
+    return;
+  }
+  const lay = L.layers[il], ne = L.n_expert, row = S.heat[il], st = S.lstat[il], wh = S.where[il] || "";
+  const cnt = [0, 0, 0];
+  for (let e = 0; e < wh.length; e++) cnt[wh.charCodeAt(e) - 48]++;
+  const key = `${il}:${S.lyFilter}:${st ? st.join(",") : ""}:${cnt.join(",")}:${row ? Math.round(row[0] * 10) : 0}`;
+  if (key === lastLyDetailKey) return;
+  lastLyDetailKey = key;
+
+  let html = `<div style="display:flex;align-items:center;justify-content:space-between;gap:6px;margin-bottom:6px">
+    <strong style="font-size:13px;color:var(--fg-hi)">Layer ${il}</strong>
+    <div class="seg" id="ly-fseg">
+      <button data-f="-1" class="${S.lyFilter === -1 ? "on" : ""}">All</button>
+      <button data-f="2" class="${S.lyFilter === 2 ? "on" : ""}">GPU (${cnt[2]})</button>
+      <button data-f="1" class="${S.lyFilter === 1 ? "on" : ""}">RAM (${cnt[1]})</button>
+      <button data-f="0" class="${S.lyFilter === 0 ? "on" : ""}">SSD (${cnt[0]})</button>
+    </div>
+  </div>`;
+
+  if (!lay || !lay[0]) {
+    html += `<div class="note">Dense / non-streamed layer.</div>`;
+    box.innerHTML = html;
+    return;
+  }
+
+  const hm = S.hm[il] || [0, 0, 0];
+  const hTot = hm[0] + hm[1] + hm[2];
+  html += `<div class="cards">
+    <div class="card"><div class="ck">Experts</div><div class="cv">${lay[1]} total</div></div>
+    <div class="card"><div class="ck">Last Ubatch</div><div class="cv">${st ? st[0] + " distinct" : "-"}</div></div>
+    <div class="card"><div class="ck">Total Routes</div><div class="cv">${st ? st[4].toLocaleString() : "-"}</div></div>
+    <div class="card"><div class="ck">Served GPU / RAM</div><div class="cv">${hTot ? Math.round(100 * hm[0] / hTot) + "% / " + Math.round(100 * hm[1] / hTot) + "%" : "-"}</div></div>
+  </div>`;
+
+  if (row) {
+    const max = Math.max(...row, 1);
+    const cols = clamp(Math.ceil(Math.sqrt(ne * 1.35)), 8, 32);
+    html += `<div class="sec-h">Expert Grid (outline = placement, fill = activity)</div>`;
+    html += `<div class="ex-grid" style="grid-template-columns:repeat(${cols},minmax(0,1fr))">`;
+    for (let e = 0; e < ne; e++) {
+      const v = wh ? wh.charCodeAt(e) - 48 : -1;
+      const dim = S.lyFilter >= 0 && v !== S.lyFilter ? " dim" : "";
+      const bd = v >= 0 ? `border:1px solid ${css(WCOL[v])};` : "";
+      html += `<div class="ex-cell${dim}" data-e="${e}" title="Expert ${e} (${v >= 0 ? WNAME[v] : "?"}): ${row[e].toFixed(1)} recent picks" style="background:${heatCol(Math.sqrt(row[e] / max))};${bd}"></div>`;
+    }
+    html += `</div>`;
+
+    // Top 10 hottest experts
+    const ranked = Array.from({ length: ne }, (_, e) => [e, row[e]])
+      .filter(([, v]) => v > 0.05)
+      .sort((a, b) => b[1] - a[1])
+      .slice(0, 12);
+    if (ranked.length) {
+      html += `<div class="sec-h">Hottest Experts</div><div class="top-list">`;
+      for (const [e, val] of ranked) {
+        const v = wh ? wh.charCodeAt(e) - 48 : 0;
+        html += `<span class="top-chip"><i style="background:${css(WCOL[v])}"></i>#${e} <span style="color:var(--dim)">${val.toFixed(1)}</span></span>`;
+      }
+      html += `</div>`;
+    }
+  }
+  box.innerHTML = html;
+  for (const b of box.querySelectorAll("#ly-fseg button")) {
+    b.onclick = () => { S.lyFilter = +b.dataset.f; lastLyDetailKey = ""; drawLayerDetail(); };
+  }
+}
+
+// ---- Tooltips (Smart Viewport-Clamped) ----
+function showTip(clientX, clientY, html) {
+  const tip = $("tip");
+  tip.innerHTML = html;
+  tip.style.display = "block";
+  const r = tip.getBoundingClientRect();
+  let left = clientX + 14, top = clientY + 14;
+  if (left + r.width > window.innerWidth - 8) left = Math.max(8, clientX - r.width - 12);
+  if (top + r.height > window.innerHeight - 8) top = Math.max(8, clientY - r.height - 12);
+  tip.style.left = left + "px";
+  tip.style.top = top + "px";
+}
+function hideTip() { $("tip").style.display = "none"; }
+
+function hitTrack(x, y) {
+  for (let i = TL.rects.length - 1; i >= 0; i--) {
+    const q = TL.rects[i];
+    if (x >= q[0] - 1 && x <= q[0] + q[2] + 1 && y >= q[1] - 1 && y <= q[1] + q[3] + 1) return q;
+  }
+  return null;
+}
+
+function formatBlockTip(e, parentRun) {
+  const d = dur(e);
+  let head = labelOf(e, false) || "Event";
+  let lines = [`${clock(e.t, 2)}  ·  ${fmtMs(d)}`];
+  if (e.ty === T.UBATCH) {
+    head = (parentRun ? "Decode Step" : ["Prefill Full", "CED Encoder", "CED Decoder Chunk", "Encode"][e.k]) + ` · ${e.n[0]} tok`;
+    lines.push(`pos ${e.x[0]}..${e.x[0] + e.n[0] - 1}  ·  ${(e.n[0] / Math.max(d / 1000, 1e-3)).toFixed(0)} tok/s`);
+    if (e.g) lines.push(`SSD ${fmtB(e.g.used + e.g.demand + e.g.wasted)}  ·  wait ${fmtMs(e.g.stall)}`);
+  } else if (e.ty === T.RUN) {
+    const toks = e.steps.reduce((a, s) => a + s.n[0], 0);
+    head = `Decode Run · ${e.steps.length} steps`;
+    lines.push(`${(e.steps.length / Math.max(d / 1000, 1e-3)).toFixed(1)} steps/s  ·  ${(toks / e.steps.length).toFixed(2)} tok/step`);
+    lines.push(`Double-click to ${S.expandSteps ? "collapse" : "expand"} steps`);
+  } else if (e.ty === T.REQUEST) {
+    head = (e.open ? "Running Request" : "Request") + (e.fl ? ` [Slot ${e.fl}]` : "");
+    lines.push(e.open ? `prompt ${e.n[0]} tok` : `prompt ${e.n[0]} new + ${e.n[1]} cached → ${e.n[2]} out`);
+  } else if (e.ty === T.CED_DEC) {
+    head = `CED Decoder Pass · ${e.n[0]} rows`;
+    lines.push(`${e.n[1]} chunks · trigger: ${TRIG[e.k] || e.k}`);
+  } else if (e.ty === T.STATE) {
+    head = STK[e.k] || "State";
+    lines.push(`${e.n[0]} tok  ·  ${fmtB(e.x[0])}`);
+  } else if (e.ty === T.WORKSPACE) {
+    head = `GPU Buffers → ${e.k ? "Prefill" : "Decode"}`;
+    lines.push(`batch ${e.n[0]} tok`);
+  } else if (e.ty === T.HOT) {
+    head = `GPU Tier Refills · ${e.n[0]} promoted`;
+    lines.push(`RAM→GPU ${fmtB(e.x[0])} · SSD→RAM ${fmtB(e.x[2])}`);
+  } else if (e.ty === T.KV_GROW) {
+    head = e.k ? "KV Cells Unmapped" : "KV Cells Mapped";
+    lines.push(`${e.n[0]} → ${e.n[1]} cells`);
+  }
+  return `<div class="th">${esc(head)}</div><div class="td">${lines.map(esc).join("\n")}</div>`;
+}
+
+// ---- Timeline Pointer & Wheel Interaction ----
+function xToU(x, canvasEl) {
+  const pw = canvasEl.clientWidth - LW;
+  return S.u0 + ((x - LW) / Math.max(pw, 1)) * (S.u1 - S.u0);
+}
+
+function bindTimelineZone(canvasEl, zone) {
+  canvasEl.addEventListener("contextmenu", (e) => { if (e.offsetX >= LW) e.preventDefault(); });
+
+  canvasEl.addEventListener("wheel", (e) => {
+    const W = ensureWarp();
+    if (S.tFirst === null) return;
+    const x = e.offsetX;
+    // Left label column or Alt+Wheel: allow native vertical scrolling
+    if (x < LW || e.altKey) return;
+    e.preventDefault();
+    const pw = canvasEl.clientWidth - LW;
+    const viewU = S.u1 - S.u0;
+
+    if (e.shiftKey || (!e.ctrlKey && Math.abs(e.deltaX) > Math.abs(e.deltaY) * 1.1)) {
+      const delta = Math.abs(e.deltaX) > Math.abs(e.deltaY) ? e.deltaX : e.deltaY;
+      const du = (delta / Math.max(pw, 200)) * viewU * 0.9;
+      S.u0 += du; S.u1 += du;
+      setMode("hold", true);
+      clampView(W);
+      dirty = true;
+    } else {
+      const r = clamp((x - LW) / Math.max(pw, 1), 0, 1);
+      const uCenter = S.u0 + r * viewU;
+      const dy = clamp(e.deltaY, -260, 260);
+      const factor = Math.pow(1.0018, dy);
+      zoomAround(uCenter, r, factor);
+    }
+  }, { passive: false });
+
+  canvasEl.addEventListener("mousedown", (e) => {
+    const W = ensureWarp();
+    const x = e.offsetX, y = e.offsetY;
+    // Click on [+] expand button in full-model lane header
+    if (zone === "tracks" && x < LW && TL.lanes.full) {
+      const f = TL.lanes.full;
+      if (y >= f.y && y <= f.y + f.h && x >= LW - 26) {
+        toggleSteps();
+        return;
+      }
+    }
+    if (x < LW) return;
+
+    if (zone === "ruler") {
+      S.playheadT = W.invU(xToU(x, canvasEl));
+      S.drag = { kind: "scrub", el: canvasEl };
+      dirty = true;
+      return;
+    }
+
+    const wantBrush = e.button === 2 || (e.button === 0 && (e.shiftKey || S.boxTool));
+    if (wantBrush) {
+      S.drag = { kind: "brush", el: canvasEl, x0: x, x1: x, y0: y, moved: false };
+    } else if (e.button === 0 || e.button === 1) {
+      S.drag = {
+        kind: "pan", el: canvasEl, zone,
+        startClientX: e.clientX, startX: x, startY: y,
+        startU0: S.u0, startU1: S.u1, moved: false,
+      };
+      if (e.button === 1) e.preventDefault();
+    }
+  });
+
+  canvasEl.addEventListener("mousemove", (e) => {
+    if (S.drag) return;
+    const W = ensureWarp();
+    const x = e.offsetX, y = e.offsetY;
+    if (x >= LW && S.tFirst !== null) {
+      const u = xToU(x, canvasEl);
+      S.cur = { zone, x, y, u, t: W.invU(u) };
+      if (zone === "ruler") {
+        canvasEl.style.cursor = "ew-resize";
+        hideTip();
+      } else if (zone === "tracks") {
+        const hit = hitTrack(x, y);
+        canvasEl.style.cursor = hit ? "pointer" : (S.boxTool ? "crosshair" : "grab");
+        if (hit) showTip(e.clientX, e.clientY, formatBlockTip(hit[4], hit[5]));
+        else hideTip();
+      } else if (zone === "graphs") {
+        canvasEl.style.cursor = S.boxTool ? "crosshair" : "grab";
+        const box = TL.graphBoxes.find((b) => y >= b.y0 && y <= b.y0 + b.h);
+        const ev = box && TL.lastGv ? TL.lastGv.find((g) => S.cur.t >= g.t - 2 && S.cur.t <= g.t + g.d + 2) : null;
+        if (ev) {
+          const tot = ev.used + ev.demand;
+          const body = box.kind === "ssd"
+            ? `RA used ${fmtRate(ev.used, ev.d)} · demand ${fmtRate(ev.demand, ev.d)} · wasted ${fmtRate(ev.wasted, ev.d)} GB/s`
+            : box.kind === "gpu"
+              ? `read bufs ${fmtRate(ev.slot, ev.d)} · RAM cache ${fmtRate(ev.res, ev.d)} GB/s`
+              : `waited ${ev.stall.toFixed(1)} ms · RA hit ${tot ? Math.round(100 * ev.used / tot) + "%" : "-"}`;
+          showTip(e.clientX, e.clientY, `<div class="th">${box.title} · ${ev.tokens} tok</div><div class="td">${clock(ev.t, 2)} (${fmtMs(ev.d)})\n${body}</div>`);
+        } else hideTip();
+      }
+    } else {
+      S.cur = null;
+      canvasEl.style.cursor = "default";
+      hideTip();
+    }
+    dirty = true;
+  });
+
+  canvasEl.addEventListener("mouseleave", () => {
+    if (!S.drag) { S.cur = null; hideTip(); dirty = true; }
+  });
+
+  if (zone === "tracks") {
+    canvasEl.addEventListener("dblclick", (e) => {
+      if (e.offsetX < LW) return;
+      const hit = hitTrack(e.offsetX, e.offsetY);
+      if (hit) {
+        const ev = hit[4];
+        if (ev.ty === T.RUN) {
+          toggleSteps();
+          if (S.sel === ev) inspectEvent(ev);
+        } else {
+          zoomToRealRange(ev.t, ev.t + Math.max(dur(ev), 5), 0.1);
+        }
+      } else {
+        setMode("all");
+      }
+    });
+  }
+}
+
+bindTimelineZone($("tl-ruler"), "ruler");
+bindTimelineZone($("tl-tracks"), "tracks");
+bindTimelineZone($("tl-graphs"), "graphs");
+
+// ---- Overview Minimap Interaction (Drag Thumb, Resize L/R Handles, Click-Jump, Dbl-Click Fit, Wheel Zoom) ----
+const ovC = $("tl-ov");
+function ovHit(x) {
+  const o = TL.ov;
+  if (!o || x < o.x0 - 4) return null;
+  if (Math.abs(x - o.vx0) <= 7) return "ov-l";
+  if (Math.abs(x - o.vx1) <= 7) return "ov-r";
+  if (x > o.vx0 && x < o.vx1) return "ov-move";
+  return "ov-jump";
+}
+function ovXToU(x) {
+  const o = TL.ov;
+  return o ? o.uMin + clamp((x - o.x0) / Math.max(o.pw, 1), 0, 1) * o.uSpan : 0;
+}
+ovC.addEventListener("mousemove", (e) => {
+  if (S.drag) return;
+  const h = ovHit(e.offsetX);
+  ovC.style.cursor = (h === "ov-l" || h === "ov-r") ? "ew-resize" : h === "ov-move" ? "grab" : h === "ov-jump" ? "pointer" : "default";
+});
+ovC.addEventListener("mousedown", (e) => {
+  if (e.button !== 0 || !TL.ov) return;
+  const W = ensureWarp();
+  const h = ovHit(e.offsetX);
+  if (!h) return;
+  const uClick = ovXToU(e.offsetX);
+  if (h === "ov-move") {
+    S.drag = { kind: "ov-move", startClientX: e.clientX, startU0: S.u0, startU1: S.u1, o: TL.ov };
+    setMode("hold", true);
+  } else if (h === "ov-l") {
+    pushZoom();
+    S.drag = { kind: "ov-l", fixedU1: S.u1, o: TL.ov };
+    setMode("hold", true);
+  } else if (h === "ov-r") {
+    pushZoom();
+    S.drag = { kind: "ov-r", fixedU0: S.u0, o: TL.ov };
+    setMode("hold", true);
+  } else if (h === "ov-jump") {
+    const half = (S.u1 - S.u0) / 2;
+    S.u0 = uClick - half; S.u1 = uClick + half;
+    setMode("hold", true);
+    clampView(W);
+    S.drag = { kind: "ov-move", startClientX: e.clientX, startU0: S.u0, startU1: S.u1, o: TL.ov };
+    dirty = true;
+  }
+});
+ovC.addEventListener("dblclick", () => { pushZoom(); setMode("all"); });
+ovC.addEventListener("wheel", (e) => {
+  if (!TL.ov || e.offsetX < LW) return;
+  e.preventDefault();
+  const uC = ovXToU(e.offsetX);
+  const r = clamp((uC - S.u0) / Math.max(S.u1 - S.u0, 1), 0, 1);
+  zoomAround(uC, r, Math.pow(1.0018, clamp(e.deltaY, -260, 260)));
+}, { passive: false });
+
+// ---- Global Window Pointer Handlers (Drags Never Get Stuck!) ----
+window.addEventListener("mousemove", (e) => {
+  const d = S.drag;
+  if (!d) return;
+  const W = ensureWarp();
+  if (d.kind === "pan") {
+    const dx = e.clientX - d.startClientX;
+    if (!d.moved && Math.abs(dx) > 4) {
+      d.moved = true;
+      d.el.style.cursor = "grabbing";
+      hideTip();
+    }
+    if (d.moved) {
+      const pw = Math.max(1, d.el.clientWidth - LW);
+      const du = -(dx / pw) * (d.startU1 - d.startU0);
+      S.u0 = d.startU0 + du; S.u1 = d.startU1 + du;
+      setMode("hold", true);
+      clampView(W);
+      dirty = true;
+    }
+  } else if (d.kind === "brush") {
+    const rect = d.el.getBoundingClientRect();
+    d.x1 = clamp(e.clientX - rect.left, LW, rect.width);
+    if (Math.abs(d.x1 - d.x0) > 4) d.moved = true;
+    dirty = true;
+  } else if (d.kind === "scrub") {
+    const rect = d.el.getBoundingClientRect();
+    const x = clamp(e.clientX - rect.left, LW, rect.width);
+    const u = xToU(x, d.el);
+    S.playheadT = W.invU(u);
+    S.cur = { zone: "ruler", x, y: 12, u, t: S.playheadT };
+    dirty = true;
+  } else if (d.kind === "ov-move") {
+    const o = d.o;
+    const du = ((e.clientX - d.startClientX) / Math.max(o.pw, 1)) * o.uSpan;
+    S.u0 = d.startU0 + du; S.u1 = d.startU1 + du;
+    clampView(W);
+    dirty = true;
+  } else if (d.kind === "ov-l") {
+    const rect = ovC.getBoundingClientRect();
+    const uNew = ovXToU(e.clientX - rect.left);
+    S.u0 = Math.min(uNew, d.fixedU1 - MIN_VIEW_U);
+    S.u1 = d.fixedU1;
+    clampView(W);
+    dirty = true;
+  } else if (d.kind === "ov-r") {
+    const rect = ovC.getBoundingClientRect();
+    const uNew = ovXToU(e.clientX - rect.left);
+    S.u0 = d.fixedU0;
+    S.u1 = Math.max(uNew, d.fixedU0 + MIN_VIEW_U);
+    clampView(W);
+    dirty = true;
+  } else if (d.kind === "split-io") {
+    const pane = $("p-timeline");
+    const avail = Math.max(180, pane.clientHeight - 32 - 26 - 44 - 5);
+    const topY = $("tl-tracks-wrap").getBoundingClientRect().top;
+    const nextH = clamp(e.clientY - topY, 70, avail - 110);
+    S.tracksRatio = nextH / avail;
+    dirty = true;
+  } else if (d.kind === "split-main") {
+    const st = $("stage").getBoundingClientRect();
+    const pct = clamp((e.clientY - st.top) / Math.max(st.height, 1), 0.25, 0.8);
+    $("p-timeline").style.flex = `0 0 ${(pct * 100).toFixed(1)}%`;
+    $("p-layers").style.flex = "1 1 0";
+    dirty = true;
+  } else if (d.kind === "split-insp") {
+    const ws = $("workspace").getBoundingClientRect();
+    const nextW = clamp(ws.right - e.clientX, 240, Math.min(580, ws.width * 0.5));
+    $("insp").style.width = nextW + "px";
+    dirty = true;
+  } else if (d.kind === "split-ly") {
+    const bd = $("ly-body").getBoundingClientRect();
+    const rightW = clamp(bd.right - e.clientX, 240, bd.width - 220);
+    $("lyd").style.flex = `0 0 ${rightW}px`;
+    dirty = true;
+  }
+});
+
+window.addEventListener("mouseup", (e) => {
+  const d = S.drag;
+  if (!d) return;
+  S.drag = null;
+  document.querySelectorAll(".hsplit.drag,.vsplit.drag").forEach((el) => el.classList.remove("drag"));
+
+  if (d.kind === "pan" && !d.moved && d.zone === "tracks") {
+    const hit = hitTrack(d.startX, d.startY);
+    if (hit) {
+      inspectEvent(hit[4], hit[5]);
+    } else {
+      S.sel = null;
+      dirty = true;
+    }
+  } else if (d.kind === "brush") {
+    if (d.moved && Math.abs(d.x1 - d.x0) > 6) {
+      const W = ensureWarp();
+      const uA = xToU(Math.min(d.x0, d.x1), d.el);
+      const uB = xToU(Math.max(d.x0, d.x1), d.el);
+      if (uB - uA >= 1) {
+        pushZoom();
+        S.u0 = uA; S.u1 = uB;
+        setMode("hold", true);
+        clampView(W);
+      }
+    } else if (!d.moved && d.el === $("tl-tracks")) {
+      const hit = hitTrack(d.x0, d.y0);
+      if (hit) inspectEvent(hit[4], hit[5]);
+    }
+    dirty = true;
+  }
+});
+
+// ---- Splitter Drag Wiring ----
+function bindSplitter(id, kind) {
+  $(id).addEventListener("mousedown", (e) => {
+    e.preventDefault();
+    $(id).classList.add("drag");
+    S.drag = { kind };
+  });
+}
+bindSplitter("tl-io-split", "split-io");
+bindSplitter("main-split", "split-main");
+bindSplitter("insp-split", "split-insp");
+bindSplitter("ly-vsplit", "split-ly");
+
+// ---- Layers Canvas Mouse Events ----
+const lyC = $("lyc");
+lyC.addEventListener("click", (e) => {
+  const m = lyC._meta;
+  if (!m || !S.layout) return;
+  const il = Math.floor((e.offsetY - 20) / m.RH);
+  if (il >= 0 && il < S.layout.n_layer) {
+    S.selLayer = il;
+    lastLyDetailKey = "";
+    updateHash();
+    dirty = true;
+  }
+});
+lyC.addEventListener("mousemove", (e) => {
+  const m = lyC._meta, L = S.layout;
+  if (!m || !L) return;
+  const il = Math.floor((e.offsetY - 20) / m.RH);
+  if (il < 0 || il >= L.n_layer) { hideTip(); return; }
+  const lay = L.layers[il];
+  if (!lay || !lay[0]) {
+    showTip(e.clientX, e.clientY, `<div class="th">Layer ${il}</div><div class="td">Dense / non-streamed layer</div>`);
+    return;
+  }
+  const hm = S.hm[il] || [0, 0, 0], tot = hm[0] + hm[1] + hm[2];
+  const srv = tot ? `Served: GPU ${Math.round(100 * hm[0] / tot)}% · RAM ${Math.round(100 * hm[1] / tot)}% · SSD ${Math.round(100 * hm[2] / tot)}%` : "No routing stats yet";
+  if (e.offsetX >= m.x0 && e.offsetX <= m.x0 + m.sw) {
+    const ex = clamp(Math.floor(((e.offsetX - m.x0) / m.sw) * m.ne), 0, m.ne - 1);
+    const val = S.heat[il] ? S.heat[il][ex] : 0;
+    const wh = S.where[il] ? WNAME[S.where[il].charCodeAt(ex) - 48] : "?";
+    showTip(e.clientX, e.clientY, `<div class="th">Layer ${il} · Expert #${ex}</div><div class="td">Location: ${wh}\nRecent picks: ${val.toFixed(1)}\n${srv}</div>`);
+  } else {
+    showTip(e.clientX, e.clientY, `<div class="th">Layer ${il} (${lay[1]} experts)</div><div class="td">${srv}</div>`);
+  }
+});
+lyC.addEventListener("mouseleave", hideTip);
+
+// ---- Toolbar & View Controls ----
+function updateHash() {
+  history.replaceState(null, "", location.search + "#" + S.view + (S.view !== "timeline" && S.selLayer >= 0 ? "/" + S.selLayer : ""));
+}
+function setView(v) {
+  S.view = v;
+  for (const b of document.querySelectorAll("#view-seg button")) b.classList.toggle("on", b.dataset.v === v);
+  $("p-timeline").classList.toggle("hidden", v === "layers");
+  $("p-layers").classList.toggle("hidden", v === "timeline");
+  $("main-split").style.display = v === "split" ? "block" : "none";
+  if (v === "timeline") $("p-timeline").style.flex = "1 1 0";
+  else if (v === "layers") $("p-layers").style.flex = "1 1 0";
+  else { $("p-timeline").style.flex = "0 0 60%"; $("p-layers").style.flex = "1 1 0"; }
+  setInspectorOpen(S.inspOpen);
+  updateHash();
+  dirty = true;
+}
+function toggleGap() {
+  const oldW = ensureWarp();
+  const tMid = oldW.invU((S.u0 + S.u1) / 2);
+  const realHalf = Math.max(100, (oldW.invU(S.u1) - oldW.invU(S.u0)) / 2);
+  S.collapseIdle = !S.collapseIdle;
+  $("btn-gap").classList.toggle("on", S.collapseIdle);
+  S.warpVer = -1;
+  const newW = ensureWarp();
+  if (S.mode === "hold") {
+    S.u0 = newW.U(tMid - realHalf);
+    S.u1 = newW.U(tMid + realHalf);
+    clampView(newW);
+  }
+  dirty = true;
+}
+function toggleSteps() {
+  S.expandSteps = !S.expandSteps;
+  $("btn-steps").classList.toggle("on", S.expandSteps);
+  dirty = true;
+}
+function toggleBoxTool() {
+  S.boxTool = !S.boxTool;
+  $("btn-tool").classList.toggle("on", S.boxTool);
+  $("btn-tool").textContent = S.boxTool ? "Box Zoom" : "Pan";
+}
+
+for (const b of document.querySelectorAll("#view-seg button")) b.onclick = () => setView(b.dataset.v);
+$("btn-insp").onclick = () => {
+  if (S.view === "layers") setView("split");
+  setInspectorOpen(!S.inspOpen);
+};
+$("insp-close").onclick = () => setInspectorOpen(false);
+$("btn-clear").onclick = () => {
+  S.ev = []; S.gr = []; S.sel = null; S.hm = []; S.has = {}; S.run = null;
+  S.tFirst = null; S.playheadT = null; S.zoomStack = []; S.dataVer++;
+  $("btn-zback").disabled = true;
+  $("insp-body").innerHTML = `<div class="note">Cleared. Waiting for new events…</div>`;
+  dirty = true;
+};
+
+$("m-all").onclick = () => { pushZoom(); setMode("all"); };
+$("m-follow").onclick = () => setMode("follow");
+$("m-hold").onclick = () => setMode("hold");
+$("follow-win").onchange = (e) => { S.followU = +e.target.value; if (S.mode === "follow") dirty = true; };
+$("btn-gap").onclick = toggleGap;
+$("btn-steps").onclick = toggleSteps;
+$("btn-tool").onclick = toggleBoxTool;
+$("btn-zback").onclick = popZoom;
+$("btn-zin").onclick = () => {
+  const uC = S.playheadT !== null ? ensureWarp().U(S.playheadT) : (S.u0 + S.u1) / 2;
+  const r = clamp((uC - S.u0) / Math.max(S.u1 - S.u0, 1), 0.1, 0.9);
+  zoomAround(uC, r, 0.65);
+};
+$("btn-zout").onclick = () => {
+  const uC = S.playheadT !== null ? ensureWarp().U(S.playheadT) : (S.u0 + S.u1) / 2;
+  const r = clamp((uC - S.u0) / Math.max(S.u1 - S.u0, 1), 0.1, 0.9);
+  zoomAround(uC, r, 1.55);
+};
+$("zoom-slider").addEventListener("input", (e) => {
+  const W = ensureWarp();
+  if (S.tFirst === null) return;
+  pushZoom(500);
+  const total = Math.max(MIN_VIEW_U * 2, (W.uMax - W.uMin) * 1.02);
+  const ratio = +e.target.value / 1000;
+  const nextSpan = total / Math.pow(total / MIN_VIEW_U, ratio);
+  const mid = (S.u0 + S.u1) / 2;
+  S.u0 = mid - nextSpan / 2; S.u1 = mid + nextSpan / 2;
+  setMode("hold", true);
+  clampView(W);
+  dirty = true;
+});
+$("btn-help").onclick = () => {
+  const p = $("help-pop");
+  p.style.display = p.style.display === "block" ? "none" : "block";
+};
+$("help-close").onclick = () => { $("help-pop").style.display = "none"; };
+$("sc-global").onclick = () => { S.lyPerLayer = false; $("sc-global").classList.add("on"); $("sc-layer").classList.remove("on"); dirty = true; };
+$("sc-layer").onclick  = () => { S.lyPerLayer = true;  $("sc-layer").classList.add("on");  $("sc-global").classList.remove("on"); dirty = true; };
+
+// ---- Keyboard Shortcuts (Video Editor / Profiler Ergonomics) ----
+window.addEventListener("keydown", (e) => {
+  if (e.target.tagName === "INPUT" || e.target.tagName === "SELECT" || e.metaKey || e.ctrlKey) return;
+  const k = e.key.toLowerCase();
+  const W = ensureWarp();
+  const span = Math.max(MIN_VIEW_U, S.u1 - S.u0);
+  const anchorU = S.cur ? S.cur.u : (S.playheadT !== null ? W.U(S.playheadT) : (S.u0 + S.u1) / 2);
+  const anchorR = clamp((anchorU - S.u0) / span, 0.1, 0.9);
+
+  if (k === "w" || k === "arrowup" || k === "+" || k === "=") { e.preventDefault(); zoomAround(anchorU, anchorR, 0.72); }
+  else if (k === "s" || k === "arrowdown" || k === "-") { e.preventDefault(); zoomAround(anchorU, anchorR, 1.38); }
+  else if (k === "a" || k === "arrowleft")  { e.preventDefault(); S.u0 -= span * 0.2; S.u1 -= span * 0.2; setMode("hold", true); clampView(W); dirty = true; }
+  else if (k === "d" || k === "arrowright") { e.preventDefault(); S.u0 += span * 0.2; S.u1 += span * 0.2; setMode("hold", true); clampView(W); dirty = true; }
+  else if (k === "f" || k === "0") { pushZoom(); setMode("all"); }
+  else if (k === "l") { setMode("follow"); }
+  else if (k === " ") { e.preventDefault(); setMode(S.mode === "hold" ? "follow" : "hold"); }
+  else if (k === "g") { toggleGap(); }
+  else if (k === "e") { toggleSteps(); }
+  else if (k === "z" || k === "backspace") { popZoom(); }
+  else if (k === "i") { if (S.view === "layers") setView("split"); setInspectorOpen(!S.inspOpen); }
+  else if (k === "1") { setView("timeline"); }
+  else if (k === "2") { setView("split"); }
+  else if (k === "3") { setView("layers"); }
+  else if (k === "?") { $("btn-help").click(); }
+  else if (k === "escape") {
+    $("help-pop").style.display = "none";
+    if (S.inspOpen) setInspectorOpen(false);
+    S.sel = null; S.playheadT = null;
+    dirty = true;
+  }
+});
+
+// ---- Render Loop ----
+let dirty = true;
+function frame() {
+  if (dirty || S.mode !== "hold") {
+    dirty = false;
+    drawHeader();
+    if (S.view !== "layers") drawTimeline();
+    if (S.view !== "timeline") drawLayers();
+  }
+  requestAnimationFrame(frame);
+}
+setInterval(() => { dirty = true; }, 250);
+window.addEventListener("resize", () => { dirty = true; });
+
+fetch("/api/layout").then((r) => r.json()).then((l) => {
+  S.layout = l;
+  if (l.now != null) { S.now = l.now; S.wall = Date.now() - l.now; }
+  const m = location.hash.match(/^#(timeline|split|layers)(?:\/(\d+))?/);
+  if (m && m[2]) S.selLayer = +m[2];
+  setView(m ? m[1] : "timeline");
+  setMode(S.mode);
+  connect();
+  frame();
+}).catch(() => {
+  S.connState = "err";
+  drawHeader(true);
+});
+</script>
+</body>
+</html>
