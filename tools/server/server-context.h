@@ -7,6 +7,7 @@
 #include "json.h"
 
 #include <cstddef>
+#include <functional>
 #include <memory>
 #include <mutex>
 #include <set>
@@ -81,6 +82,10 @@ struct server_context {
     // get the underlaying llama_context, can return nullptr if sleeping
     // not thread-safe, should only be used from the main thread
     llama_context * get_llama_context() const;
+
+    // the context for another thread (the monitor): fn runs while the context cannot be destroyed. generation counts
+    // the contexts, suspended: the GPU is released (--can-suspend). false if there is no context
+    bool with_llama_context(const std::function<void(llama_context * ctx, uint64_t generation, bool suspended)> & fn);
 
     // get a new response reader, used by CLI application
     server_response_reader get_response_reader();

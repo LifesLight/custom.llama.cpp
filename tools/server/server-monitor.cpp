@@ -24,6 +24,9 @@
 
 static constexpr int TICK_MS = 150;
 
+// an event of the server only: a span in which nothing was recorded, no page was connected
+static constexpr int EV_NOT_RECORDED = 99;
+
 // printf into a string
 static void append(std::string & s, const char * fmt, ...) {
     char buf[512];
@@ -61,8 +64,10 @@ static std::string json_str(const std::string & s) {
 }
 
 struct server_monitor::impl {
+    using with_ctx_fn = server_monitor::with_ctx_fn;
+
     common_params params;
-    std::function<llama_context *()> get_ctx;
+    with_ctx_fn   with_ctx;
 
     httplib::Server svr;
     std::thread     t_listen, t_tick;
@@ -81,9 +86,9 @@ struct server_monitor::impl {
     std::deque<tick>        ticks;
     uint64_t                next_id = 1;
     std::map<int, uint32_t> clients; // id -> topics
-    int                     next_client = 0;
+    int                     next_client = 1;
     std::string             last_where;
-    // the timeline is recorded while the monitor runs (one event per ubatch), a page that connects gets this history
+    // what was recorded while pages were connected, a page that connects gets this history
     struct hist_entry { uint64_t id; std::string tl; int32_t n; };
     std::deque<hist_entry>  hist;
     size_t                  hist_n = 0;
@@ -100,11 +105,13 @@ struct server_monitor::impl {
     double ms(int64_t us) const { return (us - base_us)/1000.0; }
 
     std::string layout_json() {
-        llama_context * ctx = get_ctx();
+        std::string r = "{\"error\":\"no model\"}";
+        with_ctx([&](llama_context * ctx, uint64_t, bool suspended) { r = layout_of(ctx, suspended); });
+        return r;
+    }
+
+    std::string layout_of(llama_context * ctx, bool suspended) {
         std::string r = "{";
-        if (!ctx) {
-            return r + "\"error\":\"no model\"}";
-        }
         const llama_model * model = llama_get_model(ctx);
         char buf[256] = { 0 };
         llama_model_meta_val_str(model, "general.architecture", buf, sizeof(buf));
@@ -115,7 +122,10 @@ struct server_monitor::impl {
         llama_monitor_layout lo = {};
         llama_monitor_get_layout(ctx, &lo);
         append(r, "\"n_layer\":%d,\"n_expert\":%d,\"n_expert_used\":%d,\"n_moe_layer\":%d,", lo.n_layer, lo.n_expert, lo.n_expert_used, lo.n_moe_layer);
+        llama_monitor_status st = {};
+        llama_monitor_get_status(ctx, &st);
         append(r, "\"n_ctx\":%u,\"n_batch\":%u,\"n_ubatch\":%u,\"now\":%.1f,", llama_n_ctx(ctx), llama_n_batch(ctx), llama_n_ubatch(ctx), ms(llama_monitor_now_us()));
+        append(r, "\"kv_used\":%d,\"kv_cap\":%d,", st.kv_used, st.kv_cap);
         r += "\"devices\":[";
         bool first = true;
         for (size_t i = 0; i < ggml_backend_dev_count(); ++i) {
@@ -124,7 +134,9 @@ struct server_monitor::impl {
                 continue;
             }
             size_t free = 0, total = 0;
-            ggml_backend_dev_memory(dev, &free, &total);
+            if (!suspended) {
+                ggml_backend_dev_memory(dev, &free, &total);
+            }
             append(r, "%s{\"name\":%s,\"total\":%zu}", first ? "" : ",", json_str(ggml_backend_dev_name(dev)).c_str(), total);
             first = false;
         }
@@ -154,120 +166,170 @@ struct server_monitor::impl {
         return r + "]";
     }
 
-    // the broadcaster: while a client is connected, drain the events and snapshot the counters, once per tick
-    void tick_loop() {
-        std::vector<llama_monitor_event> evs(2048);
+    // what the tick thread keeps between the ticks
+    struct tick_state {
+        std::vector<llama_monitor_event> evs = std::vector<llama_monitor_event>(2048);
         std::vector<uint32_t> counts, prev;
         std::vector<uint8_t>  where;
         std::vector<llama_monitor_layer> layers;
-        llama_context * cur_ctx = nullptr;
-        uint32_t cur_topics = 0;
-        int n_tick = 0;
+        uint64_t generation = 0; // of the context the topics are set on
+        uint32_t topics = 0;
+        int      n_tick = 0;
+        int64_t  t_off  = -1;    // since when nothing is recorded, -1: recording or nothing recorded yet
+    };
+
+    // with the context held: set the topics, then drain and snapshot into tk
+    void collect(tick_state & s, llama_context * ctx, uint64_t generation, bool suspended, uint32_t t, tick & tk) {
+        if (generation != s.generation || t != s.topics) {
+            llama_monitor_set_topics(ctx, t);
+            s.generation = generation;
+            s.topics     = t;
+            s.prev.clear();
+            s.n_tick = 0;
+            std::lock_guard<std::mutex> lk(mtx);
+            last_where.clear();
+        }
+        if (t == 0) {
+            return;
+        }
+        llama_monitor_status st = {};
+        llama_monitor_get_status(ctx, &st);
+        append(tk.head, "\"now\":%.1f,\"st\":[%.3f,%d,%d,%d,%d,%d]", ms(llama_monitor_now_us()),
+                st.t_graph_us > 0 ? ms(st.t_graph_us) : -1.0, st.tokens, st.phase, st.kv_used, st.kv_cap, suspended ? 1 : 0);
+        if (s.n_tick % 7 == 0 && !suspended) {
+            append(tk.head, ",\"mem\":%s", mem_json().c_str());
+        }
+        if (t & LLAMA_MONITOR_TOPIC_TIMELINE) {
+            uint64_t dropped = 0;
+            int32_t  n = llama_monitor_drain(ctx, s.evs.data(), (int32_t) s.evs.size(), &dropped);
+            if (dropped) {
+                append(tk.head, ",\"dropped\":%llu", (unsigned long long) dropped);
+            }
+            tk.tl = "[";
+            for (int32_t i = 0; i < n; ++i) {
+                const auto & e = s.evs[i];
+                append(tk.tl, "%s[%u,%u,%u,%.3f,%.3f,%d,%d,%d,%d,%lld,%lld,%lld,%u]", i ? "," : "", e.type, e.kind, e.seq, ms(e.t_us), e.dur_us/1000.0,
+                        e.n[0], e.n[1], e.n[2], e.n[3], (long long) e.x[0], (long long) e.x[1], (long long) e.x[2], e.flags);
+            }
+            tk.tl += "]";
+        }
+        if (t & LLAMA_MONITOR_TOPIC_EXPERTS) {
+            llama_monitor_layout lo = {};
+            llama_monitor_get_layout(ctx, &lo);
+            const size_t ne = lo.n_expert;
+            s.layers.resize(lo.n_layer);
+            s.counts.resize((size_t) lo.n_layer*ne);
+            const bool with_where = s.n_tick % 7 == 0;
+            s.where.assign((size_t) lo.n_layer*ne, 0);
+            llama_monitor_snapshot(ctx, s.layers.data(), s.counts.data(), with_where ? s.where.data() : nullptr);
+            tk.ex = "{\"l\":[";
+            for (int il = 0; il < lo.n_layer; ++il) {
+                const auto & l = s.layers[il];
+                append(tk.ex, "%s[%d,%llu,%llu,%llu,%llu,%d,%d,%d,%d]", il ? "," : "", l.distinct, (unsigned long long) l.hit_gpu, (unsigned long long) l.hit_ram,
+                        (unsigned long long) l.miss, (unsigned long long) l.routes, l.n_cached, l.n_hot, l.n_expert, l.phase);
+            }
+            tk.ex += "],\"h\":{";
+            bool first = true;
+            if (s.prev.size() == s.counts.size()) {
+                for (int il = 0; il < lo.n_layer; ++il) {
+                    bool any = false;
+                    for (size_t e = 0; e < ne && !any; ++e) {
+                        any = s.counts[il*ne + e] != s.prev[il*ne + e];
+                    }
+                    if (!any) {
+                        continue;
+                    }
+                    append(tk.ex, "%s\"%d\":[", first ? "" : ",", il);
+                    first = false;
+                    for (size_t e = 0; e < ne; ++e) {
+                        append(tk.ex, "%s%u", e ? "," : "", s.counts[il*ne + e] - s.prev[il*ne + e]);
+                    }
+                    tk.ex += "]";
+                }
+            }
+            tk.ex += "}";
+            if (with_where) {
+                std::string w = ",\"w\":[";
+                for (int il = 0; il < lo.n_layer; ++il) {
+                    w += il ? ",\"" : "\"";
+                    for (size_t e = 0; e < ne; ++e) {
+                        w += (char) ('0' + s.where[il*ne + e]);
+                    }
+                    w += "\"";
+                }
+                w += "]";
+                tk.ex += w;
+                std::lock_guard<std::mutex> lk(mtx);
+                last_where = w;
+            }
+            tk.ex += "}";
+            s.prev = s.counts;
+        }
+        s.n_tick++;
+    }
+
+    void push_history(uint64_t id, const std::string & tl, int32_t n) {
+        hist.push_back({ id, tl, n });
+        hist_n += n;
+        while (hist_n > HIST_MAX && !hist.empty()) {
+            hist_n -= hist.front().n;
+            hist.pop_front();
+        }
+    }
+
+    // the broadcaster: while a page is connected, drain the events and snapshot the counters, once per tick. without
+    // one the topics are off and this thread sleeps
+    void tick_loop() {
+        tick_state s;
         while (!stopping) {
+            uint32_t t;
             {
                 std::unique_lock<std::mutex> lk(mtx);
-                cv.wait_for(lk, std::chrono::milliseconds(TICK_MS), [&]{ return stopping.load(); });
+                if (clients.empty() && s.topics == 0) {
+                    cv.wait(lk, [&]{ return stopping || !clients.empty(); });
+                } else {
+                    cv.wait_for(lk, std::chrono::milliseconds(TICK_MS), [&]{ return stopping.load(); });
+                }
                 if (stopping) {
                     break;
                 }
-                const uint32_t t = topics_all() | LLAMA_MONITOR_TOPIC_TIMELINE;
-                llama_context * ctx = get_ctx();
-                if (ctx && (ctx != cur_ctx || t != cur_topics)) {
-                    llama_monitor_set_topics(ctx, t);
-                    cur_ctx    = ctx;
-                    cur_topics = t;
-                    prev.clear();
-                    last_where.clear();
-                    n_tick = 0;
+                t = topics_all();
+                if (t != 0) {
+                    t |= LLAMA_MONITOR_TOPIC_TIMELINE;
                 }
             }
-            llama_context * ctx = get_ctx();
-            if (!ctx) {
-                continue;
+            if (t != 0 && s.t_off >= 0) {
+                const int64_t now = llama_monitor_now_us();
+                std::string tl;
+                append(tl, "[[%d,0,0,%.3f,%.3f,0,0,0,0,0,0,0,0]]", EV_NOT_RECORDED, ms(s.t_off), (now - s.t_off)/1000.0);
+                std::lock_guard<std::mutex> lk(mtx);
+                push_history(next_id++, tl, 1);
+                s.t_off = -1;
             }
             tick tk;
-            append(tk.head, "\"now\":%.1f", ms(llama_monitor_now_us()));
-            if (n_tick % 7 == 0) {
-                append(tk.head, ",\"mem\":%s", mem_json().c_str());
+            const bool have = with_ctx([&](llama_context * ctx, uint64_t generation, bool suspended) {
+                collect(s, ctx, generation, suspended, t, tk);
+            });
+            if (!have) {
+                s.topics = 0;
             }
-            if (cur_topics & LLAMA_MONITOR_TOPIC_TIMELINE) {
-                uint64_t dropped = 0;
-                int32_t  n = llama_monitor_drain(ctx, evs.data(), (int32_t) evs.size(), &dropped);
-                if (dropped) {
-                    append(tk.head, ",\"dropped\":%llu", (unsigned long long) dropped);
+            if (t == 0) {
+                // the last page left
+                std::lock_guard<std::mutex> lk(mtx);
+                if (!hist.empty() && s.t_off < 0) {
+                    s.t_off = llama_monitor_now_us();
                 }
-                tk.tl = "[";
-                for (int32_t i = 0; i < n; ++i) {
-                    const auto & e = evs[i];
-                    append(tk.tl, "%s[%u,%u,%u,%.3f,%.3f,%d,%d,%d,%d,%lld,%lld,%lld,%u]", i ? "," : "", e.type, e.kind, e.seq, ms(e.t_us), e.dur_us/1000.0,
-                            e.n[0], e.n[1], e.n[2], e.n[3], (long long) e.x[0], (long long) e.x[1], (long long) e.x[2], e.flags);
-                }
-                tk.tl += "]";
+                ticks.clear();
+                continue;
             }
-            if (cur_topics & LLAMA_MONITOR_TOPIC_EXPERTS) {
-                llama_monitor_layout lo = {};
-                llama_monitor_get_layout(ctx, &lo);
-                const size_t ne = lo.n_expert;
-                layers.resize(lo.n_layer);
-                counts.resize((size_t) lo.n_layer*ne);
-                const bool with_where = n_tick % 7 == 0;
-                where.assign((size_t) lo.n_layer*ne, 0);
-                llama_monitor_snapshot(ctx, layers.data(), counts.data(), with_where ? where.data() : nullptr);
-                tk.ex = "{\"l\":[";
-                for (int il = 0; il < lo.n_layer; ++il) {
-                    const auto & l = layers[il];
-                    append(tk.ex, "%s[%d,%llu,%llu,%llu,%llu,%d,%d,%d]", il ? "," : "", l.distinct, (unsigned long long) l.hit_gpu, (unsigned long long) l.hit_ram,
-                            (unsigned long long) l.miss, (unsigned long long) l.routes, l.n_cached, l.n_hot, l.n_expert);
-                }
-                tk.ex += "],\"h\":{";
-                bool first = true;
-                if (prev.size() == counts.size()) {
-                    for (int il = 0; il < lo.n_layer; ++il) {
-                        bool any = false;
-                        for (size_t e = 0; e < ne && !any; ++e) {
-                            any = counts[il*ne + e] != prev[il*ne + e];
-                        }
-                        if (!any) {
-                            continue;
-                        }
-                        append(tk.ex, "%s\"%d\":[", first ? "" : ",", il);
-                        first = false;
-                        for (size_t e = 0; e < ne; ++e) {
-                            append(tk.ex, "%s%u", e ? "," : "", counts[il*ne + e] - prev[il*ne + e]);
-                        }
-                        tk.ex += "]";
-                    }
-                }
-                tk.ex += "}";
-                if (with_where) {
-                    std::string w = ",\"w\":[";
-                    for (int il = 0; il < lo.n_layer; ++il) {
-                        w += il ? ",\"" : "\"";
-                        for (size_t e = 0; e < ne; ++e) {
-                            w += (char) ('0' + where[il*ne + e]);
-                        }
-                        w += "\"";
-                    }
-                    w += "]";
-                    tk.ex += w;
-                    std::lock_guard<std::mutex> lk(mtx);
-                    last_where = w;
-                }
-                tk.ex += "}";
-                prev = counts;
+            if (!have) {
+                continue;
             }
-            n_tick++;
             {
                 std::lock_guard<std::mutex> lk(mtx);
                 tk.id = next_id++;
                 if (tk.tl.size() > 2) {
-                    const int32_t n = (int32_t) std::count(tk.tl.begin(), tk.tl.end(), ']') - 1;
-                    hist.push_back({ tk.id, tk.tl, n });
-                    hist_n += n;
-                    while (hist_n > HIST_MAX && !hist.empty()) {
-                        hist_n -= hist.front().n;
-                        hist.pop_front();
-                    }
+                    push_history(tk.id, tk.tl, (int32_t) std::count(tk.tl.begin(), tk.tl.end(), ']') - 1);
                 }
                 ticks.push_back(std::move(tk));
                 while (ticks.size() > 64) {
@@ -276,22 +338,30 @@ struct server_monitor::impl {
             }
             cv.notify_all();
         }
-        llama_context * ctx = get_ctx();
-        if (ctx) {
-            llama_monitor_set_topics(ctx, 0);
-        }
+        with_ctx([](llama_context * ctx, uint64_t, bool) { llama_monitor_set_topics(ctx, 0); });
     }
 
-    // one SSE message of the ticks after last for a client of the topics
-    bool message(uint64_t & last, uint32_t topics, bool & first, std::string & out) {
+    struct client_state {
+        int      id       = 0;
+        uint64_t last     = 0;     // the last tick sent
+        bool     hello    = false; // the id and the history are sent
+        bool     first_ex = true;  // the next expert part is the first since the topic was asked for
+    };
+
+    // one SSE message of the ticks after st.last for a client
+    bool message(client_state & st, std::string & out) {
         std::unique_lock<std::mutex> lk(mtx);
-        cv.wait_for(lk, std::chrono::milliseconds(1000), [&]{ return stopping || (!ticks.empty() && ticks.back().id > last); });
+        cv.wait_for(lk, std::chrono::milliseconds(1000), [&]{ return stopping || !st.hello || (!ticks.empty() && ticks.back().id > st.last); });
         if (stopping) {
             return false;
         }
+        const auto client = clients.find(st.id);
+        const uint32_t topics = client != clients.end() ? client->second : 0;
         out.clear();
-        // a new page: the recorded timeline before the ticks it gets below, chunked so large histories stream cleanly
-        if (last == 0 && (topics & LLAMA_MONITOR_TOPIC_TIMELINE) && !hist.empty()) {
+        // a new page: its id, then the recorded timeline before the ticks it gets below, chunked
+        if (!st.hello) {
+            st.hello = true;
+            append(out, "data: {\"hello\":%d}\n\n", st.id);
             const uint64_t id0 = ticks.empty() ? next_id : ticks.front().id;
             std::string ev;
             int32_t chunk_n = 0;
@@ -314,21 +384,23 @@ struct server_monitor::impl {
             }
         }
         for (const auto & tk : ticks) {
-            if (tk.id <= last) {
+            if (tk.id <= st.last) {
                 continue;
             }
-            last = tk.id;
+            st.last = tk.id;
             out += "data: {" + tk.head;
-            if ((topics & LLAMA_MONITOR_TOPIC_TIMELINE) && !tk.tl.empty()) {
+            if (!tk.tl.empty()) {
                 out += ",\"ev\":" + tk.tl;
             }
             if ((topics & LLAMA_MONITOR_TOPIC_EXPERTS) && !tk.ex.empty()) {
                 std::string ex = tk.ex;
-                if (first && !last_where.empty() && ex.find("\"w\":") == std::string::npos) {
+                if (st.first_ex && !last_where.empty() && ex.find("\"w\":") == std::string::npos) {
                     ex.insert(ex.size() - 1, last_where);
                 }
                 out += ",\"ex\":" + ex;
-                first = false;
+                st.first_ex = false;
+            } else if (!(topics & LLAMA_MONITOR_TOPIC_EXPERTS)) {
+                st.first_ex = true;
             }
             out += "}\n\n";
         }
@@ -346,38 +418,49 @@ struct server_monitor::impl {
         svr.Get("/api/layout", [this](const httplib::Request &, httplib::Response & res) {
             res.set_content(layout_json(), "application/json");
         });
-        svr.Get("/api/stream", [this](const httplib::Request & req, httplib::Response & res) {
-            uint32_t topics = req.has_param("topics") ? parse_topics(req.get_param_value("topics")) : LLAMA_MONITOR_TOPIC_TIMELINE;
-            int id;
+        // change the topics of a stream: ?id= of its hello message, &topics=
+        svr.Get("/api/topics", [this](const httplib::Request & req, httplib::Response & res) {
+            const int id = atoi(req.get_param_value("id").c_str());
             {
                 std::lock_guard<std::mutex> lk(mtx);
-                id = next_client++;
-                clients[id] = topics;
+                const auto it = clients.find(id);
+                if (it != clients.end()) {
+                    it->second = parse_topics(req.get_param_value("topics")) | LLAMA_MONITOR_TOPIC_TIMELINE;
+                }
             }
             cv.notify_all();
-            struct state_t { uint64_t last = 0; bool first = true; };
-            auto st = std::make_shared<state_t>();
+            res.set_content("{}", "application/json");
+        });
+        svr.Get("/api/stream", [this](const httplib::Request & req, httplib::Response & res) {
+            const uint32_t topics = (req.has_param("topics") ? parse_topics(req.get_param_value("topics")) : 0) | LLAMA_MONITOR_TOPIC_TIMELINE;
+            auto st = std::make_shared<client_state>();
+            {
+                std::lock_guard<std::mutex> lk(mtx);
+                st->id = next_client++;
+                clients[st->id] = topics;
+            }
+            cv.notify_all();
             res.set_header("Cache-Control", "no-cache");
             res.set_chunked_content_provider("text/event-stream",
-                [this, st, topics](size_t, httplib::DataSink & sink) {
+                [this, st](size_t, httplib::DataSink & sink) {
                     std::string out;
-                    if (!message(st->last, topics, st->first, out)) {
+                    if (!message(*st, out)) {
                         return false;
                     }
                     return sink.write(out.data(), out.size());
                 },
-                [this, id](bool) {
+                [this, st](bool) {
                     std::lock_guard<std::mutex> lk(mtx);
-                    clients.erase(id);
+                    clients.erase(st->id);
                     cv.notify_all();
                 });
         });
     }
 };
 
-server_monitor::server_monitor(const common_params & params, std::function<llama_context *()> get_ctx) : pimpl(new impl) {
-    pimpl->params  = params;
-    pimpl->get_ctx = std::move(get_ctx);
+server_monitor::server_monitor(const common_params & params, with_ctx_fn with_ctx) : pimpl(new impl) {
+    pimpl->params   = params;
+    pimpl->with_ctx = std::move(with_ctx);
 }
 
 server_monitor::~server_monitor() {
@@ -402,6 +485,10 @@ void server_monitor::stop() {
     auto & p = *pimpl;
     if (p.stopping.exchange(true)) {
         return;
+    }
+    {
+        // a thread between its check of stopping and its wait holds the lock: it waits by the time we have it
+        std::lock_guard<std::mutex> lk(p.mtx);
     }
     p.cv.notify_all();
     p.svr.stop();

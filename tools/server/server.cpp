@@ -775,7 +775,9 @@ static int server_run_instance(common_params & params, server_role & role, commo
     // the live monitor (--monitor-port): its own listener and thread
     std::unique_ptr<server_monitor> live_monitor;
     if (params.monitor_port > 0) {
-        live_monitor = std::make_unique<server_monitor>(params, [&ctx_server]() { return ctx_server.get_llama_context(); });
+        live_monitor = std::make_unique<server_monitor>(params, [&ctx_server](const server_monitor::ctx_fn & fn) {
+            return ctx_server.with_llama_context(fn);
+        });
         if (!live_monitor->start()) {
             live_monitor.reset();
         }

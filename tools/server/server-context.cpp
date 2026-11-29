@@ -776,6 +776,8 @@ struct server_slot {
                 ev.n[2]   = (int32_t) stats.n_gen;
                 ev.n[3]   = (int32_t) stats.n_draft_accepted;
                 ev.x[0]   = (int64_t) stats.n_draft_tokens;
+                ev.x[1]   = (int64_t) (stats.t_prompt_ms()*1000.0);
+                ev.x[2]   = stats.t_gen_us();
                 llama_monitor_emit(ctx_tgt, &ev);
                 t_mon_start = 0;
             }
@@ -1291,7 +1293,19 @@ private:
 
     int64_t t_last_load_progress_ms = 0;
 
+    // the context other threads may use (with_llama_context), and how many there were
+    std::mutex      mutex_ctx_pub;
+    llama_context * ctx_pub = nullptr;
+    uint64_t        ctx_generation = 0;
+
+    void publish_ctx(llama_context * ctx) {
+        std::lock_guard<std::mutex> lock(mutex_ctx_pub); // waits for a user of the old one
+        ctx_generation += ctx != nullptr;
+        ctx_pub = ctx;
+    }
+
     void destroy() {
+        publish_ctx(nullptr);
         spec.reset();
         spec_init.reset();
 
@@ -2216,6 +2230,8 @@ private:
 
         // propagate new defaults back to caller
         params = params_base;
+
+        publish_ctx(ctx_tgt);
 
         if (!is_resume) {
             return init();
@@ -6033,6 +6049,15 @@ void server_context::terminate() {
 
 llama_context * server_context::get_llama_context() const {
     return impl->ctx_tgt;
+}
+
+bool server_context::with_llama_context(const std::function<void(llama_context *, uint64_t, bool)> & fn) {
+    std::lock_guard<std::mutex> lock(impl->mutex_ctx_pub);
+    if (!impl->ctx_pub) {
+        return false;
+    }
+    fn(impl->ctx_pub, impl->ctx_generation, impl->is_gpu_suspended());
+    return true;
 }
 
 server_response_reader server_context::get_response_reader() {
