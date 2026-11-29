@@ -3448,7 +3448,7 @@ llm_graph_result * llama_context::process_ubatch(const llama_ubatch & ubatch, ll
     const int64_t mon_t0 = monitor->on(LLAMA_MONITOR_TOPIC_TIMELINE) ? ggml_time_us() : 0;
     bool mon_reused = false;
     if (monitor->on(LLAMA_MONITOR_TOPIC_TIMELINE | LLAMA_MONITOR_TOPIC_EXPERTS)) {
-        const bool step = n_outputs == (int) ubatch.n_tokens && ubatch.n_tokens <= 64;
+        const bool step = n_outputs == ubatch.n_tokens && ubatch.n_tokens <= 64;
         monitor->phase.store(step ? LLAMA_MONITOR_PHASE_GENERATION : LLAMA_MONITOR_PHASE_PROMPT, std::memory_order_relaxed);
         monitor->graph_tokens.store((int32_t) ubatch.n_tokens, std::memory_order_relaxed);
         monitor->t_graph.store(mon_t0, std::memory_order_relaxed);
