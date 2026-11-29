@@ -5847,6 +5847,16 @@ private:
             }
             slot.spec_is_replay = false;
 
+            {
+                llama_monitor_event ev = {};
+                ev.type  = LLAMA_MONITOR_EV_DRAFT;
+                ev.flags = (uint16_t) slot.id;
+                ev.t_us  = llama_monitor_now_us();
+                ev.n[0]  = (int32_t) n_draft;
+                ev.n[1]  = (int32_t) n_accepted;
+                llama_monitor_emit(slot.ctx_tgt, &ev);
+            }
+
             slot.stats.update_gen_last();
 
             // update how many tokens out of those tested were accepted

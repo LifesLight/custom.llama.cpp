@@ -1861,6 +1861,7 @@ extern "C" {
         LLAMA_MONITOR_EV_MOE_UPLOAD     = 9, // RAM to GPU transfers of one graph. n[0] stalls on a missing expert, n[1] read-ahead wanted, n[2] read-ahead done; x[0] bytes uploaded from the read buffers, x[1] bytes uploaded from the RAM cache, x[2] us the graph waited for reads
         LLAMA_MONITOR_EV_REQUEST        = 10, // (server) a task. kind 1 started: n[0] prompt tokens; kind 0 done: n[0] prompt tokens processed, n[1] prompt tokens cached, n[2] generated tokens, n[3] draft accepted; x[0] draft generated, x[1] us of the prompt, x[2] us of the generation
         LLAMA_MONITOR_EV_HOT            = 11, // GPU expert tier transfers since the previous report: n[0] experts promoted, n[1] failed, n[2] experts seeded, n[3] MiB RAM to GPU of the seeding; x[0] bytes RAM to GPU (without the seeding), x[1] bytes GPU to RAM, x[2] bytes file to RAM
+        LLAMA_MONITOR_EV_DRAFT          = 12, // (server) a draft verified, after the ubatch that computed it: n[0] tokens drafted, n[1] accepted
     };
 
     enum llama_monitor_ubatch_kind {

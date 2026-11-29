@@ -29,6 +29,7 @@
   --c-dec: #8b7db0;
   --c-enc: #ab9965;
   --c-full: #6c8299;
+  --c-acc: #a3b2c2;
   --c-img: #a26e8b;
   --c-ws: #85825a;
   --c-kv: #7b8594;
@@ -265,7 +266,7 @@ canvas { display: block; }
 // event types and kinds, see include/llama.h (llama_monitor_event); 99 is the server's, 100 the page's own
 const T = {
   UBATCH: 1, PREFILL: 2, WORKSPACE: 3, KV_GROW: 4, CED_DEC: 5,
-  MOE: 6, MEDIA: 7, STATE: 8, UPLOAD: 9, REQUEST: 10, HOT: 11, OFF: 99, RUN: 100
+  MOE: 6, MEDIA: 7, STATE: 8, UPLOAD: 9, REQUEST: 10, HOT: 11, DRAFT: 12, OFF: 99, RUN: 100
 };
 const TRIG = ["output needed", "state read (checkpoint/save)", "full-model batch"];
 const STK  = ["context checkpoint saved", "context checkpoint restored", "slot file saved", "slot file restored", "prompt cache saved"];
@@ -396,6 +397,11 @@ function onEvent(e) {
   if (e.ty === T.OFF) { S.ev.push(e); S.run = null; S.dataVer++; return; }
   if (e.ty === T.REQUEST) {
     if (e.k === 0) { S.reqs.push(e); linkRequest(e); S.dataVer++; }
+    return;
+  }
+  if (e.ty === T.DRAFT) { // of the step before it, one per slot
+    const s = S.run && S.run.steps[S.run.steps.length - 1];
+    if (s) { s.drafted = (s.drafted || 0) + e.n[0]; s.acc = (s.acc || 0) + e.n[1]; }
     return;
   }
   if (S.tFirst === null || e.t < S.tFirst) S.tFirst = e.t;
@@ -1088,6 +1094,11 @@ function drawTracks(W, tk, w, evs) {
           const sy0 = by0 + bh - sh - 1;
           g.fillStyle = S.sel === s ? css("--sel") : evColor(e, key);
           g.fillRect(sx, sy0, sw, sh);
+          if (s.acc && S.sel !== s) {
+            const ah = sh * s.acc / s.n[0];
+            g.fillStyle = css("--c-acc");
+            g.fillRect(sx, sy0 + sh - ah, sw, ah);
+          }
           if (sw > 14 && sh > 10) {
             g.fillStyle = css("--bg");
             g.fillText(String(s.n[0]), sx + 2, sy0 + Math.min(8, sh / 2));
@@ -1455,6 +1466,7 @@ function inspectEvent(e, parentRun = null) {
     case T.UBATCH:
       rows.push(["tokens", `${e.n[0]} (${e.n[1]} out)`], ["rate", `${(e.n[0] / Math.max(d / 1000, 1e-4)).toFixed(1)} tok/s`]);
       rows.push(["positions", `${e.x[0]} .. ${e.x[0] + e.n[0] - 1}`]);
+      if (e.drafted) rows.push(["drafts accepted", `${e.acc} of ${e.drafted}`]);
       if (e.n[2] >= 0) rows.push(["KV cells", `${e.n[2]}${e.x[1] ? " of " + e.x[1] + " mapped" : ""}`]);
       rows.push(["graph reused", e.n[3] ? "yes" : "no"]);
       break;
@@ -1525,7 +1537,7 @@ function inspectEvent(e, parentRun = null) {
     : (e.heat || null);
   if (heat && S.layout) {
     html += `<div class="sec-h">Experts, layer × expert</div><canvas id="uh"></canvas><div id="uh-readout"></div>`;
-  } else if (e.ty === T.UBATCH || e.ty === T.RUN) {
+  } else if ((e.ty === T.UBATCH && !parentRun) || e.ty === T.RUN) { // steps: counted with their run
     html += `<div class="note">No expert counts: the page was not open then.</div>`;
   }
 
@@ -1542,10 +1554,13 @@ function drawRunSpark(c, run) {
   g.fillStyle = css("--bg-alt"); g.fillRect(0, 0, w, h);
   const n = run.steps.length, mx = Math.max(...run.steps.map((s) => s.n[0]), 1);
   const bw = w / n;
-  g.fillStyle = css("--c-full");
   for (let i = 0; i < n; i++) {
-    const sh = Math.max(2, (h - 4) * run.steps[i].n[0] / mx);
+    const s = run.steps[i];
+    const sh = Math.max(2, (h - 4) * s.n[0] / mx), ah = sh * (s.acc || 0) / s.n[0];
+    g.fillStyle = css("--c-full");
     g.fillRect(i * bw, h - 2 - sh, Math.max(1, bw - 0.5), sh);
+    g.fillStyle = css("--c-acc");
+    g.fillRect(i * bw, h - 2 - ah, Math.max(1, bw - 0.5), ah);
   }
 }
 
@@ -1751,6 +1766,7 @@ function formatBlockTip(e, parentRun) {
   if (e.ty === T.UBATCH) {
     head += ` · ${e.n[0]} tok`;
     lines.push(`pos ${e.x[0]}..${e.x[0] + e.n[0] - 1}  ·  ${(e.n[0] / Math.max(d / 1000, 1e-3)).toFixed(0)} tok/s`);
+    if (e.drafted) lines.push(`drafts: ${e.acc} of ${e.drafted} accepted`);
     if (e.g) lines.push(`SSD ${fmtB(e.g.used + e.g.demand + e.g.wasted)}  ·  waited ${fmtMs(e.g.stall)}`);
   } else if (e.ty === T.RUN) {
     head = labelOf(e, false);
