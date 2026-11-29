@@ -2794,7 +2794,7 @@ int llama_context::ced_flush_decoder_run(const std::vector<ced_flush_req> & reqs
             if (p_enc > p_dec) {
                 any_deferred = true;
                 const uint32_t diff = (uint32_t) (p_enc - p_dec);
-                max_flush = std::max(max_flush, std::min(diff + (uint32_t) n_layer * kv_dsv4->get_ced_n_swa(), tail_cap));
+                max_flush = std::max(max_flush, std::min(diff, tail_cap)); // the rows start after the decoded ones
                 if (want_li) {
                     const llama_pos p_floor    = std::max<llama_pos>(0, p_dec + 1);
                     const llama_pos li_pos_beg = std::max<llama_pos>(p_floor, p_enc - (llama_pos) cparams.embeddings_layer_inp_tail + 1);
@@ -4195,7 +4195,7 @@ int llama_context::decode(const llama_batch_ext & batch_inp, bool startup_probe)
                 const llama_pos p_dec = kv_dsv4->seq_dec_pos_max(s);
                 if (p_enc > p_dec) {
                     const uint32_t diff = (uint32_t) (p_enc - p_dec);
-                    n_flush_max = std::max(n_flush_max, std::min(diff + (uint32_t) hparams.n_layer() * kv_dsv4->get_ced_n_swa(), tail_cap));
+                    n_flush_max = std::max(n_flush_max, std::min(diff, tail_cap));
                 }
             }
         }
