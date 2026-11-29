@@ -70,8 +70,9 @@ public:
     bool update_due() const;
     void update(llama_moe_stream & stream);
 
-    // totals since the start: experts published to the GPU tier, failed transfers, bytes RAM to GPU, GPU to RAM, file to RAM
-    void totals(uint64_t & promoted, uint64_t & failed, uint64_t & up, uint64_t & down, uint64_t & file) const;
+    // totals since the start: experts promoted into the GPU tier, failed transfers, bytes RAM to GPU, GPU to RAM,
+    // file to RAM, experts seeded, the part of the RAM to GPU bytes that the seeding moved
+    void totals(uint64_t (&v)[7]) const;
 
 private:
     struct impl;

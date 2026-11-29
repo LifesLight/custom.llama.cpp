@@ -149,6 +149,7 @@ struct llama_moe_hot::impl {
 
     uint64_t n_updates = 0, promotions = 0, demotions = 0, blocked = 0, failed = 0; // demotions: GPU experts admitted to RAM
     std::atomic<size_t> upload_bytes { 0 }, download_bytes { 0 }, file_bytes { 0 };
+    std::atomic<size_t> seed_upload_bytes { 0 }; // part of upload_bytes
     double   tick_ms = 0.0;
 
     // the layout of a set of expert tensors: the role (the name without the block prefix), type, shape and stride
@@ -554,6 +555,7 @@ struct llama_moe_hot::impl {
         }
         stream.release_hold(t.hold);
         upload_bytes += layers[t.il].bytes;
+        seed_upload_bytes += t.seed ? layers[t.il].bytes : 0;
         t.st = UPLOADED;
     }
 
@@ -1054,12 +1056,14 @@ bool llama_moe_hot::update_due() const {
         pimpl->tokens - pimpl->last_update >= pimpl->update_interval;
 }
 
-void llama_moe_hot::totals(uint64_t & promoted, uint64_t & failed, uint64_t & up, uint64_t & down, uint64_t & file) const {
-    promoted = pimpl->promotions;
-    failed   = pimpl->failed;
-    up       = pimpl->upload_bytes;
-    down     = pimpl->download_bytes;
-    file     = pimpl->file_bytes;
+void llama_moe_hot::totals(uint64_t (&v)[7]) const {
+    v[0] = pimpl->promotions;
+    v[1] = pimpl->failed;
+    v[2] = pimpl->upload_bytes;
+    v[3] = pimpl->download_bytes;
+    v[4] = pimpl->file_bytes;
+    v[5] = pimpl->n_seeded;
+    v[6] = pimpl->seed_upload_bytes;
 }
 
 void llama_moe_hot::update(llama_moe_stream & stream) {

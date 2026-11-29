@@ -23,8 +23,19 @@ void llama_monitor::set_topics(uint32_t t) {
     if ((t & LLAMA_MONITOR_TOPIC_EXPERTS) && !heat && n_layer > 0 && n_expert > 0) {
         heat.reset(new std::atomic<uint32_t>[(size_t) n_layer*n_expert]());
     }
+    const uint32_t old = topics.load(std::memory_order_relaxed);
     if (t == 0) {
         head = size = 0;
+    }
+    if ((t & LLAMA_MONITOR_TOPIC_TIMELINE) && !(old & LLAMA_MONITOR_TOPIC_TIMELINE)) {
+        n_epoch.fetch_add(1, std::memory_order_relaxed);
+        t_graph.store(0, std::memory_order_relaxed);
+    }
+    // the counts per phase start again: they were not kept up while the topic was off
+    if ((t & LLAMA_MONITOR_TOPIC_EXPERTS) && !(old & LLAMA_MONITOR_TOPIC_EXPERTS) && stat) {
+        for (int il = 0; il < n_layer; ++il) {
+            stat[il].phase.store(0, std::memory_order_relaxed);
+        }
     }
     topics.store(t, std::memory_order_relaxed);
 }
@@ -76,6 +87,14 @@ void llama_monitor::layer_done(int il, int distinct, int hit_gpu, int hit_ram, i
         return;
     }
     auto & s = stat[il];
+    // the outcome counts are of one phase: prompt processing and generation take the experts from different places
+    const int32_t p = phase.load(std::memory_order_relaxed);
+    if (s.phase.load(std::memory_order_relaxed) != p) {
+        s.hit_gpu.store(0, std::memory_order_relaxed);
+        s.hit_ram.store(0, std::memory_order_relaxed);
+        s.miss   .store(0, std::memory_order_relaxed);
+        s.phase  .store(p, std::memory_order_relaxed);
+    }
     s.distinct.store(distinct, std::memory_order_relaxed);
     s.routes .fetch_add(routes,  std::memory_order_relaxed);
     s.hit_gpu.fetch_add(hit_gpu, std::memory_order_relaxed);
@@ -111,6 +130,7 @@ void llama_monitor::snapshot(llama_monitor_layer * layers, uint32_t * counts) co
             l.n_cached = s.n_cached.load(std::memory_order_relaxed);
             l.n_hot    = s.n_hot.load(std::memory_order_relaxed);
             l.distinct = s.distinct.load(std::memory_order_relaxed);
+            l.phase    = s.phase.load(std::memory_order_relaxed);
             l.routes   = s.routes.load(std::memory_order_relaxed);
             l.hit_gpu  = s.hit_gpu.load(std::memory_order_relaxed);
             l.hit_ram  = s.hit_ram.load(std::memory_order_relaxed);
@@ -131,6 +151,15 @@ void llama_monitor::snapshot(llama_monitor_layer * layers, uint32_t * counts) co
 
 int64_t llama_monitor_now_us(void) {
     return ggml_time_us();
+}
+
+void llama_monitor_get_status(const llama_context * ctx, llama_monitor_status * out) {
+    const auto & m = *ctx->monitor;
+    out->t_graph_us = m.t_graph.load(std::memory_order_relaxed);
+    out->tokens     = m.graph_tokens.load(std::memory_order_relaxed);
+    out->phase      = m.phase.load(std::memory_order_relaxed);
+    out->kv_used    = m.kv_used.load(std::memory_order_relaxed);
+    out->kv_cap     = m.kv_cap.load(std::memory_order_relaxed);
 }
 
 void llama_monitor_set_topics(llama_context * ctx, uint32_t topics) {

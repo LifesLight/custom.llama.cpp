@@ -1004,6 +1004,7 @@ void llama_context::kv_log_cap(uint32_t from, uint32_t to, int64_t t_start_us, b
     if (t_start_us > 0) {
         mem += format("%s%.0f ms", mem.empty() ? "" : ", ", (ggml_time_us() - t_start_us)/1000.0);
     }
+    monitor_kv();
     if (monitor->on(LLAMA_MONITOR_TOPIC_TIMELINE)) {
         const int64_t now = ggml_time_us();
         monitor->emit(LLAMA_MONITOR_EV_KV_GROW, to < from ? 1 : 0, t_start_us > 0 ? t_start_us : now, t_start_us > 0 ? now - t_start_us : 0, (int32_t) from, (int32_t) to);
@@ -1242,11 +1243,17 @@ bool llama_context::sched_reserve_for_batch(uint32_t n_tokens, bool media, bool 
             moe_hot_attempted = true;
             synchronize();
             try {
-                moe_hot = std::make_unique<llama_moe_hot>(model, backend_ptrs, *moe_stream, moe_hot_params);
-                if (moe_hot->empty()) {
-                    moe_hot.reset();
+                auto tier = std::make_unique<llama_moe_hot>(model, backend_ptrs, *moe_stream, moe_hot_params);
+                if (tier->empty()) {
+                    tier.reset();
                     moe_stream->set_hot_cpu_max(0);
                 }
+                {
+                    std::lock_guard<std::mutex> lk(mon_hot_mtx);
+                    moe_hot = std::move(tier);
+                }
+                std::fill(std::begin(mon_hot_prev), std::end(mon_hot_prev), 0); // a new tier counts from zero
+                mon_hot_epoch = monitor->epoch();
                 sched_workspace_recreate = true;
                 sched_need_reserve = true;
                 sched_reserve();
@@ -1268,22 +1275,7 @@ bool llama_context::sched_reserve_for_batch(uint32_t n_tokens, bool media, bool 
                     sched_need_reserve = true;
                     sched_reserve();
                 }
-                if (monitor->on(LLAMA_MONITOR_TOPIC_TIMELINE)) {
-                    // the transfers run in the background: report what was published since the last report, over that span
-                    uint64_t v[5];
-                    moe_hot->totals(v[0], v[1], v[2], v[3], v[4]);
-                    const int64_t now = ggml_time_us();
-                    if (mon_hot_t == 0 || v[0] < mon_hot_prev[0]) {
-                        std::copy(v, v + 5, mon_hot_prev);
-                        mon_hot_t = now;
-                    } else if (v[0] != mon_hot_prev[0] || v[2] != mon_hot_prev[2] || v[3] != mon_hot_prev[3] || v[4] != mon_hot_prev[4]) {
-                        monitor->emit(LLAMA_MONITOR_EV_HOT, 0, mon_hot_t, now - mon_hot_t, (int32_t) (v[0] - mon_hot_prev[0]),
-                                (int32_t) (v[1] - mon_hot_prev[1]), 0, 0, (int64_t) (v[2] - mon_hot_prev[2]),
-                                (int64_t) (v[3] - mon_hot_prev[3]), (int64_t) (v[4] - mon_hot_prev[4]));
-                        std::copy(v, v + 5, mon_hot_prev);
-                        mon_hot_t = now;
-                    }
-                }
+                monitor_hot();
             } catch (const std::exception & e) {
                 drop_hot("update", e);
             }
@@ -1397,7 +1389,11 @@ void llama_context::sched_reserve() {
             if (moe_hot) {
                 // no copies: the model file backs the experts, and the RAM cache keeps what decode missed
                 moe_stream->set_hot_observer(nullptr);
-                moe_hot.reset();
+                monitor_hot();
+                {
+                    std::lock_guard<std::mutex> lk(mon_hot_mtx);
+                    moe_hot.reset();
+                }
                 LLAMA_LOG_INFO("moe_hot: released\n");
             }
             moe_hot_drop = false;
@@ -3437,6 +3433,17 @@ bool llama_context::set_adapter_cvec(
 llm_graph_result * llama_context::process_ubatch(const llama_ubatch & ubatch, llm_graph_type gtype, llama_memory_context_i * mctx, ggml_status & ret) {
     const int64_t mon_t0 = monitor->on(LLAMA_MONITOR_TOPIC_TIMELINE) ? ggml_time_us() : 0;
     bool mon_reused = false;
+    if (monitor->on(LLAMA_MONITOR_TOPIC_TIMELINE | LLAMA_MONITOR_TOPIC_EXPERTS)) {
+        const bool step = n_outputs == (int) ubatch.n_tokens && ubatch.n_tokens <= 64;
+        monitor->phase.store(step ? LLAMA_MONITOR_PHASE_GENERATION : LLAMA_MONITOR_PHASE_PROMPT, std::memory_order_relaxed);
+        monitor->graph_tokens.store((int32_t) ubatch.n_tokens, std::memory_order_relaxed);
+        monitor->t_graph.store(mon_t0, std::memory_order_relaxed);
+    }
+    // no graph runs anymore at any return
+    struct mon_graph_end {
+        llama_monitor * m;
+        ~mon_graph_end() { m->t_graph.store(0, std::memory_order_relaxed); }
+    } mon_end = { monitor.get() };
     if (mctx && !mctx->apply()) {
         LLAMA_LOG_ERROR("%s: failed to apply memory context\n", __func__);
         ret = GGML_STATUS_FAILED;
@@ -3536,6 +3543,7 @@ llm_graph_result * llama_context::process_ubatch(const llama_ubatch & ubatch, ll
 
     ret = GGML_STATUS_SUCCESS;
 
+    monitor_kv();
     if (mon_t0 != 0) {
         if (monitor_ub_kind == LLAMA_MONITOR_UB_DECODER) {
             monitor_dec_tokens += (int32_t) ubatch.n_tokens;
@@ -7172,6 +7180,42 @@ void llama_context::monitor_set_topics(uint32_t topics) {
     }
 }
 
+// the GPU tier transfers since the last report: they run in the background, published between batches
+void llama_context::monitor_hot() {
+    if (!moe_hot || !monitor->on(LLAMA_MONITOR_TOPIC_TIMELINE)) {
+        return;
+    }
+    uint64_t v[7];
+    moe_hot->totals(v);
+    if (mon_hot_epoch != monitor->epoch()) {
+        // the monitor was off: what moved meanwhile is not reported
+        mon_hot_epoch = monitor->epoch();
+        std::copy(std::begin(v), std::end(v), mon_hot_prev);
+        return;
+    }
+    uint64_t d[7];
+    bool any = false;
+    for (int i = 0; i < 7; ++i) {
+        d[i] = v[i] - mon_hot_prev[i];
+        any = any || d[i] != 0;
+    }
+    if (!any) {
+        return;
+    }
+    std::copy(std::begin(v), std::end(v), mon_hot_prev);
+    monitor->emit(LLAMA_MONITOR_EV_HOT, 0, ggml_time_us(), 0, (int32_t) d[0], (int32_t) d[1], (int32_t) d[5], (int32_t) (d[6]/1048576),
+            (int64_t) (d[2] - std::min(d[2], d[6])), (int64_t) d[3], (int64_t) d[4]);
+}
+
+void llama_context::monitor_kv() const {
+    if (!memory) {
+        return;
+    }
+    const uint32_t cap = memory->get_cap();
+    monitor->kv_cap.store((int32_t) (cap > 0 ? cap : cparams.n_ctx_seq), std::memory_order_relaxed);
+    monitor->kv_used.store((int32_t) cells_used(), std::memory_order_relaxed);
+}
+
 void llama_context::monitor_layout(llama_monitor_layout * out) const {
     monitor->layout(out);
     out->n_moe_layer = 0;
@@ -7185,6 +7229,7 @@ void llama_context::monitor_layout(llama_monitor_layout * out) const {
 void llama_context::monitor_snapshot(llama_monitor_layer * layers, uint32_t * counts, uint8_t * where) {
     monitor->snapshot(layers, counts);
     const int64_t ne = monitor->n_expert;
+    std::lock_guard<std::mutex> lk(mon_hot_mtx);
     for (int il = 0; il < monitor->n_layer; ++il) {
         int n_expert = 0, n_cached = 0;
         if (!moe_stream || !moe_stream->layer_slots(il, n_expert, n_cached)) {

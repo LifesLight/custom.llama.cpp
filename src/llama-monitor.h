@@ -17,6 +17,13 @@ public:
 
     void set_topics(uint32_t t);
 
+    // counts up each time the timeline topic turns on, for state that was not kept up while it was off
+    uint32_t epoch() const { return n_epoch.load(std::memory_order_relaxed); }
+
+    // what the context does now (llama_monitor_status)
+    std::atomic<int64_t> t_graph{0};
+    std::atomic<int32_t> graph_tokens{0}, phase{0}, kv_used{0}, kv_cap{0};
+
     // ring: when full the oldest events are dropped. call only when on(TIMELINE)
     void emit(llama_monitor_event ev);
     void emit(uint8_t type, uint8_t kind, int64_t t_us, int64_t dur_us, int32_t n0 = 0, int32_t n1 = 0, int32_t n2 = 0, int32_t n3 = 0,
@@ -45,10 +52,11 @@ private:
     struct layer_stat {
         std::atomic<int32_t>  distinct{0};
         std::atomic<uint64_t> routes{0}, hit_gpu{0}, hit_ram{0}, miss{0};
-        std::atomic<int32_t>  moe{0}, n_expert{0}, n_cached{0}, n_hot{0};
+        std::atomic<int32_t>  moe{0}, n_expert{0}, n_cached{0}, n_hot{0}, phase{0};
     };
 
     std::atomic<uint32_t> topics{0};
+    std::atomic<uint32_t> n_epoch{0};
 
     std::mutex                          mtx;
     std::vector<llama_monitor_event>    ring; // capacity fixed at the first topic

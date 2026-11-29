@@ -1859,8 +1859,8 @@ extern "C" {
         LLAMA_MONITOR_EV_MEDIA          = 7, // (server) a media chunk encoded. kind 0 image, 2 audio; n[0] tokens, n[1] chunks in the batch, x[0] first position, x[1] last position
         LLAMA_MONITOR_EV_STATE          = 8, // (server) kind 0 ctx checkpoint save, 1 ctx checkpoint restore, 2 slot/disk file save, 3 slot/disk file restore, 4 prompt cache save; n[0] tokens, x[0] bytes
         LLAMA_MONITOR_EV_MOE_UPLOAD     = 9, // RAM to GPU transfers of one graph. n[0] stalls on a missing expert, n[1] read-ahead wanted, n[2] read-ahead done; x[0] bytes uploaded from the read buffers, x[1] bytes uploaded from the RAM cache, x[2] us the graph waited for reads
-        LLAMA_MONITOR_EV_REQUEST        = 10, // (server) a task. kind 1 started: n[0] prompt tokens; kind 0 done: n[0] prompt tokens processed, n[1] prompt tokens cached, n[2] generated tokens, n[3] draft accepted; x[0] draft generated
-        LLAMA_MONITOR_EV_HOT            = 11, // GPU expert tier transfers published since the last report (the span): n[0] experts promoted, n[1] failed; x[0] bytes RAM to GPU, x[1] bytes GPU to RAM, x[2] bytes file to RAM
+        LLAMA_MONITOR_EV_REQUEST        = 10, // (server) a task. kind 1 started: n[0] prompt tokens; kind 0 done: n[0] prompt tokens processed, n[1] prompt tokens cached, n[2] generated tokens, n[3] draft accepted; x[0] draft generated, x[1] us of the prompt, x[2] us of the generation
+        LLAMA_MONITOR_EV_HOT            = 11, // GPU expert tier transfers since the previous report: n[0] experts promoted, n[1] failed, n[2] experts seeded, n[3] MiB RAM to GPU of the seeding; x[0] bytes RAM to GPU (without the seeding), x[1] bytes GPU to RAM, x[2] bytes file to RAM
     };
 
     enum llama_monitor_ubatch_kind {
@@ -1900,14 +1900,29 @@ extern "C" {
         int32_t  n_cached;     // experts in the RAM cache
         int32_t  n_hot;        // experts in the GPU tier
         int32_t  distinct;     // distinct experts selected by the last ubatch
-        int32_t  pad;
+        int32_t  phase;        // llama_monitor_phase of the counts hit_gpu, hit_ram and miss, 0: not computed since the topic was set
         uint64_t routes;       // selections (token x expert) since the topic was set
-        uint64_t hit_gpu;      // distinct experts per ubatch found in the GPU tier
+        uint64_t hit_gpu;      // distinct experts per ubatch found in the GPU tier, since the layer entered the phase
         uint64_t hit_ram;      // ... in the RAM cache
         uint64_t miss;         // ... read from the model file
     };
 
+    enum llama_monitor_phase {
+        LLAMA_MONITOR_PHASE_PROMPT     = 1,
+        LLAMA_MONITOR_PHASE_GENERATION = 2, // all tokens of the ubatch are outputs, at most 64
+    };
+
+    // what the context does right now, may be read from any thread
+    struct llama_monitor_status {
+        int64_t t_graph_us; // start of the graph being computed, 0: none (needs the timeline topic)
+        int32_t tokens;     // of that graph
+        int32_t phase;      // llama_monitor_phase of the last graph started with a topic set
+        int32_t kv_used;    // KV cells in use and mapped after the last graph (mapped: all cells, if the cache does not grow)
+        int32_t kv_cap;
+    };
+
     LLAMA_API int64_t llama_monitor_now_us(void);
+    LLAMA_API void    llama_monitor_get_status(const struct llama_context * ctx, struct llama_monitor_status * out);
     // OR of the topics wanted (0 = off); allocates the buffers when a topic is first set
     LLAMA_API void    llama_monitor_set_topics(struct llama_context * ctx, uint32_t topics);
     LLAMA_API void    llama_monitor_get_layout(const struct llama_context * ctx, struct llama_monitor_layout * out);

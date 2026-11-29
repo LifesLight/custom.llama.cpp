@@ -537,8 +537,8 @@ struct llama_moe_stream::impl {
     bool    graph_cached = false; // the current graph was computed from the cache
 
     llama_monitor * mon = nullptr; // the experts and the graphs are reported while its topics are on
+    bool    mon_graph   = false;   // the timeline topic was on at the start of the graph: the counts below are kept
     int64_t mon_t0      = 0;       // start of the current graph
-    size_t  mon_read0   = 0;
     // reads of the current graph by what became of them, in bytes: read ahead and used, demand (selected, not read
     // ahead: the graph waits for them), read ahead and not selected; and the layers by path
     size_t  mon_used = 0, mon_demand = 0, mon_wasted = 0;
@@ -2961,7 +2961,7 @@ struct llama_moe_stream::impl {
                 const int32_t e = p.slot_expert[s];
                 if (count && l.mark[e] == l.mark_gen) {
                     pf_used++;
-                    mon_used += expert_bytes(l);
+                    mon_used += mon_graph ? expert_bytes(l) : 0;
                     pf_ready += p.slot_wg[s].pending == 0;
                 } else if (p.pf_vl[s] < 0) {
                     // in a free slot: its reads go on, nothing to give back
@@ -2974,7 +2974,7 @@ struct llama_moe_stream::impl {
                     pf_cancelled++;
                 } else {
                     pf_wasted++;
-                    mon_wasted += expert_bytes(l);
+                    mon_wasted += mon_graph ? expert_bytes(l) : 0;
                 }
             }
         }
@@ -3534,8 +3534,10 @@ struct llama_moe_stream::impl {
         l.st_access += needed.size();
         l.st_hits   += needed.size() - missing.size();
 
-        mon_demand += missing.size()*expert_bytes(l);
-        mon_cpu_layers++;
+        if (mon_graph) {
+            mon_demand += missing.size()*expert_bytes(l);
+            mon_cpu_layers++;
+        }
         if (mon && mon->on(LLAMA_MONITOR_TOPIC_EXPERTS)) {
             for (int32_t e : needed) {
                 mon->count(l.il, e, cnt[e]);
@@ -3712,7 +3714,7 @@ struct llama_moe_stream::impl {
         }
 
         cpu_t_policy += t_now() - t_ensure - t_waited;
-        mon_stall_us += (int64_t) (t_waited*1e6);
+        mon_stall_us += mon_graph ? (int64_t) (t_waited*1e6) : 0;
     }
 
     // the cached experts are computed: wait for the missing ones
@@ -3724,7 +3726,7 @@ struct llama_moe_stream::impl {
         if (!wait(pend_wg)) {
             GGML_ABORT("moe_stream: failed to read the experts of layer %d", layers[li].il);
         }
-        mon_stall_us += (int64_t) ((t_now() - t0)*1e6);
+        mon_stall_us += mon_graph ? (int64_t) ((t_now() - t0)*1e6) : 0;
         wait_pf_pending();
         cpu_t_read += t_now() - t0;
         cpu_bytes  += bytes_read - pend_read_start;
@@ -4308,7 +4310,7 @@ struct llama_moe_stream::impl {
             }
             l.counts_gen = graph_gen;
             l.counts     = *counts;
-            mon_gpu_layers++;
+            mon_gpu_layers += mon_graph;
             if (mon && mon->on(LLAMA_MONITOR_TOPIC_EXPERTS)) {
                 int distinct = 0, ram = 0, miss = 0;
                 uint64_t routes = 0;
@@ -4353,10 +4355,8 @@ struct llama_moe_stream::impl {
                 for (int64_t e = 0; e < l.n_expert; ++e) {
                     if ((*counts)[e] > 0 && l.slot_of[e] < 0) {
                         pf_need++;
-                        if (s0 < 0 || slots[s0].state[e] != EXP_PLACED) {
-                            mon_demand += es;
-                        } else {
-                            mon_used += es;
+                        if (mon_graph) {
+                            (s0 < 0 || slots[s0].state[e] != EXP_PLACED ? mon_demand : mon_used) += es;
                         }
                         if (s0 >= 0 && slots[s0].state[e] == EXP_PLACED) {
                             if (slots[s0].wg[e].pending == 0) {
@@ -4472,11 +4472,13 @@ struct llama_moe_stream::impl {
 
     void begin_graph(ggml_backend_sched_t sched, ggml_cgraph * gf, int64_t n_tok, bool more) {
         graphs_running.fetch_add(1);
-        mon_t0    = ggml_time_us();
-        mon_read0 = bytes_read;
-        mon_used = mon_demand = mon_wasted = 0;
-        mon_cpu_layers = mon_gpu_layers = 0;
-        mon_stall_us = 0;
+        mon_graph = mon && mon->on(LLAMA_MONITOR_TOPIC_TIMELINE);
+        if (mon_graph) {
+            mon_t0 = ggml_time_us();
+            mon_used = mon_demand = mon_wasted = 0;
+            mon_cpu_layers = mon_gpu_layers = 0;
+            mon_stall_us = 0;
+        }
         if (hot_observer) {
             hot_observer->begin_batch();
         }
@@ -4838,7 +4840,7 @@ struct llama_moe_stream::impl {
         if (graph_cached) {
             drain_prefetch(false);
         }
-        if (mon && mon->on(LLAMA_MONITOR_TOPIC_TIMELINE) && (graph_cached || t_first >= 0.0)) {
+        if (mon_graph && mon->on(LLAMA_MONITOR_TOPIC_TIMELINE) && (graph_cached || t_first >= 0.0)) {
             size_t vain;
             {
                 std::lock_guard<std::mutex> lk(mtx);

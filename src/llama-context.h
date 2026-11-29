@@ -383,8 +383,12 @@ private:
 public:
     // the monitor feed (llama_monitor_*), emit sites check monitor->on() first
     std::unique_ptr<llama_monitor> monitor;
-    int64_t  mon_hot_t = 0;       // the last report of the GPU tier transfers
-    uint64_t mon_hot_prev[5] = {}; // and its totals (llama_moe_hot::totals)
+    uint64_t mon_hot_prev[7] = {}; // totals of the GPU tier at the last report (llama_moe_hot::totals)
+    uint32_t mon_hot_epoch   = 0;  // of the monitor at that report
+    // held while the tier is created or freed and while monitor_snapshot (another thread) reads it
+    std::mutex mon_hot_mtx;
+    void monitor_hot();
+    void monitor_kv() const;
     void monitor_set_topics(uint32_t topics);
     void monitor_layout(llama_monitor_layout * out) const;
     void monitor_snapshot(llama_monitor_layer * layers, uint32_t * counts, uint8_t * where);
