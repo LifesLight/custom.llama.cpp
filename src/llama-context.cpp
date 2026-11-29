@@ -1469,7 +1469,8 @@ void llama_context::sched_reserve() {
         }
     }
 
-    const uint32_t ub_min = std::min(n_tokens, std::max<uint32_t>(ubatch_need_min, 1));
+    // the last n_rs_seq + 1 tokens of a sequence stay in one ubatch (rollback of the recurrent state)
+    const uint32_t ub_min = std::min(n_tokens, std::max<uint32_t>(ubatch_need_min, cparams.n_rs_seq + 1));
     // ubatch_auto: with fewer tokens left than the maximum ubatch, the buffers are those of these tokens (the pinned
     // host buffer costs about 0.6 ms per MiB to allocate and free). only with workspace switching, where generation
     // runs in a workspace of its own
@@ -1490,7 +1491,7 @@ void llama_context::sched_reserve() {
         const uint32_t step_c  = 4096;
         auto pad_c = [&](uint64_t n) { return (uint32_t) std::min<uint64_t>(n_ctx_c, GGML_PAD(n, (uint64_t) step_c)); };
         // nothing to plan when one ubatch takes all that is left
-        if (memory && n_cells_res > 0 && ub_min <= 1 && ubatch_need_tok > ubatch_need_used && !(ub_short && n_tokens == ub_max)) {
+        if (memory && n_cells_res > 0 && ubatch_need_min <= 1 && ubatch_need_tok > ubatch_need_used && !(ub_short && n_tokens == ub_max)) {
             int n_tries = 0;
             const int64_t t0 = ggml_time_us();
             const uint64_t used = ubatch_need_used;
