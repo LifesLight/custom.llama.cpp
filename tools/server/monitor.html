@@ -1478,7 +1478,9 @@ function inspectEvent(e, parentRun = null) {
       break;
     case T.WORKSPACE:
       rows.push(["batch size", `${e.n[0]} tok`]);
-      [1, 2, 3].filter((i) => e.n[i]).forEach((i) => rows.push([`device ${i - 1}`, `${e.n[i]} MiB`]));
+      // the sizes are in backend order: the GPUs as the memory update lists them, then the CPU
+      [1, 2, 3].filter((i) => e.n[i]).forEach((i) =>
+        rows.push([S.mem.length ? (S.mem[i - 1] || ["CPU"])[0] : `device ${i - 1}`, `${e.n[i]} MiB`]));
       break;
     case T.KV_GROW:
       rows.push(["cells", `${e.n[0]} → ${e.n[1]}`]);
