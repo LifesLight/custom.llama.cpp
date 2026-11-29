@@ -355,6 +355,7 @@ const clock = (t, frac = 0) => {
   return frac ? s + "." + pad(d.getMilliseconds(), 3).slice(0, frac) : s;
 };
 const dur = (e) => e.d;
+const rejected = (s) => (s.drafted || 0) - (s.acc || 0); // tokens of a decode step that were rejected drafts
 const isStep = (e) => e.ty === T.UBATCH && e.k === 0 && e.n[1] === e.n[0] && e.n[0] <= 64;
 
 function laneOf(e) {
@@ -401,9 +402,7 @@ function onEvent(e) {
   }
   if (e.ty === T.DRAFT) { // of the step before it, one per slot
     const s = S.run && S.run.steps[S.run.steps.length - 1];
-    if (s) { // fill: the accepted drafts and the token sampled after them, all accepted fills the block
-      s.drafted = (s.drafted || 0) + e.n[0]; s.acc = (s.acc || 0) + e.n[1]; s.fill = (s.fill || 0) + e.n[1] + 1;
-    }
+    if (s) { s.drafted = (s.drafted || 0) + e.n[0]; s.acc = (s.acc || 0) + e.n[1]; }
     return;
   }
   if (S.tFirst === null || e.t < S.tFirst) S.tFirst = e.t;
@@ -1094,12 +1093,11 @@ function drawTracks(W, tk, w, evs) {
           const sx = tk.xOfT(s.t), sw = Math.max(1.5, tk.xOfT(s.t + s.d) - sx - 0.8);
           const sh = Math.max(4, (bh - 14) * s.n[0] / mx);
           const sy0 = by0 + bh - sh - 1;
-          g.fillStyle = S.sel === s ? css("--sel") : evColor(e, key);
+          g.fillStyle = S.sel === s ? css("--sel") : css("--c-acc");
           g.fillRect(sx, sy0, sw, sh);
-          if (s.fill && S.sel !== s) {
-            const ah = sh * s.fill / s.n[0];
-            g.fillStyle = css("--c-acc");
-            g.fillRect(sx, sy0 + sh - ah, sw, ah);
+          if (rejected(s) && S.sel !== s) { // the rejected drafts, from the top
+            g.fillStyle = evColor(e, key);
+            g.fillRect(sx, sy0, sw, sh * rejected(s) / s.n[0]);
           }
           if (sw > 14 && sh > 10) {
             g.fillStyle = css("--bg");
@@ -1558,11 +1556,11 @@ function drawRunSpark(c, run) {
   const bw = w / n;
   for (let i = 0; i < n; i++) {
     const s = run.steps[i];
-    const sh = Math.max(2, (h - 4) * s.n[0] / mx), ah = sh * (s.fill || 0) / s.n[0];
-    g.fillStyle = css("--c-full");
-    g.fillRect(i * bw, h - 2 - sh, Math.max(1, bw - 0.5), sh);
+    const sh = Math.max(2, (h - 4) * s.n[0] / mx);
     g.fillStyle = css("--c-acc");
-    g.fillRect(i * bw, h - 2 - ah, Math.max(1, bw - 0.5), ah);
+    g.fillRect(i * bw, h - 2 - sh, Math.max(1, bw - 0.5), sh);
+    g.fillStyle = css("--c-full");
+    g.fillRect(i * bw, h - 2 - sh, Math.max(1, bw - 0.5), sh * rejected(s) / s.n[0]);
   }
 }
 
