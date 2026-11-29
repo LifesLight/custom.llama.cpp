@@ -5313,7 +5313,7 @@ private:
                         //  - 4
                         // ref: https://github.com/ggml-org/llama.cpp/pull/20288
                         if (do_checkpoint) {
-                            static const int checkpoint_offsets[] = {4 + n_ubatch, 4};
+                            const int checkpoint_offsets[] = {4 + n_ubatch, 4}; // not static: ubatch_auto changes it
 
                             bool should_break = false;
                             for (int offset : checkpoint_offsets) {

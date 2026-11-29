@@ -1208,7 +1208,8 @@ bool llama_context::sched_reserve_for_batch(uint32_t n_tokens, bool media, bool 
             ubatch_need_tok <= used + 2*(uint64_t) cparams.n_ubatch;
         const bool covered = ubatch_res_valid && used >= ubatch_res_used && !tail &&
             (ubatch_res_cells == 0 || (need > 0 && need <= ubatch_res_cells)) &&
-            cparams.n_ubatch >= std::min(need_min, ubatch_max);
+            cparams.n_ubatch >= std::min(need_min, ubatch_max) &&
+            (!ubatch_res_short || ubatch_need_tok - used <= cparams.n_ubatch);
         if (sched_need_reserve || !covered) {
             if (!sched_need_reserve) {
                 LLAMA_LOG_DEBUG("%s: ubatch_auto: the prompt needs %s cells (reserved: %s), reserving again\n", __func__,
@@ -1223,6 +1224,8 @@ bool llama_context::sched_reserve_for_batch(uint32_t n_tokens, bool media, bool 
             ubatch_need_min  = need_min;
             ubatch_need_plan = !ubatch_res_valid || used < ubatch_res_used;
             ubatch_need_used = used;
+            // a reservation without a batch (the CED decoder flush) does not know what it will run
+            ubatch_need_left = memory && n_tokens > 0 ? ubatch_need_tok - used : 0;
         }
     }
 
@@ -1467,17 +1470,27 @@ void llama_context::sched_reserve() {
     }
 
     const uint32_t ub_min = std::min(n_tokens, std::max<uint32_t>(ubatch_need_min, 1));
+    // ubatch_auto: with fewer tokens left than the maximum ubatch, the buffers are those of these tokens (the pinned
+    // host buffer costs about 0.6 ms per MiB to allocate and free). only with workspace switching, where generation
+    // runs in a workspace of its own
+    uint32_t ub_max = std::min(ubatch_max, cparams.n_ctx);
+    const bool ub_short = ub_sel && !ubatch_startup && sched_decode_workspace > 0 && ubatch_need_left > 0 &&
+        std::max<uint64_t>(ubatch_need_left, ub_min) < ub_max;
+    if (ub_short) {
+        ub_max = (uint32_t) std::max<uint64_t>(ubatch_need_left, ub_min);
+    }
     if (ub_sel && ubatch_startup) {
         // at load, before the other allocations of the device memory (draft contexts, projector, ...): a small
         // provisional workspace, the first prompt reserves its own
         n_tokens = std::min(n_tokens, 512u);
     } else if (ub_sel) {
-        n_tokens = ubatch_select(mctx.get(), n_seqs, ub_min);
+        n_tokens = ubatch_select(mctx.get(), n_seqs, ub_min, ub_max);
         uint32_t n_cells_new = n_cells_res;
         const uint32_t n_ctx_c = cparams.n_ctx;
         const uint32_t step_c  = 4096;
         auto pad_c = [&](uint64_t n) { return (uint32_t) std::min<uint64_t>(n_ctx_c, GGML_PAD(n, (uint64_t) step_c)); };
-        if (memory && n_cells_res > 0 && ub_min <= 1 && ubatch_need_tok > ubatch_need_used) {
+        // nothing to plan when one ubatch takes all that is left
+        if (memory && n_cells_res > 0 && ub_min <= 1 && ubatch_need_tok > ubatch_need_used && !(ub_short && n_tokens == ub_max)) {
             int n_tries = 0;
             const int64_t t0 = ggml_time_us();
             const uint64_t used = ubatch_need_used;
@@ -1956,6 +1969,7 @@ void llama_context::sched_reserve() {
     ubatch_res_cells = n_cells_res;
     ubatch_res_used  = ubatch_need_used;
     ubatch_res_valid = ub_sel && !ubatch_startup;
+    ubatch_res_short = ub_short && n_tokens == ub_max;
 
     for (size_t i = 0; i < backend_ptrs.size(); ++i) {
         ggml_backend_t             backend = backend_ptrs[i];
@@ -4168,7 +4182,10 @@ int llama_context::decode(const llama_batch_ext & batch_inp, bool startup_probe)
 
     // Branch 2: CED Stage A (ENC_ONLY) + Stage B (DEC_ONLY flush for tail outputs)
     if (ced_eligible && n_outputs_all > 0 && outputs_at_tail_only &&
-            (any_seq_deferred || n_tokens_all > calc_ced_full_ub() || seq_list.size() > 1 ||
+            // a batch of the decode workspace runs there, which holds it whole: the full_ub of the workspace it leaves
+            // (3 for a prompt of 24 tokens) says nothing about it
+            (any_seq_deferred || (n_tokens_all > calc_ced_full_ub() && n_tokens_all > sched_decode_workspace) ||
+             seq_list.size() > 1 ||
              (want_li_ced && n_tokens_all > cparams.embeddings_layer_inp_tail))) {
         uint32_t n_flush_max = 0;
         const uint32_t tail_cap = kv_dsv4->get_ced_tail_cap();
@@ -5362,7 +5379,7 @@ uint32_t llama_context::ubatch_extend(uint32_t n_seqs, uint32_t n_ubatch, uint32
     return res >= n_ctx ? 0 : res;
 }
 
-uint32_t llama_context::ubatch_select(const llama_memory_context_i * mctx, uint32_t n_seqs, uint32_t n_min) {
+uint32_t llama_context::ubatch_select(const llama_memory_context_i * mctx, uint32_t n_seqs, uint32_t n_min, uint32_t n_max) {
     const int64_t t_start_us = ggml_time_us();
 
     const std::vector<int64_t> budget = ubatch_budget(ubatch_need > 0 ? ubatch_need : cparams.n_ctx_seq);
@@ -5382,7 +5399,6 @@ uint32_t llama_context::ubatch_select(const llama_memory_context_i * mctx, uint3
 
     // multiples of 256 (the flash attention kernels like them), and the maximum itself
     const uint32_t step  = 256;
-    const uint32_t n_max = std::min(ubatch_max, cparams.n_ctx);
     n_min = std::min(n_min, n_max);
 
     uint32_t res = n_min;

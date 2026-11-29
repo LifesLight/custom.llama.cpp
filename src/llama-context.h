@@ -333,7 +333,7 @@ private:
 
     // ubatch_auto: the largest ubatch from n_min to ubatch_max whose compute buffers fit in the free device memory,
     // for the graphs of mctx (see ubatch_cells); n_min if none fits
-    uint32_t ubatch_select(const llama_memory_context_i * mctx, uint32_t n_seqs, uint32_t n_min);
+    uint32_t ubatch_select(const llama_memory_context_i * mctx, uint32_t n_seqs, uint32_t n_min, uint32_t n_max);
     // ubatch_auto: the memory the compute buffers may take per backend (INT64_MAX for the host), for graphs attending
     // to n_cells: a sparse KV cache maps these cells as the prompt reaches them, their memory stays free
     std::vector<int64_t> ubatch_budget(uint32_t n_cells);
@@ -485,11 +485,13 @@ private:
     uint32_t ubatch_need_min   = 0;     // smallest ubatch of the next prompt reservation
     uint64_t ubatch_need_used  = 0;     // cells in use when it is planned
     uint64_t ubatch_need_tok   = 0;     // the cells at the end of the prompt, not padded
+    uint64_t ubatch_need_left  = 0;     // tokens left of the prompt when it is planned, 0 = unknown
     bool     ubatch_need_plan  = false; // the first reservation of a prompt: staged or for its end
     bool     ubatch_probe      = false; // reserving for ubatch_prepare(): the caller cuts its batch at the ubatch
     uint32_t ubatch_res_cells  = 0;     // cells the current prompt reservation plans for, 0 = the full context
     uint64_t ubatch_res_used   = 0;     // cells in use when it was planned: fewer is a new prompt, planned again
     bool     ubatch_res_valid  = false; // the prompt workspace is reserved with these
+    bool     ubatch_res_short  = false; // its ubatch is the tokens that were left, a longer batch reserves again
     bool     ubatch_startup    = false; // the provisional reservation at load
     std::map<ggml_backend_dev_t, size_t> ubatch_dev_reserve; // llama_set_device_reserve
 
