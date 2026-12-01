@@ -29,6 +29,10 @@
 //        CED_DUMP=                       prefix: write each sequence state to PREFIX<run>.state
 //        CED_RESTORE=0                   1 (with CED_SPLIT): a checkpoint before the last call of the split, as the
 //                                        server takes it, restored and the last call run again: must be identical
+//        CED_ROLLBACK=0                  1: test DeepSeek-V4.1 exact SWA rollback replay vs fresh CED reference
+//        CED_ROLLBACK_POS=256,257        prefix lengths P to roll back to (target_pos = P - 1)
+//        CED_ROLLBACK_APPEND=0,1,32      divergent suffix lengths M appended after rollback before steps
+//        CED_ROLLBACK_START=-1           explicit replay start index (< default P - swa_win) for aligned shape checks
 
 #include "arg.h"
 #include "common.h"
@@ -157,7 +161,8 @@ struct comp_layer {
 };
 
 struct dsv4_state {
-    kv_state                base, swa;
+    uint32_t                version = 1;
+    kv_state                base, swa, dec;
     std::vector<std::vector<comp_layer>> kcache; // csa, hca, lid
     std::vector<std::vector<comp_layer>> cstate; // csa, hca, lid
 };
@@ -228,12 +233,16 @@ static bool parse_dsv4(const std::vector<uint8_t> & buf, bool has_ext, dsv4_stat
     r.get<uint32_t>(); // llama_context io magic
     r.get<int32_t>();  // seq_id
     const uint32_t magic = r.get<uint32_t>();
-    const uint32_t version = r.get<uint32_t>(); // 2 = the CED layout (decoder cache, encoder tail): not parsed
+    const uint32_t version = r.get<uint32_t>(); // 1 = full KV, 2 = CED layout (enc SWA + dec SWA)
     const uint32_t mode = r.get<uint32_t>();
-    if (!r.ok || magic != 0x34565344 || version != 1 || mode != 0) {
+    if (!r.ok || magic != 0x34565344 || (version != 1 && version != 2) || mode != 0) {
         return false;
     }
+    st.version = version;
     if (!parse_kv(r, has_ext, st.base) || !parse_kv(r, has_ext, st.swa)) {
+        return false;
+    }
+    if (version == 2 && !parse_kv(r, has_ext, st.dec)) {
         return false;
     }
     st.kcache.resize(3);
@@ -521,12 +530,14 @@ struct report {
 static void compare(const run_result & ref, const run_result & test, int dec0, report & rep) {
     printf("\n  %s vs %s\n", test.name.c_str(), ref.name.c_str());
 
-    const int n_vocab = (int) ref.logits_last.size();
-    const logit_cmp l0 = cmp_logits(ref.logits_last.data(), test.logits_last.data(), n_vocab);
-    printf("    last token logits : max |d| %.3e, KLD %.3e, top-1 %s\n", l0.max_abs, l0.kld, l0.top1 ? "same" : "DIFFERENT");
-    rep.kv(test.name + ".last.max_abs", l0.max_abs);
-    rep.kv(test.name + ".last.kld", l0.kld);
-    rep.kv(test.name + ".last.top1", l0.top1);
+    const int n_vocab = (int) (!ref.logits_last.empty() ? ref.logits_last.size() : (!ref.logits_steps.empty() ? ref.logits_steps[0].size() : 0));
+    if (!ref.logits_last.empty() && !test.logits_last.empty()) {
+        const logit_cmp l0 = cmp_logits(ref.logits_last.data(), test.logits_last.data(), n_vocab);
+        printf("    last token logits : max |d| %.3e, KLD %.3e, top-1 %s\n", l0.max_abs, l0.kld, l0.top1 ? "same" : "DIFFERENT");
+        rep.kv(test.name + ".last.max_abs", l0.max_abs);
+        rep.kv(test.name + ".last.kld", l0.kld);
+        rep.kv(test.name + ".last.top1", l0.top1);
+    }
 
     if (!ref.logits_steps.empty()) {
         double kmax = 0.0, ksum = 0.0, amax = 0.0;
@@ -589,6 +600,41 @@ static void compare(const run_result & ref, const run_result & test, int dec0, r
         }
         rep.kv(test.name + ".win.l" + std::to_string(il) + ".max_abs", c.max_abs);
     }
+    {
+        auto match_pos_rows = [](const kv_state & ka, const kv_state & kb) {
+            std::map<int32_t, uint64_t> cb;
+            for (size_t i = 0; i < kb.pos.size(); ++i) {
+                cb[kb.pos[i]] = i;
+            }
+            std::vector<std::pair<uint64_t, uint64_t>> out;
+            for (size_t i = 0; i < ka.pos.size(); ++i) {
+                const auto it = cb.find(ka.pos[i]);
+                if (it != cb.end()) {
+                    out.emplace_back(i, it->second);
+                }
+            }
+            return out;
+        };
+        if (sa.version == 2 && sb.version == 2 && !sa.dec.layers.empty() && !sb.dec.layers.empty()) {
+            const auto dpairs = match_pos_rows(sa.dec, sb.dec);
+            for (size_t il = 0; il < sa.dec.layers.size() && il < sb.dec.layers.size(); ++il) {
+                const rows_cmp c = cmp_rows(sa.dec.layers[il], sb.dec.layers[il], dpairs);
+                dec_max = std::max(dec_max, c.max_abs);
+                printf("      layer %2zu dec: max |d| %.3e (max |ref| %.3e), %" PRIu64 "/%" PRIu64 " rows differ%s\n",
+                        (size_t) dec0 + il, c.max_abs, c.max_ref, c.n_diff, c.n_rows, c.shape_ok ? "" : ", SHAPE MISMATCH");
+                rep.kv(test.name + ".win.l" + std::to_string((size_t) dec0 + il) + ".max_abs", c.max_abs);
+            }
+        } else if (sa.version == 1 && sb.version == 2 && !sb.dec.layers.empty()) {
+            const auto dpairs = match_pos_rows(sa.swa, sb.dec);
+            for (size_t il = 0; il < sb.dec.layers.size() && (size_t) dec0 + il < sa.swa.layers.size(); ++il) {
+                const rows_cmp c = cmp_rows(sa.swa.layers[(size_t) dec0 + il], sb.dec.layers[il], dpairs);
+                dec_max = std::max(dec_max, c.max_abs);
+                printf("      layer %2zu dec: max |d| %.3e (max |ref| %.3e), %" PRIu64 "/%" PRIu64 " rows differ%s\n",
+                        (size_t) dec0 + il, c.max_abs, c.max_ref, c.n_diff, c.n_rows, c.shape_ok ? "" : ", SHAPE MISMATCH");
+                rep.kv(test.name + ".win.l" + std::to_string((size_t) dec0 + il) + ".max_abs", c.max_abs);
+            }
+        }
+    }
     printf("      encoder max |d| %.3e, decoder max |d| %.3e\n", enc_max, dec_max);
 
     // compressed rows of every kv source (all positions), and the compressor states
@@ -609,9 +655,9 @@ static void compare(const run_result & ref, const run_result & test, int dec0, r
                 const auto & ba = sa.cstate[c][l].blocks[k];
                 const auto & bb = sb.cstate[c][l].blocks[k];
                 const rows_cmp r = cmp_rows(ba, bb, same_rows(std::min(ba.n_rows, bb.n_rows)));
-                if (r.n_diff > 0 || !r.shape_ok) {
-                    printf("    %s state layer %2u %s: max |d| %.3e, %" PRIu64 " rows differ\n", names[c], sa.cstate[c][l].il,
-                            k ? "score" : "kv", r.max_abs, r.n_diff);
+                if (c == 0 || r.n_diff > 0 || !r.shape_ok) {
+                    printf("    %s state layer %2u %s: max |d| %.3e, %" PRIu64 "/%" PRIu64 " rows differ%s\n", names[c], sa.cstate[c][l].il,
+                            k ? "score" : "kv", r.max_abs, r.n_diff, r.n_rows, r.shape_ok ? "" : ", SHAPE MISMATCH");
                 }
             }
         }
@@ -637,6 +683,10 @@ int main(int argc, char ** argv) {
     const int dec0    = env_int("CED_DEC0", 20);
     const int aa      = env_int("CED_AA", 0);
     const int ced_only = env_int("CED_ONLY", 0); // only the CED runs (with CED_DUMP: compare runs of two processes)
+    const int rollback = env_int("CED_ROLLBACK", 0);
+    const std::vector<int> rb_pos = env_ints("CED_ROLLBACK_POS", "256,257");
+    const std::vector<int> rb_app = env_ints("CED_ROLLBACK_APPEND", "0,1,32");
+    const int rb_start = env_int("CED_ROLLBACK_START", -1);
     const char * dump = getenv("CED_DUMP");
     const auto save = [&](const run_result & r) {
         if (dump && *dump) {
@@ -659,8 +709,15 @@ int main(int argc, char ** argv) {
     for (int l : lens) {
         n_need = std::max(n_need, l);
     }
-    for (size_t i = 0; i + 2 < turns.size(); i += 3) {
-        n_need = std::max({ n_need, turns[i], turns[i + 2] });
+    if (!rollback) {
+        for (size_t i = 0; i + 2 < turns.size(); i += 3) {
+            n_need = std::max({ n_need, turns[i], turns[i + 2] });
+        }
+    } else {
+        int max_p = 0, max_m = 0;
+        for (int p : rb_pos) { max_p = std::max(max_p, p); }
+        for (int m : rb_app) { max_m = std::max(max_m, m); }
+        n_need = std::max(n_need, max_p + max_m);
     }
     params.n_batch    = std::max(params.n_batch, n_need);
     params.n_parallel = 1;
@@ -704,8 +761,15 @@ int main(int argc, char ** argv) {
     for (int l : lens) {
         n_max = std::max(n_max, l + n_steps);
     }
-    for (size_t i = 0; i + 2 < turns.size(); i += 3) {
-        n_max = std::max(n_max, turns[i] + turns[i + 1] + turns[i + 2] + n_steps);
+    if (!rollback) {
+        for (size_t i = 0; i + 2 < turns.size(); i += 3) {
+            n_max = std::max(n_max, turns[i] + turns[i + 1] + turns[i + 2] + n_steps);
+        }
+    } else {
+        int max_p = 0, max_m = 0;
+        for (int p : rb_pos) { max_p = std::max(max_p, p); }
+        for (int m : rb_app) { max_m = std::max(max_m, m); }
+        n_max = std::max(n_max, max_p + max_m + n_steps);
     }
     if (toks.empty()) {
         LOG_ERR("no prompt text (-f FILE)\n");
@@ -728,6 +792,147 @@ int main(int argc, char ** argv) {
     }
 
     printf("llama-ced-check: n_batch %d, n_ubatch %d, steps %d, split %d, reps %d\n", h.n_batch, h.n_ubatch, n_steps, split, reps);
+
+    if (rollback) {
+        setenv("LLAMA_DSV41_CED", "1", 1);
+        setenv("LLAMA_DSV41_SWA_ROLLBACK", "1", 1);
+        h.set_mode(true);
+        if (!feats.empty()) {
+            llama_set_embeddings_layer_inp_tail(h.ctx, 128);
+        }
+        const uint32_t swa_win = llama_dsv4_swa_rollback_window(h.ctx);
+        if (swa_win == 0) {
+            LOG_ERR("llama_dsv4_swa_rollback_window returned 0 (requires DeepSeek-V4.1 with CED enabled)\n");
+            return 1;
+        }
+        printf("CED_ROLLBACK=1: swa_win=%u\n", swa_win);
+
+        bool any_fail = false;
+        for (int L : lens) {
+            for (int P : rb_pos) {
+                if (P <= 0 || P >= L) {
+                    continue;
+                }
+                const int def_idx0 = std::max(0, P - (int) swa_win);
+                const int idx0 = (rb_start >= 0 && rb_start <= def_idx0) ? rb_start : def_idx0;
+                for (int M : rb_app) {
+                    const std::string tag = "L" + std::to_string(L) + "_P" + std::to_string(P) + "_M" + std::to_string(M);
+                    printf("\n== rollback %s (target_pos=%d, idx0=%d)\n", tag.c_str(), P - 1, idx0);
+
+                    std::vector<llama_token> alt((size_t) (M + n_steps));
+                    for (int k = 0; k < M + n_steps; ++k) {
+                        alt[k] = toks[(size_t) (P + 97 + k) % toks.size()];
+                    }
+                    if (!alt.empty() && alt[0] == toks[P]) {
+                        for (llama_token cand : toks) {
+                            if (cand != toks[P] && cand != LLAMA_TOKEN_NULL) {
+                                alt[0] = cand;
+                                break;
+                            }
+                        }
+                        if (alt[0] == toks[P]) {
+                            alt[0] = (toks[P] + 1) % h.n_vocab;
+                        }
+                    }
+
+                    run_result ref, test;
+                    ref.name  = tag + ".ref";
+                    test.name = tag + ".rb";
+
+                    // Reference: fresh CED on [0..P) + alt[0..M) + steps
+                    {
+                        llama_memory_clear(llama_get_memory(h.ctx), true);
+                        int n_last = 0;
+                        if (!h.decode(toks, 0, (size_t) P, 0, {}, n_last)) {
+                            return 1;
+                        }
+                        if (M > 0) {
+                            if (!h.decode(alt, 0, (size_t) M, (llama_pos) P, {}, n_last)) {
+                                return 1;
+                            }
+                            ref.logits_last.assign(llama_get_logits_ith(h.ctx, -1), llama_get_logits_ith(h.ctx, -1) + h.n_vocab);
+                            ref.n_feat_rows = std::min(n_last, 128);
+                            for (int l : feats) {
+                                const float * f = llama_get_embeddings_layer_inp(h.ctx, (uint32_t) l);
+                                ref.feats.emplace_back(f + (size_t) (n_last - ref.n_feat_rows) * h.n_embd, f + (size_t) n_last * h.n_embd);
+                            }
+                        }
+                        ref.state.resize(llama_state_seq_get_size(h.ctx, 0));
+                        ref.state.resize(llama_state_seq_get_data(h.ctx, ref.state.data(), ref.state.size(), 0));
+
+                        for (int k = 0; k < n_steps; ++k) {
+                            if (!h.decode(alt, (size_t) (M + k), (size_t) (M + k + 1), (llama_pos) (P + M + k), {}, n_last)) {
+                                return 1;
+                            }
+                            const float * l = llama_get_logits_ith(h.ctx, -1);
+                            ref.logits_steps.emplace_back(l, l + h.n_vocab);
+                        }
+                    }
+
+                    // Test: prefill [0..L) -> SWA rollback to P - 1 -> alt[0..M) + steps
+                    double t_rb_ms = 0.0;
+                    {
+                        llama_memory_clear(llama_get_memory(h.ctx), true);
+                        int n_last = 0;
+                        if (!h.decode(toks, 0, (size_t) L, 0, {}, n_last)) {
+                            return 1;
+                        }
+
+                        common_batch rb(h.ctx, P - idx0);
+                        for (int k = idx0; k < P; ++k) {
+                            rb.add(toks[k], (llama_pos) k, 0, false);
+                        }
+
+                        const double t0 = now_s();
+                        const int32_t rc = llama_dsv4_swa_rollback_replay(h.ctx, 0, (llama_pos) (P - 1), rb.get());
+                        t_rb_ms = (now_s() - t0) * 1000.0;
+                        printf("  rollback replay [%d..%d) (%d tok): rc=%d, %.2f ms\n", idx0, P, P - idx0, rc, t_rb_ms);
+                        rep.kv(test.name + ".t_replay_ms", t_rb_ms);
+                        if (rc != 0) {
+                            any_fail = true;
+                            continue;
+                        }
+
+                        if (M > 0) {
+                            if (!h.decode(alt, 0, (size_t) M, (llama_pos) P, {}, n_last)) {
+                                return 1;
+                            }
+                            test.logits_last.assign(llama_get_logits_ith(h.ctx, -1), llama_get_logits_ith(h.ctx, -1) + h.n_vocab);
+                            test.n_feat_rows = std::min(n_last, 128);
+                            for (int l : feats) {
+                                const float * f = llama_get_embeddings_layer_inp(h.ctx, (uint32_t) l);
+                                test.feats.emplace_back(f + (size_t) (n_last - test.n_feat_rows) * h.n_embd, f + (size_t) n_last * h.n_embd);
+                            }
+                        }
+                        test.state.resize(llama_state_seq_get_size(h.ctx, 0));
+                        test.state.resize(llama_state_seq_get_data(h.ctx, test.state.data(), test.state.size(), 0));
+
+                        for (int k = 0; k < n_steps; ++k) {
+                            if (!h.decode(alt, (size_t) (M + k), (size_t) (M + k + 1), (llama_pos) (P + M + k), {}, n_last)) {
+                                return 1;
+                            }
+                            const float * l = llama_get_logits_ith(h.ctx, -1);
+                            test.logits_steps.emplace_back(l, l + h.n_vocab);
+                        }
+                    }
+
+                    save(ref);
+                    save(test);
+                    compare(ref, test, dec0, rep);
+                }
+            }
+        }
+
+        if (rep.json) {
+            fprintf(rep.json, "}\n");
+            fclose(rep.json);
+        }
+
+        llama_free(h.ctx);
+        init.release();
+        llama_backend_free();
+        return any_fail ? 1 : 0;
+    }
 
     std::vector<std::pair<std::string, std::vector<std::pair<int, int>>>> scripts;
     for (int l : lens) {

@@ -1123,6 +1123,254 @@ static void run_suite_for_device(ggml_backend_dev_t dev, const char * dev_name, 
         printf("[PASS] Scenario 14: Split CED reserve (enc_ub > dec_ub), fallbacks, non-causal toggle & ubatch_measure\n");
     }
 
+    // 15. Exact SWA rollback via read-only global KV encoder replay (even/odd P, past window, multi-chunk, mixed MTMD, DSpark)
+    {
+        set_env_str("LLAMA_DSV41_SWA_ROLLBACK", "1");
+
+        // 15a: Past-window rollback at even (P=140) and odd (P=141) positions with M = 0, 1, 20
+        {
+            auto toks = make_tokens(220, n_vocab, 1501);
+            auto alt  = make_tokens(64,  n_vocab, 1502);
+            auto ctx_ref = make_ctx(model.get(), false, 128, 256);
+            auto ctx_ced = make_ctx(model.get(), true,  128, 256);
+            const uint32_t win = llama_dsv4_swa_rollback_window(ctx_ced.get());
+            GGML_ASSERT(win > 0 && win < 140);
+
+            for (int32_t P : { 140, 141 }) {
+                for (int32_t M : { 0, 1, 20 }) {
+                    llama_memory_clear(llama_get_memory(ctx_ref.get()), true);
+                    llama_memory_clear(llama_get_memory(ctx_ced.get()), true);
+
+                    std::vector<float> l_ref, l_ced;
+                    std::vector<llama_token> ref_toks(toks.begin(), toks.begin() + P);
+                    ref_toks.insert(ref_toks.end(), alt.begin(), alt.begin() + M);
+                    const std::vector<uint32_t> ref_ends = M > 0
+                        ? std::vector<uint32_t>{ (uint32_t) P, (uint32_t) (P + M) }
+                        : std::vector<uint32_t>{ (uint32_t) P };
+                    feed_tokens_split(ctx_ref.get(), ref_toks, 0, 0, ref_ends, M > 0, l_ref, n_vocab);
+
+                    feed_tokens_split(ctx_ced.get(), toks, 0, 0, { 220 }, false, l_ced, n_vocab);
+                    const int32_t idx0 = P - (int32_t) win;
+                    GGML_ASSERT(idx0 > 0);
+                    common_batch rb(ctx_ced.get(), P - idx0);
+                    for (int32_t k = idx0; k < P; ++k) {
+                        rb.add(toks[k], (llama_pos) k, 0, false);
+                    }
+                    GGML_ASSERT(llama_dsv4_swa_rollback_replay(ctx_ced.get(), 0, (llama_pos) (P - 1), rb.get()) == 0);
+
+                    if (M > 0) {
+                        std::vector<llama_token> suf(alt.begin(), alt.begin() + M);
+                        feed_tokens_split(ctx_ced.get(), suf, (llama_pos) P, 0, { (uint32_t) M }, true, l_ced, n_vocab);
+                        assert_vec_close(l_ref.data(), l_ced.data(), n_vocab, tol, "15a rollback logits");
+                    }
+                    check_decode_steps(ctx_ref.get(), ctx_ced.get(), (llama_pos) (P + M), 8, 0, n_vocab, tol, "15a decode steps");
+                }
+            }
+        }
+
+        // 15b: Multi-chunk replay (n_ubatch=32 < win=73) at even (P=140) and odd (P=141)
+        {
+            auto toks = make_tokens(220, n_vocab, 1511);
+            auto alt  = make_tokens(32,  n_vocab, 1512);
+            auto ctx_ref = make_ctx(model.get(), false, 32, 256);
+            auto ctx_ced = make_ctx(model.get(), true,  32, 256);
+            const uint32_t win = llama_dsv4_swa_rollback_window(ctx_ced.get());
+
+            for (int32_t P : { 140, 141 }) {
+                llama_memory_clear(llama_get_memory(ctx_ref.get()), true);
+                llama_memory_clear(llama_get_memory(ctx_ced.get()), true);
+
+                std::vector<float> l_ref, l_ced;
+                std::vector<llama_token> ref_toks(toks.begin(), toks.begin() + P);
+                ref_toks.insert(ref_toks.end(), alt.begin(), alt.begin() + 16);
+                feed_tokens_split(ctx_ref.get(), ref_toks, 0, 0, { (uint32_t) P, (uint32_t) (P + 16) }, true, l_ref, n_vocab);
+
+                feed_tokens_split(ctx_ced.get(), toks, 0, 0, { 220 }, false, l_ced, n_vocab);
+                const int32_t idx0 = P - (int32_t) win;
+                common_batch rb(ctx_ced.get(), P - idx0);
+                for (int32_t k = idx0; k < P; ++k) {
+                    rb.add(toks[k], (llama_pos) k, 0, false);
+                }
+                GGML_ASSERT(llama_dsv4_swa_rollback_replay(ctx_ced.get(), 0, (llama_pos) (P - 1), rb.get()) == 0);
+
+                std::vector<llama_token> suf(alt.begin(), alt.begin() + 16);
+                feed_tokens_split(ctx_ced.get(), suf, (llama_pos) P, 0, { 16 }, true, l_ced, n_vocab);
+                assert_vec_close(l_ref.data(), l_ced.data(), n_vocab, tol, "15b multi-chunk logits");
+                check_decode_steps(ctx_ref.get(), ctx_ced.get(), (llama_pos) (P + 16), 8, 0, n_vocab, tol, "15b multi-chunk decode");
+            }
+        }
+
+        // 15c: Mixed text + embedding span inside replay window
+        {
+            auto toks = make_tokens(180, n_vocab, 1521);
+            auto alt  = make_tokens(20,  n_vocab, 1522);
+            auto embd = make_embd(180, n_embd, 1523);
+            auto ctx_ref = make_ctx(model.get(), false, 128, 256);
+            auto ctx_ced = make_ctx(model.get(), true,  128, 256);
+            const uint32_t win = llama_dsv4_swa_rollback_window(ctx_ced.get());
+            const int32_t P = 130; // embd span [80..100) sits inside [P - win = 57 .. 130)
+
+            auto add_mixed_range = [&](llama_batch_ext * batch, int32_t beg, int32_t end, int32_t out_pos) {
+                for (int32_t i = beg; i < end; ++i) {
+                    const bool is_emb = (i >= 80 && i < 100);
+                    const int32_t idx = is_emb
+                        ? llama_batch_ext_add_embd(batch, 0, { embd.data() + (size_t) i * n_embd, 1, n_embd })
+                        : llama_batch_ext_add_token(batch, 0, toks[i]);
+                    GGML_ASSERT(idx >= 0);
+                    const llama_pos p[4] = { (llama_pos) i, (llama_pos) i, (llama_pos) i, 0 };
+                    llama_batch_ext_set_pos(batch, idx, p);
+                    llama_batch_ext_set_output_logits(batch, idx, i == out_pos);
+                }
+            };
+
+            std::vector<float> l_ref, l_ced;
+            {
+                llama_batch_ext_ptr b(llama_batch_ext_init(ctx_ref.get()));
+                add_mixed_range(b.get(), 0, P, -1);
+                GGML_ASSERT(llama_process(ctx_ref.get(), LLAMA_PROCESS_TYPE_DECODE, b.get()) == 0);
+                feed_tokens_split(ctx_ref.get(), std::vector<llama_token>(alt.begin(), alt.begin() + 10), (llama_pos) P, 0, { 10 }, true, l_ref, n_vocab);
+            }
+            {
+                llama_batch_ext_ptr b(llama_batch_ext_init(ctx_ced.get()));
+                add_mixed_range(b.get(), 0, 180, -1);
+                GGML_ASSERT(llama_process(ctx_ced.get(), LLAMA_PROCESS_TYPE_DECODE, b.get()) == 0);
+
+                const int32_t idx0 = P - (int32_t) win;
+                llama_batch_ext_ptr rb(llama_batch_ext_init_max(ctx_ced.get(), (size_t) (P - idx0)));
+                add_mixed_range(rb.get(), idx0, P, -1);
+                GGML_ASSERT(llama_dsv4_swa_rollback_replay(ctx_ced.get(), 0, (llama_pos) (P - 1), rb.get()) == 0);
+
+                feed_tokens_split(ctx_ced.get(), std::vector<llama_token>(alt.begin(), alt.begin() + 10), (llama_pos) P, 0, { 10 }, true, l_ced, n_vocab);
+            }
+            assert_vec_close(l_ref.data(), l_ced.data(), n_vocab, tol, "15c mixed MTMD rollback logits");
+            check_decode_steps(ctx_ref.get(), ctx_ced.get(), (llama_pos) (P + 10), 8, 0, n_vocab, tol, "15c mixed MTMD rollback decode");
+        }
+
+        // 15d: DSpark ctx_dft recovery after SWA rollback (host & dev target features, M=1 and M=20)
+        {
+            gguf_context_ptr gguf_dft = make_dflash_swa_gguf();
+            llama_model_ptr  model_dft = load_test_model(gguf_dft.get(), dev);
+
+            auto make_dft_ctx = [&](llama_context * ctx_tgt) -> llama_context_ptr {
+                llama_context_params cp = llama_context_default_params();
+                cp.n_ctx           = 512;
+                cp.n_batch         = 256;
+                cp.n_ubatch        = 32;
+                cp.n_seq_max       = 1;
+                cp.n_threads       = 4;
+                cp.n_threads_batch = 4;
+                cp.type_k          = GGML_TYPE_F16;
+                cp.type_v          = GGML_TYPE_F16;
+                cp.ctx_other       = ctx_tgt;
+                llama_context_ptr ctx(llama_init_from_model(model_dft.get(), cp));
+                GGML_ASSERT(ctx != nullptr);
+                return ctx;
+            };
+
+            auto make_spec = [&](llama_context * ctx_tgt, llama_context * ctx_dft) -> common_speculative_ptr {
+                common_params_speculative sp;
+                sp.types          = { COMMON_SPECULATIVE_TYPE_DRAFT_DFLASH };
+                sp.draft.ctx_tgt  = ctx_tgt;
+                sp.draft.ctx_dft  = ctx_dft;
+                sp.draft.n_max    = 3;
+                sp.draft.n_min    = 0;
+                sp.draft.p_min    = 0.0f;
+                sp.draft.n_ubatch = 32;
+                common_speculative_ptr s(common_speculative_init(sp, 1));
+                GGML_ASSERT(s != nullptr);
+                return s;
+            };
+
+            auto feed_with_spec = [&](
+                    llama_context * ctx_tgt,
+                    common_speculative * spec,
+                    const std::vector<llama_token> & toks,
+                    llama_pos pos0,
+                    const std::vector<uint32_t> & ends,
+                    bool output_last,
+                    std::vector<float> & out_logits) {
+                uint32_t beg = 0;
+                for (size_t b = 0; b < ends.size(); ++b) {
+                    const uint32_t end = ends[b];
+                    common_batch batch(ctx_tgt);
+                    int32_t out_idx = -1;
+                    for (uint32_t i = beg; i < end; ++i) {
+                        const bool out = output_last && (b + 1 == ends.size()) && (i + 1 == end);
+                        batch.add(toks[i], pos0 + (llama_pos) i, 0, out);
+                        if (out) {
+                            out_idx = (int32_t) (i - beg);
+                        }
+                    }
+                    GGML_ASSERT(llama_process(ctx_tgt, LLAMA_PROCESS_TYPE_DECODE, batch.get()) == 0);
+                    if (out_idx >= 0) {
+                        const float * l = llama_get_logits_ith(ctx_tgt, out_idx);
+                        GGML_ASSERT(l != nullptr);
+                        out_logits.assign(l, l + n_vocab);
+                    }
+                    GGML_ASSERT(common_speculative_process(spec, batch));
+                    beg = end;
+                }
+            };
+
+            auto probe_dft_logits = [&](llama_context * ctx_dft, llama_pos pos0, llama_token tok_last) -> std::vector<float> {
+                common_batch b(ctx_dft);
+                for (int32_t i = 0; i < 4; ++i) {
+                    b.add(i == 0 ? tok_last : 0, pos0 + i, 0, i == 1);
+                }
+                GGML_ASSERT(llama_process(ctx_dft, LLAMA_PROCESS_TYPE_DECODE, b.get()) == 0);
+                const float * l = llama_get_logits_ith(ctx_dft, 1);
+                GGML_ASSERT(l != nullptr);
+                std::vector<float> res(l, l + n_vocab);
+                GGML_ASSERT(llama_memory_seq_rm(llama_get_memory(ctx_dft), 0, pos0, -1));
+                return res;
+            };
+
+            const int32_t P = 120;
+            for (int dev_feat : { 1, 0 }) {
+                set_env_str("LLAMA_DFLASH_DEV", dev_feat ? "1" : "0");
+                const auto base_toks = make_tokens(180, n_vocab, 1530 + dev_feat);
+                const auto alt_toks  = make_tokens(32,  n_vocab, 1540 + dev_feat);
+
+                for (int32_t M : { 1, 20 }) {
+                    auto ctx_tgt_ref = make_ctx(model.get(), false, 128, 256);
+                    auto ctx_dft_ref = make_dft_ctx(ctx_tgt_ref.get());
+                    auto spec_ref    = make_spec(ctx_tgt_ref.get(), ctx_dft_ref.get());
+
+                    auto ctx_tgt_ced = make_ctx(model.get(), true,  128, 256);
+                    auto ctx_dft_ced = make_dft_ctx(ctx_tgt_ced.get());
+                    auto spec_ced    = make_spec(ctx_tgt_ced.get(), ctx_dft_ced.get());
+
+                    std::vector<float> l_ref, l_ced;
+                    std::vector<llama_token> ref_seq(base_toks.begin(), base_toks.begin() + P);
+                    ref_seq.insert(ref_seq.end(), alt_toks.begin(), alt_toks.begin() + M);
+                    feed_with_spec(ctx_tgt_ref.get(), spec_ref.get(), ref_seq, 0, { (uint32_t) P, (uint32_t) (P + M) }, true, l_ref);
+
+                    feed_with_spec(ctx_tgt_ced.get(), spec_ced.get(), base_toks, 0, { 180 }, false, l_ced);
+                    const uint32_t win = llama_dsv4_swa_rollback_window(ctx_tgt_ced.get());
+                    const int32_t idx0 = std::max<int32_t>(0, P - (int32_t) win);
+                    common_batch rb(ctx_tgt_ced.get(), P - idx0);
+                    for (int32_t k = idx0; k < P; ++k) {
+                        rb.add(base_toks[k], (llama_pos) k, 0, false);
+                    }
+                    GGML_ASSERT(llama_dsv4_swa_rollback_replay(ctx_tgt_ced.get(), 0, (llama_pos) (P - 1), rb.get()) == 0);
+                    GGML_ASSERT(llama_memory_seq_rm(llama_get_memory(ctx_dft_ced.get()), 0, -1, -1));
+
+                    std::vector<llama_token> suf(alt_toks.begin(), alt_toks.begin() + M);
+                    feed_with_spec(ctx_tgt_ced.get(), spec_ced.get(), suf, (llama_pos) P, { (uint32_t) M }, true, l_ced);
+                    GGML_ASSERT(llama_memory_seq_pos_max(llama_get_memory(ctx_dft_ced.get()), 0) == P + M - 1);
+
+                    assert_vec_close(l_ref.data(), l_ced.data(), n_vocab, tol, dev_feat ? "15d dev tgt" : "15d host tgt");
+                    auto d_ref = probe_dft_logits(ctx_dft_ref.get(), P + M, suf.back());
+                    auto d_ced = probe_dft_logits(ctx_dft_ced.get(), P + M, suf.back());
+                    assert_vec_close(d_ref.data(), d_ced.data(), n_vocab, tol, dev_feat ? "15d dev dft" : "15d host dft");
+                }
+            }
+            set_env_str("LLAMA_DFLASH_DEV", nullptr);
+        }
+
+        printf("[PASS] Scenario 15: Exact SWA rollback (past-window even/odd, multi-chunk, mixed MTMD, DSpark recovery)\n");
+    }
+
     printf("  [%s summary] worst max_abs=%.3e, worst NMSE=%.3e\n", dev_name, g_worst_abs, g_worst_nmse);
 }
 
