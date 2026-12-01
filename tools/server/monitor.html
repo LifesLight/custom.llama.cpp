@@ -319,7 +319,6 @@ const WNAME = ["model file", "RAM cache", "GPU tier"];
 
 const IDLE_MS = 1500;     // longer without work is collapsed
 const BUSY_MS = 700;      // a graph running longer than this is shown as running
-const GAP_U   = 600;      // the width of a collapsed span, in the time units of the view
 const TAIL_U  = 1300;     // of the one after the last block, room for its label
 const SPAN_MIN = 20000;   // "all" never stretches less than this across the width
 const LW      = 112;      // row names
@@ -516,12 +515,9 @@ function clearData() {
   $("btn-zback").disabled = true;
 }
 
-// what follows the last recorded block: work in progress, idle time, or nothing yet
+// what follows the last recorded block: work in progress, or nothing
 function trailState() {
-  if (S.st && S.st[0] >= 0 && S.now - S.st[0] > BUSY_MS) return "running";
-  let end = -1;
-  for (let i = S.ev.length - 1; i >= 0 && i > S.ev.length - 20; i--) end = Math.max(end, S.ev[i].t + S.ev[i].d);
-  return end >= 0 && S.now - end > IDLE_MS && !(S.st && S.st[0] >= 0) ? "idle" : "";
+  return S.st && S.st[0] >= 0 && S.now - S.st[0] > BUSY_MS ? "running" : "";
 }
 
 let es = null, clientId = 0, expertsOn = true, lastTrail = "", lastStKey = "", lastMemKey = "";
@@ -612,8 +608,8 @@ function ensureWarp() {
   let cur = tMin, segStart = tMin, u = 0;
   const pushSeg = (a, b, gap, label) => {
     if (b <= a) return;
-    // the last one is at the end of the view: it may grow with it without moving anything
-    const du = !gap ? b - a : label === "running" || label === "idle" ? Math.max(TAIL_U, u * 0.05) : GAP_U;
+    // idle gaps collapse to a 0-width line so LIVE doesn't jump; only the running tail gets width
+    const du = !gap ? b - a : label === "running" ? Math.max(TAIL_U, u * 0.05) : 0;
     segs.push({ a, b, u0: u, u1: u + du, gap, label });
     u += du;
   };
@@ -885,6 +881,7 @@ function computeTicks(W, pw) {
   const gaps = [];
   const xOfU = (u) => LW + (u - u0) * k;
 
+  let lastX = -1e9;
   for (const sg of W.segs) {
     if (sg.u1 < u0 || sg.u0 > u1) continue;
     const sx0 = xOfU(sg.u0), sx1 = xOfU(sg.u1);
@@ -894,7 +891,6 @@ function computeTicks(W, pw) {
     }
     const va = Math.max(sg.a, W.invU(u0));
     const vb = Math.min(sg.b, W.invU(u1));
-    let lastX = -1e9;
     for (let t = Math.ceil(va / step) * step; t <= vb; t += step) {
       const x = xOfU(W.U(t));
       if (x < LW - 1 || x > LW + pw + 1) continue;
@@ -930,13 +926,21 @@ function drawRuler(W, tk, w) {
 
   // collapsed spans drawn over the ticks
   for (const gp of tk.gaps) {
-    g.fillStyle = css("--elev");
-    g.fillRect(gp.x, 0, Math.max(2, gp.w), h);
-    const lab = gp.label || fmtMs(gp.dur).replace(" ", "");
-    const lw = g.measureText(lab).width;
-    if (gp.w > lw + 4) {
-      g.fillStyle = css(gp.label === "running" ? "--fg" : "--muted");
-      g.fillText(lab, gp.x + (gp.w - lw) / 2, h / 2);
+    if (gp.w > 1) {
+      g.fillStyle = css("--elev");
+      g.fillRect(gp.x, 0, Math.max(2, gp.w), h);
+      const lab = gp.label || fmtMs(gp.dur).replace(" ", "");
+      const lw = g.measureText(lab).width;
+      if (gp.w > lw + 4) {
+        g.fillStyle = css(gp.label === "running" ? "--fg" : "--muted");
+        g.fillText(lab, gp.x + (gp.w - lw) / 2, h / 2);
+      }
+    } else {
+      const gx = Math.round(gp.x) + 0.5;
+      g.strokeStyle = css("--muted");
+      g.beginPath(); g.moveTo(gx, 0); g.lineTo(gx, h); g.stroke();
+      g.fillStyle = css("--muted");
+      g.beginPath(); g.moveTo(gx - 4, h - 7); g.lineTo(gx + 4, h - 7); g.lineTo(gx, h); g.closePath(); g.fill();
     }
   }
 
@@ -985,8 +989,16 @@ function drawRuler(W, tk, w) {
 
 function drawGridAndOverlays(g, tk, w, h) {
   for (const gp of tk.gaps) {
-    g.fillStyle = css("--gap");
-    g.fillRect(gp.x, 0, Math.max(2, gp.w), h);
+    if (gp.w > 1) {
+      g.fillStyle = css("--gap");
+      g.fillRect(gp.x, 0, Math.max(2, gp.w), h);
+    } else {
+      const gx = Math.round(gp.x) + 0.5;
+      g.strokeStyle = css("--rule-hi");
+      g.setLineDash([3, 3]);
+      g.beginPath(); g.moveTo(gx, 0); g.lineTo(gx, h); g.stroke();
+      g.setLineDash([]);
+    }
   }
   g.strokeStyle = "rgba(255,255,255,0.04)";
   g.beginPath();

@@ -5190,9 +5190,31 @@ private:
                                                     int32_t rc_replay = -1;
                                                     if (build_ok) {
                                                         update_ubatch_hints();
+                                                        if (!abort_cb_armed) {
+                                                            llama_set_abort_callback(ctx_tgt, abort_callback_fn, this);
+                                                            abort_cb_armed = true;
+                                                        }
+                                                        decode_task_ids.clear();
+                                                        if (slot.task) {
+                                                            decode_task_ids.push_back(slot.task->id);
+                                                        }
+                                                        decode_task_cancelled.assign(decode_task_ids.size(), 0);
+                                                        abort_decode.store(terminating.load(std::memory_order_relaxed), std::memory_order_relaxed);
                                                         queue_tasks.yield_to_queue([&]() {
                                                             rc_replay = llama_dsv4_swa_rollback_replay(ctx_tgt, slot.id, target_pos, replay_batch.get());
                                                         });
+                                                        decode_task_ids.clear();
+                                                        decode_task_cancelled.clear();
+                                                        abort_decode.store(terminating.load(std::memory_order_relaxed), std::memory_order_relaxed);
+                                                    }
+
+                                                    if (rc_replay == 2) {
+                                                        SLT_INF(slot, "%s", "SWA rollback replay aborted\n");
+                                                        slot.prompt_clear();
+                                                        slot.media_pre_encoded = false;
+                                                        slot.mbatch.reset();
+                                                        slot.mbatch_pre.clear();
+                                                        return;
                                                     }
 
                                                     if (rc_replay == 0) {
@@ -5378,9 +5400,7 @@ private:
                             ctx_tgt_seq_rm_type == COMMON_CONTEXT_SEQ_RM_TYPE_FULL ||
                             ctx_tgt_seq_rm_type == COMMON_CONTEXT_SEQ_RM_TYPE_RS ||
                             n_swa > 0);
-                    if (llama_dsv4_swa_rollback_window(ctx_tgt) > 0) {
-                        do_checkpoint = false;
-                    }
+                    const bool dsv4_swa = llama_dsv4_swa_rollback_window(ctx_tgt) > 0;
 
                     // TODO: do the same for all models, then remove process_mtmd_chunk()
                     if (use_mixed_batch() && !slot.can_split() && input_tokens.has_mtmd) {
@@ -5448,6 +5468,8 @@ private:
 
                     const auto & spans = slot.task->params.message_spans;
                     const auto last_user_pos = spans.last_user_message_pos();
+                    const auto first_user_pos = spans.first_user_message_pos();
+                    const bool dsv4_sys_ckpt  = dsv4_swa && do_checkpoint && first_user_pos > 0;
 
                     const int32_t n_decision_first = slot.task->type == SERVER_TASK_TYPE_DECISION ? slot.task->decision.pos_first() : -1;
 
@@ -5455,7 +5477,7 @@ private:
                     // created only after the batch is filled, but counts already (otherwise every checkpointed user message
                     // is followed by a break at the next user message, a short batch without a checkpoint)
                     int64_t ckpt_last = -1;
-                    {
+                    if (!dsv4_swa) {
                         const int32_t start = slot.prompt.n_tokens();
                         const auto & checkpoints = slot.prompt.checkpoints;
                         const int64_t back = checkpoints.empty() ? -1 : checkpoints.back()->n_tokens;
@@ -5524,28 +5546,35 @@ private:
                         slot.prompt.tokens.push_back(cur_tok);
 
                         // break at the last user message, or at user messages at least min step past the last checkpoint
-                        if (do_checkpoint && spans.is_user_start(slot.prompt.n_tokens()) && ckpt_break(slot.prompt.n_tokens(), ckpt_last)) {
-                            break;
-                        }
+                        // (for DeepSeek-V4.1 SWA rollback, only break once at the end of the system/tool prefix)
+                        if (dsv4_swa) {
+                            if (dsv4_sys_ckpt && slot.prompt.n_tokens() == first_user_pos && slot.prompt.checkpoints.empty()) {
+                                break;
+                            }
+                        } else {
+                            if (do_checkpoint && spans.is_user_start(slot.prompt.n_tokens()) && ckpt_break(slot.prompt.n_tokens(), ckpt_last)) {
+                                break;
+                            }
 
-                        // process the last few tokens of the prompt separately in order to allow for a checkpoint to be created.
-                        // create checkpoints that many tokens before the end of the prompt:
-                        //  - 4 + n_ubatch
-                        //  - 4
-                        // ref: https://github.com/ggml-org/llama.cpp/pull/20288
-                        if (do_checkpoint) {
-                            const int checkpoint_offsets[] = {4 + n_ubatch, 4}; // not static: ubatch_auto changes it
+                            // process the last few tokens of the prompt separately in order to allow for a checkpoint to be created.
+                            // create checkpoints that many tokens before the end of the prompt:
+                            //  - 4 + n_ubatch
+                            //  - 4
+                            // ref: https://github.com/ggml-org/llama.cpp/pull/20288
+                            if (do_checkpoint) {
+                                const int checkpoint_offsets[] = {4 + n_ubatch, 4}; // not static: ubatch_auto changes it
 
-                            bool should_break = false;
-                            for (int offset : checkpoint_offsets) {
-                                const int n_last = std::min(n_batch, offset);
-                                if (slot.task->n_tokens() == slot.prompt.n_tokens() + n_last) {
-                                    should_break = true;
+                                bool should_break = false;
+                                for (int offset : checkpoint_offsets) {
+                                    const int n_last = std::min(n_batch, offset);
+                                    if (slot.task->n_tokens() == slot.prompt.n_tokens() + n_last) {
+                                        should_break = true;
+                                        break;
+                                    }
+                                }
+                                if (should_break) {
                                     break;
                                 }
-                            }
-                            if (should_break) {
-                                break;
                             }
                         }
                     }
@@ -5576,9 +5605,15 @@ private:
                     } else {
                         // skip ordinary mid-prompt checkpoints, unless the batch starts a user
                         // message or we are near the end of the prompt
-                        if (!is_user_start && !near_prompt_end) {
+                        if (dsv4_swa) {
+                            do_checkpoint = dsv4_sys_ckpt && n_tokens_start == first_user_pos;
+                        } else if (!is_user_start && !near_prompt_end) {
                             do_checkpoint = false;
                         }
+                    }
+
+                    if (dsv4_swa) {
+                        do_checkpoint = dsv4_sys_ckpt && n_tokens_start == first_user_pos;
                     }
 
                     const auto pos_min = llama_memory_seq_pos_min(llama_get_memory(ctx_tgt), slot.id);
