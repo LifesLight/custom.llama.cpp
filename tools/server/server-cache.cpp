@@ -385,12 +385,15 @@ std::string server_cache_adapter_key(const std::string & model_key, const std::v
     return hash_sha256_hex(text.data(), text.size());
 }
 
-size_t server_cache_reusable(const server_prompt & prompt, const server_tokens & input, llama_pos pos_min, int32_t n_swa) {
+size_t server_cache_reusable(const server_prompt & prompt, const server_tokens & input, llama_pos pos_min, int32_t n_swa, uint32_t swa_rollback_win) {
     const size_t n = prompt.tokens.get_common_prefix(input);
     if (n == 0 || pos_min < 0) {
         return 0;
     }
-    const size_t n_past = prompt.get_reuse((int32_t) n, n < input.size(), n_swa, pos_min).n_past;
+    size_t n_past = prompt.get_reuse((int32_t) n, n < input.size(), n_swa, pos_min).n_past;
+    if (swa_rollback_win > 0 && n > n_past) {
+        n_past = n;
+    }
     // Prompt processing always evaluates at least one token to produce logits.
     return n_past == input.size() ? n_past - 1 : n_past;
 }
@@ -475,7 +478,7 @@ bool server_disk_cache::make_room(uint64_t needed, const std::string & keep) {
 }
 
 bool server_disk_cache::save(const std::string & cache_key, const server_prompt & prompt, llama_pos pos_min, int32_t n_swa, uint64_t reserve_bytes,
-                             const std::function<bool(const std::string &)> & write_state) {
+                             const std::function<bool(const std::string &)> & write_state, uint32_t swa_rollback_win) {
     if (cache_key.empty() || prompt.tokens.empty()) {
         return false;
     }
@@ -566,7 +569,7 @@ bool server_disk_cache::save(const std::string & cache_key, const server_prompt 
                     }
                     const auto previous = cache_read_prompt(older, meta, prompt.tokens.size(), prompt.tokens.has_mtmd, 0);
                     if (prompt.tokens.get_common_prefix(previous.tokens) != previous.tokens.size() ||
-                            server_cache_reusable(prompt, previous.tokens, cache_restored_pos_min(prompt, pos_min, n_swa), n_swa) + 1 < previous.tokens.size()) {
+                            server_cache_reusable(prompt, previous.tokens, cache_restored_pos_min(prompt, pos_min, n_swa), n_swa, swa_rollback_win) + 1 < previous.tokens.size()) {
                         continue;
                     }
                     cache_lock older_lock(older / ".lock", false);
@@ -601,7 +604,7 @@ bool server_disk_cache::save(const std::string & cache_key, const server_prompt 
 
 bool server_disk_cache::load(const std::string & cache_key, const server_tokens & input, size_t n_ctx, bool has_mtmd,
                              int32_t n_swa, size_t n_checkpoints, size_t min_reuse, size_t n_reusable,
-                             const std::function<bool(const std::string &)> & read_state) {
+                             const std::function<bool(const std::string &)> & read_state, uint32_t swa_rollback_win) {
     const fs::path root = fs::u8path(path);
     fs::path best;
     std::unique_ptr<cache_lock> entry_lock;
@@ -635,7 +638,7 @@ bool server_disk_cache::load(const std::string & cache_key, const server_tokens 
                     }
                     const auto prompt = cache_read_prompt(entry, meta, n_ctx, has_mtmd, n_checkpoints);
                     const size_t reuse = server_cache_reusable(prompt, input,
-                        cache_restored_pos_min(prompt, meta.at("pos_min").get<llama_pos>(), n_swa), n_swa);
+                        cache_restored_pos_min(prompt, meta.at("pos_min").get<llama_pos>(), n_swa), n_swa, swa_rollback_win);
                     if (reuse > n_reusable && reuse >= min_reuse) {
                         best = entry;
                         n_reusable = reuse;

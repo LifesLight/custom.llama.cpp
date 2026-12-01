@@ -629,6 +629,20 @@ const mtmd::input_chunk_ptr & server_tokens::find_chunk(size_t idx) const {
     throw std::runtime_error("Chunk not found");
 }
 
+std::pair<const mtmd::input_chunk_ptr *, size_t> server_tokens::find_chunk_start(size_t idx) const {
+    auto it = map_idx_to_media.upper_bound(idx);
+    if (it == map_idx_to_media.begin()) {
+        return { nullptr, 0 };
+    }
+    --it;
+    const size_t start = it->first;
+    const size_t n_tok = mtmd_input_chunk_get_n_tokens(it->second.get());
+    if (idx >= start && idx < start + n_tok) {
+        return { &it->second, start };
+    }
+    return { nullptr, 0 };
+}
+
 std::pair<const mtmd::input_chunk_ptr *, size_t> server_tokens::find_next_media_chunk(size_t idx) const {
     auto it = map_idx_to_media.upper_bound(idx);
     if (it != map_idx_to_media.end()) {

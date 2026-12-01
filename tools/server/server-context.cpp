@@ -1590,14 +1590,15 @@ private:
     bool mtmd_preencode = true;
 
     // returns false on error, the caller releases the slot
-    bool preencode_media(server_slot & slot) {
+    bool preencode_media(server_slot & slot, size_t start_idx = SIZE_MAX) {
         const auto & tokens = slot.task->tokens;
-        const size_t n_past = slot.prompt.n_tokens();
+        const size_t n_past = start_idx == SIZE_MAX ? (size_t) slot.prompt.n_tokens() : start_idx;
 
         // the first media chunk at or after n_past
         size_t first = 0;
         if (n_past < tokens.size() && tokens[n_past] == LLAMA_TOKEN_NULL) {
-            first = n_past;
+            const auto [c, c_start] = tokens.find_chunk_start(n_past);
+            first = c ? c_start : n_past;
         } else {
             const auto [c, i] = tokens.find_next_media_chunk(n_past);
             if (c == nullptr) {
@@ -2081,6 +2082,10 @@ private:
             spec_init.reset();
             ctx_dft   = nullptr;
             model_dft = nullptr;
+        }
+
+        if (const uint32_t swa_win = llama_dsv4_swa_rollback_window(ctx_tgt); swa_win > 0) {
+            SRV_INF("DeepSeek-V4.1 exact SWA rollback enabled (replay window = %u tokens; mid-prefill checkpoints disabled)\n", swa_win);
         }
 
         if (!spec && params_base.speculative.has_synth()) {
@@ -3366,6 +3371,29 @@ private:
                 cur.pos_max, cur.n_tokens, (float) cur.size() / 1024 / 1024);
     }
 
+    void create_free_checkpoint(server_slot & slot) {
+        if (params_base.n_ctx_checkpoints <= 0 || llama_dsv4_swa_rollback_window(ctx_tgt) == 0) {
+            return;
+        }
+        if (!slot.task || slot.task->type != SERVER_TASK_TYPE_COMPLETION || slot.prompt.n_tokens() <= 0) {
+            return;
+        }
+        if (!slot.prompt.checkpoints.empty() && slot.prompt.checkpoints.back()->n_tokens == slot.prompt.n_tokens()) {
+            return;
+        }
+        const auto pos_min = llama_memory_seq_pos_min(llama_get_memory(ctx_tgt), slot.id);
+        const auto pos_max = llama_memory_seq_pos_max(llama_get_memory(ctx_tgt), slot.id);
+        if (pos_min < 0 || pos_max < 0) {
+            return;
+        }
+        if (pos_max + 1 != slot.prompt.tokens.pos_next()) {
+            SLT_WRN(slot, "skipping free checkpoint: pos_max (%d) + 1 != pos_next (%d)\n",
+                    pos_max, slot.prompt.tokens.pos_next());
+            return;
+        }
+        create_checkpoint(slot, /* n_tokens_cur */ 0, pos_min, pos_max);
+    }
+
     // checkpoints are appended to the slot save file, after the llama state payload
     // they cannot be recreated from the final state alone (a recurrent state cannot be rewound)
     static constexpr uint32_t SLOT_CKPT_MAGIC   = 0x504b4353; // "SCKP"
@@ -3671,7 +3699,7 @@ private:
             reserve += spec_data.size() + (1ull << 20);
             return disk_cache->save(slot.disk_cache_key, slot.prompt, pos_min, n_swa_reuse, reserve, [&](const std::string & filepath) {
                 return save_slot_file(slot, filepath, slot.prompt.tokens.serialize()) != 0;
-            });
+            }, llama_dsv4_swa_rollback_window(ctx_tgt));
         } catch (const std::exception & error) {
             SLT_WRN(slot, "disk cache snapshot failed: %s\n", error.what());
             return false;
@@ -3699,7 +3727,8 @@ private:
         size_t n_common = 0;
         if (eligible && key == slot.disk_cache_key) {
             n_reusable = server_cache_reusable(slot.prompt, task.tokens,
-                llama_memory_seq_pos_min(llama_get_memory(ctx_tgt), slot.id), n_swa_reuse);
+                llama_memory_seq_pos_min(llama_get_memory(ctx_tgt), slot.id), n_swa_reuse,
+                llama_dsv4_swa_rollback_window(ctx_tgt));
             n_common = slot.prompt.tokens.get_common_prefix(task.tokens);
             if (task.n_tokens_shared > 0) {
                 n_reusable = std::min(n_reusable, (size_t) task.n_tokens_shared);
@@ -3731,7 +3760,7 @@ private:
                     slot.prompt_clear();
                     return false;
                 }
-            });
+            }, llama_dsv4_swa_rollback_window(ctx_tgt));
     }
 
     // returns false to decline the task, it is offered again after the decode is done
@@ -5001,6 +5030,156 @@ private:
 
                                 auto reuse = slot.prompt.get_reuse(n_past, has_new_tokens, n_swa_reuse, pos_min);
 
+                                if (const uint32_t swa_win = llama_dsv4_swa_rollback_window(ctx_tgt); swa_win > 0) {
+                                    int32_t n_target = has_new_tokens ? n_past : (n_past > 0 ? n_past - 1 : 0);
+                                    if (n_target > 0 && n_target < (int32_t) input_tokens.size() && input_tokens[n_target] == LLAMA_TOKEN_NULL) {
+                                        const auto [c_ptr, c_start] = input_tokens.find_chunk_start(n_target);
+                                        if (c_ptr) {
+                                            n_target = (int32_t) c_start;
+                                        }
+                                    }
+
+                                    if (n_target > 0 && (reuse.ckpt || reuse.n_past < n_target)) {
+                                        if (reuse.ckpt && (int64_t) n_target - reuse.n_past <= (int64_t) swa_win) {
+                                            // keep checkpoint reuse
+                                        } else {
+                                            const llama_pos target_pos_next = slot.prompt.tokens.pos_next(n_target);
+                                            if (target_pos_next > 0 && llama_memory_seq_rm(llama_get_memory(ctx_tgt), slot.id, target_pos_next, -1)) {
+                                                if (ctx_dft != nullptr && !llama_memory_seq_rm(llama_get_memory(ctx_dft), slot.id, target_pos_next, -1)) {
+                                                    llama_memory_seq_rm(llama_get_memory(ctx_dft), slot.id, -1, -1);
+                                                }
+                                                reuse.ckpt     = nullptr;
+                                                reuse.n_past   = n_target;
+                                                reuse.pos_next = target_pos_next;
+                                                SLT_TRC(slot, "O(1) rs_max rollback to n_past = %d (pos_next = %d)\n", n_target, target_pos_next);
+                                            } else if (target_pos_next > 0) {
+                                                const llama_pos target_pos = target_pos_next - 1;
+                                                const llama_pos p_start    = std::max<llama_pos>(0, target_pos - (llama_pos) swa_win + 1);
+                                                size_t idx_start = p_start > 0 ? input_tokens.size_up_to_pos(p_start) : 0;
+                                                if (idx_start > 0 && input_tokens.pos_next(idx_start) > p_start) {
+                                                    const auto [c_ptr, c_start] = input_tokens.find_chunk_start(idx_start - 1);
+                                                    idx_start = c_ptr ? c_start : idx_start - 1;
+                                                }
+                                                if (idx_start < (size_t) n_target && input_tokens[idx_start] == LLAMA_TOKEN_NULL) {
+                                                    const auto [c_ptr, c_start] = input_tokens.find_chunk_start(idx_start);
+                                                    if (c_ptr) {
+                                                        idx_start = c_start;
+                                                    }
+                                                }
+
+                                                bool can_swa_replay = (idx_start < (size_t) n_target && input_tokens.pos_next(idx_start) <= p_start);
+                                                bool replay_has_media = false;
+                                                if (can_swa_replay && input_tokens.has_mtmd) {
+                                                    if (mctx == nullptr || mtmd_decode_use_mrope(mctx)) {
+                                                        can_swa_replay = false;
+                                                    } else {
+                                                        for (size_t idx = idx_start; idx < (size_t) n_target; ) {
+                                                            if (input_tokens[idx] != LLAMA_TOKEN_NULL) {
+                                                                ++idx;
+                                                                continue;
+                                                            }
+                                                            replay_has_media = true;
+                                                            const auto [c_ptr, c_start] = input_tokens.find_chunk_start(idx);
+                                                            if (!c_ptr || c_start != idx) {
+                                                                can_swa_replay = false;
+                                                                break;
+                                                            }
+                                                            const auto *    chunk = c_ptr->get();
+                                                            const size_t    n_tok = mtmd_input_chunk_get_n_tokens(chunk);
+                                                            const llama_pos n_pos = mtmd_input_chunk_get_n_pos(chunk);
+                                                            if (mtmd_decode_use_non_causal(mctx, chunk) ||
+                                                                    n_pos != (llama_pos) n_tok ||
+                                                                    idx + n_tok > (size_t) n_target) {
+                                                                can_swa_replay = false;
+                                                                break;
+                                                            }
+                                                            idx += n_tok;
+                                                        }
+                                                    }
+                                                }
+
+                                                if (can_swa_replay) {
+                                                    if (replay_has_media && mtmd_preencode && !slot.media_pre_encoded) {
+                                                        if (!preencode_media(slot, idx_start)) {
+                                                            SLT_ERR(slot, "%s", "failed to encode the media for SWA rollback\n");
+                                                            send_error(slot, "failed to process mtmd chunk", ERROR_TYPE_SERVER);
+                                                            slot.release();
+                                                            return;
+                                                        }
+                                                    }
+
+                                                    common_batch replay_batch(ctx_tgt, (int32_t) ((size_t) n_target - idx_start));
+                                                    std::vector<mtmd::batch_ptr> used_mbatches;
+                                                    llama_pos cur_pos = input_tokens.pos_next(idx_start);
+                                                    const size_t n_embd_inp = llama_model_n_embd_inp(model_tgt);
+                                                    bool build_ok = true;
+
+                                                    for (size_t idx = idx_start; idx < (size_t) n_target; ) {
+                                                        if (input_tokens[idx] != LLAMA_TOKEN_NULL) {
+                                                            replay_batch.add(input_tokens[idx], cur_pos++, slot.id, false);
+                                                            ++idx;
+                                                            continue;
+                                                        }
+
+                                                        const auto & chunk = input_tokens.find_chunk(idx);
+                                                        if (slot.mbatch && mtmd_batch_get_output_embd(slot.mbatch.get(), chunk.get()) == nullptr) {
+                                                            used_mbatches.push_back(std::move(slot.mbatch));
+                                                        }
+                                                        float * embd = have_embd(slot, chunk.get())
+                                                            ? mtmd_batch_get_output_embd(slot.mbatch.get(), chunk.get())
+                                                            : nullptr;
+                                                        if (!embd) {
+                                                            int32_t res_enc = 0;
+                                                            restore_mmproj();
+                                                            queue_tasks.yield_to_queue([&]() {
+                                                                res_enc = encode_mtmd_chunk(slot, slot.mbatch, idx);
+                                                            });
+                                                            embd = res_enc == 0 ? mtmd_batch_get_output_embd(slot.mbatch.get(), chunk.get()) : nullptr;
+                                                        }
+                                                        if (!embd) {
+                                                            build_ok = false;
+                                                            break;
+                                                        }
+                                                        const size_t n_tok = mtmd_input_chunk_get_n_tokens(chunk.get());
+                                                        for (size_t k = 0; k < n_tok; ++k) {
+                                                            const llama_pos p = cur_pos++;
+                                                            replay_batch.add_embd({ embd + k * n_embd_inp, 1, n_embd_inp }, &p, slot.id, false);
+                                                        }
+                                                        idx += n_tok;
+                                                    }
+
+                                                    int32_t rc_replay = -1;
+                                                    if (build_ok) {
+                                                        update_ubatch_hints();
+                                                        queue_tasks.yield_to_queue([&]() {
+                                                            rc_replay = llama_dsv4_swa_rollback_replay(ctx_tgt, slot.id, target_pos, replay_batch.get());
+                                                        });
+                                                    }
+
+                                                    if (rc_replay == 0) {
+                                                        if (ctx_dft) {
+                                                            llama_memory_seq_rm(llama_get_memory(ctx_dft), slot.id, -1, -1);
+                                                        }
+                                                        reuse.ckpt     = nullptr;
+                                                        reuse.n_past   = n_target;
+                                                        reuse.pos_next = target_pos_next;
+                                                        SLT_INF(slot, "exact SWA rollback to n_past = %d (pos = %d, replayed %zu tokens [%zu..%d))\n",
+                                                                n_target, target_pos, (size_t) n_target - idx_start, idx_start, n_target);
+                                                    } else {
+                                                        if (ctx_dft) {
+                                                            llama_memory_seq_rm(llama_get_memory(ctx_dft), slot.id, -1, -1);
+                                                        }
+                                                        slot.media_pre_encoded = false;
+                                                        slot.mbatch.reset();
+                                                        slot.mbatch_pre.clear();
+                                                        reuse = {};
+                                                    }
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
+
                                 if (reuse.ckpt) {
                                     const auto & cur = *reuse.ckpt;
 
@@ -5061,7 +5240,7 @@ private:
                         slot.prompt.tokens.keep_first(n_past);
                         slot.n_tokens_input = input_tokens.size();
 
-                        if (mctx != nullptr && mtmd_preencode && input_tokens.has_mtmd) {
+                        if (mctx != nullptr && mtmd_preencode && input_tokens.has_mtmd && !slot.media_pre_encoded) {
                             if (!preencode_media(slot)) {
                                 SLT_ERR(slot, "%s", "failed to encode the media of the prompt\n");
                                 send_error(slot, "failed to process mtmd chunk", ERROR_TYPE_SERVER);
@@ -5160,6 +5339,9 @@ private:
                             ctx_tgt_seq_rm_type == COMMON_CONTEXT_SEQ_RM_TYPE_FULL ||
                             ctx_tgt_seq_rm_type == COMMON_CONTEXT_SEQ_RM_TYPE_RS ||
                             n_swa > 0);
+                    if (llama_dsv4_swa_rollback_window(ctx_tgt) > 0) {
+                        do_checkpoint = false;
+                    }
 
                     // TODO: do the same for all models, then remove process_mtmd_chunk()
                     if (use_mixed_batch() && !slot.can_split() && input_tokens.has_mtmd) {
@@ -5696,6 +5878,8 @@ private:
                 if (slot.can_speculate()) {
                     common_speculative_begin(spec.get(), slot.id, slot.prompt.tokens.get_text_tokens());
                 }
+
+                create_free_checkpoint(slot);
             } else if (slot.state != SLOT_STATE_GENERATING) {
                 return;
             }
@@ -5741,6 +5925,7 @@ private:
 
             if (!process_token(result, slot)) {
                 // release slot because of stop condition
+                create_free_checkpoint(slot);
                 slot.print_timings();
                 send_final_response(slot);
                 slot.release();
@@ -5895,6 +6080,7 @@ private:
                 slot.stats.n_gen += 1;
 
                 if (!process_token(result, slot)) {
+                    create_free_checkpoint(slot);
                     slot.print_timings();
                     send_final_response(slot);
                     slot.release();
