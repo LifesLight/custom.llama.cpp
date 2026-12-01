@@ -1881,10 +1881,11 @@ extern "C" {
     };
 
     enum llama_monitor_ubatch_kind {
-        LLAMA_MONITOR_UB_FULL    = 0, // the whole model
-        LLAMA_MONITOR_UB_ENCODER = 1, // CED encoder layers only (decoder pass deferred)
-        LLAMA_MONITOR_UB_DECODER = 2, // CED decoder layers over the saved states
-        LLAMA_MONITOR_UB_ENCODE  = 3, // llama_encode
+        LLAMA_MONITOR_UB_FULL       = 0, // the whole model
+        LLAMA_MONITOR_UB_ENCODER    = 1, // CED encoder layers only (decoder pass deferred)
+        LLAMA_MONITOR_UB_DECODER    = 2, // CED decoder layers over the saved states
+        LLAMA_MONITOR_UB_ENCODE     = 3, // llama_encode
+        LLAMA_MONITOR_UB_SWA_REPLAY = 4, // CED encoder replay for exact SWA rollback (global KV read-only)
     };
 
     enum llama_monitor_trigger {

@@ -3256,7 +3256,7 @@ int llama_context::dsv4_swa_rollback_replay(
             n_outputs = 0;
 
             ggml_status status;
-            monitor_ub_kind = LLAMA_MONITOR_UB_ENCODER;
+            monitor_ub_kind = LLAMA_MONITOR_UB_SWA_REPLAY;
             const auto * res = process_ubatch(ubatch, ctx_type_to_graph_type(cparams.ctx_type), mc.get(), status);
             monitor_ub_kind = LLAMA_MONITOR_UB_FULL;
             if (!res) {

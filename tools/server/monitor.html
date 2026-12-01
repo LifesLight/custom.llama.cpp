@@ -360,7 +360,7 @@ const isStep = (e) => e.ty === T.UBATCH && e.k === 0 && e.n[1] === e.n[0] && e.n
 
 function laneOf(e) {
   switch (e.ty) {
-    case T.UBATCH:    return e.k === 2 ? "dec" : e.k === 1 ? "enc" : "full";
+    case T.UBATCH:    return e.k === 2 ? "dec" : (e.k === 1 || e.k === 4) ? "enc" : "full";
     case T.RUN:       return "full";
     case T.CED_DEC:   return "dec";
     case T.MEDIA:     return "img";
@@ -411,7 +411,7 @@ function onEvent(e) {
   switch (e.ty) {
     case T.UBATCH:
       kvSample(e.t + e.d, e.n[2], e.x[1]);
-      if (e.k === 1 || e.k === 2) S.ced = true;
+      if (e.k === 1 || e.k === 2 || e.k === 4) S.ced = true;
       if (S.lastG && S.lastG.t >= e.t - 5 && S.lastG.t <= e.t + e.d + 5) e.g = S.lastG;
       if (isStep(e)) {
         const r = S.run;
@@ -828,9 +828,30 @@ const TL = {
   graphHits: [], // [{ key, y0, h }]
 };
 
+let swaStripePat = null;
+function getSwaStripe(g) {
+  if (!swaStripePat) {
+    const p = document.createElement("canvas");
+    p.width = p.height = 8;
+    const pg = p.getContext("2d");
+    pg.strokeStyle = "rgba(20, 21, 24, 0.22)";
+    pg.lineWidth = 2;
+    pg.beginPath();
+    pg.moveTo(-2, 10); pg.lineTo(10, -2);
+    pg.moveTo(-2, 2);  pg.lineTo(2, -2);
+    pg.moveTo(6, 10);  pg.lineTo(10, 6);
+    pg.stroke();
+    swaStripePat = g.createPattern(p, "repeat");
+  }
+  return swaStripePat;
+}
+
 function labelOf(e, short) {
   switch (e.ty) {
-    case T.UBATCH:  return short ? String(e.n[0]) : `${e.n[0]} tok` + (e.d > 0 ? ` · ${(e.n[0] / Math.max(e.d / 1000, 1e-3)).toFixed(0)}/s` : "");
+    case T.UBATCH: {
+      const pre = e.k === 4 ? (short ? "SWA " : "SWA replay · ") : "";
+      return short ? `${pre}${e.n[0]}` : `${pre}${e.n[0]} tok` + (e.d > 0 ? ` · ${(e.n[0] / Math.max(e.d / 1000, 1e-3)).toFixed(0)}/s` : "");
+    }
     case T.CED_DEC: return short ? `${e.n[0]}r` : `decoder pass · ${e.n[0]} rows`;
     case T.MEDIA:   return short ? `${e.n[0]}` : `${["image", "video", "audio"][e.k] || "media"} ${e.n[0]} tok`;
     case T.RUN: {
@@ -1113,6 +1134,10 @@ function drawTracks(W, tk, w, evs) {
         }
       } else {
         g.fillRect(x1, by0, bw, bh);
+        if (e.ty === T.UBATCH && e.k === 4 && !isChunk) {
+          g.fillStyle = getSwaStripe(g);
+          g.fillRect(x1, by0, bw, bh);
+        }
         if (bw > 4 && !isChunk) {
           g.strokeStyle = css("--bg");
           g.strokeRect(x1 + 0.5, by0 + 0.5, bw - 1, bh - 1);
@@ -1444,7 +1469,7 @@ function setInspectorOpen(open) {
 
 function blockTitle(e, parentRun) {
   switch (e.ty) {
-    case T.UBATCH:    return parentRun ? "Decode step" : ["Prefill ubatch", "CED encoder ubatch", "CED decoder chunk", "Encode ubatch"][e.k] || "Ubatch";
+    case T.UBATCH:    return parentRun ? "Decode step" : ["Prefill ubatch", "CED encoder ubatch", "CED decoder chunk", "Encode ubatch", "SWA rollback replay"][e.k] || "Ubatch";
     case T.RUN:       return "Decode";
     case T.CED_DEC:   return "CED decoder pass";
     case T.STATE:     return STK[e.k] || "State";
