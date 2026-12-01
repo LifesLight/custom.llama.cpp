@@ -3829,7 +3829,11 @@ llm_graph_result * llama_context::process_ubatch(const llama_ubatch & ubatch, ll
     }
 
     if (status != GGML_STATUS_SUCCESS) {
-        LLAMA_LOG_ERROR("%s: failed to compute graph, compute status: %d\n", __func__, status);
+        if (status == GGML_STATUS_ABORTED) {
+            LLAMA_LOG_INFO("%s: graph compute aborted\n", __func__);
+        } else {
+            LLAMA_LOG_ERROR("%s: failed to compute graph, compute status: %d\n", __func__, status);
+        }
         ret = status;
         return nullptr;
     }
@@ -5796,7 +5800,9 @@ ggml_status llama_context::graph_compute(
     copy_experts.reset();
 
     auto status = ggml_backend_sched_graph_compute_async(sched.get(), gf);
-    if (status != GGML_STATUS_SUCCESS) {
+    if (status == GGML_STATUS_ABORTED) {
+        LLAMA_LOG_INFO("%s: ggml_backend_sched_graph_compute_async aborted\n", __func__);
+    } else if (status != GGML_STATUS_SUCCESS) {
         LLAMA_LOG_ERROR("%s: ggml_backend_sched_graph_compute_async failed with error %d\n", __func__, status);
     }
 

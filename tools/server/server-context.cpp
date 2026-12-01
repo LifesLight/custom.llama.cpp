@@ -1231,6 +1231,38 @@ private:
 
     llama_context * ctx_tgt = nullptr;
 
+    std::atomic<bool> terminating  { false };
+    std::atomic<bool> abort_decode { false };
+    bool              abort_cb_armed = false;
+
+    // populated by the main thread before yield_to_queue() during prefill,
+    // read/updated only by the worker thread while yielding (happens-before via queue_tasks mutex)
+    std::vector<int>     decode_task_ids;
+    std::vector<uint8_t> decode_task_cancelled;
+
+    static bool abort_callback_fn(void * data) {
+        auto * impl = static_cast<server_context_impl *>(data);
+        return impl->abort_decode.load(std::memory_order_relaxed);
+    }
+
+    void on_cancel_while_yielding(int id_target) {
+        if (decode_task_ids.empty()) {
+            return;
+        }
+        bool all_cancelled = true;
+        for (size_t i = 0; i < decode_task_ids.size(); ++i) {
+            if (decode_task_ids[i] == id_target) {
+                decode_task_cancelled[i] = 1;
+            }
+            if (!decode_task_cancelled[i]) {
+                all_cancelled = false;
+            }
+        }
+        if (all_cancelled) {
+            abort_decode.store(true, std::memory_order_relaxed);
+        }
+    }
+
     server_batch batch;
 
     llama_model   * model_dft = nullptr;
@@ -1316,6 +1348,7 @@ private:
 
         ctx_tgt = nullptr;
         model_tgt = nullptr;
+        abort_cb_armed = false;
 
         mtmd_free(mctx);
         mctx = nullptr;
@@ -1835,6 +1868,7 @@ private:
 
         model_tgt = llama_init->model();
         ctx_tgt   = llama_init->context();
+        abort_cb_armed = false;
 
         if (model_tgt == nullptr) {
             SRV_ERR("failed to load model, '%s'\n", params_base.model.path.c_str());
@@ -3767,6 +3801,9 @@ private:
     bool process_single_task(server_task && task, bool is_yielding) {
         // while yielding, an encode / decode is running and only reading the server state is safe
         if (is_yielding && task.type != SERVER_TASK_TYPE_METRICS && task.type != SERVER_TASK_TYPE_SLOT_GET) {
+            if (task.type == SERVER_TASK_TYPE_CANCEL) {
+                on_cancel_while_yielding(task.id_target);
+            }
             SRV_DBG("decoding, decline task, id_task = %d\n", task.id);
             return false;
         }
@@ -4416,17 +4453,19 @@ private:
                 // TODO @ngxson : maybe handle n_batch == 1 here instead of inside decode()
 
                 batch.render(off, n_tokens);
-                bool ok = decode(n_batch, off);
+                const decode_status status = decode(n_batch, off);
 #ifdef DEBUG_TIMINGS
                 llama_synchronize(ctx_tgt);
 #endif
 
-                if (ok) {
+                if (status == DECODE_OK) {
                     // move the head of the batch forward with the number of tokens we just processed
                     off_next = off + n_tokens;
 
                     // on successful decode, restore the original batch size
                     n_batch = llama_n_batch(ctx_tgt);
+                } else if (status == DECODE_ABORTED) {
+                    break;
                 } else {
                     // try again with the updated n_batch
                     continue;
@@ -5671,9 +5710,15 @@ private:
         return true;
     }
 
-    // returns true = success ; false = retry with smaller batch size
+    enum decode_status {
+        DECODE_OK,
+        DECODE_RETRY,
+        DECODE_ABORTED,
+    };
+
+    // returns DECODE_OK = success ; DECODE_RETRY = retry with smaller batch size ; DECODE_ABORTED = aborted
     // throw std::runtime_error on fatal error
-    bool decode(int32_t & n_batch, int32_t off) {
+    decode_status decode(int32_t & n_batch, int32_t off) {
         SRV_DBG("n_batch (effective) = %d, off = %d\n", n_batch, off);
 
         metrics_pre_decode();
@@ -5685,7 +5730,7 @@ private:
                 GGML_ABORT("fatal error - please provide logs and repro in %s\n", "https://github.com/ggml-org/llama.cpp/pull/20277");
             }
 
-            return true; // nothing to decode
+            return DECODE_OK; // nothing to decode
         } else {
             n_empty_consecutive = 0;
         }
@@ -5701,8 +5746,30 @@ private:
         }
 
         bool has_output = false;
+        bool has_prompt = false;
         for (int i = off; i < off + batch.view.size(); ++i) {
             has_output |= batch.tokens[i].output;
+            has_prompt |= batch.tokens[i].is_prompt;
+        }
+
+        if (has_prompt != abort_cb_armed) {
+            llama_set_abort_callback(ctx_tgt, has_prompt ? abort_callback_fn : nullptr, has_prompt ? this : nullptr);
+            abort_cb_armed = has_prompt;
+        }
+
+        if (has_prompt) {
+            decode_task_ids.clear();
+            for (int i = off; i < batch.size(); ++i) {
+                const auto & slot = slots[batch.tokens[i].id_slot];
+                if (slot.task) {
+                    const int id_task = slot.task->id;
+                    if (std::find(decode_task_ids.begin(), decode_task_ids.end(), id_task) == decode_task_ids.end()) {
+                        decode_task_ids.push_back(id_task);
+                    }
+                }
+            }
+            decode_task_cancelled.assign(decode_task_ids.size(), 0);
+            abort_decode.store(terminating.load(std::memory_order_relaxed), std::memory_order_relaxed);
         }
 
         // yield to the queue, so we can still handle metrics tasks while decoding
@@ -5715,7 +5782,83 @@ private:
             }
         });
 
+        decode_task_ids.clear();
+        decode_task_cancelled.clear();
+        abort_decode.store(terminating.load(std::memory_order_relaxed), std::memory_order_relaxed);
+
         if (ret != 0) {
+            if (ret == 2) {
+                SRV_INF("decode aborted, off = %d, n_batch = %d\n", off, n_batch);
+                const bool kv_only_rollback = (ctx_tgt_seq_rm_type == COMMON_CONTEXT_SEQ_RM_TYPE_PART && n_swa == 0);
+                std::vector<int32_t> seen_slots;
+                for (int i = off; i < batch.size(); ++i) {
+                    const int32_t id_slot = batch.tokens[i].id_slot;
+                    if (std::find(seen_slots.begin(), seen_slots.end(), id_slot) != seen_slots.end()) {
+                        continue;
+                    }
+                    seen_slots.push_back(id_slot);
+                    auto & slot = slots[id_slot];
+                    const llama_pos pos_abort = batch.tokens[i].pos[0];
+                    if (pos_abort <= 0) {
+                        slot.prompt_clear();
+                        continue;
+                    }
+                    if (kv_only_rollback) {
+                        if (!llama_memory_seq_rm(llama_get_memory(ctx_tgt), slot.id, pos_abort, -1)) {
+                            slot.prompt_clear();
+                            continue;
+                        }
+                        size_t n_unprocessed = 0;
+                        for (int j = off; j < batch.size(); ++j) {
+                            if (batch.tokens[j].id_slot == id_slot) {
+                                ++n_unprocessed;
+                            }
+                        }
+                        if (n_unprocessed <= slot.prompt.tokens.size()) {
+                            slot.prompt.tokens.keep_first(slot.prompt.tokens.size() - n_unprocessed);
+                        }
+                        if (slot.prompt.tokens.pos_next() != pos_abort) {
+                            slot.prompt_clear();
+                        }
+                        continue;
+                    }
+
+                    // recurrent / hybrid / SWA: live state is fried by the mid-ubatch abort, so restore a checkpoint or clear
+                    bool restored = false;
+                    for (auto it = slot.prompt.checkpoints.rbegin(); it != slot.prompt.checkpoints.rend(); ++it) {
+                        const auto & cur = **it;
+                        if (cur.pos_max >= pos_abort || cur.n_tokens > (int64_t) slot.prompt.tokens.size()) {
+                            continue;
+                        }
+                        const bool ok_rest =
+                            cur.load_tgt(ctx_tgt, slot.id, LLAMA_STATE_SEQ_FLAGS_PARTIAL_ONLY) &&
+                            cur.load_dft(ctx_dft, slot.id, LLAMA_STATE_SEQ_FLAGS_PARTIAL_ONLY);
+                        if (ok_rest &&
+                                llama_memory_seq_rm(llama_get_memory(ctx_tgt), slot.id, cur.pos_max + 1, -1) &&
+                                (ctx_dft == nullptr || llama_memory_seq_rm(llama_get_memory(ctx_dft), slot.id, cur.pos_max + 1, -1))) {
+                            common_speculative_set_state(spec.get(), slot.id, cur.data_spec);
+                            slot.prompt.tokens.keep_first(cur.n_tokens);
+                            const llama_pos ckpt_pos_max = cur.pos_max;
+                            for (auto cit = slot.prompt.checkpoints.begin(); cit != slot.prompt.checkpoints.end(); ) {
+                                if ((*cit)->pos_max > ckpt_pos_max) {
+                                    cit = slot.prompt.checkpoints.erase(cit);
+                                } else {
+                                    ++cit;
+                                }
+                            }
+                            SLT_INF(slot, "restored context checkpoint after abort (pos_max = %d, n_tokens = %" PRId64 ")\n",
+                                    ckpt_pos_max, (int64_t) slot.prompt.tokens.size());
+                            restored = true;
+                            break;
+                        }
+                    }
+                    if (!restored) {
+                        slot.prompt_clear();
+                    }
+                }
+                return DECODE_ABORTED;
+            }
+
             {
                 std::string err;
 
@@ -5733,8 +5876,6 @@ private:
                     // TODO: update slot state based on llama_memory_seq_pos_min() and llama_memory_seq_pos_max()
                     err = "Compute error.";
                 }
-
-                // TODO: handle ret == 2 (abort) when we start aborting
 
                 if (!err.empty()) {
                     SRV_ERR("%s off = %d, n_batch = %d, ret = %d\n", err.c_str(), off, n_batch, ret);
@@ -5762,7 +5903,7 @@ private:
 
             SRV_WRN("failed to find free space in the KV cache, retrying with smaller batch size, off = %d, n_batch = %d, ret = %d\n", off, n_batch, ret);
 
-            return false; // retry with the updated n_batch
+            return DECODE_RETRY; // retry with the updated n_batch
         } else {
             // success, apply batch metrics
             metrics_post_decode(off, batch.view.size(), has_output);
@@ -5810,7 +5951,7 @@ private:
             }
         }
 
-        return true;
+        return DECODE_OK;
     }
 
     void post_decode(int32_t n_batch_tokens, int32_t off) {
@@ -6240,6 +6381,8 @@ void server_context::start_loop() {
 }
 
 void server_context::terminate() {
+    impl->terminating.store(true, std::memory_order_relaxed);
+    impl->abort_decode.store(true, std::memory_order_relaxed);
     impl->queue_tasks.terminate();
 }
 
