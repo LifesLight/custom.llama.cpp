@@ -4575,7 +4575,9 @@ llm_graph_input_dsv4 * llm_graph_context::build_inp_dsv4() const {
     }
 
     dsv4_build_comp_inputs(ctx0, inp->inp_hca, mctx_cur->get_hca_plan(ubatch), "hca", cparams, n_stream);
-    inp->inp_hca.k_rot = mctx_cur->get_hca()->get_k_rot();
+    if (mctx_cur->get_hca()) {
+        inp->inp_hca.k_rot = mctx_cur->get_hca()->get_k_rot();
+    }
 
     if (mode == LLAMA_DSV4_CED_FULL) {
         dsv4_build_comp_inputs(ctx0, inp->inp_lid, mctx_cur->get_lid_plan(ubatch), "lid", cparams, n_stream);

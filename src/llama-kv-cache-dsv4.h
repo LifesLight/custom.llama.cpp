@@ -38,9 +38,13 @@ struct llama_dsv4_ced_plan {
 
     // LLAMA_DSV4_CED_ENC_ONLY: max trailing tokens per sequence exported to host ring (0 = all)
     uint32_t tail_keep_max = 0;
+
+    // LLAMA_DSV4_CED_ENC_ONLY: read-only global KV replay (no writes to kv_csa/kv_hca or mirrors)
+    bool comp_read_only = false;
 };
 
 bool llama_dsv41_ced_env_enabled();
+bool llama_dsv41_swa_rollback_env_enabled();
 
 class llama_dsv4_comp_state {
 public:
@@ -161,6 +165,16 @@ public:
             llama_seq_id seq_id,
             std::vector<llama_ubatch> ubatches,
             std::vector<llama_dsv4_ced_plan> ced_plans);
+
+    llama_memory_context_ptr init_enc_replay(
+            llama_seq_id seq_id,
+            llama_pos target_pos,
+            llama_pos p_h_min,
+            llama_batch_allocr & balloc,
+            uint32_t n_ubatch);
+
+    void swa_rollback_prepare(llama_seq_id seq_id, llama_pos target_pos);
+    void set_replay_pos_max(llama_seq_id seq_id, llama_pos pos);
 
     llama_memory_context_ptr init_full_enc_only();
     llama_memory_context_ptr init_full_dec_only();
@@ -290,6 +304,9 @@ private:
     // [n_seq_max] largest rollback whose snapshot the last ubatch of the seq wrote: snapshot d is
     // exact for d <= n tokens of the seq in that ubatch (d == n is the state before the ubatch)
     std::vector<uint32_t> rs_max;
+
+    // temporary seq_pos_max override during SWA rollback reservation (after kv_swa is cleared)
+    std::vector<llama_pos> replay_pos_max;
 
     // [n_layer] storage layer -> layer whose rows it holds (itself, or the source of a mirror)
     std::vector<int32_t> comp_il_src;
@@ -509,6 +526,17 @@ public:
             slot_info_vec_t sinfos_raw_dec_write,
             slot_info_vec_t sinfos_raw_dec_read,
             std::vector<llama_ubatch> ubatches,
+            std::vector<comp_plan> plans_hca,
+            std::vector<llama_dsv4_ced_plan> ced_plans);
+
+    // ENC_REPLAY constructor (SWA-only write, read-only global KV, optional csa_state persist)
+    llama_kv_cache_dsv4_context(
+            llama_kv_cache_dsv4 * kv,
+            slot_info_vec_t sinfos_raw_swa_write,
+            slot_info_vec_t sinfos_raw_swa_read,
+            std::vector<llama_ubatch> ubatches,
+            std::vector<llama_ubatch> ubatches_raw,
+            std::vector<comp_plan> plans_csa,
             std::vector<comp_plan> plans_hca,
             std::vector<llama_dsv4_ced_plan> ced_plans);
 

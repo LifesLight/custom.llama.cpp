@@ -1155,7 +1155,7 @@ struct common_batch {
     int32_t n_pos = 1; // positions per embedding entry, GGML_MROPE_SECTIONS for MROPE/IMROPE
 
     common_batch() = default;
-    common_batch(struct llama_context * ctx);
+    common_batch(struct llama_context * ctx, int32_t n_tokens_max = 0);
 
     llama_batch_ext * get() { return get_sub_batch(0, size()); }
 

@@ -3085,6 +3085,253 @@ int llama_context::ced_flush_decoder_run(const std::vector<ced_flush_req> & reqs
     return 0;
 }
 
+uint32_t llama_context::dsv4_swa_rollback_window() const {
+    const auto * kv_dsv4 = get_kv_dsv4();
+    if (!kv_dsv4 || !kv_dsv4->ced_enabled() || !llama_dsv41_swa_rollback_env_enabled()) {
+        return 0;
+    }
+    if (!cparams.causal_attn || cparams.embeddings || cparams.embeddings_nextn || cparams.training ||
+            cparams.ctx_type != LLAMA_CONTEXT_TYPE_DEFAULT) {
+        return 0;
+    }
+
+    const int32_t  L_dec     = kv_dsv4->get_ced_dec_layer();
+    const uint32_t n_swa     = kv_dsv4->get_ced_n_swa();
+    const uint32_t tail_need = kv_dsv4->get_ced_tail_cap();
+    if (L_dec <= 0 || n_swa == 0 || tail_need == 0) {
+        return 0;
+    }
+
+    const auto & hparams = model.hparams;
+    const uint32_t engram_pad = (hparams.ple_n_heads > 0 && hparams.is_ple(0) && hparams.ple_ngram_size > 1)
+        ? (hparams.ple_ngram_size - 1) : 0;
+    return tail_need + (uint32_t) L_dec * (n_swa - 1) + engram_pad;
+}
+
+int llama_context::dsv4_swa_rollback_replay(
+        llama_seq_id seq_id,
+        llama_pos target_pos,
+        const llama_batch_ext & batch_inp) {
+    const uint32_t win = dsv4_swa_rollback_window();
+    if (win == 0) {
+        return -1;
+    }
+
+    auto * kv_dsv4 = get_kv_dsv4();
+    if (!kv_dsv4 || seq_id < 0 || (uint32_t) seq_id >= cparams.n_seq_max || target_pos < 0) {
+        return -1;
+    }
+
+    const llama_pos cur_max = kv_dsv4->seq_pos_max(seq_id);
+    if (cur_max < target_pos) {
+        LLAMA_LOG_ERROR("%s: seq %d target_pos %d exceeds cached pos_max %d\n", __func__, seq_id, target_pos, cur_max);
+        return -1;
+    }
+
+    if (target_pos == cur_max && kv_dsv4->get_rs_idx()[seq_id] == 0) {
+        return 0;
+    }
+
+    const uint32_t n_total = (uint32_t) batch_inp.tokens.size();
+    if (n_total == 0) {
+        LLAMA_LOG_ERROR("%s: empty replay batch\n", __func__);
+        return -1;
+    }
+    if (batch_inp.n_embd > 0 && batch_inp.n_embd != batch_inp.n_embd_inp) {
+        LLAMA_LOG_ERROR("%s: embd row width %zu does not match %zu\n", __func__, batch_inp.n_embd, batch_inp.n_embd_inp);
+        return -1;
+    }
+
+    const llama_pos first_pos = batch_inp.tokens[0].pos[0];
+    const llama_pos last_pos  = batch_inp.tokens.back().pos[0];
+    for (uint32_t i = 0; i < n_total; ++i) {
+        const auto & tok = batch_inp.tokens[i];
+        if (tok.seq_ids.size() != 1 || *tok.seq_ids.begin() != seq_id ||
+                tok.embd_row >= 0 || tok.has_state || tok.state_row >= 0 ||
+                tok.pos[0] != first_pos + (llama_pos) i) {
+            LLAMA_LOG_ERROR("%s: invalid replay entry at index %u (seq_count=%zu, pos=%d, expected=%d)\n",
+                    __func__, i, tok.seq_ids.size(), tok.pos[0], first_pos + (llama_pos) i);
+            return -1;
+        }
+    }
+
+    const llama_pos p_start = std::max<llama_pos>(0, target_pos - (llama_pos) win + 1);
+    const llama_pos p_h_min = std::max<llama_pos>(0, target_pos - (llama_pos) kv_dsv4->get_ced_tail_cap() + 1);
+    if (first_pos < 0 || first_pos > p_start || last_pos != target_pos) {
+        LLAMA_LOG_ERROR("%s: replay range [%d, %d] does not cover [%d, %d]\n",
+                __func__, first_pos, last_pos, p_start, target_pos);
+        return -1;
+    }
+
+    synchronize();
+    if (!embd_seq.empty()) {
+        embd_seq.clear();
+    }
+
+    const int64_t t_start_us = ggml_time_us();
+
+    kv_dsv4->swa_rollback_prepare(seq_id, target_pos);
+    ced_clear_layer_inp_status(seq_id);
+
+    {
+        struct replay_pos_guard {
+            llama_kv_cache_dsv4 * kv;
+            llama_seq_id seq_id;
+            replay_pos_guard(llama_kv_cache_dsv4 * kv, llama_seq_id seq_id, llama_pos pos) : kv(kv), seq_id(seq_id) {
+                kv->set_replay_pos_max(seq_id, pos);
+            }
+            ~replay_pos_guard() {
+                kv->set_replay_pos_max(seq_id, -1);
+            }
+        } guard(kv_dsv4, seq_id, target_pos);
+
+        if (!sched_reserve_for_batch(std::min(n_total, cparams.n_batch), batch_inp.n_embd > 0, false, true)) {
+            kv_dsv4->seq_rm(seq_id, -1, -1);
+            return -2;
+        }
+    }
+
+    memory_update(false);
+
+    const uint32_t n_embd_c   = kv_dsv4->get_ced_n_embd();
+    const uint32_t hc_c       = kv_dsv4->get_ced_hc_mult();
+    const size_t   h_stride_c = (size_t) hc_c * n_embd_c;
+    const uint32_t chunk_cap  = std::max<uint32_t>(1, std::min(cparams.n_batch, cparams.n_ubatch));
+
+    std::vector<float>     h_host;
+    std::vector<float>     pre_host;
+    std::vector<llama_pos> pos_buf;
+    std::vector<int8_t>    is_embd_buf;
+
+    int32_t n_ubatches = 0;
+
+    for (uint32_t off = 0; off < n_total; off += chunk_cap) {
+        const uint32_t n_chunk = std::min(chunk_cap, n_total - off);
+
+        std::unique_ptr<llama_batch_ext> sub_ptr;
+        const llama_batch_ext * cur_batch = &batch_inp;
+        if (n_chunk < n_total) {
+            sub_ptr = std::make_unique<llama_batch_ext>(this, n_chunk);
+            sub_ptr->tokens.reserve(n_chunk);
+            for (uint32_t i = 0; i < n_chunk; ++i) {
+                const auto & src = batch_inp.tokens[off + i];
+                const int32_t idx = sub_ptr->add_token(seq_id);
+                GGML_ASSERT(idx == (int32_t) i);
+                if (src.id != LLAMA_TOKEN_NULL) {
+                    if (!sub_ptr->set_token_id(idx, src.id)) {
+                        kv_dsv4->seq_rm(seq_id, -1, -1);
+                        return -1;
+                    }
+                }
+                if (!sub_ptr->set_token_pos(idx, src.pos.data())) {
+                    kv_dsv4->seq_rm(seq_id, -1, -1);
+                    return -1;
+                }
+                if (src.has_embd) {
+                    if (!sub_ptr->set_token_embd(idx, { batch_inp.embd.data() + src.embd_off, 1, batch_inp.n_embd })) {
+                        kv_dsv4->seq_rm(seq_id, -1, -1);
+                        return -1;
+                    }
+                }
+            }
+            cur_batch = sub_ptr.get();
+        }
+
+        if (!balloc->init(*cur_batch, model.vocab, false)) {
+            LLAMA_LOG_ERROR("%s: failed to initialize replay chunk at offset %u\n", __func__, off);
+            kv_dsv4->seq_rm(seq_id, -1, -1);
+            return -1;
+        }
+
+        auto mc = kv_dsv4->init_enc_replay(seq_id, target_pos, p_h_min, *balloc, cparams.n_ubatch);
+        if (!mc || mc->get_status() != LLAMA_MEMORY_STATUS_SUCCESS) {
+            LLAMA_LOG_ERROR("%s: failed to prepare replay memory context at offset %u\n", __func__, off);
+            kv_dsv4->seq_rm(seq_id, -1, -1);
+            return -2;
+        }
+
+        do {
+            const auto & ubatch = mc->get_ubatch();
+
+            n_outputs = 0;
+
+            ggml_status status;
+            monitor_ub_kind = LLAMA_MONITOR_UB_ENCODER;
+            const auto * res = process_ubatch(ubatch, ctx_type_to_graph_type(cparams.ctx_type), mc.get(), status);
+            monitor_ub_kind = LLAMA_MONITOR_UB_FULL;
+            if (!res) {
+                kv_dsv4->seq_rm(seq_id, -1, -1);
+                switch (status) {
+                    case GGML_STATUS_ABORTED:      return  2;
+                    case GGML_STATUS_ALLOC_FAILED: return -2;
+                    case GGML_STATUS_FAILED:       return -3;
+                    case GGML_STATUS_SUCCESS:      GGML_ABORT("should not happen");
+                }
+            }
+
+            ++n_ubatches;
+
+            if (ubatch.pos[ubatch.n_tokens - 1] >= p_h_min) {
+                ggml_tensor * t_h   = res->get_ced_h();
+                ggml_tensor * t_pre = res->get_ced_pre();
+                GGML_ASSERT(t_h != nullptr && t_pre != nullptr);
+                GGML_ASSERT(ubatch.equal_seqs() && ubatch.n_seqs == 1 && ubatch.n_seq_tokens > 0);
+
+                const uint32_t keep = (uint32_t) t_h->ne[2];
+                const uint32_t drop = ubatch.n_seq_tokens - keep;
+                GGML_ASSERT(keep > 0 && keep <= ubatch.n_seq_tokens);
+                GGML_ASSERT((uint32_t) t_pre->ne[1] == keep);
+
+                h_host.resize((size_t) keep * h_stride_c);
+                pre_host.resize((size_t) keep * hc_c);
+
+                ggml_backend_t b_h   = ggml_backend_sched_get_tensor_backend(sched.get(), t_h);
+                ggml_backend_t b_pre = ggml_backend_sched_get_tensor_backend(sched.get(), t_pre);
+                GGML_ASSERT(b_h != nullptr && b_pre != nullptr);
+                ggml_backend_tensor_get_async(b_h,   t_h,   h_host.data(),   0, ggml_nbytes(t_h));
+                ggml_backend_tensor_get_async(b_pre, t_pre, pre_host.data(), 0, ggml_nbytes(t_pre));
+                ggml_backend_sched_synchronize(sched.get());
+
+                pos_buf.resize(keep);
+                is_embd_buf.resize(keep);
+                for (uint32_t k = 0; k < keep; ++k) {
+                    pos_buf[k]     = ubatch.pos[drop + k];
+                    const bool is_emb = !ubatch.token || (ubatch.is_mixed() && ubatch.type[drop + k]);
+                    is_embd_buf[k] = is_emb ? 1 : 0;
+                }
+                kv_dsv4->ced_push_tail(seq_id, h_host.data(), pre_host.data(), pos_buf.data(), is_embd_buf.data(), keep);
+            }
+        } while (mc->next());
+    }
+
+    const int32_t L_dec   = kv_dsv4->get_ced_dec_layer();
+    const int32_t n_layer = (int32_t) model.hparams.n_layer();
+    bool has_any_li = false;
+    bool has_enc_li = false;
+    for (size_t il = 0; il < cparams.embeddings_layer_inp.size(); ++il) {
+        if (cparams.embeddings_layer_inp[il]) {
+            has_any_li = true;
+            if ((int32_t) il < L_dec || (int32_t) il >= n_layer) {
+                has_enc_li = true;
+            }
+        }
+    }
+    const bool want_li_ced = has_any_li && !has_enc_li && cparams.embeddings_layer_inp_tail > 0 &&
+                             cparams.embeddings_layer_inp_tail <= cparams.n_batch;
+    if (want_li_ced && (size_t) seq_id < ced_li_status.size()) {
+        ced_li_status[seq_id] = { 0, -1, 0, 0 };
+    }
+
+    n_outputs = 0;
+    output_swaps.clear();
+    embd_batch_idxs.clear();
+
+    const double t_ms = (ggml_time_us() - t_start_us) / 1000.0;
+    LLAMA_LOG_INFO("%s: seq %d SWA rollback -> pos %d (%u tokens [%d..%d] in %d ubatches, %.1f ms)\n",
+            __func__, seq_id, target_pos, n_total, first_pos, target_pos, n_ubatches, t_ms);
+    return 0;
+}
+
 bool llama_context::supports_embd_row() const {
     // the DFlash/DSpark decoder graphs read the device buffer
     if (model.arch != LLM_ARCH_DFLASH) {
@@ -7364,6 +7611,21 @@ int32_t llama_ced_layer_inp_status(
 
 void llama_ced_clear_layer_inp_status(llama_context * ctx, llama_seq_id seq_id) {
     ctx->ced_clear_layer_inp_status(seq_id);
+}
+
+uint32_t llama_dsv4_swa_rollback_window(const struct llama_context * ctx) {
+    return ctx ? ctx->dsv4_swa_rollback_window() : 0;
+}
+
+int32_t llama_dsv4_swa_rollback_replay(
+        struct llama_context * ctx,
+        llama_seq_id seq_id,
+        llama_pos target_pos,
+        struct llama_batch_ext * batch) {
+    if (!ctx || !batch) {
+        return -1;
+    }
+    return ctx->dsv4_swa_rollback_replay(seq_id, target_pos, *batch);
 }
 
 bool llama_supports_embd_row(const llama_context * ctx) {

@@ -129,6 +129,7 @@ struct llama_batch_ext {
     std::vector<float> state;
 
     llama_batch_ext(llama_context * ctx);
+    llama_batch_ext(llama_context * ctx, size_t n_tokens_max);
 
     // build without a llama_context, used by tests
     llama_batch_ext(

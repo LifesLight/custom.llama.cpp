@@ -1067,7 +1067,8 @@ extern "C" {
         size_t n_embd; // size of one row
     };
 
-    LLAMA_API struct llama_batch_ext * llama_batch_ext_init (struct llama_context * ctx);
+    LLAMA_API struct llama_batch_ext * llama_batch_ext_init    (struct llama_context * ctx);
+    LLAMA_API struct llama_batch_ext * llama_batch_ext_init_max(struct llama_context * ctx, size_t n_tokens_max);
     LLAMA_API void                     llama_batch_ext_free (struct llama_batch_ext * batch);
     LLAMA_API void                     llama_batch_ext_clear(struct llama_batch_ext * batch);
 
@@ -1279,6 +1280,21 @@ extern "C" {
 
     // Resets CED layer-input capture status for seq_id after consuming flushed buffers.
     LLAMA_API void llama_ced_clear_layer_inp_status(struct llama_context * ctx, llama_seq_id seq_id);
+
+    // DeepSeek-V4.1 exact SWA rollback via read-only global KV encoder replay.
+    // Returns the required replay window in tokens (0 if unsupported or disabled via LLAMA_DSV41_SWA_ROLLBACK=0).
+    LLAMA_API uint32_t llama_dsv4_swa_rollback_window(const struct llama_context * ctx);
+
+    // Roll back seq_id in-place to target_pos (keeping global KV [0..target_pos]) by replaying batch
+    // through the encoder layers with read-only global KV to regenerate exact SWA KV, csa_state, and CED tail.
+    // batch must contain seq_id's consecutive tokens/embeddings ending at target_pos with first pos <= max(0, target_pos - window + 1).
+    // Leaves seq_id in a valid deferred-CED state ready for subsequent llama_process() calls starting at target_pos + 1.
+    // Returns 0 on success, 2 on abort, < 0 on error (on failure, seq_id is cleared).
+    LLAMA_API int32_t llama_dsv4_swa_rollback_replay(
+            struct llama_context * ctx,
+            llama_seq_id seq_id,
+            llama_pos target_pos,
+            struct llama_batch_ext * batch);
 
     // Whether decode accepts entries added with llama_batch_ext_add_embd_row()
     // (needs a DFlash/DSpark decoder context whose ctx_other has a layer input device buffer).

@@ -2210,7 +2210,8 @@ bool common_replay_last_token(struct llama_context * ctx, llama_token last_token
     return true;
 }
 
-common_batch::common_batch(llama_context * ctx) : batch(llama_batch_ext_init(ctx)) {
+common_batch::common_batch(llama_context * ctx, int32_t n_tokens_max) :
+        batch(n_tokens_max > 0 ? llama_batch_ext_init_max(ctx, (size_t) n_tokens_max) : llama_batch_ext_init(ctx)) {
     const auto rope_type = llama_model_rope_type(llama_get_model(ctx));
     n_pos = rope_type == LLAMA_ROPE_TYPE_MROPE || rope_type == LLAMA_ROPE_TYPE_IMROPE ? GGML_MROPE_SECTIONS : 1;
 }

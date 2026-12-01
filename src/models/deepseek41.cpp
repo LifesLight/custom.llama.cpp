@@ -360,6 +360,7 @@ public:
     int32_t  ced_in_start      = 0;
     int32_t  ced_li_start      = -1;
     uint32_t ced_tail_keep_max = 0;
+    bool     ced_comp_read_only = false;
     int64_t  ced_n_outputs     = -1;
 
     const llama_model_deepseek41 & model;
@@ -461,6 +462,7 @@ bool llm_graph_input_dsv41::can_reuse(const llm_graph_params & params) {
     if (ced.mode != ced_mode || ced.k_start != ced_k_start || ced.o_start != ced_o_start ||
             ced.dec_has_vl != ced_dec_has_vl || ced.dec_all_vl != ced_dec_all_vl ||
             ced.li_start != ced_li_start || ced.tail_keep_max != ced_tail_keep_max ||
+            ced.comp_read_only != ced_comp_read_only ||
             ced_n_outputs != (int64_t) params.n_outputs) {
         return false;
     }
@@ -567,7 +569,18 @@ void llama_model_deepseek41::graph::build_comp_kv_write(
     const auto * comp_ctx   = ratio == 2 ? inp_dsv4->mctx->get_csa()       : inp_dsv4->mctx->get_hca();
     const auto * comp_state = ratio == 2 ? inp_dsv4->mctx->get_csa_state() : inp_dsv4->mctx->get_hca_state();
 
-    if (!ci.state_pos) {
+    if (!ci.state_pos && !ci.state_persist_src_idxs) {
+        return;
+    }
+
+    if (!ci.state_write_idxs && !ci.state_restore_src_idxs && !ci.state_snapshot_src_idxs) {
+        if (ci.state_persist_src_idxs && ci.state_persist_dst_idxs) {
+            ggml_tensor * cur_p   = ggml_get_rows(ctx0, cur, ci.state_persist_src_idxs);
+            ggml_tensor * p_kv    = build_lora_mm(layer.attn_comp_wkv, cur_p);
+            ggml_tensor * p_score = ratio > 1 ? build_lora_mm(layer.attn_comp_wgate, cur_p) : ggml_fill(ctx0, p_kv, 0.0f);
+            ggml_build_forward_expand(gf, comp_state->cpy_kv   (ctx0, p_kv,    ci.state_persist_dst_idxs, il));
+            ggml_build_forward_expand(gf, comp_state->cpy_score(ctx0, p_score, ci.state_persist_dst_idxs, il));
+        }
         return;
     }
 
@@ -1040,9 +1053,10 @@ llama_model_deepseek41::graph::graph(const llm_graph_params & params) :
     inp41->ced_o_start       = ced.o_start;
     inp41->ced_dec_has_vl    = ced.dec_has_vl;
     inp41->ced_dec_all_vl    = ced.dec_all_vl;
-    inp41->ced_li_start      = ced.li_start;
-    inp41->ced_tail_keep_max = ced.tail_keep_max;
-    inp41->ced_n_outputs     = n_outputs;
+    inp41->ced_li_start       = ced.li_start;
+    inp41->ced_tail_keep_max  = ced.tail_keep_max;
+    inp41->ced_comp_read_only = ced.comp_read_only;
+    inp41->ced_n_outputs      = n_outputs;
 
     const int64_t hc = hparams.dsv4_hc_mult;
     ggml_tensor * inpL     = nullptr;
@@ -1262,12 +1276,14 @@ llama_model_deepseek41::graph::graph(const llm_graph_params & params) :
         ggml_build_forward_expand(gf, out_h);
         ggml_build_forward_expand(gf, out_pre);
 
-        ggml_tensor * cur = build_hc_pre(inpL, pre_prev, L_dec);
-        cb(cur, "hc_attn_pre", L_dec);
-        cur = build_norm(cur, model.layers[L_dec].attn_norm, nullptr, LLM_NORM_RMS, L_dec);
-        cb(cur, "attn_norm", L_dec);
-        build_comp_kv_write(model, inp_dsv4, cur, L_dec);
-        build_comp_kv_mirrors(model, inp_dsv4, L_dec);
+        if (!ced.comp_read_only) {
+            ggml_tensor * cur = build_hc_pre(inpL, pre_prev, L_dec);
+            cb(cur, "hc_attn_pre", L_dec);
+            cur = build_norm(cur, model.layers[L_dec].attn_norm, nullptr, LLM_NORM_RMS, L_dec);
+            cb(cur, "attn_norm", L_dec);
+            build_comp_kv_write(model, inp_dsv4, cur, L_dec);
+            build_comp_kv_mirrors(model, inp_dsv4, L_dec);
+        }
 
         res->add_input(std::move(inp41));
         return;

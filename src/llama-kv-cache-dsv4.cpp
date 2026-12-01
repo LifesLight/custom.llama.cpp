@@ -31,6 +31,11 @@ bool llama_dsv41_ced_env_enabled() {
     return !v || atoi(v) != 0;
 }
 
+bool llama_dsv41_swa_rollback_env_enabled() {
+    const char * v = getenv("LLAMA_DSV41_SWA_ROLLBACK");
+    return !v || atoi(v) != 0;
+}
+
 static uint32_t dsv4_comp_size(uint32_t kv_size, uint32_t ratio) {
     return std::max<uint32_t>(1, (kv_size + ratio - 1)/ratio);
 }
@@ -1256,7 +1261,8 @@ llama_kv_cache_dsv4::llama_kv_cache_dsv4(
     n_rs_seq(n_rs_seq),
     ced_dec_layer((model.arch == LLM_ARCH_DEEPSEEK41 && llama_dsv41_ced_env_enabled()) ? model.hparams.dsv41_ced_dec_layer : -1),
     rs_idx(n_seq_max, 0),
-    rs_max(n_seq_max, 0) {
+    rs_max(n_seq_max, 0),
+    replay_pos_max(n_seq_max, -1) {
 
     const layer_filter_cb filter_raw = [&](int32_t il) {
         if (filter && !filter(il)) {
@@ -1684,6 +1690,133 @@ llama_memory_context_ptr llama_kv_cache_dsv4::init_dec_only(
             std::move(ced_plans));
 }
 
+llama_memory_context_ptr llama_kv_cache_dsv4::init_enc_replay(
+        llama_seq_id seq_id,
+        llama_pos target_pos,
+        llama_pos p_h_min,
+        llama_batch_allocr & balloc,
+        uint32_t n_ubatch) {
+    if (!ced_enabled() || seq_id < 0 || (uint32_t) seq_id >= n_seq_max || target_pos < 0) {
+        return std::make_unique<llama_kv_cache_dsv4_context>(LLAMA_MEMORY_STATUS_FAILED_PREPARE);
+    }
+
+    const auto & batch = balloc.get_batch();
+    if (dsv4_batch_has_coupled(batch)) {
+        return std::make_unique<llama_kv_cache_dsv4_context>(LLAMA_MEMORY_STATUS_FAILED_PREPARE);
+    }
+
+    const bool raw_per_seq  = kv_raw->get_base()->get_n_stream() != 1;
+    const bool comp_per_seq = csa_state->get_n_stream() > 1;
+
+    balloc.split_reset();
+    std::vector<llama_ubatch> ubatches;
+    while (true) {
+        llama_ubatch ubatch = balloc.split_equal(n_ubatch, raw_per_seq || comp_per_seq, 0);
+        if (ubatch.n_tokens == 0) {
+            break;
+        }
+        ubatches.push_back(std::move(ubatch)); // NOLINT
+    }
+    if (ubatches.empty() || balloc.get_n_used() < balloc.get_n_tokens()) {
+        return std::make_unique<llama_kv_cache_dsv4_context>(LLAMA_MEMORY_STATUS_FAILED_PREPARE);
+    }
+
+    auto ubatches_raw = dsv4_build_raw_write_ubatches(ubatches);
+    auto sinfos_raw_swa_write = kv_raw->get_swa()->prepare(ubatches_raw);
+    if (sinfos_raw_swa_write.empty()) {
+        return std::make_unique<llama_kv_cache_dsv4_context>(LLAMA_MEMORY_STATUS_FAILED_PREPARE);
+    }
+    auto sinfos_raw_swa_read = dsv4_build_raw_read_sinfos(sinfos_raw_swa_write, ubatches);
+
+    const uint32_t  ratio_csa       = csa_state->get_ratio();
+    const uint32_t  kv_csa_size     = kv_csa->get_size();
+    const uint32_t  state_size      = csa_state->get_state_size();
+    const llama_pos p_persist_start = std::max<llama_pos>(0, target_pos + 1 - (llama_pos) state_size);
+    const int64_t   stream_off      = dsv4_stream_offset(csa_state->get_n_stream(), seq_id, state_size);
+
+    std::vector<llama_kv_cache_dsv4_context::comp_plan> plans_csa(ubatches.size());
+    std::vector<llama_kv_cache_dsv4_context::comp_plan> plans_hca(ubatches.size());
+    std::vector<llama_dsv4_ced_plan>                    ced_plans(ubatches.size());
+
+    struct persist_row {
+        int32_t dst;
+        int32_t src;
+    };
+
+    for (size_t u = 0; u < ubatches.size(); ++u) {
+        const auto & ub = ubatches[u];
+        auto & plan = plans_csa[u];
+        plan.n_stream = dsv4_comp_graph_n_stream(ub, csa_state->get_n_stream());
+        plan.n_visible.resize(ub.n_tokens);
+
+        std::vector<persist_row> persist_rows;
+
+        int64_t max_nv = 0;
+        uint32_t n_keep = 0;
+        for (uint32_t i = 0; i < ub.n_tokens; ++i) {
+            const llama_pos pos = ub.pos[i];
+            const int64_t nv = pos >= 0 ? (int64_t) (pos + 1) / ratio_csa : 0;
+            plan.n_visible[i] = (int32_t) nv;
+            max_nv = std::max(max_nv, nv);
+
+            if (pos >= p_persist_start && pos <= target_pos) {
+                persist_rows.push_back({ (int32_t) (stream_off + pos % state_size), (int32_t) i });
+            }
+            if (pos >= p_h_min && pos <= target_pos) {
+                n_keep++;
+            }
+        }
+        std::sort(persist_rows.begin(), persist_rows.end(),
+                [](const persist_row & a, const persist_row & b) {
+                    return a.dst < b.dst;
+                });
+        for (const persist_row & row : persist_rows) {
+            plan.state_persist_src_idxs.push_back(row.src);
+            plan.state_persist_dst_idxs.push_back(row.dst);
+        }
+        plan.n_kv = std::min<int64_t>(kv_csa_size, std::max<int64_t>(GGML_PAD(max_nv, 256u), 256));
+        if (const uint32_t n_cells = llama_memory_reserve_n_cells(); n_cells > 0) {
+            plan.n_kv = std::min<int64_t>(kv_csa_size, std::max<int64_t>(plan.n_kv, GGML_PAD((n_cells + ratio_csa - 1) / ratio_csa, 256u)));
+        }
+
+        plans_hca[u].n_stream = plan.n_stream;
+        plans_hca[u].n_kv     = 0;
+
+        ced_plans[u].mode           = LLAMA_DSV4_CED_ENC_ONLY;
+        ced_plans[u].comp_read_only = true;
+        ced_plans[u].tail_keep_max  = n_keep > 0 ? std::min<uint32_t>(n_keep, ced_tail_cap) : 1u;
+    }
+
+    return std::make_unique<llama_kv_cache_dsv4_context>(
+            this,
+            std::move(sinfos_raw_swa_write),
+            std::move(sinfos_raw_swa_read),
+            std::move(ubatches),
+            std::move(ubatches_raw),
+            std::move(plans_csa),
+            std::move(plans_hca),
+            std::move(ced_plans));
+}
+
+void llama_kv_cache_dsv4::swa_rollback_prepare(llama_seq_id seq_id, llama_pos target_pos) {
+    GGML_ASSERT(ced_enabled());
+    GGML_ASSERT(seq_id >= 0 && (uint32_t) seq_id < n_seq_max);
+    GGML_ASSERT(target_pos >= 0);
+
+    kv_raw->get_base()->seq_rm(seq_id, target_pos + 1, -1);
+    kv_raw->get_swa()->seq_rm(seq_id, -1, -1);
+    ced_reset_dec_seq(seq_id);
+    ced_clear_tail(seq_id, false);
+    rs_idx[seq_id] = 0;
+    rs_max[seq_id] = 0;
+}
+
+void llama_kv_cache_dsv4::set_replay_pos_max(llama_seq_id seq_id, llama_pos pos) {
+    if (seq_id >= 0 && (uint32_t) seq_id < n_seq_max) {
+        replay_pos_max[seq_id] = pos;
+    }
+}
+
 llama_memory_context_ptr llama_kv_cache_dsv4::init_full_enc_only() {
     return std::make_unique<llama_kv_cache_dsv4_context>(this, LLAMA_DSV4_CED_ENC_ONLY);
 }
@@ -1718,6 +1851,7 @@ void llama_kv_cache_dsv4::clear(bool data) {
         kv_raw_dec->clear(true);
         ced_clear_tail(-1, data);
     }
+    std::fill(replay_pos_max.begin(), replay_pos_max.end(), -1);
     clear_compressed(-1, true); // DSV4 compressed buffers must never expose stale/uninit rows
 }
 
@@ -1781,6 +1915,11 @@ bool llama_kv_cache_dsv4::seq_rm(llama_seq_id seq_id, llama_pos p0, llama_pos p1
     }
 
     if (res) {
+        if (seq_id >= 0 && (uint32_t) seq_id < n_seq_max) {
+            replay_pos_max[seq_id] = -1;
+        } else {
+            std::fill(replay_pos_max.begin(), replay_pos_max.end(), -1);
+        }
         clear_compressed(seq_id, true);
     }
 
@@ -1831,6 +1970,7 @@ void llama_kv_cache_dsv4::seq_keep(llama_seq_id seq_id) {
             kv_raw_dec->seq_rm(id, -1, -1);
             ced_clear_tail(id, false);
         }
+        replay_pos_max[id] = -1;
         clear_compressed(id, true);
     }
 }
@@ -1865,7 +2005,11 @@ llama_pos llama_kv_cache_dsv4::seq_pos_max(llama_seq_id seq_id) const {
         return -1;
     }
 
-    return kv_raw->seq_pos_max(seq_id);
+    const llama_pos p = kv_raw->seq_pos_max(seq_id);
+    if (p < 0 && replay_pos_max[seq_id] >= 0) {
+        return replay_pos_max[seq_id];
+    }
+    return p;
 }
 
 std::map<ggml_backend_buffer_type_t, size_t> llama_kv_cache_dsv4::memory_breakdown() const {
@@ -2877,6 +3021,53 @@ llama_kv_cache_dsv4_context::llama_kv_cache_dsv4_context(
     kv(kv) {
     default_ced_plan.mode = LLAMA_DSV4_CED_DEC_ONLY;
     // IMPORTANT: Do NOT call update_rs_for_ubatches() in DEC_ONLY!
+}
+
+llama_kv_cache_dsv4_context::llama_kv_cache_dsv4_context(
+        llama_kv_cache_dsv4 * kv,
+        slot_info_vec_t sinfos_raw_swa_write,
+        slot_info_vec_t sinfos_raw_swa_read,
+        std::vector<llama_ubatch> ubatches,
+        std::vector<llama_ubatch> ubatches_raw,
+        std::vector<comp_plan> plans_csa,
+        std::vector<comp_plan> plans_hca,
+        std::vector<llama_dsv4_ced_plan> ced_plans) :
+    ubatches(std::move(ubatches)),
+    plans_csa(std::move(plans_csa)),
+    plans_hca(std::move(plans_hca)),
+    ced_plans(std::move(ced_plans)),
+    ctx_raw(std::make_unique<llama_kv_cache_dsv4_raw_context>(
+                kv->get_raw(),
+                nullptr,
+                kv->get_ced_dec_layer(),
+                slot_info_vec_t{},
+                std::move(sinfos_raw_swa_write),
+                std::move(sinfos_raw_swa_read),
+                slot_info_vec_t{},
+                slot_info_vec_t{},
+                this->ubatches,
+                std::move(ubatches_raw),
+                std::vector<llama_ubatch>{})),
+    ctx_csa_mem(nullptr),
+    ctx_hca_mem(nullptr),
+    ctx_lid_mem(nullptr),
+    ctx_csa(std::make_unique<llama_kv_cache_dsv4_comp_context>(
+                kv->get_csa(),
+                dsv4_build_comp_sinfos(this->ubatches, kv->get_csa()->get_n_stream()),
+                this->ubatches)),
+    ctx_hca(std::make_unique<llama_kv_cache_dsv4_comp_context>(
+                kv->get_hca(),
+                dsv4_build_comp_sinfos(this->ubatches, kv->get_hca()->get_n_stream()),
+                this->ubatches)),
+    ctx_lid(nullptr),
+    csa_state(kv->get_csa_state()),
+    hca_state(kv->get_hca_state()),
+    lid_state(kv->get_lid_state()),
+    status(ctx_raw->get_status()),
+    kv(kv) {
+    default_ced_plan.mode = LLAMA_DSV4_CED_ENC_ONLY;
+    default_ced_plan.comp_read_only = true;
+    // IMPORTANT: Do NOT call update_rs_for_ubatches() in ENC_REPLAY!
 }
 
 llama_kv_cache_dsv4_context::~llama_kv_cache_dsv4_context() = default;

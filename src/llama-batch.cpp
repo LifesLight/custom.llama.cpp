@@ -1211,7 +1211,10 @@ size_t llama_batch_ext_select_n_embd_state(llama_context_type ctx_type, const ll
 }
 
 llama_batch_ext::llama_batch_ext(llama_context * ctx) :
-        n_tokens_max(llama_n_batch(ctx)),
+        llama_batch_ext(ctx, llama_n_batch(ctx)) {}
+
+llama_batch_ext::llama_batch_ext(llama_context * ctx, size_t n_tokens_max) :
+        n_tokens_max(n_tokens_max),
         n_embd_inp(llama_batch_ext_select_n_embd_inp(ctx->get_cparams().ctx_type, llama_get_model(ctx)->arch, llama_get_model(ctx)->hparams)),
         n_embd_inp_enc(llama_get_model(ctx)->hparams.n_embd_inp_enc()),
         n_embd_state(llama_batch_ext_select_n_embd_state(ctx->get_cparams().ctx_type, llama_get_model(ctx)->hparams)),
@@ -1434,6 +1437,10 @@ bool llama_batch_ext::set_decision_order(int32_t idx, int32_t order) {
 
 llama_batch_ext * llama_batch_ext_init(llama_context * ctx) {
     return new llama_batch_ext(ctx);
+}
+
+llama_batch_ext * llama_batch_ext_init_max(llama_context * ctx, size_t n_tokens_max) {
+    return new llama_batch_ext(ctx, n_tokens_max);
 }
 
 void llama_batch_ext_free(llama_batch_ext * batch) {
