@@ -58,7 +58,7 @@
 constexpr int HTTP_POLLING_SECONDS = 1;
 
 #if defined(__linux__)
-static bool server_run_resume_hook(std::vector<std::string> & args, int timeout_seconds) {
+static bool server_run_resume_hook(std::vector<std::string> & args, int timeout_seconds, bool quiet = false) {
     std::vector<char *> argv;
     argv.reserve(args.size() + 1);
     for (auto & arg : args) {
@@ -96,9 +96,17 @@ static bool server_run_resume_hook(std::vector<std::string> & args, int timeout_
                 return true;
             }
             if (WIFEXITED(status)) {
-                SRV_WRN("CUDA resume hook exited with status %d\n", WEXITSTATUS(status));
+                if (quiet) {
+                    SRV_DBG("CUDA resume hook exited with status %d\n", WEXITSTATUS(status));
+                } else {
+                    SRV_WRN("CUDA resume hook exited with status %d\n", WEXITSTATUS(status));
+                }
             } else if (WIFSIGNALED(status)) {
-                SRV_WRN("CUDA resume hook stopped by signal %d\n", WTERMSIG(status));
+                if (quiet) {
+                    SRV_DBG("CUDA resume hook stopped by signal %d\n", WTERMSIG(status));
+                } else {
+                    SRV_WRN("CUDA resume hook stopped by signal %d\n", WTERMSIG(status));
+                }
             }
             return false;
         }
@@ -1321,6 +1329,7 @@ private:
     ggml_backend_cuda_suspend_target_t gpu_suspend_target = nullptr;
     ggml_backend_cuda_suspend_release_t gpu_suspend_release = nullptr;
     std::atomic<bool> gpu_suspended{false};
+    bool gpu_resume_waiting_logged = false;
     std::vector<int> gpu_suspend_tasks;
 
     int64_t t_last_load_progress_ms = 0;
@@ -1461,7 +1470,7 @@ private:
         return true;
     }
 
-    bool run_gpu_resume_hook() const {
+    bool run_gpu_resume_hook(bool quiet = false) const {
 #if defined(__linux__)
         std::vector<std::string> args = { params_base.resume_hook };
         for (const auto & device : string_split<std::string>(params_base.suspend_devices, ',')) {
@@ -1483,18 +1492,19 @@ private:
             args.emplace_back("--gpu");
             args.push_back(device + "," + gpu_uuid + "," + std::to_string(restore_bytes));
         }
-        return server_run_resume_hook(args, params_base.resume_hook_timeout);
+        return server_run_resume_hook(args, params_base.resume_hook_timeout, quiet);
 #else
+        GGML_UNUSED(quiet);
         return false;
 #endif
     }
 
     // A failed handoff leaves the model suspended so a later request can retry.
-    const char * resume_gpu(bool run_hook = true) {
+    const char * resume_gpu(bool run_hook = true, bool quiet = false) {
         if (!gpu_suspended) {
             return nullptr;
         }
-        if (run_hook && gpu_suspend_target && !run_gpu_resume_hook()) {
+        if (run_hook && gpu_suspend_target && !run_gpu_resume_hook(quiet)) {
             return "CUDA resume hook failed; model remains suspended";
         }
         if (!gpu_suspend_set(false)) {
@@ -1502,6 +1512,7 @@ private:
             return "Failed to restore CUDA buffers";
         }
         gpu_suspended = false;
+        gpu_resume_waiting_logged = false;
         if (params_base.suspend_free_ram > 0) {
             // the backups are not needed once restored; the RAM lent out comes back in the background, the expert
             // misses fill it, and the most used experts fill the rest when idle (on_idle)
@@ -2296,6 +2307,9 @@ private:
         });
         queue_tasks.on_update_slots([this]() {
             update_slots();
+        });
+        queue_tasks.on_deferred_tick([this]() {
+            return gpu_suspended.load(std::memory_order_relaxed);
         });
         queue_tasks.on_sleeping_state([this](bool sleeping) {
             handle_sleeping_state(sleeping);
@@ -3829,6 +3843,9 @@ private:
                 } else {
                     const char * error = resume_gpu();
                     reply_gpu_suspend(task.id, error == nullptr, error);
+                    if (error == nullptr) {
+                        queue_tasks.pop_deferred_task(-1);
+                    }
                 }
                 break;
             case SERVER_TASK_TYPE_COMPLETION:
@@ -3844,8 +3861,14 @@ private:
                         send_error(task, "GPU suspension in progress", ERROR_TYPE_UNAVAILABLE);
                         break;
                     }
-                    if (const char * error = resume_gpu()) {
-                        send_error(task, error, ERROR_TYPE_UNAVAILABLE);
+                    if (const char * error = resume_gpu(true, gpu_resume_waiting_logged)) {
+                        if (!gpu_resume_waiting_logged) {
+                            SRV_WRN("GPU resume pending (%s); deferring task, id_task = %d\n", error, task.id);
+                            gpu_resume_waiting_logged = true;
+                        } else {
+                            SRV_DBG("GPU resume still pending (%s); deferring task, id_task = %d\n", error, task.id);
+                        }
+                        queue_tasks.defer(std::move(task));
                         break;
                     }
                     if (task.need_sampling() && !decision.can_generate()) {

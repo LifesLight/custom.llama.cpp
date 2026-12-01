@@ -383,6 +383,12 @@ void server_queue::start_loop(int64_t idle_sleep_ms) {
                 if (res) {
                     break; // new task arrived or terminate
                 }
+                if (callback_deferred_tick && !queue_tasks_deferred.empty() && callback_deferred_tick()) {
+                    QUE_DBG("retrying deferred task, id_task = %d\n", queue_tasks_deferred.front().id);
+                    queue_tasks.emplace_front(std::move(queue_tasks_deferred.front()));
+                    queue_tasks_deferred.pop_front();
+                    break;
+                }
                 // otherwise, loop again to check sleeping condition
             }
         }

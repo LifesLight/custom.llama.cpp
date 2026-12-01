@@ -143,12 +143,19 @@ public:
         callback_sleeping_state.push_back(std::move(callback));
     }
 
+    std::function<bool(void)> callback_deferred_tick;
+
     // Register a function called once per idle period: after after_ms without a task and with no task in flight, on
     // the loop thread (so never during update_slots), without mutex_tasks held. It returns false to be called again
     // (about every second) in the same idle period. A new task starts a new idle period
     void on_idle(std::function<bool(void)> callback, int64_t after_ms) {
         callback_idle = std::move(callback);
         idle_after_ms = after_ms;
+    }
+
+    // called on the 1s idle wait tick when deferred tasks are waiting; returns true to pop one deferred task
+    void on_deferred_tick(std::function<bool(void)> callback) {
+        callback_deferred_tick = std::move(callback);
     }
 
 private:
