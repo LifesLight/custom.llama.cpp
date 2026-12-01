@@ -66,6 +66,7 @@ struct llama_context {
 
     // free the GPU expert tier, rebuilt by the next small batch
     void moe_hot_release();
+    void workspace_shrink();
     size_t moe_stream_shrink(size_t bytes);
     size_t moe_stream_grow();
     size_t moe_stream_fill(size_t bytes);

@@ -1574,10 +1574,10 @@ private:
         return (n_batch / (int32_t) n_ubatch) * (int32_t) n_ubatch;
     }
 
-    // before a media encode: the tier frees its banks first, so that the projector fits where it was at load
+    // before a media encode: free the GPU tier and any leftover large prefill workspace so that the projector fits where it was at load
     void restore_mmproj() {
         if (mctx != nullptr && mtmd_device_memory_released(mctx)) {
-            llama_moe_hot_release(ctx_tgt);
+            llama_workspace_shrink(ctx_tgt);
             if (!mtmd_restore_device_memory(mctx)) {
                 SRV_ERR("%s", "failed to restore the mmproj weights\n");
             }
@@ -1679,8 +1679,8 @@ private:
                 std::any_of(slots.begin(), slots.end(), [](const auto & slot) { return slot.is_processing(); })) {
             return;
         }
-        // the GPU expert tier is a cache: freed rather than backed up to host memory, rebuilt after the restore
-        llama_moe_hot_release(ctx_tgt);
+        // the GPU expert tier is a cache: freed (along with any large prefill workspace) rather than backed up to host memory
+        llama_workspace_shrink(ctx_tgt);
         llama_synchronize(ctx_tgt);
         if (ctx_dft) {
             llama_synchronize(ctx_dft);

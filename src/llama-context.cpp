@@ -1334,6 +1334,37 @@ void llama_context::moe_hot_release() {
     }
 }
 
+void llama_context::workspace_shrink() {
+    moe_hot_attempted = false;
+    moe_hot_n_small = 0;
+    const bool need_shrink = sched_decode_workspace > 0 && !sched_workspace_small && !cparams.training;
+    if (!moe_hot && !need_shrink) {
+        return;
+    }
+    synchronize();
+    if (prefill.active) {
+        prefill_end();
+    }
+    if (moe_stream) {
+        moe_stream->set_hot_cpu_max(0);
+    }
+    if (moe_hot) {
+        moe_hot_drop = true;
+    }
+    if (need_shrink) {
+        sched_workspace_small = true;
+    }
+    sched_workspace_recreate = true;
+    sched_need_reserve = true;
+    try {
+        sched_reserve();
+    } catch (const std::exception & e) {
+        sched_need_reserve = true;
+        sched_workspace_recreate = true;
+        LLAMA_LOG_ERROR("workspace_switch: reservation failed: %s\n", e.what());
+    }
+}
+
 void llama_context::sched_reserve() {
     if (!sched_need_reserve) {
         return;
@@ -7516,6 +7547,10 @@ void llama_context::monitor_snapshot(llama_monitor_layer * layers, uint32_t * co
 
 void llama_moe_hot_release(llama_context * ctx) {
     ctx->moe_hot_release();
+}
+
+void llama_workspace_shrink(llama_context * ctx) {
+    ctx->workspace_shrink();
 }
 
 size_t llama_moe_stream_shrink(llama_context * ctx, size_t bytes) {

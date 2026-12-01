@@ -1186,6 +1186,11 @@ extern "C" {
     // It is rebuilt by the next small decode batch. Call before releasing GPU memory (e.g. a CUDA suspend)
     LLAMA_API void llama_moe_hot_release(struct llama_context * ctx);
 
+    // Free the GPU expert tier and shrink a large prefill workspace back to the small decode workspace
+    // (when workspace switching is enabled). Call between decodes before allocating GPU memory outside
+    // the context (e.g. restoring an unloaded multimodal projector or suspending CUDA buffers).
+    LLAMA_API void llama_workspace_shrink(struct llama_context * ctx);
+
     // Release about bytes of the RAM expert cache of the MoE stream (its least used experts), e.g. while the GPUs are
     // suspended for another program. Returns the bytes released. Call between decodes, after llama_moe_hot_release
     LLAMA_API size_t llama_moe_stream_shrink(struct llama_context * ctx, size_t bytes);
