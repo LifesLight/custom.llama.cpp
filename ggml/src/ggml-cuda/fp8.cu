@@ -6,7 +6,8 @@
 // rows; a lane takes 4 consecutive weights per step (k and n are multiples of bs >= 32, so the 4 share one scale)
 template <int ntokens, int nrows>
 static __global__ void mul_mat_vec_fp8_block(
-        const uint8_t * weights, const float * inputs, const float * scales, float * out, int k, int n, int bs) {
+        const uint8_t * weights, const float * inputs, const float * scales, float * out,
+        int k, int n, int bs, int in_batch_stride, int out_batch_stride) {
     const int lane = threadIdx.x % WARP_SIZE;
     const int row0 = (blockIdx.x * blockDim.x + threadIdx.x) / WARP_SIZE * nrows;
     const int batch = blockIdx.z;
@@ -15,7 +16,7 @@ static __global__ void mul_mat_vec_fp8_block(
     }
 
     const uint8_t * w = weights + ((int64_t) batch*n + row0)*k;
-    const float * x = inputs + (int64_t) batch*ntokens*k;
+    const float * x = inputs + (int64_t) batch*in_batch_stride;
     const float * s = scales + (int64_t) batch*(n/bs)*(k/bs);
     float sum[nrows][ntokens] = {};
     for (int col = 4*lane; col < k; col += 4*WARP_SIZE) {
@@ -48,7 +49,7 @@ static __global__ void mul_mat_vec_fp8_block(
         for (int t = 0; t < ntokens; ++t) {
             const float v = warp_reduce_sum(sum[r][t]);
             if (lane == 0) {
-                out[((int64_t) batch*ntokens + t)*n + row0 + r] = v;
+                out[(int64_t) batch*out_batch_stride + (int64_t) t*n + row0 + r] = v;
             }
         }
     }
@@ -57,12 +58,13 @@ static __global__ void mul_mat_vec_fp8_block(
 template <int ntokens>
 static void launch_mul_mat_vec_fp8_block(
         const uint8_t * weights, const float * inputs, const float * scales, float * out,
-        int k, int n, int n_batch, int bs, cudaStream_t stream) {
+        int k, int n, int n_batch, int bs, int in_batch_stride, int out_batch_stride, cudaStream_t stream) {
     constexpr int nrows = 4; // divides n, a multiple of bs
     constexpr int threads = 128;
     const int warps = n/nrows;
     const dim3 grid((warps + threads/WARP_SIZE - 1)/(threads/WARP_SIZE), 1, n_batch);
-    mul_mat_vec_fp8_block<ntokens, nrows><<<grid, threads, 0, stream>>>(weights, inputs, scales, out, k, n, bs);
+    mul_mat_vec_fp8_block<ntokens, nrows><<<grid, threads, 0, stream>>>(
+            weights, inputs, scales, out, k, n, bs, in_batch_stride, out_batch_stride);
 }
 
 static __global__ void dequantize_fp8_block_rows(
@@ -96,20 +98,28 @@ void ggml_cuda_mul_mat_fp8_block(ggml_backend_cuda_context & ctx, ggml_tensor * 
         return;
     }
 
-    // the vector kernel reads 16-byte input and 4-byte weight words
-    if (tokens <= 8 && ((uintptr_t) inputs | (uintptr_t) weights) % 16 == 0) {
+    // the vector kernel reads 16-byte input and 4-byte weight words; tile up to 32 tokens in 8-token chunks
+    // to avoid the FP32 dequantize + cuBLAS fallback on batched decode (-np > 1)
+    if (tokens <= 32 && ((uintptr_t) inputs | (uintptr_t) weights) % 16 == 0) {
         cudaStream_t stream = ctx.stream();
-        switch (tokens) {
-            case 1: launch_mul_mat_vec_fp8_block<1>(weights, inputs, scales, out, k, n, n_batch, bs, stream); break;
-            case 2: launch_mul_mat_vec_fp8_block<2>(weights, inputs, scales, out, k, n, n_batch, bs, stream); break;
-            case 3: launch_mul_mat_vec_fp8_block<3>(weights, inputs, scales, out, k, n, n_batch, bs, stream); break;
-            case 4: launch_mul_mat_vec_fp8_block<4>(weights, inputs, scales, out, k, n, n_batch, bs, stream); break;
-            case 5: launch_mul_mat_vec_fp8_block<5>(weights, inputs, scales, out, k, n, n_batch, bs, stream); break;
-            case 6: launch_mul_mat_vec_fp8_block<6>(weights, inputs, scales, out, k, n, n_batch, bs, stream); break;
-            case 7: launch_mul_mat_vec_fp8_block<7>(weights, inputs, scales, out, k, n, n_batch, bs, stream); break;
-            default: launch_mul_mat_vec_fp8_block<8>(weights, inputs, scales, out, k, n, n_batch, bs, stream); break;
+        const int in_batch_stride  = tokens * k;
+        const int out_batch_stride = tokens * n;
+        for (int off = 0; off < tokens; off += 8) {
+            const int tile = std::min(8, tokens - off);
+            const float * x_tile = inputs + (int64_t) off * k;
+            float * y_tile = out + (int64_t) off * n;
+            switch (tile) {
+                case 1: launch_mul_mat_vec_fp8_block<1>(weights, x_tile, scales, y_tile, k, n, n_batch, bs, in_batch_stride, out_batch_stride, stream); break;
+                case 2: launch_mul_mat_vec_fp8_block<2>(weights, x_tile, scales, y_tile, k, n, n_batch, bs, in_batch_stride, out_batch_stride, stream); break;
+                case 3: launch_mul_mat_vec_fp8_block<3>(weights, x_tile, scales, y_tile, k, n, n_batch, bs, in_batch_stride, out_batch_stride, stream); break;
+                case 4: launch_mul_mat_vec_fp8_block<4>(weights, x_tile, scales, y_tile, k, n, n_batch, bs, in_batch_stride, out_batch_stride, stream); break;
+                case 5: launch_mul_mat_vec_fp8_block<5>(weights, x_tile, scales, y_tile, k, n, n_batch, bs, in_batch_stride, out_batch_stride, stream); break;
+                case 6: launch_mul_mat_vec_fp8_block<6>(weights, x_tile, scales, y_tile, k, n, n_batch, bs, in_batch_stride, out_batch_stride, stream); break;
+                case 7: launch_mul_mat_vec_fp8_block<7>(weights, x_tile, scales, y_tile, k, n, n_batch, bs, in_batch_stride, out_batch_stride, stream); break;
+                default: launch_mul_mat_vec_fp8_block<8>(weights, x_tile, scales, y_tile, k, n, n_batch, bs, in_batch_stride, out_batch_stride, stream); break;
+            }
+            CUDA_CHECK(cudaGetLastError());
         }
-        CUDA_CHECK(cudaGetLastError());
         return;
     }
 
