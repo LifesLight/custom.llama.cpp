@@ -791,14 +791,18 @@ public:
 
 class llm_graph_input_sampling : public llm_graph_input_i {
 public:
-    llm_graph_input_sampling(std::map<llama_seq_id, llama_sampler *> samplers) :
-        samplers(std::move(samplers)) { }
+    llm_graph_input_sampling(
+            std::map<llama_seq_id, llama_sampler *> samplers,
+            std::map<llama_seq_id, std::vector<uint32_t>> sampling_rows) :
+        samplers(std::move(samplers)),
+        sampling_rows(std::move(sampling_rows)) { }
     virtual ~llm_graph_input_sampling() = default;
 
     void set_input(const llama_ubatch * ubatch) override;
     bool can_reuse(const llm_graph_params & params) override;
 
     std::map<llama_seq_id, llama_sampler *> samplers;
+    std::map<llama_seq_id, std::vector<uint32_t>> sampling_rows;
 };
 
 //

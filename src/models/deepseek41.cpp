@@ -904,8 +904,9 @@ ggml_tensor * llama_model_deepseek41::graph::build_attention41(
         const int64_t n_raw    = raw_k->ne[2];
 
         // few queries per stream: attend over [window | top-k rows of the query], one FA stream per query; same keys and mask as dense, different key order
+        // several queries in several streams (batched decode with drafts) copy each stream's window once per query; no quantized copy kernel for that
         const bool gather = sparse && cparams.flash_attn && raw_mask->type == GGML_TYPE_F16 && comp_mask->type == GGML_TYPE_F16 &&
-                ((n_stream == 1 && nt <= 32) || nt == n_stream);
+                ((n_stream == 1 && nt <= 32) || nt == n_stream || (nt <= 32*n_stream && nt/n_stream <= 32 && !ggml_is_quantized(raw_k->type)));
 
         if (gather) {
             // ggml_top_k returns the rows in no fixed order and FA sums the keys in that order: sort them so the result is deterministic
@@ -925,8 +926,10 @@ ggml_tensor * llama_model_deepseek41::graph::build_attention41(
                     ggml_tensor * src_rows = ggml_view_3d(ctx0, comp_all, n_embd_head, n_comp, 1, comp_all->nb[2], comp_all->nb[3], 0);
                     comp_k = ggml_get_rows(ctx0, src_rows, ggml_reshape_1d(ctx0, sel, k_sel*nt));
                 } else {
-                    ggml_tensor * src_rows = ggml_view_3d(ctx0, comp_all, n_embd_head, n_comp, n_stream, comp_all->nb[2], comp_all->nb[3], 0);
-                    comp_k = ggml_get_rows(ctx0, src_rows, sel);
+                    // row ids per stream: [k_sel*tokens of the stream, 1, n_stream]
+                    ggml_tensor * src_rows = ggml_view_4d(ctx0, comp_all, n_embd_head, n_comp, 1, n_stream,
+                            comp_all->nb[2], comp_all->nb[3], comp_all->nb[3], 0);
+                    comp_k = ggml_get_rows(ctx0, src_rows, ggml_reshape_3d(ctx0, sel, k_sel*(nt/n_stream), 1, n_stream));
                 }
                 comp_k = ggml_reshape_4d(ctx0, comp_k, n_embd_head, 1, k_sel, nt); // F32 (get_rows dequantizes)
                 if (k_rot) {
@@ -956,6 +959,10 @@ ggml_tensor * llama_model_deepseek41::graph::build_attention41(
                 } else {
                     raw_k = ggml_repeat_4d(ctx0, raw_k, n_embd_head, 1, n_raw, nt);
                 }
+            } else if (n_stream > 1 && nt > n_stream) {
+                // [E, n_raw, 1, n_stream] -> one window per query of its stream: [E, n_raw, tokens, n_stream] = [E, 1, n_raw, nt]
+                ggml_tensor * w = ggml_view_4d(ctx0, raw_k, n_embd_head, n_raw, 1, n_stream, raw_k->nb[2], raw_k->nb[3], raw_k->nb[3], 0);
+                raw_k = ggml_reshape_4d(ctx0, ggml_repeat_4d(ctx0, w, n_embd_head, n_raw, nt/n_stream, n_stream), n_embd_head, 1, n_raw, nt);
             }
             ggml_tensor * k_all = ggml_concat(ctx0, raw_k, comp_k, 2);
 
@@ -1329,7 +1336,18 @@ llama_model_deepseek41::graph::graph(const llm_graph_params & params) :
                 res->t_layer_inp[il] = build_hc_mean(inpL);
                 cb(res->t_layer_inp[il], "layer_inp", il);
                 ggml_build_forward_expand(gf, res->t_layer_inp[il]);
-            } else if (ced.li_start < (int32_t) n_tokens) {
+            } else if (ubatch.n_seqs > 1 && ced.li_start < (int32_t) ubatch.n_seq_tokens) {
+                // a merged decoder flush (unpruned): the rows from li_start of each sequence
+                GGML_ASSERT(ks == 0 && ubatch.equal_seqs());
+                const int64_t L  = ubatch.n_seq_tokens;
+                const int64_t nl = L - ced.li_start;
+                ggml_tensor * li_inp = ggml_view_4d(ctx0, inpL, n_embd, hc, nl, ubatch.n_seqs,
+                        inpL->nb[1], inpL->nb[2], (size_t) L * inpL->nb[2], (size_t) ced.li_start * inpL->nb[2]);
+                li_inp = ggml_reshape_3d(ctx0, ggml_cont(ctx0, li_inp), n_embd, hc, nl*ubatch.n_seqs);
+                res->t_layer_inp[il] = build_hc_mean(li_inp);
+                cb(res->t_layer_inp[il], "layer_inp", il);
+                ggml_build_forward_expand(gf, res->t_layer_inp[il]);
+            } else if (ubatch.n_seqs == 1 && ced.li_start < (int32_t) n_tokens) {
                 GGML_ASSERT(ced.li_start >= ks);
                 const int32_t li_diff = ced.li_start - ks;
                 ggml_tensor * li_inp = li_diff > 0
@@ -1461,7 +1479,7 @@ llama_model_deepseek41::graph::graph(const llm_graph_params & params) :
     }
 
     // 5) Output head
-    res->ced_skip_layer_inp = ced.li_start >= (int32_t) n_tokens;
+    res->ced_skip_layer_inp = ced.li_start >= (int32_t) ubatch.n_seq_tokens;
     if (!res->ced_skip_layer_inp && ced_mode == LLAMA_DSV4_CED_DEC_ONLY) {
         for (size_t il = 0; il < cparams.embeddings_layer_inp.size(); ++il) {
             if (cparams.embeddings_layer_inp[il] && ((int32_t) il < L_dec || (int32_t) il >= n_layer)) {

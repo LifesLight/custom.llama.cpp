@@ -172,7 +172,10 @@ public:
     // called before each graph compute, after the graph is allocated: the tensors are prefetched in the order
     // of the expert matmuls that the scheduler assigned to the GPU
     // expect_more is a hint that another ubatch will follow, so its first tensors can be prefetched
-    void begin_graph(ggml_backend_sched_t sched, ggml_cgraph * gf, int64_t n_tokens, bool expect_more);
+    // n_tokens: the rows that are not padding; pad (n_rows flags, NULL if none, n_seqs sequences of equal rows): the
+    // padding rows (llama_ubatch::pad) need their experts, but count in no statistics
+    void begin_graph(ggml_backend_sched_t sched, ggml_cgraph * gf, int64_t n_tokens, bool expect_more,
+            const int8_t * pad = nullptr, int64_t n_rows = 0, int64_t n_seqs = 1);
     void end_graph(bool success = true);
 
     // ggml_backend_sched copy callback for the experts of src

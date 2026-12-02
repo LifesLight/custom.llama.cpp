@@ -586,7 +586,7 @@ struct llama_moe_hot::impl {
         }
     }
 
-    void record(int il, const ggml_tensor * selected) {
+    void record(int il, const ggml_tensor * selected, int64_t n_pad) {
         if (il < 0 || il >= (int) layers.size() || layers[il].owner.empty()) {
             return;
         }
@@ -595,7 +595,7 @@ struct llama_moe_hot::impl {
             std::fill(l.seen.begin(), l.seen.end(), 0);
             l.generation = 1;
         }
-        routes += ggml_nelements(selected);
+        routes += ggml_nelements(selected) - n_pad*selected->ne[0];
         for (int64_t i1 = 0; i1 < selected->ne[1]; ++i1) {
             for (int64_t i0 = 0; i0 < selected->ne[0]; ++i0) {
                 const int32_t e = *(const int32_t *) ((const char *) selected->data + i0*selected->nb[0] + i1*selected->nb[1]);
@@ -1013,8 +1013,8 @@ void llama_moe_hot::begin_batch() {
     }
 }
 
-void llama_moe_hot::record_routes(int il, const ggml_tensor * selected) {
-    pimpl->record(il, selected);
+void llama_moe_hot::record_routes(int il, const ggml_tensor * selected, int64_t n_pad) {
+    pimpl->record(il, selected, n_pad);
 }
 
 void llama_moe_hot::record_ram_hits(int64_t routes) {

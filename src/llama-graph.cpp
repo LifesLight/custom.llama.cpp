@@ -1465,6 +1465,18 @@ bool llm_graph_input_sampling::can_reuse(const llm_graph_params & params) {
         }
     }
 
+    // row -> seq_id mapping is baked into the graph's logits_seq views
+    std::map<llama_seq_id, std::vector<uint32_t>> cur_rows;
+    uint32_t n_rows = 0;
+    for (uint32_t i = 0; i < params.ubatch.n_tokens; ++i) {
+        if (params.ubatch.output[i]) {
+            cur_rows[params.ubatch.seq_id[i][0]].push_back(n_rows++);
+        }
+    }
+    if (cur_rows != sampling_rows) {
+        return false;
+    }
+
     return true;
 }
 
@@ -4984,7 +4996,8 @@ public:
     void set_input(const llama_ubatch * ubatch) override {
         const auto * mctx_dsv4 = static_cast<const llama_kv_cache_dsv4_context *>(mctx);
         const int64_t dst_off = mctx_dsv4->get_ced_plan().li_dst_offset;
-        const int64_t n_rows  = (int64_t) ubatch->n_tokens - li_start;
+        // several sequences (a merged decoder flush): the rows from li_start of each
+        const int64_t n_rows  = ((int64_t) ubatch->n_seq_tokens - li_start)*ubatch->n_seqs;
         GGML_ASSERT(idxs && idxs->ne[0] == n_rows);
         std::vector<int64_t> data(n_rows);
         for (int64_t i = 0; i < n_rows; ++i) {
@@ -4997,7 +5010,7 @@ public:
         mctx = params.mctx;
         const auto * mctx_dsv4 = static_cast<const llama_kv_cache_dsv4_context *>(mctx);
         return mctx_dsv4->get_ced_plan().li_start == li_start &&
-               idxs && idxs->ne[0] == (int64_t) params.ubatch.n_tokens - li_start;
+               idxs && idxs->ne[0] == ((int64_t) params.ubatch.n_seq_tokens - li_start)*params.ubatch.n_seqs;
     }
 
     const llama_memory_context_i * mctx = nullptr;
@@ -5013,7 +5026,7 @@ void llm_graph_context::build_layer_inp_dev() const {
     ggml_tensor * row_idxs = nullptr;
     int64_t n_rows = n_tokens;
     if (res->ced_li_start >= 0) {
-        n_rows = n_tokens - res->ced_li_start;
+        n_rows = ((int64_t) ubatch.n_seq_tokens - res->ced_li_start)*ubatch.n_seqs;
         auto inp = std::make_unique<llm_graph_input_ced_li_idxs>(mctx, res->ced_li_start);
         inp->idxs = ggml_new_tensor_1d(ctx0, GGML_TYPE_I64, n_rows);
         ggml_set_input(inp->idxs);
@@ -5072,9 +5085,6 @@ void llm_graph_context::build_sampling() const {
     std::array<ggml_tensor *, 2> outs;
     outs[0] = res->t_logits;
 
-    auto inp_sampling = std::make_unique<llm_graph_input_sampling>(samplers);
-    res->add_input(std::move(inp_sampling));
-
     std::map<llama_seq_id, std::vector<uint32_t>> sampling_rows;
     uint32_t n_rows = 0;
     for (uint32_t i = 0; i < ubatch.n_tokens; ++i) {
@@ -5082,6 +5092,9 @@ void llm_graph_context::build_sampling() const {
             sampling_rows[ubatch.seq_id[i][0]].push_back(n_rows++);
         }
     }
+
+    auto inp_sampling = std::make_unique<llm_graph_input_sampling>(samplers, sampling_rows);
+    res->add_input(std::move(inp_sampling));
 
     res->t_sampled.resize(n_rows, nullptr);
     res->t_sampled_probs.resize(n_rows, nullptr);

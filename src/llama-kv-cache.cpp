@@ -896,7 +896,7 @@ llama_memory_context_ptr llama_kv_cache::init_batch(
 
         std::vector<llama_ubatch> ubatches;
         while (true) {
-            auto ubatch = n_stream == 1 ? balloc.split_simple(n_ubatch) : embd_all ? balloc.split_seq(n_ubatch) : balloc.split_equal(n_ubatch, true, 0);
+            auto ubatch = n_stream == 1 ? balloc.split_simple(n_ubatch) : embd_all ? balloc.split_seq(n_ubatch) : balloc.split_equal(n_ubatch, true, 0, &seq_to_stream);
 
             if (ubatch.n_tokens == 0) {
                 break;
@@ -1320,6 +1320,11 @@ void llama_kv_cache::apply_ubatch(const slot_info & sinfo, const llama_ubatch & 
                 seq_pos_max_rm[seq_id] = std::max(seq_pos_max_rm[seq_id], pos);
 
                 cells.rm(idx);
+            }
+
+            // a padding row: its cell stays free (nothing reads its K/V), as if a real row took it and was removed
+            if (ubatch.is_pad(i)) {
+                continue;
             }
 
             cells.pos_set(idx, ubatch.pos[i]);
@@ -2357,6 +2362,9 @@ void llama_kv_cache::get_prev_tokens(const llama_ubatch & ubatch, uint32_t n, st
     if (by_order) {
         ord.resize(n_tokens);
         for (uint32_t i = 0; i < n_tokens; ++i) {
+            if (ubatch.is_pad(i)) {
+                continue;
+            }
             auto & v = seq_idx[ubatch.seq_id[i][0]];
             ord[i] = v.size();
             v.push_back(i);
@@ -2372,7 +2380,8 @@ void llama_kv_cache::get_prev_tokens(const llama_ubatch & ubatch, uint32_t n, st
             const llama_pos d = (llama_pos) (n - j);
 
             llama_pos p;
-            if (by_order) {
+            // a padding row only needs some history (nothing reads its result): by position
+            if (by_order && !ubatch.is_pad(i)) {
                 const auto & v = seq_idx[seq_id];
                 const int64_t k = (int64_t) ord[i] - d;
                 // k >= 0: an earlier token of this very ubatch; k < 0: before the chunk

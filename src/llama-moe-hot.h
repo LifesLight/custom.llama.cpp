@@ -55,7 +55,8 @@ public:
 
     // routing observations from the CPU path of the stream
     void begin_batch();
-    void record_routes(int il, const ggml_tensor * selected);
+    // n_pad: rows of selected that are padding (llama_ubatch::pad), they count as no routes
+    void record_routes(int il, const ggml_tensor * selected, int64_t n_pad = 0);
     void record_ram_hits(int64_t routes); // routes of the CPU path that found their expert in RAM
     void abort_batch();
     void end_batch(int64_t tokens, int64_t interval);

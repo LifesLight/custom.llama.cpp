@@ -332,7 +332,14 @@ private:
     void sched_new(const sched_params & params);
 
     // switch the workspace for a batch of n_tokens (small or large), and manage the GPU expert tier, false on failure
-    bool sched_reserve_for_batch(uint32_t n_tokens, bool media, bool startup_probe, bool force_large = false);
+    // n_seqs: the sequences of the batch, the small workspace takes up to LLAMA_DECODE_WORKSPACE tokens of each
+    bool sched_reserve_for_batch(uint32_t n_tokens, bool media, bool startup_probe, bool force_large = false, uint32_t n_seqs = 1);
+    // the sequences of the graphs of the current workspace: with workspace switching a large batch is the prompts of the
+    // prompt hint (the server does not batch prompts with decode steps)
+    uint32_t n_seqs_reserve() const {
+        return sched_decode_workspace > 0 && !sched_workspace_small ?
+            std::min<uint32_t>(cparams.n_seq_max, std::max<uint32_t>(1, (uint32_t) ubatch_seqs.size())) : cparams.n_seq_max;
+    }
 
     // ubatch_auto: the largest ubatch from n_min to ubatch_max whose compute buffers fit in the free device memory,
     // for the graphs of mctx (see ubatch_cells); n_min if none fits
@@ -483,6 +490,8 @@ private:
     size_t   ubatch_margin     = 0;     // device memory left free
     uint32_t ubatch_min_embd   = 0;     // llama_set_n_ubatch_min_embd
     uint32_t ubatch_hint       = 0;     // llama_set_prompt_hint
+    std::vector<llama_seq_id> ubatch_seqs; // and the sequences of the prompts (they prefill together)
+    uint32_t ubatch_res_seqs   = 0;     // the sequences the prompt workspace is reserved for
     uint32_t ubatch_need       = 0;     // cells the next prompt reservation plans for, 0 = the full context
     uint32_t ubatch_need_end   = 0;     // cells at the end of the prompt: how far that reservation may cover
     uint32_t ubatch_need_min   = 0;     // smallest ubatch of the next prompt reservation
@@ -529,12 +538,17 @@ private:
     void prefill_end();
 
     // cells up to the last position of each sequence, at least the cells in use
-    uint64_t cells_used() const;
+    // prompt: the longest sequence of the prompt hint (with several sequences, a stream each), the cells a prompt
+    // reservation plans for
+    uint64_t cells_used(bool prompt = false) const;
     // main, mtp or draft
     const char * log_name() const;
 
 public:
-    void set_prompt_hint(uint32_t n_tokens) { ubatch_hint = n_tokens; }
+    void set_prompt_hint(const llama_seq_id * seqs, int32_t n_seqs, uint32_t n_tokens) {
+        ubatch_seqs.assign(seqs, seqs + std::max(0, n_seqs));
+        ubatch_hint = n_tokens;
+    }
     void set_device_reserve(ggml_backend_dev_t dev, size_t size) { ubatch_dev_reserve[dev] = size; }
     void set_n_ubatch_min_embd(uint32_t n) { ubatch_min_embd = n; }
     uint32_t n_ubatch_max() const { return ubatch_auto ? ubatch_max : cparams.n_ubatch; }

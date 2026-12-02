@@ -3069,6 +3069,9 @@ struct llama_moe_stream::impl {
         const int64_t n = ids->ne[1];
         pf_order.clear();
         for (int64_t i1 = 0; i1 < n; ++i1) {
+            if (pad_row(i1, n)) {
+                continue; // a copy of a row of the ubatch: its experts are predicted by its twin
+            }
             for (int64_t i0 = 0; i0 < k; ++i0) {
                 const int32_t e = *(const int32_t *) ((const char *) ids->data + i0*ids->nb[0] + i1*ids->nb[1]);
                 if (e < 0 || e >= l.n_expert || (hot_observer && hot_observer->contains(l.il, e))) {
@@ -3247,6 +3250,38 @@ struct llama_moe_stream::impl {
         c->self->prefetch(c->li, c->src_li, dst->src[0]);
     }
 
+    // the padding rows of the ubatch of the current graph (llama_ubatch::pad), empty if none
+    std::vector<int8_t> row_pad;
+    int64_t             row_n_seqs = 1;
+
+    void set_pad(const int8_t * pad, int64_t n_rows, int64_t n_seqs) {
+        row_pad.clear();
+        if (pad != nullptr && n_rows > 0) {
+            row_pad.assign(pad, pad + n_rows);
+        }
+        row_n_seqs = std::max<int64_t>(1, n_seqs);
+    }
+
+    // is row i1 of the n rows of an ids tensor padding? a pruned layer computes the last rows of each sequence
+    bool pad_row(int64_t i1, int64_t n) const {
+        if (row_pad.empty()) {
+            return false;
+        }
+        const int64_t n_rows = (int64_t) row_pad.size();
+        if (n == n_rows) {
+            return row_pad[i1] != 0;
+        }
+        if (n % row_n_seqs != 0 || n_rows % row_n_seqs != 0) {
+            return false;
+        }
+        const int64_t per = n/row_n_seqs;
+        const int64_t L   = n_rows/row_n_seqs;
+        if (per > L) {
+            return false;
+        }
+        return row_pad[(i1/per)*L + (L - per) + i1%per] != 0;
+    }
+
     // the forecast of layer li (the next one) for this batch: the experts its router is predicted to select
     void forecast(int li, const ggml_tensor * ids) {
         auto & l = layers[li];
@@ -3254,6 +3289,9 @@ struct llama_moe_stream::impl {
         const int64_t k = ids->ne[0];
         const int64_t n = ids->ne[1];
         for (int64_t i1 = 0; i1 < n; ++i1) {
+            if (pad_row(i1, n)) {
+                continue;
+            }
             for (int64_t i0 = 0; i0 < k; ++i0) {
                 const int32_t e = *(const int32_t *) ((const char *) ids->data + i0*ids->nb[0] + i1*ids->nb[1]);
                 if (e >= 0 && e < l.n_expert) {
@@ -3402,8 +3440,12 @@ struct llama_moe_stream::impl {
         const int64_t n = ids->ne[1];
 
         graph_cached = true;
+        int64_t n_pad = 0;
+        for (int64_t i1 = 0; i1 < n && !row_pad.empty(); ++i1) {
+            n_pad += pad_row(i1, n);
+        }
         if (hot_observer) {
-            hot_observer->record_routes(l.il, ids);
+            hot_observer->record_routes(l.il, ids, n_pad);
         }
         if (trace) {
             const int32_t hdr[3] = { l.il, (int32_t) k, (int32_t) n };
@@ -3441,7 +3483,8 @@ struct llama_moe_stream::impl {
                         needed.push_back(e);
                     }
                 }
-                cnt[e]++;
+                // padding rows load their experts, but count no uses
+                cnt[e] += !pad_row(i1, n);
             }
         }
 
@@ -3546,7 +3589,7 @@ struct llama_moe_stream::impl {
                 mon->count(l.il, e, cnt[e]);
             }
             mon->layer_done(l.il, (int) (needed.size() + gpu_needed.size()), (int) gpu_needed.size(),
-                    (int) (needed.size() - missing.size()), (int) missing.size(), (uint64_t) (k*n));
+                    (int) (needed.size() - missing.size()), (int) missing.size(), (uint64_t) (k*(n - n_pad)));
         }
 
         overflow.clear();
@@ -5456,14 +5499,19 @@ ggml_tensor * llama_moe_stream::build_slots(ggml_context * ctx, ggml_tensor * se
 #endif
 }
 
-void llama_moe_stream::begin_graph(ggml_backend_sched_t sched, ggml_cgraph * gf, int64_t n_tokens, bool expect_more) {
+void llama_moe_stream::begin_graph(ggml_backend_sched_t sched, ggml_cgraph * gf, int64_t n_tokens, bool expect_more,
+        const int8_t * pad, int64_t n_rows, int64_t n_seqs) {
 #ifdef __linux__
+    pimpl->set_pad(pad, n_rows, n_seqs);
     pimpl->begin_graph(sched, gf, n_tokens, expect_more);
 #else
     GGML_UNUSED(sched);
     GGML_UNUSED(gf);
     GGML_UNUSED(n_tokens);
     GGML_UNUSED(expect_more);
+    GGML_UNUSED(pad);
+    GGML_UNUSED(n_rows);
+    GGML_UNUSED(n_seqs);
 #endif
 }
 

@@ -604,7 +604,9 @@ extern "C" {
     // ubatch_auto [EXPERIMENTAL]
     // the number of tokens the context will hold at the end of the prompt being processed, the compute buffers of
     // the prompt are sized for it (0: no hint, the positions in the memory and the batch are used)
-    LLAMA_API void llama_set_prompt_hint(struct llama_context * ctx, uint32_t n_tokens);
+    // seqs: the sequences of the prompts that run together (n_tokens: the end of the longest one), the cells of the
+    // other sequences do not count (n_seqs = 0: all of them)
+    LLAMA_API void llama_set_prompt_hint(struct llama_context * ctx, const llama_seq_id * seqs, int32_t n_seqs, uint32_t n_tokens);
     // device memory left free during the prompt processing for an allocation outside of the context (e.g. a
     // vision projector), on top of ubatch_auto_margin
     LLAMA_API void llama_set_device_reserve(struct llama_context * ctx, ggml_backend_dev_t dev, size_t size);

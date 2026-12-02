@@ -394,6 +394,12 @@ llama_context::llama_context(
 
     cparams.op_offload     = params.op_offload;
     cparams.kv_unified     = params.kv_unified;
+    if (cparams.kv_unified && cparams.n_seq_max > 1 &&
+            (model.arch == LLM_ARCH_DEEPSEEK4 || model.arch == LLM_ARCH_DEEPSEEK41)) {
+        LLAMA_LOG_WARN("%s: %s uses per-sequence KV streams; disabling kv_unified and dividing n_ctx (%u) across %u sequences\n",
+                __func__, llm_arch_name(model.arch), cparams.n_ctx, cparams.n_seq_max);
+        cparams.kv_unified = false;
+    }
     cparams.moe_cache_size      = params.moe_cache_size;
     cparams.moe_cache_cpu_share = params.moe_cache_cpu_share;
     cparams.moe_stream_threads  = params.moe_stream_threads;
@@ -692,13 +698,14 @@ llama_context::llama_context(
             const uint64_t value = llama_env_uint("LLAMA_DECODE_WORKSPACE", hot_requested ? 32 : 0, 0, UINT32_MAX);
             const uint32_t full  = std::min(cparams.n_ctx, cparams.n_ubatch);
             if (value > 0) {
-                if (cparams.n_seq_max != 1 || !cparams.causal_attn || !memory || llama_model_has_encoder(&model) || model.no_alloc()) {
-                    LLAMA_LOG_WARN("workspace_switch: disabled: requires one sequence, causal decoder-only inference with memory\n");
+                if (!cparams.causal_attn || !memory || llama_model_has_encoder(&model) || model.no_alloc()) {
+                    LLAMA_LOG_WARN("workspace_switch: disabled: requires causal decoder-only inference with memory\n");
                 } else if (value >= full) {
                     LLAMA_LOG_WARN("workspace_switch: disabled: limit %" PRIu64 " is not smaller than the ubatch %u\n", value, full);
                 } else {
                     sched_decode_workspace = (uint32_t) value;
-                    LLAMA_LOG_INFO("workspace_switch: small <= %u tokens, large <= %u tokens\n", sched_decode_workspace, full);
+                    LLAMA_LOG_INFO("workspace_switch: small <= %u tokens per sequence (%u sequences), large <= %u tokens\n",
+                            sched_decode_workspace, cparams.n_seq_max, full);
                 }
             }
         }
@@ -921,11 +928,13 @@ int32_t llama_context::ubatch_measure(uint32_t n_cells, uint32_t n_ubatch, ggml_
     std::vector<size_t> sz;
     {
         llama_memory_reserve_scope scope(n_cells >= cparams.n_ctx ? 0 : n_cells);
+        llama_memory_reserve_streams_scope streams_scope(sched_decode_workspace > 0 && cparams.n_seq_max > 1 ? 1 : 0);
         const auto mctx = memory->init_full();
         if (!mctx) {
             return -1;
         }
-        ubatch_sizes(mctx.get(), cparams.n_seq_max, n_ub, sz);
+        // a prompt: of one sequence with workspace switching, see n_seqs_reserve()
+        ubatch_sizes(mctx.get(), sched_decode_workspace > 0 ? 1 : cparams.n_seq_max, n_ub, sz);
         if (ced_use_split_reserve()) {
             auto * kv_dsv4 = get_kv_dsv4();
             auto mctx_dec = kv_dsv4->init_full_dec_only();
@@ -1067,17 +1076,24 @@ void llama_context::kv_grow(uint32_t n_tokens, bool small) {
     }
 }
 
-uint64_t llama_context::cells_used() const {
+uint64_t llama_context::cells_used(bool prompt) const {
     if (!memory) {
         return 0;
     }
     // the cells up to the last position: the first position of a memory can be that of a part that keeps fewer
     // cells (the recurrent part of a hybrid memory, the raw window of DSV4)
+    // a prompt attends to the cells of its own sequence, and to all cells in use of a unified KV cache (cells end)
     uint64_t used = 0;
-    for (uint32_t s = 0; s < cparams.n_seq_max; ++s) {
-        const llama_pos p1 = memory->seq_pos_max(s);
-        if (p1 >= 0) {
-            used += (uint64_t) p1 + 1;
+    if (prompt && cparams.n_seq_max > 1 && !ubatch_seqs.empty()) {
+        for (const llama_seq_id s : ubatch_seqs) {
+            used = std::max<uint64_t>(used, (uint64_t) (memory->seq_pos_max(s) + 1));
+        }
+    } else {
+        for (uint32_t s = 0; s < cparams.n_seq_max; ++s) {
+            const llama_pos p1 = memory->seq_pos_max(s);
+            if (p1 >= 0) {
+                used += (uint64_t) p1 + 1;
+            }
         }
     }
     return std::max<uint64_t>(used, memory->get_cells_end());
@@ -1117,8 +1133,9 @@ void llama_context::prefill_end() {
 
 }
 
-bool llama_context::sched_reserve_for_batch(uint32_t n_tokens, bool media, bool startup_probe, bool force_large) {
-    const bool small = !force_large && !startup_probe && sched_decode_workspace > 0 && !cparams.training && n_tokens <= sched_decode_workspace;
+bool llama_context::sched_reserve_for_batch(uint32_t n_tokens, bool media, bool startup_probe, bool force_large, uint32_t n_seqs) {
+    const bool small = !force_large && !startup_probe && sched_decode_workspace > 0 && !cparams.training &&
+        n_tokens <= sched_decode_workspace*std::max(1u, n_seqs);
     if (!startup_probe) {
         kv_grow(n_tokens, small);
     }
@@ -1127,7 +1144,7 @@ bool llama_context::sched_reserve_for_batch(uint32_t n_tokens, bool media, bool 
     }
     // the prefill log: a prompt runs until the first small batch, or until a prompt that starts on fewer cells
     if (ubatch_auto && sched_decode_workspace > 0 && !startup_probe && !cparams.training) {
-        const uint64_t used = cells_used();
+        const uint64_t used = cells_used(true);
         if (small || (prefill.active && used < prefill.n_last)) {
             prefill_end();
         }
@@ -1145,11 +1162,11 @@ bool llama_context::sched_reserve_for_batch(uint32_t n_tokens, bool media, bool 
     // a batch with media embeddings is a prompt, also when small: the projector may still hold its memory
     moe_hot_n_small = small && !media ? moe_hot_n_small + (moe_hot_n_small < 2) : 0;
 
-    // with the GPU tier, the small batches (MTP verification) take the CPU path of the stream up to 32 tokens
+    // with the GPU tier, the small batches (draft verification) take the CPU path of the stream
     // built from the second small batch in a row
     const bool hot = small && !media && moe_hot_enabled && loras->empty() &&
         (moe_hot || (!moe_hot_attempted && moe_hot_n_small >= 2));
-    if (moe_stream && moe_stream->set_hot_cpu_max(hot ? std::min<uint32_t>(sched_decode_workspace, 32) : 0)) {
+    if (moe_stream && moe_stream->set_hot_cpu_max(hot ? sched_decode_workspace * cparams.n_seq_max : 0)) {
         sched_workspace_recreate = true;
         sched_need_reserve = true;
     }
@@ -1173,7 +1190,7 @@ bool llama_context::sched_reserve_for_batch(uint32_t n_tokens, bool media, bool 
         uint32_t need_end = ubatch_hint;
         uint64_t used     = 0;
         if (memory) {
-            used = cells_used();
+            used = cells_used(true);
             // with several positions per embedding (M-RoPE), the positions can count fewer cells than the tokens: only
             // the hint of the whole prompt bounds them
             const bool pos_cells = model.hparams.n_pos_per_embd() == 1;
@@ -1206,7 +1223,7 @@ bool llama_context::sched_reserve_for_batch(uint32_t n_tokens, bool media, bool 
         // cut would leave a short batch
         const bool tail = ubatch_res_valid && ubatch_res_cells != 0 && (need_end == 0 || need_end > ubatch_res_cells) &&
             ubatch_need_tok <= used + 2*(uint64_t) cparams.n_ubatch;
-        const bool covered = ubatch_res_valid && used >= ubatch_res_used && !tail &&
+        const bool covered = ubatch_res_valid && used >= ubatch_res_used && !tail && ubatch_res_seqs == n_seqs_reserve() &&
             (ubatch_res_cells == 0 || (need > 0 && need <= ubatch_res_cells)) &&
             cparams.n_ubatch >= std::min(need_min, ubatch_max) &&
             (!ubatch_res_short || ubatch_need_tok - used <= cparams.n_ubatch);
@@ -1381,13 +1398,14 @@ void llama_context::sched_reserve() {
 
     const int64_t t_start_us = ggml_time_us();
 
-    const uint32_t n_seqs = cparams.n_seq_max;
+    const uint32_t n_seqs = n_seqs_reserve();
+    llama_memory_reserve_streams_scope streams_scope(n_seqs < cparams.n_seq_max ? n_seqs : 0);
 
     // ubatch_auto: the prompt workspace takes the largest ubatch that fits, for the cells the prompt needs
     const bool ub_sel = ubatch_auto && !sched_workspace_small && !cparams.training;
 
     uint32_t n_tokens = std::min(cparams.n_ctx,
-            sched_workspace_small && !cparams.training ? sched_decode_workspace : (ub_sel ? ubatch_max : cparams.n_ubatch));
+            sched_workspace_small && !cparams.training ? sched_decode_workspace*n_seqs : (ub_sel ? ubatch_max : cparams.n_ubatch));
 
     const bool switching = sched_workspace_recreate;
     std::vector<size_t> old_sizes;
@@ -1598,7 +1616,7 @@ void llama_context::sched_reserve() {
             }
         }
     }
-    if (ub_sel) {
+    if (ub_sel || (ubatch_auto && sched_workspace_small && !cparams.training)) {
         cparams.n_ubatch = n_tokens;
     }
 
@@ -1629,8 +1647,9 @@ void llama_context::sched_reserve() {
         }
 
         const uint32_t dec_kv_cap = kv_dsv4->get_ced_dec_ubatch_cap();
+        const uint32_t dec_want = n_tokens + kv_dsv4->get_ced_pending_tail_tokens();
         const uint32_t dec_max = std::max<uint32_t>(1, std::min({
-            n_tokens, kv_dsv4->get_ced_tail_cap(), dec_kv_cap > 0 ? dec_kv_cap : n_tokens }));
+            dec_want, kv_dsv4->get_ced_tail_cap(), dec_kv_cap > 0 ? dec_kv_cap : dec_want }));
         const uint32_t dec_min = std::min(dec_max, 256u);
 
         auto is_gpu_dev = [](ggml_backend_t b) {
@@ -1817,7 +1836,7 @@ void llama_context::sched_reserve() {
             }
 
             {
-                dec_ub = std::max<uint32_t>(1, std::min({ dec_ub, n_tokens, dec_max }));
+                dec_ub = std::max<uint32_t>(1, std::min(dec_ub, dec_max));
                 ggml_cgraph * gf_dec = graph_reserve(dec_ub, 1, 1, mctx_dec.get(), false);
                 while (!gf_dec && dec_ub > 1) {
                     dec_ub = dec_ub > 256 ? (dec_ub - 1)/256*256 : std::max<uint32_t>(1, dec_ub / 2);
@@ -1999,6 +2018,7 @@ void llama_context::sched_reserve() {
     }
 
     ubatch_res_cells = n_cells_res;
+    ubatch_res_seqs  = n_seqs;
     ubatch_res_used  = ubatch_need_used;
     ubatch_res_valid = ub_sel && !ubatch_startup;
     ubatch_res_short = ub_short && n_tokens == ub_max;
@@ -2227,6 +2247,7 @@ bool llama_context::memory_update(bool optimize) {
     } else if (ced_use_split_reserve()) {
         // ubatch_auto: the cells of the prompt reservation
         llama_memory_reserve_scope reserve_scope(ubatch_res_valid ? ubatch_res_cells : 0);
+        llama_memory_reserve_streams_scope streams_scope(n_seqs_reserve() < cparams.n_seq_max ? n_seqs_reserve() : 0);
 
         auto * kv_dsv4 = get_kv_dsv4();
         const auto mctx     = memory->init_full();
@@ -2236,7 +2257,7 @@ bool llama_context::memory_update(bool optimize) {
             throw std::runtime_error("failed to initialize memory context");
         }
 
-        const uint32_t n_seqs   = cparams.n_seq_max;
+        const uint32_t n_seqs   = n_seqs_reserve();
         const uint32_t n_tokens = std::min(cparams.n_ctx, cparams.n_ubatch);
         const uint32_t dec_ub   = std::max<uint32_t>(1, std::min(n_tokens, ced_dec_n_ubatch > 0 ? ced_dec_n_ubatch : n_tokens));
         const uint32_t full_ub  = std::max<uint32_t>(n_seqs, std::min(n_tokens, ced_full_n_ubatch > 0 ? ced_full_n_ubatch : n_tokens));
@@ -2250,13 +2271,14 @@ bool llama_context::memory_update(bool optimize) {
     } else {
         // ubatch_auto: the cells of the prompt reservation
         llama_memory_reserve_scope reserve_scope(ubatch_res_valid ? ubatch_res_cells : 0);
+        llama_memory_reserve_streams_scope streams_scope(n_seqs_reserve() < cparams.n_seq_max ? n_seqs_reserve() : 0);
 
         const auto mctx = memory->init_full();
         if (!mctx) {
             throw std::runtime_error("failed to initialize memory context");
         }
 
-        const uint32_t n_seqs = cparams.n_seq_max;
+        const uint32_t n_seqs = n_seqs_reserve();
         uint32_t n_tokens = std::min(cparams.n_ctx, cparams.n_ubatch);
         if (auto * kv_dsv4 = get_kv_dsv4(); kv_dsv4 && kv_dsv4->ced_enabled() && cparams.causal_attn) {
             const uint32_t dec_kv_cap = kv_dsv4->get_ced_dec_ubatch_cap();
@@ -2868,12 +2890,13 @@ int llama_context::ced_flush_decoder_run(const std::vector<ced_flush_req> & reqs
 
     bool wrote_layer_inp_dev = false;
 
-    for (const auto & req : reqs) {
+    // one sequence: its tail in chunks, each pruned to the rows its outputs need
+    const auto flush_one = [&](const ced_flush_req & req) -> int {
         const llama_seq_id s = req.seq_id;
         const llama_pos p_enc = kv_dsv4->seq_pos_max(s);
         const llama_pos p_dec = kv_dsv4->seq_dec_pos_max(s);
         if (p_enc <= p_dec) {
-            continue;
+            return 0;
         }
 
         const llama_pos p_floor = std::max<llama_pos>(0, p_dec + 1);
@@ -2894,7 +2917,7 @@ int llama_context::ced_flush_decoder_run(const std::vector<ced_flush_req> & reqs
         kv_dsv4->ced_compute_layer_bounds(p_enc, p_dec, req.out_pos >= 0 ? req.out_pos : p_enc + 1, p_li_min, K_min, O_min);
         const llama_pos p_start = K_min[L_dec];
         if (p_start > p_enc) {
-            continue;
+            return 0;
         }
 
         if (p_dec >= 0 && p_start > p_dec + 1) {
@@ -3104,6 +3127,353 @@ int llama_context::ced_flush_decoder_run(const std::vector<ced_flush_req> & reqs
         if (want_li && li_n_rows > 0 && (size_t) s < ced_li_status.size()) {
             ced_li_status[s] = { 1, li_pos_beg, (int32_t) req.li_row_base, li_n_rows };
         }
+        return 0;
+    };
+
+    // several sequences in consecutive streams (ascending ids): one decoder pass for all of them. their tails end
+    // together, in chunks of the same rows per sequence, a shorter tail with leading padding rows (llama_ubatch::pad);
+    // streams its experts once for the group instead of once per sequence (LLAMA_DSV4_CED_MERGE=0: per sequence)
+    const auto flush_run = [&](const std::vector<ced_flush_req> & run, bool & merged) -> int {
+        merged = false;
+        struct seq_tail {
+            ced_flush_req          req;
+            llama_pos              li_pos_beg = -1;
+            int32_t                li_n_rows  = 0;
+            std::vector<float>     h;
+            std::vector<float>     pre;
+            std::vector<llama_pos> pos;
+            std::vector<int8_t>    is_embd;
+        };
+
+        // the rows of each sequence as flush_one would take them
+        std::vector<seq_tail> st;
+        for (const auto & req : run) {
+            const llama_seq_id s = req.seq_id;
+            const llama_pos p_enc = kv_dsv4->seq_pos_max(s);
+            const llama_pos p_dec = kv_dsv4->seq_dec_pos_max(s);
+            if (p_enc <= p_dec) {
+                continue;
+            }
+            const llama_pos p_floor = std::max<llama_pos>(0, p_dec + 1);
+            seq_tail t;
+            t.req        = req;
+            t.li_pos_beg = p_enc + 1;
+            std::vector<llama_pos> p_li_min(n_layer, p_enc + 1);
+            if (want_li) {
+                t.li_pos_beg = std::max<llama_pos>(p_floor, p_enc - (llama_pos) cparams.embeddings_layer_inp_tail + 1);
+                t.li_n_rows  = (int32_t) (p_enc - t.li_pos_beg + 1);
+                for (int32_t il = L_dec; il < n_layer; ++il) {
+                    if ((size_t) il < cparams.embeddings_layer_inp.size() && cparams.embeddings_layer_inp[il]) {
+                        p_li_min[il] = t.li_pos_beg;
+                    }
+                }
+            }
+            std::vector<llama_pos> K_min, O_min;
+            kv_dsv4->ced_compute_layer_bounds(p_enc, p_dec, req.out_pos >= 0 ? req.out_pos : p_enc + 1, p_li_min, K_min, O_min);
+            const llama_pos p_start = K_min[L_dec];
+            if (p_start > p_enc) {
+                continue;
+            }
+            if (p_dec >= 0 && p_start > p_dec + 1) {
+                kv_dsv4->ced_reset_dec_seq(s);
+            }
+            kv_dsv4->ced_extract_tail_range(s, p_start, t.h, t.pre, t.pos, t.is_embd);
+            if (t.pos.empty()) {
+                continue;
+            }
+            st.push_back(std::move(t));
+        }
+        if (st.empty()) {
+            merged = true;
+            return 0;
+        }
+        const uint32_t k = (uint32_t) st.size();
+        if (k < 2) {
+            return 0; // the caller flushes it alone
+        }
+
+        uint32_t L_tot = 0;
+        for (const auto & t : st) {
+            L_tot = std::max<uint32_t>(L_tot, (uint32_t) t.pos.size());
+        }
+        const uint32_t n_ub = std::max<uint32_t>(1, ced_dec_n_ubatch > 0 ? ced_dec_n_ubatch : cparams.n_ubatch);
+        uint32_t C = std::max<uint32_t>(1, n_ub/k);
+        // the layer inputs of each sequence are the last rows of its stream in the last chunk
+        const uint32_t li_n = want_li ? cparams.embeddings_layer_inp_tail : 0;
+        if (li_n > 0 && L_tot > C && li_n > C) {
+            return 0;
+        }
+        const uint32_t li_take = std::min(li_n, std::min(L_tot, C));
+        if (want_li && (size_t) (run.front().li_row_base) + (size_t) li_take*k > cparams.n_batch) {
+            return 0;
+        }
+
+        // the chunks: the first one short, the last one full
+        std::vector<std::pair<uint32_t, uint32_t>> chunks;
+        {
+            const uint32_t rem = L_tot % C;
+            for (uint32_t cb = 0; cb < L_tot; ) {
+                const uint32_t nc = (cb == 0 && rem > 0) ? rem : std::min(C, L_tot - cb);
+                chunks.emplace_back(cb, cb + nc);
+                cb += nc;
+            }
+        }
+
+        std::vector<llama_ubatch>        ubatches;
+        std::vector<llama_dsv4_ced_plan> ced_plans;
+        std::vector<std::vector<float>>  buf_h(chunks.size());
+        std::vector<std::vector<float>>  buf_pre(chunks.size());
+        std::vector<std::vector<int8_t>> buf_embd(chunks.size());
+        const int64_t li_base = run.front().li_row_base;
+        for (size_t c = 0; c < chunks.size(); ++c) {
+            const auto [cb, ce] = chunks[c];
+            const uint32_t nc = ce - cb;
+            const bool last = c + 1 == chunks.size();
+
+            auto data = std::make_shared<llama_ubatch::data_t>();
+            const uint32_t n_tok = nc*k;
+            data->pos.resize(n_tok);
+            data->n_seq_id.assign(n_tok, 1);
+            data->seq_id_data.resize(n_tok);
+            data->seq_id.resize(n_tok);
+            data->seq_idx.assign(LLAMA_MAX_SEQ, -1);
+            data->output.assign(n_tok, 0);
+            data->pad.assign(n_tok, 0);
+            data->batch_idxs.resize(n_tok);
+            buf_h[c].resize((size_t) n_tok*h_stride);
+            buf_pre[c].resize((size_t) n_tok*hc);
+            buf_embd[c].resize(n_tok);
+
+            bool any_pad = false;
+            bool has_vl  = false;
+            bool all_vl  = true;
+            for (uint32_t i = 0; i < k; ++i) {
+                const auto & t = st[i];
+                const llama_seq_id s = t.req.seq_id;
+                data->seq_id_unq.push_back(s);
+                data->seq_idx[s] = (int32_t) i;
+                const uint32_t n_i  = (uint32_t) t.pos.size();
+                const uint32_t off  = L_tot - n_i;                   // its first row among the L_tot rows
+                const uint32_t beg  = std::max(cb, off);
+                const uint32_t real = ce > beg ? ce - beg : 0;
+                const uint32_t twin = real > 0 ? beg - off : 0;      // padding: a copy of its first row here, or of its first row
+                for (uint32_t r = 0; r < nc; ++r) {
+                    const uint32_t dst = i*nc + r;
+                    const bool     pad = r < nc - real;
+                    const uint32_t j   = pad ? twin : beg - off + (r - (nc - real));
+                    data->pos[dst]         = t.pos[j];
+                    data->seq_id_data[dst] = s;
+                    data->pad[dst]         = pad ? 1 : 0;
+                    data->batch_idxs[dst]  = (int32_t) dst;
+                    std::memcpy(buf_h[c].data()   + (size_t) dst*h_stride, t.h.data()   + (size_t) j*h_stride, h_stride*sizeof(float));
+                    std::memcpy(buf_pre[c].data() + (size_t) dst*hc,       t.pre.data() + (size_t) j*hc,       hc*sizeof(float));
+                    buf_embd[c][dst] = t.is_embd[j];
+                    any_pad = any_pad || pad;
+                    if (!pad) {
+                        has_vl = has_vl || t.is_embd[j] != 0;
+                        all_vl = all_vl && t.is_embd[j] != 0;
+                    }
+                }
+                if (last && t.req.out_pos >= 0 && t.pos.back() == t.req.out_pos) {
+                    data->output[i*nc + nc - 1] = 1;
+                }
+            }
+            for (uint32_t r = 0; r < n_tok; ++r) {
+                data->seq_id[r] = &data->seq_id_data[r];
+            }
+
+            llama_ubatch ub = {};
+            ub.b_equal_seqs = 1;
+            ub.n_tokens     = n_tok;
+            ub.n_seq_tokens = nc;
+            ub.n_seqs       = k;
+            ub.n_seqs_unq   = k;
+            ub.n_pos        = 1;
+            ub.pos          = data->pos.data();
+            ub.n_seq_id     = data->n_seq_id.data();
+            ub.seq_id       = data->seq_id.data();
+            ub.seq_id_unq   = data->seq_id_unq.data();
+            ub.seq_idx      = data->seq_idx.data();
+            ub.output       = data->output.data();
+            ub.pad          = any_pad ? data->pad.data() : nullptr;
+            ub.data         = std::move(data);
+
+            llama_dsv4_ced_plan plan;
+            plan.mode         = LLAMA_DSV4_CED_DEC_ONLY; // no k_start/o_start: unpruned
+            plan.dec_h_enc    = buf_h[c].data();
+            plan.dec_pre_prev = buf_pre[c].data();
+            plan.dec_is_embd  = buf_embd[c].data();
+            plan.dec_has_vl   = has_vl;
+            plan.dec_all_vl   = all_vl;
+            // the layer inputs: the last li_take rows of each stream, to li_take rows per sequence from li_base
+            plan.li_start      = last && li_take > 0 ? (int32_t) (nc - li_take) : (int32_t) nc;
+            plan.li_dst_offset = last && li_take > 0 ? li_base : 0;
+
+            ubatches.push_back(std::move(ub));
+            ced_plans.push_back(std::move(plan));
+        }
+
+        const auto mctx_dec = kv_dsv4->init_dec_only(st[0].req.seq_id, ubatches, ced_plans);
+        if (!mctx_dec || mctx_dec->get_status() != LLAMA_MEMORY_STATUS_SUCCESS) {
+            return 0; // no decoder slots for the group: per sequence
+        }
+        merged = true;
+
+        do {
+            const auto & ub = mctx_dec->get_ubatch();
+            n_outputs = 0;
+            for (uint32_t r = 0; r < ub.n_tokens; ++r) {
+                n_outputs += ub.output[r] != 0;
+            }
+
+            // laid out at the cells of the prompt reservation first (as flush_one)
+            if (ubatch_res_valid && !sched_workspace_small) {
+                const auto & plan = static_cast<const llama_kv_cache_dsv4_context *>(mctx_dec.get())->get_ced_plan();
+                llama_memory_reserve_scope scope(ubatch_res_cells);
+                const auto mctx_res = kv_dsv4->init_dec_only(st[0].req.seq_id, { ub }, { plan });
+                if (!mctx_res || mctx_res->get_status() != LLAMA_MEMORY_STATUS_SUCCESS ||
+                        !graph_reserve(ub.n_tokens, ub.n_seqs, n_outputs, mctx_res.get(), false, nullptr, true)) {
+                    LLAMA_LOG_WARN("%s: CED: no layout of the decoder chunk at the reserved cells\n", __func__);
+                }
+            }
+
+            ggml_status status;
+            monitor_ub_kind = LLAMA_MONITOR_UB_DECODER;
+            const auto * res = process_ubatch(ub, ctx_type_to_graph_type(cparams.ctx_type), mctx_dec.get(), status);
+            monitor_ub_kind = LLAMA_MONITOR_UB_FULL;
+            if (!res) {
+                for (const auto & t : st) {
+                    kv_dsv4->ced_reset_dec_seq(t.req.seq_id);
+                }
+                switch (status) {
+                    case GGML_STATUS_ABORTED:      return  2;
+                    case GGML_STATUS_ALLOC_FAILED: return -2;
+                    case GGML_STATUS_FAILED:       return -3;
+                    case GGML_STATUS_SUCCESS:      GGML_ABORT("should not happen");
+                }
+            }
+
+            if (n_outputs > 0) {
+                // the outputs in the order of the ubatch (by sequence), each to the row of its request
+                int32_t i_out = 0;
+                for (uint32_t i = 0; i < k; ++i) {
+                    if (!ub.output[i*ub.n_seq_tokens + ub.n_seq_tokens - 1]) {
+                        continue;
+                    }
+                    const int64_t out_row = st[i].req.out_row;
+                    auto * t_logits = res->get_logits();
+                    if (logits.data && t_logits && needs_raw_logits(ub, sampling.samplers)) {
+                        ggml_backend_t backend_res = ggml_backend_sched_get_tensor_backend(sched.get(), t_logits);
+                        GGML_ASSERT(backend_res != nullptr);
+                        GGML_ASSERT(out_row >= 0 && (out_row + 1) * n_vocab <= (int64_t) logits.size);
+                        ggml_backend_tensor_get_async(backend_res, t_logits, logits.data + out_row * n_vocab,
+                                (size_t) i_out * n_vocab * sizeof(float), n_vocab * sizeof(float));
+                    }
+                    if (has_samplers) {
+                        const auto stride = (size_t) n_vocab;
+                        const auto one = [&](const std::vector<ggml_tensor *> & v) {
+                            return std::vector<ggml_tensor *> { (size_t) i_out < v.size() ? v[i_out] : nullptr };
+                        };
+                        copy_tensor_async_rows(one(res->t_sampled),        sampling.sampled,    1,      (uint32_t) out_row, sched.get());
+                        copy_tensor_async_rows(one(res->t_sampled_logits), sampling.logits,     stride, (uint32_t) out_row, sched.get(), &sampling.logits_count);
+                        copy_tensor_async_rows(one(res->t_sampled_probs),  sampling.probs,      stride, (uint32_t) out_row, sched.get(), &sampling.probs_count);
+                        copy_tensor_async_rows(one(res->t_candidates),     sampling.candidates, stride, (uint32_t) out_row, sched.get(), &sampling.candidates_count);
+                    }
+                    ++i_out;
+                }
+            }
+
+            if (want_li && !res->ced_skip_layer_inp && res->ced_li_start < (int32_t) ub.n_seq_tokens) {
+                if (cparams.embeddings_layer_inp_dev) {
+                    wrote_layer_inp_dev = true;
+                } else {
+                    extract_layer_inputs(res, (size_t) res->ced_li_dst_offset, (size_t) (ub.n_seq_tokens - res->ced_li_start)*ub.n_seqs);
+                }
+            }
+        } while (mctx_dec->next());
+
+        for (uint32_t i = 0; i < k; ++i) {
+            const llama_seq_id s = st[i].req.seq_id;
+            kv_dsv4->ced_clear_tail(s, false);
+            if (want_li && st[i].li_n_rows > 0 && (size_t) s < ced_li_status.size()) {
+                const int32_t row_beg = (int32_t) (li_base + (int64_t) i*li_take + (int64_t) li_take - st[i].li_n_rows);
+                ced_li_status[s] = { 1, st[i].li_pos_beg, row_beg, st[i].li_n_rows };
+            }
+        }
+        return 0;
+    };
+
+    // the requests in runs of consecutive streams with ascending ids, the layer input rows of a run of k
+    // sequences: k regions of the same size (recounted from the base of the first request)
+    const char * merge_env = getenv("LLAMA_DSV4_CED_MERGE");
+    const bool   merge     = !merge_env || atoi(merge_env) != 0;
+    std::vector<ced_flush_req> sorted(reqs);
+    std::sort(sorted.begin(), sorted.end(), [&](const ced_flush_req & a, const ced_flush_req & b) {
+        return kv_dsv4->seq_stream(a.seq_id) < kv_dsv4->seq_stream(b.seq_id);
+    });
+    std::vector<std::vector<ced_flush_req>> runs;
+    for (const auto & req : sorted) {
+        if (merge && !runs.empty() &&
+                kv_dsv4->seq_stream(req.seq_id) == kv_dsv4->seq_stream(runs.back().back().seq_id) + 1 &&
+                req.seq_id > runs.back().back().seq_id) {
+            runs.back().push_back(req);
+        } else {
+            runs.push_back({ req });
+        }
+    }
+    // the layer input regions in the order of the runs; per sequence if the regions of the runs do not fit
+    if (want_li) {
+        int64_t li_first = reqs[0].li_row_base;
+        for (const auto & req : reqs) {
+            li_first = std::min<int64_t>(li_first, req.li_row_base);
+        }
+        size_t n_merged = 0;
+        for (const auto & run : runs) {
+            n_merged += run.size() > 1 ? run.size() : 0;
+        }
+        if ((size_t) li_first + n_merged*cparams.embeddings_layer_inp_tail > cparams.n_batch) {
+            std::vector<std::vector<ced_flush_req>> single;
+            for (const auto & run : runs) {
+                for (const auto & req : run) {
+                    single.push_back({ req });
+                }
+            }
+            runs.swap(single);
+        }
+        int64_t li_next = li_first;
+        for (auto & run : runs) {
+            const uint32_t per = run.size() > 1 ? cparams.embeddings_layer_inp_tail : 0;
+            for (auto & req : run) {
+                req.li_row_base = li_next;
+                if (per > 0) {
+                    li_next += per;
+                } else {
+                    const llama_pos p_enc   = kv_dsv4->seq_pos_max(req.seq_id);
+                    const llama_pos p_dec   = kv_dsv4->seq_dec_pos_max(req.seq_id);
+                    const llama_pos p_floor = std::max<llama_pos>(0, p_dec + 1);
+                    const llama_pos li_beg  = std::max<llama_pos>(p_floor, p_enc - (llama_pos) cparams.embeddings_layer_inp_tail + 1);
+                    li_next += li_beg <= p_enc ? (p_enc - li_beg + 1) : 0;
+                }
+            }
+        }
+    }
+
+    for (const auto & run : runs) {
+        bool merged = false;
+        if (run.size() > 1) {
+            const int rc = flush_run(run, merged);
+            if (rc != 0) {
+                return rc;
+            }
+        }
+        if (!merged) {
+            for (const auto & req : run) {
+                const int rc = flush_one(req);
+                if (rc != 0) {
+                    return rc;
+                }
+            }
+        }
     }
 
     if (!from_decode) {
@@ -3208,15 +3578,20 @@ int llama_context::dsv4_swa_rollback_replay(
         struct replay_pos_guard {
             llama_kv_cache_dsv4 * kv;
             llama_seq_id seq_id;
-            replay_pos_guard(llama_kv_cache_dsv4 * kv, llama_seq_id seq_id, llama_pos pos) : kv(kv), seq_id(seq_id) {
+            std::vector<llama_seq_id> prev_seqs;
+            std::vector<llama_seq_id> & ubatch_seqs_ref;
+            replay_pos_guard(llama_kv_cache_dsv4 * kv, llama_seq_id seq_id, llama_pos pos, std::vector<llama_seq_id> & seqs)
+                    : kv(kv), seq_id(seq_id), prev_seqs(seqs), ubatch_seqs_ref(seqs) {
                 kv->set_replay_pos_max(seq_id, pos);
+                ubatch_seqs_ref = { seq_id };
             }
             ~replay_pos_guard() {
                 kv->set_replay_pos_max(seq_id, -1);
+                ubatch_seqs_ref = std::move(prev_seqs);
             }
-        } guard(kv_dsv4, seq_id, target_pos);
+        } guard(kv_dsv4, seq_id, target_pos, ubatch_seqs);
 
-        if (!sched_reserve_for_batch(std::min(n_total, cparams.n_batch), batch_inp.n_embd > 0, false, true)) {
+        if (!sched_reserve_for_batch(std::min(n_total, cparams.n_batch), batch_inp.n_embd > 0, false, true, 1)) {
             kv_dsv4->seq_rm(seq_id, -1, -1);
             return -2;
         }
@@ -3815,7 +4190,8 @@ llm_graph_result * llama_context::process_ubatch(const llama_ubatch & ubatch, ll
 
     // a full ubatch is likely followed by another one, the stream prefetches its first layer
     if (moe_stream) {
-        moe_stream->begin_graph(sched.get(), res->get_gf(), ubatch.n_tokens, ubatch.n_tokens >= cparams.n_ubatch);
+        moe_stream->begin_graph(sched.get(), res->get_gf(), ubatch.n_real(), ubatch.n_tokens >= cparams.n_ubatch,
+                ubatch.pad, ubatch.n_tokens, ubatch.n_seqs);
     }
 
     const auto status = graph_compute(res->get_gf(), ubatch.n_tokens > 1);
@@ -4182,6 +4558,12 @@ int llama_context::decode(const llama_batch_ext & batch_inp, bool startup_probe)
     const uint32_t n_tokens_all  = balloc->get_n_tokens();
     const uint32_t n_outputs_all = balloc->get_n_outputs();
 
+    // the sequences of the batch: the small workspace holds the decode steps of all of them
+    uint32_t n_seqs_all = 0;
+    for (uint32_t s = 0; s < cparams.n_seq_max; ++s) {
+        n_seqs_all += balloc->seq_pos_min(s) >= 0;
+    }
+
     if (output_all) {
         // require that all tokens are output
         if (n_outputs_all != n_tokens_all) {
@@ -4397,15 +4779,23 @@ int llama_context::decode(const llama_batch_ext & batch_inp, bool startup_probe)
             for (uint32_t s_idx = 0; s_idx < ns; ++s_idx) {
                 const uint32_t     tok_off = s_idx * nst + drop;
                 const llama_seq_id seq_id  = ubatch.seq_id[tok_off][0];
-                for (uint32_t k = 0; k < keep; ++k) {
-                    pos_buf[k] = ubatch.pos[tok_off + k];
+                // padding rows lead the rows of their sequence: the tail is the real rows after them
+                uint32_t n_pad = 0;
+                while (n_pad < keep && ubatch.is_pad(tok_off + n_pad)) {
+                    ++n_pad;
+                }
+                if (n_pad == keep) {
+                    continue;
+                }
+                for (uint32_t k = n_pad; k < keep; ++k) {
+                    pos_buf[k - n_pad] = ubatch.pos[tok_off + k];
                     const bool is_emb = !ubatch.token || (ubatch.is_mixed() && ubatch.type[tok_off + k]);
-                    is_embd_buf[k] = is_emb ? 1 : 0;
+                    is_embd_buf[k - n_pad] = is_emb ? 1 : 0;
                 }
                 kv_dsv4->ced_push_tail(seq_id,
-                        h_host.data()   + (size_t) s_idx * keep * h_stride_c,
-                        pre_host.data() + (size_t) s_idx * keep * hc_c,
-                        pos_buf.data(), is_embd_buf.data(), keep);
+                        h_host.data()   + ((size_t) s_idx * keep + n_pad) * h_stride_c,
+                        pre_host.data() + ((size_t) s_idx * keep + n_pad) * hc_c,
+                        pos_buf.data(), is_embd_buf.data(), keep - n_pad);
             }
         } while (mc->next());
         return 0;
@@ -4413,7 +4803,7 @@ int llama_context::decode(const llama_batch_ext & batch_inp, bool startup_probe)
 
     // Branch 1: CED ENC_ONLY deferred prefill (no outputs requested in this batch)
     if (ced_eligible && n_outputs_all == 0) {
-        if (!sched_reserve_for_batch(n_tokens_all, batch_inp.n_embd > 0, startup_probe, false)) {
+        if (!sched_reserve_for_batch(n_tokens_all, batch_inp.n_embd > 0, startup_probe, false, n_seqs_all)) {
             return -2;
         }
         if (t_compute_start_us == 0) {
@@ -4465,11 +4855,11 @@ int llama_context::decode(const llama_batch_ext & batch_inp, bool startup_probe)
 
     // Branch 2: CED Stage A (ENC_ONLY) + Stage B (DEC_ONLY flush for tail outputs)
     if (ced_eligible && n_outputs_all > 0 && outputs_at_tail_only &&
-            // a batch of the decode workspace runs there, which holds it whole: the full_ub of the workspace it leaves
-            // (3 for a prompt of 24 tokens) says nothing about it
-            (any_seq_deferred || (n_tokens_all > calc_ced_full_ub() && n_tokens_all > sched_decode_workspace) ||
-             seq_list.size() > 1 ||
-             (want_li_ced && n_tokens_all > cparams.embeddings_layer_inp_tail))) {
+            // a batch of the decode workspace runs there, which holds it whole: only split when there are
+            // non-output tokens to skip in the decoder, or deferred encoder rows already waiting
+            (any_seq_deferred || (n_tokens_all > calc_ced_full_ub() && n_tokens_all > sched_decode_workspace * std::max(1u, n_seqs_all)) ||
+             (seq_list.size() > 1 && n_tokens_all > n_outputs_all) ||
+             (want_li_ced && n_tokens_all > cparams.embeddings_layer_inp_tail && n_tokens_all > n_outputs_all))) {
         uint32_t n_flush_max = 0;
         const uint32_t tail_cap = kv_dsv4->get_ced_tail_cap();
         for (llama_seq_id s : seq_list) {
@@ -4483,7 +4873,7 @@ int llama_context::decode(const llama_batch_ext & batch_inp, bool startup_probe)
             }
         }
         const bool force_large = sched_decode_workspace > 0 && n_flush_max > sched_decode_workspace;
-        if (!sched_reserve_for_batch(n_tokens_all, batch_inp.n_embd > 0, startup_probe, force_large)) {
+        if (!sched_reserve_for_batch(n_tokens_all, batch_inp.n_embd > 0, startup_probe, force_large, n_seqs_all)) {
             return -2;
         }
         if (t_compute_start_us == 0) {
@@ -4599,7 +4989,7 @@ int llama_context::decode(const llama_batch_ext & batch_inp, bool startup_probe)
         }
     }
 
-    if (!sched_reserve_for_batch(n_tokens_all, batch_inp.n_embd > 0, startup_probe)) {
+    if (!sched_reserve_for_batch(n_tokens_all, batch_inp.n_embd > 0, startup_probe, false, n_seqs_all)) {
         return -2;
     }
 
@@ -4745,7 +5135,7 @@ int llama_context::decode(const llama_batch_ext & batch_inp, bool startup_probe)
         {
             int32_t n_outputs_new = 0;
 
-            if (n_outputs_all == n_tokens_all) {
+            if (n_outputs_all == n_tokens_all && ubatch.pad == nullptr) {
                 n_outputs_new = ubatch.n_tokens;
             } else {
                 for (uint32_t i = 0; i < ubatch.n_tokens; i++) {
@@ -6815,6 +7205,27 @@ size_t llama_context::state_seq_write_data(llama_io_write_i & io, llama_seq_id s
         std::vector<ced_flush_req> reqs;
         if (seq_id >= 0) {
             reqs.push_back({ seq_id, -1, -1, -1, 0 });
+            // the deferred sequences in the streams next to it (ascending ids, a group of prompts): their decoders
+            // run in the same pass, their checkpoints that follow find nothing deferred
+            std::map<int32_t, llama_seq_id> by_stream;
+            for (uint32_t s = 0; s < n_seq_max(); ++s) {
+                const int32_t strm = kv_dsv4->seq_stream((llama_seq_id) s);
+                if (strm >= 0) {
+                    by_stream[strm] = (llama_seq_id) s;
+                }
+            }
+            const int32_t strm0 = kv_dsv4->seq_stream(seq_id);
+            for (int32_t dir : { -1, 1 }) {
+                llama_seq_id prev = seq_id;
+                for (int32_t t = strm0 + dir; by_stream.count(t); t += dir) {
+                    const llama_seq_id s = by_stream[t];
+                    if ((dir > 0) != (s > prev) || !kv_dsv4->ced_has_deferred(s)) {
+                        break;
+                    }
+                    reqs.push_back({ s, -1, -1, -1, 0 });
+                    prev = s;
+                }
+            }
         } else {
             int64_t li_base = 0;
             const uint32_t tail = cparams.embeddings_layer_inp_tail;
@@ -7398,8 +7809,8 @@ int32_t llama_ubatch_measure(llama_context * ctx, uint32_t n_cells, uint32_t n_u
     return ctx->ubatch_measure(n_cells, n_ubatch, devs, sizes, n_max);
 }
 
-void llama_set_prompt_hint(llama_context * ctx, uint32_t n_tokens) {
-    ctx->set_prompt_hint(n_tokens);
+void llama_set_prompt_hint(llama_context * ctx, const llama_seq_id * seqs, int32_t n_seqs, uint32_t n_tokens) {
+    ctx->set_prompt_hint(seqs, n_seqs, n_tokens);
 }
 
 void llama_set_device_reserve(llama_context * ctx, ggml_backend_dev_t dev, size_t size) {

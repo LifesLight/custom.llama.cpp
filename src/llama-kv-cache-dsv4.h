@@ -243,6 +243,7 @@ public:
     uint32_t  get_ced_hc_mult() const;
     uint32_t  get_ced_n_embd() const;
     uint32_t  get_ced_tail_cap() const;
+    uint32_t  get_ced_pending_tail_tokens() const;
     uint32_t  get_ced_dec_ubatch_cap() const;
     void      ced_ensure_tail_cap(uint32_t min_cap);
 

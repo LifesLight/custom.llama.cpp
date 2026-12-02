@@ -77,12 +77,24 @@ struct llama_ubatch {
         std::vector<int8_t>         type;
         std::vector<int32_t>        batch_idxs;  // original batch index for each token
         std::vector<int32_t>        decision_order;
+        std::vector<int8_t>         pad;
 
         std::vector<llama_seq_id> seq_id_data;
     };
 
     // the llama_ubatch pointers above point to this data if set. otherwise - point to external non-owning data
     std::shared_ptr<data_t> data;
+
+    // [n_tokens], NULL if none: a padding row (split_equal with pad), a copy of a row of its sequence (same token,
+    // position and sequence) that only fills the sequence to the length of the others; it writes no state
+    int8_t * pad = nullptr;
+
+    bool is_pad(uint32_t i) const {
+        return pad != nullptr && pad[i] != 0;
+    }
+
+    // the rows that are not padding
+    uint32_t n_real() const;
 };
 
 // crash if a mixed ubatch reaches code that expects only tokens or only embd
@@ -191,7 +203,13 @@ public:
     // make ubatches of equal-length sequences sets
     // if sequential == true, the tokens in the ubatch will have increasing sequential sequence ids
     // n_keep_tail = minimum trailing tokens of a seq that must land in the same ubatch
-    llama_ubatch split_equal(uint32_t n_ubatch, bool sequential, uint32_t n_keep_tail);
+    // sequential: the sequences of a ubatch are in consecutive streams, seq_map gives the stream of each sequence
+    // (nullptr: the stream is the sequence id)
+    llama_ubatch split_equal(uint32_t n_ubatch, bool sequential, uint32_t n_keep_tail, const std::vector<uint32_t> * seq_map = nullptr);
+
+    // split_equal for sequences of different lengths: they share a ubatch, the shorter ones with leading padding
+    // rows (llama_ubatch::pad, same token/pos/seq as another row of the sequence) up to the longest one
+    llama_ubatch split_equal_pad(uint32_t n_ubatch, uint32_t n_keep_tail, const std::vector<uint32_t> * seq_map = nullptr);
 
     // sequence-set-wise split - each ubatch contains a single sequence-set
     // TODO: extend to support multiple _full_ sequences in the ubatch
@@ -206,7 +224,7 @@ private:
 
     // create the next ubatch based on the provided batch indices (idxs) and the number of sequence sets (n_seqs)
     // return llama_ubatch.n_tokens == 0 if the entire batch was consumed
-    llama_ubatch ubatch_add(const std::vector<int32_t> & idxs, uint32_t n_seqs, bool equal_seqs);
+    llama_ubatch ubatch_add(const std::vector<int32_t> & idxs, uint32_t n_seqs, bool equal_seqs, const std::vector<int8_t> & pad = {});
 
     // for debugging, start with LLAMA_BATCH_DEBUG=2
     void ubatch_print(const llama_ubatch & ubatch, int debug);
