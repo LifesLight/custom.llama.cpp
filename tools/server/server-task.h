@@ -83,6 +83,11 @@ struct task_params {
     bool return_tokens   = false;
     bool return_progress = false;
 
+    // kv_handle: return a one-shot handle to the slot state after the completion
+    // kv_append: the prompt continues the slot state of such a handle, nothing before it is processed again
+    bool        kv_handle = false;
+    std::string kv_append;
+
     int32_t sse_ping_interval = 30; // seconds between SSE comment pings while the stream stays silent, -1 disables
 
     int32_t n_keep    =  0; // number of tokens to keep from initial prompt
@@ -182,6 +187,8 @@ struct server_task {
     std::vector<server_task> child_tasks;
     // if set on a parent, the children have their own prompt and only share its first n_tokens_shared tokens
     int32_t n_tokens_shared = 0;
+    // kv_append: the first n_kv_append tokens are the slot state of the handle, they are never processed again
+    int32_t n_kv_append = 0;
 
     // used by SERVER_TASK_TYPE_INFERENCE
     task_params   params;
@@ -428,6 +435,8 @@ struct server_task_result_cmpl_final : server_task_result {
     bool post_sampling_probs;
     std::vector<completion_token_output> probs_output;
     std::vector<std::string>  response_fields;
+
+    std::string kv_handle; // see task_params::kv_handle, empty when none was issued
 
     task_params generation_params;
 

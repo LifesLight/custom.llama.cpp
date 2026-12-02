@@ -393,6 +393,13 @@ struct server_slot {
     std::unique_ptr<const server_task> task;
     std::unique_ptr<const server_task> task_prev; // used for debugging
 
+    // the one-shot kv_append handle of the current state, see take_kv_handle()
+    struct {
+        std::string id;
+        size_t      n_tokens = 0;
+        uint64_t    hash     = 0;
+    } kv_handle;
+
     // used to determine the slot that has been used the longest
     int64_t t_last_used = -1;
 
@@ -2549,6 +2556,8 @@ private:
     }
 
     bool launch_slot_with_task(server_slot & slot, server_task && task) {
+        slot.kv_handle = {};
+
         if (disk_cache) {
             if (!task.tokens.validate(ctx_tgt)) {
                 send_error(task, "Prompt contains invalid tokens", ERROR_TYPE_INVALID_REQUEST);
@@ -3084,6 +3093,10 @@ private:
 
         res->generation_params = slot.task->params; // copy the parameters
 
+        if (slot.task->params.kv_handle && slot.task->need_sampling()) {
+            res->kv_handle = issue_kv_handle(slot);
+        }
+
         queue_results.send(std::move(res));
     }
 
@@ -3423,6 +3436,11 @@ private:
         if (params_base.n_ctx_checkpoints <= 0 || llama_dsv4_swa_rollback_window(ctx_tgt) == 0) {
             return;
         }
+        create_end_checkpoint(slot);
+    }
+
+    // a checkpoint of the whole state of the slot
+    void create_end_checkpoint(server_slot & slot) {
         if (!slot.task || slot.task->type != SERVER_TASK_TYPE_COMPLETION || slot.prompt.n_tokens() <= 0) {
             return;
         }
@@ -3440,6 +3458,103 @@ private:
             return;
         }
         create_checkpoint(slot, /* n_tokens_cur */ 0, pos_min, pos_max);
+    }
+
+    //
+    // kv_append: a client continues a reply with more messages (e.g. to name the chat) without sending the
+    // conversation again. The handle is a secret that only the client of the reply gets, it is used up once and
+    // binds to the exact tokens and media of the slot: if anything else ran on the slot since, the request fails
+    // before it processes anything, so it can never run on another conversation or prefill a long prompt
+    //
+
+    static uint64_t kv_state_hash(const server_tokens & tokens) {
+        uint64_t h = 0xcbf29ce484222325ULL; // FNV-1a
+        const auto mix = [&h](const void * data, size_t n) {
+            const auto * p = (const uint8_t *) data;
+            for (size_t i = 0; i < n; i++) {
+                h = (h ^ p[i]) * 0x100000001b3ULL;
+            }
+        };
+        // get_tokens() is only for servers without media: read token by token, a media chunk by its id
+        for (size_t i = 0; i < tokens.size(); i++) {
+            const llama_token id = tokens[i];
+            mix(&id, sizeof(id));
+            if (id != LLAMA_TOKEN_NULL) {
+                continue;
+            }
+            const auto [chunk, start] = tokens.find_chunk_start(i);
+            if (chunk == nullptr) {
+                continue;
+            }
+            const std::string media = mtmd_input_chunk_get_id(chunk->get());
+            mix(media.data(), media.size());
+            i = start + mtmd_input_chunk_get_n_tokens(chunk->get()) - 1;
+        }
+        return h;
+    }
+
+    static bool kv_handle_equal(const std::string & a, const std::string & b) {
+        if (a.empty() || a.size() != b.size()) {
+            return false;
+        }
+        unsigned char diff = 0;
+        for (size_t i = 0; i < a.size(); i++) {
+            diff |= (unsigned char) (a[i] ^ b[i]);
+        }
+        return diff == 0;
+    }
+
+    // a handle for the state of the slot after its completion, empty if the state cannot be continued
+    std::string issue_kv_handle(server_slot & slot) {
+        slot.kv_handle = {};
+        if (!slot.task->params.cache_prompt || slot.prompt.n_tokens() == 0 ||
+                llama_memory_seq_pos_max(llama_get_memory(ctx_tgt), slot.id) + 1 != slot.prompt.tokens.pos_next()) {
+            return {};
+        }
+
+        // the next turn of the chat continues from the end of the reply: models that cannot roll back keep it
+        if (slot.task->params.kv_append.empty() && params_base.n_ctx_checkpoints > 0 && (
+                ctx_tgt_seq_rm_type == COMMON_CONTEXT_SEQ_RM_TYPE_FULL ||
+                ctx_tgt_seq_rm_type == COMMON_CONTEXT_SEQ_RM_TYPE_RS ||
+                n_swa > 0)) {
+            create_end_checkpoint(slot);
+        }
+
+        std::random_device rd;
+        for (int i = 0; i < 4; i++) {
+            slot.kv_handle.id += string_format("%08x", (uint32_t) rd());
+        }
+        slot.kv_handle.n_tokens = slot.prompt.tokens.size();
+        slot.kv_handle.hash     = kv_state_hash(slot.prompt.tokens);
+        return slot.kv_handle.id;
+    }
+
+    // the slot of the handle, with its tokens put before the prompt of the task, or nullptr
+    server_slot * take_kv_handle(server_task & task) {
+        server_slot * res = nullptr;
+        for (auto & slot : slots) {
+            if (kv_handle_equal(slot.kv_handle.id, task.params.kv_append)) {
+                res = &slot;
+            }
+        }
+        if (res == nullptr) {
+            return nullptr;
+        }
+
+        const auto issued = res->kv_handle;
+        res->kv_handle = {};
+        if (res->is_processing() || issued.n_tokens != res->prompt.tokens.size() || issued.hash != kv_state_hash(res->prompt.tokens)) {
+            SLT_WRN(*res, "%s", "kv_append: the slot state changed since the handle was issued\n");
+            return nullptr;
+        }
+
+        server_tokens tokens = res->prompt.tokens.clone();
+        task.n_kv_append = (int32_t) tokens.size();
+        tokens.push_back(task.tokens);
+        task.tokens = std::move(tokens);
+        task.params.message_spans = {};
+        task.id_slot = res->id;
+        return res;
     }
 
     // checkpoints are appended to the slot save file, after the llama state payload
@@ -3885,6 +4000,17 @@ private:
                     }
 
                     const int id_task = task.id;
+
+                    // kv_append: the task runs on the slot of the handle or fails, it is never deferred
+                    if (!task.params.kv_append.empty()) {
+                        server_slot * slot = take_kv_handle(task);
+                        if (slot == nullptr) {
+                            send_error(task, "kv_append: the slot state of this handle is gone", ERROR_TYPE_INVALID_REQUEST);
+                        } else if (!launch_slot_with_task(*slot, std::move(task))) {
+                            SRV_ERR("failed to launch slot with task, id_task = %d\n", id_task);
+                        }
+                        break;
+                    }
 
                     const auto plan = slot_sched.select(get_slot_infos(), task, get_task_lora(task));
 
@@ -5316,6 +5442,15 @@ private:
                             SLT_WRN(slot, "n_past was set to %d\n", n_past);
                         }
 
+                        // kv_append: the slot state is continued as it is, never processed again
+                        if (n_past < slot.task->n_kv_append) {
+                            SLT_WRN(slot, "kv_append: %d of the %d tokens of the slot state can be reused\n", n_past, slot.task->n_kv_append);
+                            send_error(slot, "kv_append: the slot state of this handle is gone", ERROR_TYPE_INVALID_REQUEST);
+                            slot.prompt_clear();
+                            slot.release();
+                            return;
+                        }
+
                         slot.stats.n_prompt_cached    = n_past;
                         slot.stats.n_prompt_processed = 0;
 
@@ -6603,7 +6738,10 @@ std::unique_ptr<server_res_generator> server_routes::handle_completions_impl(
         // process prompt
         std::vector<server_tokens> inputs;
 
-        if (res_type != TASK_RESPONSE_TYPE_NONE && ctx_server.mctx != nullptr) {
+        if (data.contains("kv_append")) {
+            // appended to the state of a slot, so without BOS
+            inputs = tokenize_input_prompts(ctx_server.vocab, ctx_server.mctx, prompt, false, true, ctx_server.init_opt);
+        } else if (res_type != TASK_RESPONSE_TYPE_NONE && ctx_server.mctx != nullptr) {
             // This is the case used by OAI compatible chat path with MTMD. TODO It can be moved to the path below.
             inputs.push_back(process_mtmd_prompt(ctx_server.mctx, prompt.get<std::string>(), files, ctx_server.init_opt));
         } else {
@@ -6625,10 +6763,16 @@ std::unique_ptr<server_res_generator> server_routes::handle_completions_impl(
                     meta->logit_bias_eog,
                     data);
 
-            task.apply_chat_session(chat_session);
+            if (!data.contains("kv_append")) { // kv_append: raw content, see oaicompat_chat_params_parse()
+                task.apply_chat_session(chat_session);
+            }
 
             task.id_slot = json_value(data, "id_slot", -1);
             sse_ping_interval = task.params.sse_ping_interval;
+
+            if (!task.params.kv_append.empty() && (task.params.n_cmpl > 1 || inputs.size() > 1)) {
+                throw std::invalid_argument("kv_append continues one slot state, it takes one prompt and one completion");
+            }
 
             // OAI-compat
             task.params.res_type          = res_type;
@@ -6646,7 +6790,8 @@ std::unique_ptr<server_res_generator> server_routes::handle_completions_impl(
             tasks.push_back(std::move(task));
         }
 
-        rd.post_tasks(std::move(tasks), chat_session);
+        // kv_append: raw content, the template's parser would read the reply from its own generation prompt
+        rd.post_tasks(std::move(tasks), data.contains("kv_append") ? common_chat_session() : chat_session);
     } catch (const std::exception & e) {
         res->error(format_error_response(e.what(), ERROR_TYPE_INVALID_REQUEST));
         return res;

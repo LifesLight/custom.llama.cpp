@@ -39,6 +39,20 @@ std::vector<std::unique_ptr<field>> make_llama_cmpl_schema(const common_params &
     add((new field_bool("return_progress", params.return_progress))
         ->set_desc("Include prompt processing progress events in stream mode"));
 
+    add((new field_bool("kv_handle", params.kv_handle))
+        ->set_desc("Return a one-shot handle to the slot state after the completion in the `kv_handle` field, for `kv_append`"));
+
+    add((new field_str("kv_append"))
+        ->set_desc("A handle from `kv_handle`: the prompt is appended to the slot state it was issued for, nothing before it is processed again. "
+                   "Fails if that state changed since. With chat completions, `messages` holds only the messages that follow the cached reply, "
+                   "ending with a user message; the reply comes without thinking, as raw content")
+        ->set_handler([&](field_eval_context & ctx, const json & data) {
+            ctx.params.kv_append = data.at("kv_append").get<std::string>();
+            if (ctx.params.kv_append.empty()) {
+                throw std::invalid_argument("kv_append: empty handle");
+            }
+        }));
+
     add((new field_num("sse_ping_interval", params.sse_ping_interval))
         ->set_hard_limits(-1, INT32_MAX)
         ->set_desc("Interval in seconds between SSE comment pings emitted while the stream stays silent, -1 disables pings"));

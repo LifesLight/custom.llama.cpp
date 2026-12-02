@@ -1568,6 +1568,34 @@ json oaicompat_chat_params_parse(
     if (!messages.is_array()) {
         throw std::invalid_argument("Expected 'messages' to be an array");
     }
+
+    // kv_append: the messages follow a reply that is already in the slot. Only the turns come from the template:
+    // the messages are rendered after a stand-in turn whose reply is a marker, the prompt is what follows the
+    // marker, thinking is closed with the template's thinking tags (whatever its kwargs), and a grammar or schema
+    // applies to the raw reply instead of the template's response format
+    std::string kv_mark;
+    if (body.contains("kv_append")) {
+        if (has_tools) {
+            throw std::invalid_argument("kv_append does not support tools");
+        }
+        for (const auto & msg : messages) {
+            const std::string role = json_value(msg, "role", std::string());
+            if (role != "user" && role != "assistant") {
+                throw std::invalid_argument("kv_append: messages must be user or assistant messages");
+            }
+        }
+        if (messages.empty() || json_value(messages.back(), "role", std::string()) != "user") {
+            throw std::invalid_argument("kv_append: the messages must end with a user message");
+        }
+        kv_mark = "kvappend" + random_string();
+        json with_mark = json::array();
+        with_mark.push_back(json {{"role", "user"},      {"content", "."}});
+        with_mark.push_back(json {{"role", "assistant"}, {"content", kv_mark}});
+        for (const auto & msg : messages) {
+            with_mark.push_back(msg);
+        }
+        messages = std::move(with_mark);
+    }
     for (auto & msg : messages) {
         std::string role = json_value(msg, "role", std::string());
         if (role != "assistant" && !msg.contains("content")) {
@@ -1601,6 +1629,10 @@ json oaicompat_chat_params_parse(
     inputs.tool_choice            = common_chat_tool_choice_parse_oaicompat(tool_choice);
     inputs.json_schema            = json_schema.is_null() ? "" : json_schema.dump();
     inputs.grammar                = grammar;
+    if (!kv_mark.empty()) {
+        inputs.json_schema.clear();
+        inputs.grammar.clear();
+    }
     inputs.use_jinja              = opt.use_jinja;
     inputs.parallel_tool_calls    = json_value(body, "parallel_tool_calls", caps.at("supports_parallel_tool_calls").get<bool>());
     inputs.add_generation_prompt  = json_value(body, "add_generation_prompt", true);
@@ -1677,6 +1709,45 @@ json oaicompat_chat_params_parse(
 
     llama_params["prompt"] = out_session.prompt().str();
 
+    if (!kv_mark.empty()) {
+        if (!out_files.empty()) {
+            throw std::invalid_argument("kv_append does not support media");
+        }
+        const std::string prompt = llama_params["prompt"];
+        const size_t pos = prompt.find(kv_mark);
+        if (pos == std::string::npos || prompt.find(kv_mark, pos + 1) != std::string::npos) {
+            throw std::invalid_argument("kv_append: the chat template does not render the reply as it is");
+        }
+        std::string suffix = prompt.substr(pos + kv_mark.size());
+
+        const auto & ends = out_session.thinking_end_tags();
+        if (!ends.empty()) {
+            const std::string & start = out_session.thinking_start_tag();
+            const size_t pos_start = start.empty() ? std::string::npos : suffix.rfind(start);
+            size_t pos_end = std::string::npos;
+            for (const auto & end : ends) {
+                const size_t p = suffix.rfind(end);
+                if (p != std::string::npos && (pos_end == std::string::npos || p > pos_end)) {
+                    pos_end = p;
+                }
+            }
+            // open (a start after the last end) or never opened: an empty thinking block
+            if (pos_end == std::string::npos || (pos_start != std::string::npos && pos_start > pos_end)) {
+                if (pos_start == std::string::npos) {
+                    suffix += start;
+                }
+                suffix += ends[0];
+            }
+        }
+        llama_params["prompt"] = suffix;
+
+        if (!json_schema.is_null()) {
+            llama_params["json_schema"] = json_schema;
+        } else if (!grammar.empty()) {
+            llama_params["grammar"] = grammar;
+        }
+    }
+
     // Reasoning budget: pass parameters through to sampling layer
     {
         int reasoning_budget = json_value(body, "reasoning_budget_tokens",
@@ -1685,7 +1756,7 @@ json oaicompat_chat_params_parse(
             reasoning_budget = opt.reasoning_budget;
         }
 
-        if (!out_session.thinking_end_tags().empty()) {
+        if (!out_session.thinking_end_tags().empty() && kv_mark.empty()) {
             llama_params["reasoning_budget_tokens"] = reasoning_budget;
             llama_params["reasoning_budget_start_tag"] = out_session.thinking_start_tag();
             llama_params["reasoning_budget_end_tags"] = out_session.thinking_end_tags();
@@ -1719,7 +1790,7 @@ json oaicompat_chat_params_parse(
     for (const char * key : { "grammar_lazy", "grammar_triggers", "preserved_tokens" }) {
         llama_params.erase(key);
     }
-    if (!out_session.grammar().empty()) {
+    if (!out_session.grammar().empty() && kv_mark.empty()) {
         llama_params.erase("grammar");
         llama_params.erase("json_schema");
     }

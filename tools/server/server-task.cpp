@@ -351,6 +351,9 @@ json server_task_result_cmpl_final::to_json_non_oaicompat() {
     if (!stream && !probs_output.empty()) {
         res["completion_probabilities"] = completion_token_output::probs_vector_to_json(probs_output, post_sampling_probs);
     }
+    if (!kv_handle.empty()) {
+        res["kv_handle"] = kv_handle;
+    }
     return response_fields.empty() ? res : json_get_nested_values(response_fields, res);
 }
 
@@ -447,6 +450,9 @@ json server_task_result_cmpl_final::to_json_oaicompat_chat() {
     if (stats.is_set()) {
         res["timings"] = stats.to_json();
     }
+    if (!kv_handle.empty()) {
+        res["kv_handle"] = kv_handle;
+    }
 
     return res;
 }
@@ -507,6 +513,9 @@ json server_task_result_cmpl_final::to_json_oaicompat_chat_stream() {
 
     if (stats.is_set()) {
         deltas.back()["timings"] = stats.to_json();
+    }
+    if (!kv_handle.empty()) {
+        deltas.back()["kv_handle"] = kv_handle;
     }
 
     // extra fields for debugging purposes
