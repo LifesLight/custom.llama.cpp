@@ -32,11 +32,13 @@
 #define SPEC_VOCAB_CHECK_START_TOKEN_ID 5
 
 // --spec-draft-adaptive: the controller of the draft length, with the LLAMA_SPEC_ADAPTIVE_* overrides
-static void spec_adaptive_init(common_spec_adaptive & ad, uint32_t n_seq, int32_t n_max, const char * name) {
+static void spec_adaptive_init(
+        common_spec_adaptive & ad,
+        const common_params_speculative_draft & params,
+        uint32_t n_seq,
+        int32_t n_max,
+        const char * name) {
     ad.init((int32_t) n_seq, n_max);
-    if (const char * env = getenv("LLAMA_SPEC_ADAPTIVE_EXPLORE")) {
-        ad.explore = std::clamp(atof(env), 0.0, 1.0);
-    }
     if (const char * env = getenv("LLAMA_SPEC_ADAPTIVE_WARM")) {
         ad.p_warm = std::clamp(atof(env), 0.0, 1.0);
     }
@@ -46,9 +48,40 @@ static void spec_adaptive_init(common_spec_adaptive & ad, uint32_t n_seq, int32_
     if (const char * env = getenv("LLAMA_SPEC_ADAPTIVE_LOG")) {
         ad.log_every = std::max(0, atoi(env));
     }
-    LOG_INF("%s: adaptive draft length: up to %d tokens, learned after %d steps (until then drafting while all the "
-            "tokens are likely accepted with >= %.2f), explore %.2f, --spec-draft-p-min not used\n",
-            name, ad.n_max, ad.n_warmup, ad.p_warm, ad.explore);
+    if (const char * env = getenv("LLAMA_SPEC_ADAPTIVE_BETA")) {
+        ad.beta_lat = std::clamp(atof(env), 0.0, 5.0);
+    }
+
+    std::string spath = params.adaptive_state;
+    if (spath.empty()) {
+        if (const char * env = getenv("LLAMA_SPEC_ADAPTIVE_STATE")) {
+            spath = env;
+        }
+    }
+    if (spath == "none") {
+        spath.clear();
+    } else if (spath.empty() && !params.mparams.path.empty()) {
+        spath = params.mparams.path + ".spec-adaptive";
+    }
+    ad.state_path = spath;
+
+    char tgt_desc[128] = {};
+    char dft_desc[128] = {};
+    const llama_model * m_tgt = params.ctx_tgt ? llama_get_model(params.ctx_tgt) : nullptr;
+    const llama_model * m_dft = params.ctx_dft ? llama_get_model(params.ctx_dft) : nullptr;
+    if (m_tgt) {
+        llama_model_desc(m_tgt, tgt_desc, sizeof(tgt_desc));
+    }
+    if (m_dft) {
+        llama_model_desc(m_dft, dft_desc, sizeof(dft_desc));
+    }
+    ad.fingerprint = std::string(name) + "|" + tgt_desc + "|" + dft_desc + "|nmax=" + std::to_string(ad.n_max);
+
+    const bool loaded = ad.load_state();
+    LOG_INF("%s: adaptive draft length: up to %d tokens, warmup %d steps (p_warm=%.2f), beta=%.2f, state=%s (%s)\n",
+            name, ad.n_max, ad.n_warmup, ad.p_warm, ad.beta_lat,
+            ad.state_path.empty() ? "disabled" : ad.state_path.c_str(),
+            loaded ? (ad.warm() ? "restored warm" : "restored") : "fresh");
 }
 
 // the reports of the controller, after the steps that ended at the start of a draft
@@ -1556,12 +1589,18 @@ struct common_speculative_impl_draft_dspark final : public common_speculative_im
 
         adaptive = this->params.adaptive && this->params.n_max > 0;
         if (adaptive) {
-            spec_adaptive_init(ad, n_seq, this->params.n_max, "draft-dspark");
+            spec_adaptive_init(ad, this->params, n_seq, this->params.n_max, "draft-dspark");
             ad_conf.assign(n_seq, {});
             ad_run.assign(n_seq, {});
             if (!has_conf) {
                 LOG_INF("%s: no confidence head, the adaptive draft length uses the draft probabilities\n", __func__);
             }
+        }
+    }
+
+    ~common_speculative_impl_draft_dspark() override {
+        if (adaptive) {
+            ad.save_state();
         }
     }
 
@@ -1591,7 +1630,7 @@ struct common_speculative_impl_draft_dspark final : public common_speculative_im
             common_sampler_reset(smpls[seq_id].get());
 
             if (adaptive) {
-                ad_run[seq_id] = ad.start(seq_id, dp.pos0, ggml_time_us());
+                ad_run[seq_id] = ad.start(seq_id, dp.pos0, dp.temp, ggml_time_us());
                 ad_conf[seq_id].clear();
             }
 
@@ -1640,41 +1679,59 @@ struct common_speculative_impl_draft_dspark final : public common_speculative_im
                 llama_get_embeddings_nextn(ctx_dft) : nullptr;
             // bonus-anchor drafts read the mask positions only, like DFlash
             const int32_t i_draft_beg = sample_from_anchor ? 0 : 1;
-            for (int32_t i = i_draft_beg; i < n_block_tokens; ++i) {
-                const int32_t idx = beg + i;
-
-                if (!adaptive && conf && conf[(size_t) idx * n_embd_dec] < params.p_min) {
-                    break;
+            if (adaptive) {
+                if (has_conf && conf) {
+                    for (int32_t i = i_draft_beg; i < n_block_tokens; ++i) {
+                        const int32_t idx = beg + i;
+                        ad_conf[seq_id].push_back(conf[(size_t) idx * n_embd_dec]);
+                    }
+                    const int L_opt = ad.choose_block(ad_run[seq_id], ad_conf[seq_id]);
+                    for (int32_t k = 0; k < L_opt; ++k) {
+                        const int32_t idx = beg + i_draft_beg + k;
+                        common_sampler_sample(smpl, ctx_dft, idx, true);
+                        const auto * cur_p = common_sampler_get_candidates(smpl, true);
+                        const llama_token id = cur_p->data[0].id;
+                        common_sampler_accept(smpl, id, true);
+                        result.push_back(id);
+                    }
+                } else {
+                    std::vector<llama_token> cand_ids;
+                    for (int32_t i = i_draft_beg; i < n_block_tokens; ++i) {
+                        const int32_t idx = beg + i;
+                        common_sampler_sample(smpl, ctx_dft, idx, true);
+                        const auto * cur_p = common_sampler_get_candidates(smpl, true);
+                        cand_ids.push_back(cur_p->data[0].id);
+                        ad_conf[seq_id].push_back(cur_p->data[0].p);
+                    }
+                    const int L_opt = ad.choose_block(ad_run[seq_id], ad_conf[seq_id]);
+                    for (int32_t k = 0; k < L_opt; ++k) {
+                        common_sampler_accept(smpl, cand_ids[k], true);
+                        result.push_back(cand_ids[k]);
+                    }
                 }
+            } else {
+                for (int32_t i = i_draft_beg; i < n_block_tokens; ++i) {
+                    const int32_t idx = beg + i;
 
-                common_sampler_sample(smpl, ctx_dft, idx, true);
+                    if (conf && conf[(size_t) idx * n_embd_dec] < params.p_min) {
+                        break;
+                    }
 
-                const auto * cur_p = common_sampler_get_candidates(smpl, true);
+                    common_sampler_sample(smpl, ctx_dft, idx, true);
 
-                for (int k = 0; k < std::min(3, (int) cur_p->size); ++k) {
-                    LOG_DBG(" - seq_id %d, draft candidate %3d, pos %3d: %6d (%8.3f) '%s'\n",
-                            seq_id, k, i, cur_p->data[k].id, cur_p->data[k].p,
-                            common_token_to_piece(ctx_dft, cur_p->data[k].id).c_str());
-                }
+                    const auto * cur_p = common_sampler_get_candidates(smpl, true);
 
-                const llama_token id = cur_p->data[0].id;
+                    for (int k = 0; k < std::min(3, (int) cur_p->size); ++k) {
+                        LOG_DBG(" - seq_id %d, draft candidate %3d, pos %3d: %6d (%8.3f) '%s'\n",
+                                seq_id, k, i, cur_p->data[k].id, cur_p->data[k].p,
+                                common_token_to_piece(ctx_dft, cur_p->data[k].id).c_str());
+                    }
 
-                // the confidence head, or without one the probability of the most likely token
-                const float c = adaptive ? (conf ? conf[(size_t) idx * n_embd_dec] : cur_p->data[0].p) : 0.0f;
-                const auto  next = adaptive ? ad.next(ad_run[seq_id], c) : common_spec_adaptive::NEXT_KEEP;
-                if (next == common_spec_adaptive::NEXT_STOP) {
-                    break;
-                }
-                if (adaptive) {
-                    ad_conf[seq_id].push_back(c);
-                }
+                    const llama_token id = cur_p->data[0].id;
 
-                common_sampler_accept(smpl, id, true);
+                    common_sampler_accept(smpl, id, true);
 
-                result.push_back(id);
-
-                if (next == common_spec_adaptive::NEXT_LAST) {
-                    break;
+                    result.push_back(id);
                 }
             }
 
@@ -2103,7 +2160,7 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
 
         adaptive = this->params.adaptive && this->params.n_max > 0;
         if (adaptive) {
-            spec_adaptive_init(ad, n_seq, this->params.n_max, "draft-mtp");
+            spec_adaptive_init(ad, this->params, n_seq, this->params.n_max, "draft-mtp");
             ad_conf.assign(n_seq, {});
             ad_run.assign(n_seq, {});
         }
@@ -2132,6 +2189,9 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
     }
 
     ~common_speculative_impl_draft_mtp() override {
+        if (adaptive) {
+            ad.save_state();
+        }
         auto * ctx_dft = this->params.ctx_dft;
         if (dev_rows) {
             llama_set_ctx_state_src(ctx_dft, nullptr);
@@ -2376,7 +2436,7 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
             }
 
             if (adaptive) {
-                ad_run[seq_id] = ad.start(seq_id, dp.pos0, ggml_time_us());
+                ad_run[seq_id] = ad.start(seq_id, dp.pos0, dp.temp, ggml_time_us());
                 ad_conf[seq_id].clear();
             }
         }

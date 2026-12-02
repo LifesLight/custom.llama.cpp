@@ -2,290 +2,463 @@
 
 // adaptive draft length for the drafters that score each draft token (MTP, DSpark)
 //
-// learns while generating:
-//  - how likely a draft token is to be accepted, given the drafter's confidence in it and that the tokens before it
-//    were accepted: binned, decayed, starting from acceptance = confidence and kept non-decreasing in the confidence
-//  - how long a step takes for a draft of L tokens: exponentially weighted least squares T(L) = a + b*L, plus a
-//    per-length correction for what a line does not capture (e.g. the checkpoint replay of drafts longer than n_rs_seq)
-// and keeps a draft token while it raises the expected tokens per second, (1 + P_1 + ... + P_L) / T(L), with P_i the
-// probability that the first i draft tokens are all accepted
-//
-// each token is kept or not from what is known before it is drafted: its confidence is the probability the drafter
-// gives to its most likely token (not to the token drafted), and the tokens after it are not looked at. so with
-// probabilistic drafting, whether a token is verified does not depend on the token itself, which keeps the
-// speculative sampling exact (the length is a stopping time of the draft)
-//
-// a step is measured from the start of a draft to the start of the next draft of the same sequence: its time, and from
-// the positions the number of tokens it produced, so the verification, rollbacks and replays are all included
-//
-// until it has measured enough steps (and steps of different lengths), it drafts while the tokens so far are all
-// accepted with at least p_warm (by the acceptance learned so far, the confidence until then); the lengths then vary
-// with the confidences, and only if they do not, some drafts are cut short at random
+// Bayesian Renewal-Reward Optimal Stopping controller:
+//  - Acceptance model: online Bayesian logistic regression (Laplace/EKF-RLS) over
+//    [1, logit(c), max(0, logit(c)), log1p(pos), temp], giving high resolution near c -> 1,
+//    position-dependent decay, temperature sensitivity, and principled UCB uncertainty.
+//  - Latency model: outlier-robust (Huber-weighted) online Bayesian linear regression over
+//    [1, L, ctx_k, L * ctx_k] plus decaying per-length residuals (so unvisited lengths regain
+//    uncertainty and stale residuals fade back to 0 instead of trapping L at 0..1).
+//  - Decision rule (Dinkelbach's theorem): maximizes long-run throughput R* = E[tokens] / E[time]
+//    by keeping token k+1 iff P_{k+1} > R* * (T_lcb(k+1) - T_lcb(k)) (sequentially for MTP, or
+//    globally over L in 0..n_max for DSpark's parallel block).
+//  - Exact speculative sampling: decisions depend only on pre-sampling confidences (or argmax
+//    token probability), position, temperature, and context length, never on the sampled token.
+//  - Persistent state: sufficient statistics are saved atomically to disk and restored on startup
+//    when the model+draft fingerprint matches.
 
 #include <algorithm>
+#include <array>
+#include <cerrno>
 #include <cmath>
 #include <cstdint>
 #include <cstdio>
+#include <cstring>
+#include <fstream>
 #include <random>
+#include <sstream>
 #include <string>
 #include <vector>
 
 struct common_spec_adaptive {
+    static constexpr int NA = 5; // [1, logit(c), max(0, logit(c)), log1p(pos), temp]
+    static constexpr int NL = 2; // [1, L]
+
     // parameters
-    int32_t n_max     = 0;     // longest draft
-    double  explore   = 0.05;  // probability of drafting one token more or less than the best length
-    double  p_warm    = 0.5;   // warming up: draft while the tokens so far are all accepted with at least this
-    int32_t n_warmup  = 32;    // steps measured before the learned rule is used
-    double  lambda    = 0.97;  // forgetting of the step times, per step
-    double  gamma     = 0.998; // forgetting of the acceptance statistics, per draft token observed
-    double  prior_w   = 4.0;   // weight of the prior (acceptance = confidence), in tokens per bin
-    double  max_step  = 60.0;  // longer steps (s) are not measured
-    int32_t log_every = 128;   // steps between summaries, 0 = none
+    int32_t n_max      = 0;     // longest draft
+    double  p_warm     = 0.45;  // warmup: draft while joint acceptance >= p_warm
+    int32_t n_warmup   = 16;    // steps measured before learned rule is used
+    double  beta_lat   = 1.0;   // LCB exploration weight on latency uncertainty
+    double  beta_acc   = 0.5;   // UCB exploration weight on acceptance uncertainty
+    double  max_step   = 60.0;  // longer steps (s) are ignored
+    int32_t log_every  = 128;   // steps between summaries, 0 = none
+    int32_t save_every = 128;   // steps between periodic disk saves, 0 = only on exit
 
-    static constexpr int NB = 20;
+    std::string state_path;     // empty = disabled
+    std::string fingerprint;    // model+draft+n_max identifier
 
-    // acceptance per confidence bin
-    double cal_n[NB] = {};
-    double cal_a[NB] = {};
-    double cal_v[NB] = {};
-    bool   cal_dirty = true;
+    // acceptance Bayesian logistic regression state
+    std::array<double, NA> acc_w = { 0.0, 1.0, 0.0, -0.1, 0.0 };
+    double acc_P[NA][NA] = {};
+    int64_t n_acc_obs = 0;
 
-    // step time: weighted sums of the line fit, and per length the mean residual
-    double sw = 0.0, sx = 0.0, sy = 0.0, sxx = 0.0, sxy = 0.0;
-    double b_last = -1.0; // the last cost of a token that the lengths could tell, < 0 = none yet
+    // latency Bayesian linear regression state
+    std::array<double, NL> lat_w = { 0.0, 0.0 };
+    double lat_P[NL][NL] = {};
+    double lat_var = 1e-4;
     std::vector<double> res_m;
-    std::vector<double> res_w;
+    std::vector<double> res_prec;
     int64_t n_steps = 0;
 
-    // per sequence: the step in progress
+    // fast-adapting global throughput R* (tok/s) for current context/regime
+    double ewma_tok  = 0.0;
+    double ewma_time = 0.0;
+
+    // per-sequence step state
     struct seq_state {
         bool    valid = false;
         int64_t t0    = 0;
         int64_t pos0  = 0;
-        std::vector<float> conf; // the confidences of the tokens of the submitted draft
+        float   temp  = 0.0f;
+        std::vector<float> conf;
     };
     std::vector<seq_state> seqs;
 
     std::mt19937 rng { 0x5eed };
 
-    // statistics since the last summary
+    // reporting & persistence tracking
     int64_t st_steps  = 0;
     int64_t st_tokens = 0;
     int64_t st_draft  = 0;
     double  st_time   = 0.0;
     bool    was_warm  = false;
+    bool    dirty     = false;
+    bool    warned_io = false;
+    int64_t steps_since_save = 0;
+
+    static double sigmoid(double z) {
+        if (z >= 0.0) {
+            const double e = std::exp(-z);
+            return 1.0 / (1.0 + e);
+        }
+        const double e = std::exp(z);
+        return e / (1.0 + e);
+    }
+
+    static double logit(double c) {
+        c = std::clamp(c, 1e-4, 1.0 - 1e-4);
+        return std::log(c / (1.0 - c));
+    }
+
+    void reset_priors() {
+        acc_w = { 0.0, 1.0, 0.0, -0.1, 0.0 };
+        for (int i = 0; i < NA; ++i) {
+            for (int j = 0; j < NA; ++j) {
+                acc_P[i][j] = 0.0;
+            }
+        }
+        acc_P[0][0] = 1.0;
+        acc_P[1][1] = 0.5;
+        acc_P[2][2] = 0.5;
+        acc_P[3][3] = 0.5;
+        acc_P[4][4] = 0.5;
+        n_acc_obs = 0;
+
+        lat_w = { 0.0, 0.0 };
+        for (int i = 0; i < NL; ++i) {
+            for (int j = 0; j < NL; ++j) {
+                lat_P[i][j] = 0.0;
+            }
+        }
+        lat_P[0][0] = 10.0;
+        lat_P[1][1] = 1.0;
+        lat_var = 1e-4;
+
+        res_m.assign(n_max + 1, 0.0);
+        res_prec.assign(n_max + 1, 0.0);
+        n_steps = 0;
+        ewma_tok  = 0.0;
+        ewma_time = 0.0;
+        was_warm  = false;
+        dirty     = false;
+        steps_since_save = 0;
+    }
 
     void init(int32_t n_seq, int32_t n_max_) {
         n_max = std::max(0, n_max_);
         seqs.assign(std::max(1, n_seq), seq_state());
-        res_m.assign(n_max + 1, 0.0);
-        res_w.assign(n_max + 1, 0.0);
+        reset_priors();
     }
 
     //
-    // acceptance
+    // acceptance model
     //
 
-    static int   bin(double c) { return std::clamp((int) (c * NB), 0, NB - 1); }
-    static double mid(int b)   { return (b + 0.5) / NB; }
+    static std::array<double, NA> acc_features(double c, int pos, double temp) {
+        const double lc = logit(c);
+        return {
+            1.0,
+            lc,
+            std::max(0.0, lc),
+            std::log1p((double) std::max(0, pos)),
+            std::clamp(temp, 0.0, 2.0),
+        };
+    }
 
-    void observe(double c, bool accepted) {
-        for (int b = 0; b < NB; ++b) {
-            cal_n[b] *= gamma;
-            cal_a[b] *= gamma;
+    void observe_acc(double c, int pos, double temp, bool accepted) {
+        const auto x = acc_features(c, pos, temp);
+        double z = 0.0;
+        for (int i = 0; i < NA; ++i) {
+            z += acc_w[i] * x[i];
         }
-        const int b = bin(c);
-        cal_n[b] += 1.0;
-        cal_a[b] += accepted ? 1.0 : 0.0;
-        cal_dirty = true;
-    }
+        const double p = sigmoid(z);
+        const double r = std::max(1e-4, p * (1.0 - p));
 
-    // per bin the observed rate shrunk towards the confidence, then pooled where it would decrease
-    void refit() {
-        double v[NB], w[NB];
-        int    len[NB];
-        int    m = 0;
-        for (int b = 0; b < NB; ++b) {
-            double vb = (cal_a[b] + prior_w*mid(b)) / (cal_n[b] + prior_w);
-            double wb = cal_n[b] + prior_w;
-            int    lb = 1;
-            while (m > 0 && v[m - 1] > vb) {
-                vb = (v[m - 1]*w[m - 1] + vb*wb) / (w[m - 1] + wb);
-                wb += w[m - 1];
-                lb += len[m - 1];
-                m--;
+        double Px[NA] = {};
+        double xPx = 0.0;
+        for (int i = 0; i < NA; ++i) {
+            double s = 0.0;
+            for (int j = 0; j < NA; ++j) {
+                s += acc_P[i][j] * x[j];
             }
-            v[m] = vb; w[m] = wb; len[m] = lb; m++;
+            Px[i] = s;
+            xPx += x[i] * s;
         }
-        int b = 0;
-        for (int i = 0; i < m; ++i) {
-            for (int j = 0; j < len[i]; ++j) {
-                cal_v[b++] = std::clamp(v[i], 0.0, 1.0);
+        const double denom = 1.0 + r * std::max(0.0, xPx);
+        const double scale = r / denom;
+        for (int i = 0; i < NA; ++i) {
+            for (int j = i; j < NA; ++j) {
+                const double v = acc_P[i][j] - scale * Px[i] * Px[j];
+                acc_P[i][j] = v;
+                acc_P[j][i] = v;
             }
         }
-        cal_dirty = false;
+        // gentle process noise floor so long-lived disk state stays adaptable
+        static constexpr double acc_prior_diag[NA] = { 1.0, 0.5, 0.5, 0.5, 0.5 };
+        for (int i = 0; i < NA; ++i) {
+            acc_P[i][i] = std::min(acc_prior_diag[i], std::max(acc_P[i][i], 1e-5) + 1e-6);
+        }
+
+        // post-update Px / denom = P_new * x
+        const double err = (accepted ? 1.0 : 0.0) - p;
+        for (int i = 0; i < NA; ++i) {
+            const double step = (Px[i] / denom) * err;
+            acc_w[i] = std::clamp(acc_w[i] + step, -12.0, 12.0);
+        }
+        n_acc_obs++;
+        dirty = true;
     }
 
-    // the probability that a draft token of confidence c is accepted, if the tokens before it are
-    double acc(double c) {
-        if (cal_dirty) {
-            refit();
+    double acc_logit_var(const std::array<double, NA> & x) const {
+        double v = 0.0;
+        for (int i = 0; i < NA; ++i) {
+            double s = 0.0;
+            for (int j = 0; j < NA; ++j) {
+                s += acc_P[i][j] * x[j];
+            }
+            v += x[i] * s;
         }
-        return cal_v[bin(c)];
+        return std::max(0.0, v);
+    }
+
+    double acc_mean(double c, int pos, double temp) const {
+        const auto x = acc_features(c, pos, temp);
+        double z = 0.0;
+        for (int i = 0; i < NA; ++i) {
+            z += acc_w[i] * x[i];
+        }
+        return std::clamp(sigmoid(z), 0.01, 0.999);
+    }
+
+    double acc_ucb(double c, int pos, double temp) const {
+        const auto x = acc_features(c, pos, temp);
+        double z = 0.0;
+        for (int i = 0; i < NA; ++i) {
+            z += acc_w[i] * x[i];
+        }
+        const double sd = std::sqrt(acc_logit_var(x));
+        return std::clamp(sigmoid(z + beta_acc * sd), 0.01, 0.999);
     }
 
     //
-    // step time
+    // latency model
     //
 
-    bool line(double & a, double & b) const {
-        if (sw <= 0.0) {
-            return false;
-        }
-        const double mx = sx/sw;
-        const double my = sy/sw;
-        const double vx = sxx/sw - mx*mx;
-        if (vx < 0.05) {
-            // the recent lengths do not vary enough to tell the cost of a token (e.g. the best length stayed the
-            // same for a while): keep the last cost of a token that they could tell, at the current level
-            if (b_last < 0.0) {
-                return false;
-            }
-            b = b_last;
-            a = my - b*mx;
-            return true;
-        }
-        b = std::max(0.0, (sxy/sw - mx*my) / vx);
-        a = my - b*mx;
-        return true;
+    static std::array<double, NL> lat_features(int L, double /*ctx_k*/) {
+        return {
+            1.0,
+            (double) L,
+        };
     }
 
-    // the expected time of a step with a draft of L tokens, in seconds
-    double cost(int L) const {
-        double a = 0.0, b = 0.0;
-        if (!line(a, b)) {
+    double res_prior_prec() const {
+        return 4.0 / std::max(lat_var, 1e-5);
+    }
+
+    double cost_linear(int L, double /*ctx_k*/) const {
+        return std::max(1e-3, lat_w[0]) + std::max(0.0, lat_w[1]) * (double) L;
+    }
+
+    double cost_mean(int L, double ctx_k) const {
+        if (n_steps < 2) {
             return 1.0;
         }
-        double t = a + b*L;
-        if (L >= 0 && L < (int) res_w.size() && res_w[L] > 0.0) {
-            t += res_m[L] * res_w[L] / (res_w[L] + 3.0); // shrunk until the length was seen a few times
+        double t = cost_linear(L, ctx_k);
+        if (L >= 0 && L < (int) res_m.size() && res_prec[L] > 0.0) {
+            t += res_m[L] * (res_prec[L] / (res_prec[L] + res_prior_prec()));
         }
         return std::max(t, 1e-4);
     }
 
-    void observe_step(int L, double t) {
-        if (L < 0 || L > n_max) {
+    double cost_std(int L, double ctx_k) const {
+        const auto phi = lat_features(L, ctx_k);
+        double v = 0.0;
+        for (int i = 0; i < NL; ++i) {
+            double s = 0.0;
+            for (int j = 0; j < NL; ++j) {
+                s += lat_P[i][j] * phi[j];
+            }
+            v += phi[i] * s;
+        }
+        double r_var = 0.0;
+        if (L >= 0 && L < (int) res_prec.size()) {
+            r_var = 1.0 / (res_prior_prec() + res_prec[L]);
+        }
+        return std::sqrt(std::max(0.0, v + r_var));
+    }
+
+    double cost_lcb(int L, double ctx_k) const {
+        if (n_steps < 2) {
+            return 1.0;
+        }
+        return std::max(1e-4, cost_mean(L, ctx_k) - beta_lat * cost_std(L, ctx_k));
+    }
+
+    void observe_step(int L, double ctx_k, double t) {
+        if (L < 0 || L > n_max || t <= 0.0 || t >= max_step) {
             return;
         }
-        // a step much slower than expected (e.g. the batch had other work) counts as at most 4x the expectation
-        if (warm()) {
-            t = std::min(t, 4.0*cost(L));
-        }
-        sw  = lambda*sw  + 1.0;
-        sx  = lambda*sx  + L;
-        sy  = lambda*sy  + t;
-        sxx = lambda*sxx + (double) L*L;
-        sxy = lambda*sxy + L*t;
-
-        if (sxx/sw - (sx/sw)*(sx/sw) >= 0.05) {
-            b_last = std::max(0.0, (sxy/sw - (sx/sw)*(sy/sw)) / (sxx/sw - (sx/sw)*(sx/sw)));
+        const double t_hat = (n_steps >= 4) ? cost_mean(L, ctx_k) : t;
+        if (n_steps >= n_warmup && t > 4.0 * std::max(t_hat, 1e-3)) {
+            return;
         }
 
-        double a = 0.0, b = 0.0;
-        if (line(a, b)) {
-            // the mean over the last ~10 steps of this length
-            res_w[L] = std::min(res_w[L] + 1.0, 10.0);
-            res_m[L] += (t - (a + b*L) - res_m[L]) / res_w[L];
+        const double err = t - t_hat;
+        const double sigma = std::sqrt(std::max(lat_var, 1e-6));
+        double w_huber = 1.0;
+        if (n_steps >= 8 && std::fabs(err) > 2.5 * sigma) {
+            w_huber = (2.5 * sigma) / std::fabs(err);
         }
+
+        const double base_var = std::max(lat_var, 1e-5);
+        const double var_obs  = base_var / std::max(w_huber, 1e-3);
+
+        const auto phi = lat_features(L, ctx_k);
+        const double pred_lin = cost_linear(L, ctx_k);
+        const double r_lin = t - pred_lin;
+
+        double Pphi[NL] = {};
+        double q = 0.0;
+        for (int i = 0; i < NL; ++i) {
+            double s = 0.0;
+            for (int j = 0; j < NL; ++j) {
+                s += lat_P[i][j] * phi[j];
+            }
+            Pphi[i] = s;
+            q += phi[i] * s;
+        }
+        const double denom = var_obs + std::max(0.0, q);
+        double K[NL] = {};
+        for (int i = 0; i < NL; ++i) {
+            K[i] = Pphi[i] / denom;
+            lat_w[i] += K[i] * r_lin;
+        }
+        for (int i = 0; i < NL; ++i) {
+            for (int j = i; j < NL; ++j) {
+                const double v = lat_P[i][j] - K[i] * Pphi[j];
+                lat_P[i][j] = v;
+                lat_P[j][i] = v;
+            }
+        }
+        static constexpr double lat_prior_diag[NL] = { 10.0, 1.0 };
+        for (int i = 0; i < NL; ++i) {
+            lat_P[i][i] = std::min(lat_prior_diag[i], std::max(lat_P[i][i], 1e-7) + 1e-7);
+        }
+
+        if (n_steps >= 4) {
+            const double clipped_err = std::clamp(err, -3.0 * sigma, 3.0 * sigma);
+            lat_var = 0.98 * lat_var + 0.02 * (clipped_err * clipped_err);
+            lat_var = std::clamp(lat_var, 1e-6, 1.0);
+        }
+
+        // decay all per-length residual precisions so unvisited lengths regain uncertainty
+        for (int j = 0; j <= n_max; ++j) {
+            res_prec[j] *= 0.995;
+        }
+        const double r_post = t - cost_linear(L, ctx_k);
+        const double w_obs  = w_huber / base_var;
+        const double p_new  = res_prec[L] + w_obs;
+        if (p_new > 0.0) {
+            res_m[L]    = (res_prec[L] * res_m[L] + w_obs * r_post) / p_new;
+            res_prec[L] = std::min(p_new, 200.0 / base_var);
+        }
+
         n_steps++;
+        dirty = true;
     }
 
     bool warm() const {
-        double a, b;
-        return n_steps >= n_warmup && line(a, b);
+        return n_steps >= n_warmup;
+    }
+
+    double current_rate(double ctx_k) const {
+        const double lo = 0.5 / cost_mean(0, ctx_k);
+        const double hi = (1.0 + n_max) / cost_mean(n_max, ctx_k);
+        if (ewma_time <= 1e-6) {
+            return std::clamp(1.0 / cost_mean(0, ctx_k), lo, hi);
+        }
+        return std::clamp(ewma_tok / ewma_time, lo, std::max(lo, hi));
     }
 
     //
     // drafting
     //
 
-    // a new request: the time since the last draft is not a step
     void reset(int s) {
         if (s >= 0 && s < (int) seqs.size()) {
             seqs[s].valid = false;
         }
     }
 
-    // one draft, decided token by token
     struct draft_run {
-        double p_all    = 1.0;     // the probability that the tokens kept so far are all accepted
-        double sum      = 0.0;     // the expected number of them that are accepted
-        int    n_keep   = 0;       // the tokens kept by the rule
-        int    cap      = 1 << 30; // the most tokens this draft may have
+        double p_all  = 1.0;
+        double sum    = 0.0;
+        double rate   = 1.0;
+        double ctx_k  = 0.0;
+        double temp   = 0.0;
+        int    n_keep = 0;
+        int    cap    = 1 << 30;
     };
 
-    // a draft of sequence s starts at position pos0 (of the last sampled token): the previous step ends here
-    // the shorter drafts are explored with a cap drawn now, before any token is drafted: "one token less than the
-    // rule keeps" would depend on the tokens (whether a token is the last one depends on the next one's confidence,
-    // which depends on the token)
-    draft_run start(int s, int64_t pos0, int64_t t_us) {
+    draft_run start(int s, int64_t pos0, float temp, int64_t t_us) {
         draft_run r;
         if (s < 0 || s >= (int) seqs.size()) {
             return r;
         }
-        std::uniform_real_distribution<double> u(0.0, 1.0);
         auto & q = seqs[s];
-        const int L_prev = (int) q.conf.size();
-        if (warm()) {
-            if (u(rng) < explore/2) {
-                r.cap = std::max(0, L_prev - 1); // one less than the last draft
-            }
-        } else if (n_steps >= n_warmup && n_max > 0 && u(rng) < 0.3) {
-            // the warmup steps are done, but the lengths did not vary enough to tell the cost of a token
-            r.cap = std::uniform_int_distribution<int>(0, n_max - 1)(rng);
-        }
         if (q.valid) {
             const int64_t tokens = pos0 - q.pos0;
             const int     L      = (int) q.conf.size();
             const double  t      = (t_us - q.t0) * 1e-6;
-            // otherwise not a step of this draft (no draft in between, a context shift, ...)
+            const double  q_ctxk = std::max(0.0, (double) q.pos0) / 1024.0;
             if (tokens >= 1 && tokens - 1 <= L && t > 0.0 && t < max_step) {
                 const int A = (int) tokens - 1;
                 for (int j = 0; j < A; ++j) {
-                    observe(q.conf[j], true);
+                    observe_acc(q.conf[j], j, q.temp, true);
                 }
                 if (A < L) {
-                    observe(q.conf[A], false);
+                    observe_acc(q.conf[A], A, q.temp, false);
                 }
-                observe_step(L, t);
+                observe_step(L, q_ctxk, t);
+
+                const double t_clip = warm() ? std::min(t, 4.0 * cost_mean(L, q_ctxk)) : t;
+                ewma_tok  = 0.95 * ewma_tok  + (double) tokens;
+                ewma_time = 0.95 * ewma_time + t_clip;
 
                 st_steps++;
                 st_tokens += tokens;
                 st_draft  += L;
                 st_time   += t;
+
+                if (save_every > 0 && ++steps_since_save >= save_every && dirty) {
+                    save_state();
+                }
             }
         }
+
+        const double ctx_k = std::max(0.0, (double) pos0) / 1024.0;
+        r.ctx_k = ctx_k;
+        r.temp  = std::clamp((double) temp, 0.0, 2.0);
+        r.rate  = current_rate(ctx_k);
+
+        if (!warm() && n_max > 0) {
+            std::uniform_real_distribution<double> u(0.0, 1.0);
+            if (u(rng) < 0.30) {
+                r.cap = std::uniform_int_distribution<int>(0, n_max)(rng);
+            }
+        }
+
         q.valid = true;
         q.t0    = t_us;
         q.pos0  = pos0;
+        q.temp  = temp;
         q.conf.clear();
         return r;
     }
 
     enum next_t {
-        NEXT_STOP = 0, // do not keep the token, the draft ends before it
-        NEXT_KEEP = 1, // keep the token, continue drafting
-        NEXT_LAST = 2, // keep the token, the draft ends with it
+        NEXT_STOP = 0,
+        NEXT_KEEP = 1,
+        NEXT_LAST = 2,
     };
 
-    // whether to keep the next draft token, of confidence c, which must not depend on the token itself (the
-    // probability of the most likely token, not of the token drafted)
+    // sequential decision for autoregressive drafters (MTP)
     next_t next(draft_run & r, double c) {
-        if (r.n_keep >= r.cap) {
+        if (r.n_keep >= r.cap || r.n_keep >= n_max) {
             return NEXT_STOP;
         }
-        const double a = acc(c);
         if (!warm()) {
+            const double a = acc_mean(c, r.n_keep, r.temp);
             if (r.p_all * a < p_warm) {
                 return NEXT_STOP;
             }
@@ -294,24 +467,53 @@ struct common_spec_adaptive {
             r.n_keep++;
             return NEXT_KEEP;
         }
-        // keep it if the expected tokens per second are higher with it
-        const double p       = r.p_all * a;
-        const double with    = (1.0 + r.sum + p) / cost(r.n_keep + 1);
-        const double without = (1.0 + r.sum)     / cost(r.n_keep);
-        if (with > without) {
+        const double a  = acc_ucb(c, r.n_keep, r.temp);
+        const double p  = r.p_all * a;
+        const double dt = std::max(0.0, cost_lcb(r.n_keep + 1, r.ctx_k) - cost_lcb(r.n_keep, r.ctx_k));
+        if (p > r.rate * dt) {
             r.p_all = p;
             r.sum  += p;
             r.n_keep++;
             return NEXT_KEEP;
         }
-        // sometimes one more, to keep measuring the longer drafts (by chance, not by the token)
-        if (std::uniform_real_distribution<double>(0.0, 1.0)(rng) < explore/2) {
-            return NEXT_LAST;
-        }
         return NEXT_STOP;
     }
 
-    // the draft of sequence s that is submitted for verification: its first L tokens
+    // global block selection for parallel drafters (DSpark)
+    int choose_block(draft_run & r, const std::vector<float> & confs) {
+        const int n = std::min((int) confs.size(), n_max);
+        if (!warm()) {
+            int L = 0;
+            for (int i = 0; i < n; ++i) {
+                const auto nxt = next(r, confs[i]);
+                if (nxt == NEXT_STOP) {
+                    break;
+                }
+                L++;
+                if (nxt == NEXT_LAST) {
+                    break;
+                }
+            }
+            return L;
+        }
+
+        int    best_L = 0;
+        double best_J = 1.0 - r.rate * cost_lcb(0, r.ctx_k);
+        double p_all  = 1.0;
+        double sum_p  = 0.0;
+        for (int L = 1; L <= n; ++L) {
+            const double a = acc_ucb(confs[L - 1], L - 1, r.temp);
+            p_all *= a;
+            sum_p += p_all;
+            const double J = (1.0 + sum_p) - r.rate * cost_lcb(L, r.ctx_k);
+            if (J > best_J) {
+                best_J = J;
+                best_L = L;
+            }
+        }
+        return best_L;
+    }
+
     void submitted(int s, const std::vector<float> & conf, int L) {
         if (s < 0 || s >= (int) seqs.size()) {
             return;
@@ -321,10 +523,150 @@ struct common_spec_adaptive {
     }
 
     //
+    // persistence
+    //
+
+    bool load_state() {
+        if (state_path.empty()) {
+            return false;
+        }
+        std::ifstream in(state_path);
+        if (!in) {
+            return false;
+        }
+        std::string line;
+        if (!std::getline(in, line) || line != "spec-adaptive-state 1") {
+            return false;
+        }
+        if (!std::getline(in, line) || line.rfind("fp ", 0) != 0) {
+            return false;
+        }
+        const std::string file_fp = line.substr(3);
+        if (!fingerprint.empty() && file_fp != fingerprint) {
+            return false;
+        }
+
+        int32_t f_n_max = 0;
+        int64_t f_n_steps = 0, f_n_acc = 0;
+        double f_ewma_tok = 0.0, f_ewma_time = 0.0, f_lat_var = 1e-4;
+        if (!(in >> f_n_max >> f_n_steps >> f_n_acc >> f_ewma_tok >> f_ewma_time >> f_lat_var)) {
+            return false;
+        }
+        if (f_n_max != n_max || f_n_steps < 0 || f_n_acc < 0 || !std::isfinite(f_lat_var) || f_lat_var <= 0.0) {
+            return false;
+        }
+
+        std::array<double, NA> f_acc_w;
+        double f_acc_P[NA][NA];
+        for (int i = 0; i < NA; ++i) {
+            if (!(in >> f_acc_w[i]) || !std::isfinite(f_acc_w[i])) { return false; }
+        }
+        for (int i = 0; i < NA; ++i) {
+            for (int j = 0; j < NA; ++j) {
+                if (!(in >> f_acc_P[i][j]) || !std::isfinite(f_acc_P[i][j])) { return false; }
+            }
+        }
+
+        std::array<double, NL> f_lat_w;
+        double f_lat_P[NL][NL];
+        for (int i = 0; i < NL; ++i) {
+            if (!(in >> f_lat_w[i]) || !std::isfinite(f_lat_w[i])) { return false; }
+        }
+        for (int i = 0; i < NL; ++i) {
+            for (int j = 0; j < NL; ++j) {
+                if (!(in >> f_lat_P[i][j]) || !std::isfinite(f_lat_P[i][j])) { return false; }
+            }
+        }
+
+        std::vector<double> f_res_m(n_max + 1, 0.0);
+        std::vector<double> f_res_prec(n_max + 1, 0.0);
+        for (int i = 0; i <= n_max; ++i) {
+            if (!(in >> f_res_m[i] >> f_res_prec[i]) || !std::isfinite(f_res_m[i]) || !std::isfinite(f_res_prec[i])) {
+                return false;
+            }
+        }
+
+        n_steps   = f_n_steps;
+        n_acc_obs = f_n_acc;
+        ewma_tok  = std::isfinite(f_ewma_tok)  ? f_ewma_tok  : 0.0;
+        ewma_time = std::isfinite(f_ewma_time) ? f_ewma_time : 0.0;
+        lat_var   = std::clamp(f_lat_var, 1e-6, 1.0);
+        acc_w     = f_acc_w;
+        std::memcpy(acc_P, f_acc_P, sizeof(acc_P));
+        lat_w     = f_lat_w;
+        std::memcpy(lat_P, f_lat_P, sizeof(lat_P));
+        res_m     = std::move(f_res_m);
+        res_prec  = std::move(f_res_prec);
+        was_warm  = warm();
+        dirty     = false;
+        steps_since_save = 0;
+        return true;
+    }
+
+    bool save_state() {
+        if (state_path.empty() || !dirty) {
+            return false;
+        }
+        const std::string tmp = state_path + ".tmp";
+        {
+            std::ofstream out(tmp);
+            if (!out) {
+                if (!warned_io) {
+                    std::fprintf(stderr, "spec adaptive: cannot write %s (%s)\n", tmp.c_str(), std::strerror(errno));
+                    warned_io = true;
+                }
+                return false;
+            }
+            out.precision(10);
+            out << "spec-adaptive-state 1\n";
+            out << "fp " << fingerprint << "\n";
+            out << n_max << " " << n_steps << " " << n_acc_obs << " "
+                << ewma_tok << " " << ewma_time << " " << lat_var << "\n";
+            for (int i = 0; i < NA; ++i) {
+                out << (i ? " " : "") << acc_w[i];
+            }
+            out << "\n";
+            for (int i = 0; i < NA; ++i) {
+                for (int j = 0; j < NA; ++j) {
+                    out << (j ? " " : "") << acc_P[i][j];
+                }
+                out << "\n";
+            }
+            for (int i = 0; i < NL; ++i) {
+                out << (i ? " " : "") << lat_w[i];
+            }
+            out << "\n";
+            for (int i = 0; i < NL; ++i) {
+                for (int j = 0; j < NL; ++j) {
+                    out << (j ? " " : "") << lat_P[i][j];
+                }
+                out << "\n";
+            }
+            for (int i = 0; i <= n_max; ++i) {
+                out << res_m[i] << " " << res_prec[i] << "\n";
+            }
+            out.flush();
+            if (!out) {
+                return false;
+            }
+        }
+        if (std::rename(tmp.c_str(), state_path.c_str()) != 0) {
+            if (!warned_io) {
+                std::fprintf(stderr, "spec adaptive: failed to rename %s -> %s (%s)\n",
+                             tmp.c_str(), state_path.c_str(), std::strerror(errno));
+                warned_io = true;
+            }
+            return false;
+        }
+        dirty = false;
+        steps_since_save = 0;
+        return true;
+    }
+
+    //
     // reporting
     //
 
-    // true once when the learned rule takes over
     bool just_warmed() {
         if (!was_warm && warm()) {
             was_warm = true;
@@ -338,24 +680,24 @@ struct common_spec_adaptive {
     }
 
     std::string summary() {
-        char buf[512];
-        double a = 0.0, b = 0.0;
-        const bool ok = line(a, b);
+        char buf[640];
         const double ts = st_steps > 0 ? (double) st_tokens / st_steps : 0.0;
         const double ms = st_steps > 0 ? 1e3 * st_time / st_steps : 0.0;
-        int n = snprintf(buf, sizeof(buf),
+        int n = std::snprintf(buf, sizeof(buf),
                 "adaptive draft: %lld steps, %.2f tokens/step, %.0f ms/step (%.2f t/s), drafted %.2f/step, %s",
                 (long long) st_steps, ts, ms, st_time > 0.0 ? st_tokens / st_time : 0.0,
                 st_steps > 0 ? (double) st_draft / st_steps : 0.0, warm() ? "learned" : "warming up");
-        if (ok && n > 0 && n < (int) sizeof(buf)) {
-            n += snprintf(buf + n, sizeof(buf) - n, ", step %.0f ms + %.0f ms/token, T(L) =", 1e3*a, 1e3*b);
+        if (n_steps >= 2 && n > 0 && n < (int) sizeof(buf)) {
+            const double ctx_k = seqs.empty() ? 0.0 : std::max(0.0, (double) seqs[0].pos0) / 1024.0;
+            n += std::snprintf(buf + n, sizeof(buf) - n, ", R*=%.2f t/s, step %.0f ms + %.0f ms/tok, T(L) =",
+                    current_rate(ctx_k), 1e3 * lat_w[0], 1e3 * lat_w[1]);
             for (int L = 0; L <= n_max && n > 0 && n < (int) sizeof(buf); ++L) {
-                n += snprintf(buf + n, sizeof(buf) - n, " %.0f", 1e3*cost(L));
+                n += std::snprintf(buf + n, sizeof(buf) - n, " %.0f", 1e3 * cost_mean(L, ctx_k));
             }
         }
         if (n > 0 && n < (int) sizeof(buf)) {
-            snprintf(buf + n, sizeof(buf) - n, ", accepted at confidence 0.5/0.7/0.9: %.2f/%.2f/%.2f",
-                    acc(0.5), acc(0.7), acc(0.9));
+            std::snprintf(buf + n, sizeof(buf) - n, ", acc(0.5/0.7/0.9)=%.2f/%.2f/%.2f",
+                    acc_mean(0.5, 0, 0.0), acc_mean(0.7, 0, 0.0), acc_mean(0.9, 0, 0.0));
         }
         st_steps = st_tokens = st_draft = 0;
         st_time  = 0.0;

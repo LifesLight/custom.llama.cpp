@@ -349,6 +349,7 @@ struct common_params_speculative_draft {
     float p_min   = 0.0f; // minimum speculative decoding probability (greedy)
 
     bool adaptive = false; // MTP / DSpark: learn the draft length (up to n_max) from the acceptance and the step time
+    std::string adaptive_state; // file to save/load adaptive draft state, empty = next to model with .spec-adaptive, "none" = disabled
 
     bool backend_sampling = true; // offload draft sampling to the backend (default: on)
 
