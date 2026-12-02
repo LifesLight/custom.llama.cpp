@@ -607,6 +607,8 @@ bool server_disk_cache::load(const std::string & cache_key, const server_tokens 
                              const std::function<bool(const std::string &)> & read_state, uint32_t swa_rollback_win) {
     const fs::path root = fs::u8path(path);
     fs::path best;
+    const size_t n_live = n_reusable;
+    size_t best_eff = 0;
     std::unique_ptr<cache_lock> entry_lock;
     try {
         {
@@ -624,7 +626,7 @@ bool server_disk_cache::load(const std::string & cache_key, const server_tokens 
                     if (meta.at("version").get<uint32_t>() != CACHE_VERSION ||
                             meta.at("cache_key").get<std::string>() != cache_key || !cache_regular(entry / "state.bin") ||
                             fs::file_size(entry / "state.bin") != meta.at("state_bytes").get<uint64_t>() ||
-                            meta.at("n_tokens").get<uint64_t>() <= n_reusable ||
+                            meta.at("n_tokens").get<uint64_t>() <= n_live ||
                             meta.at("n_tokens").get<uint64_t>() < min_reuse) {
                         continue;
                     }
@@ -637,11 +639,20 @@ bool server_disk_cache::load(const std::string & cache_key, const server_tokens 
                         continue;
                     }
                     const auto prompt = cache_read_prompt(entry, meta, n_ctx, has_mtmd, n_checkpoints);
-                    const size_t reuse = server_cache_reusable(prompt, input,
-                        cache_restored_pos_min(prompt, meta.at("pos_min").get<llama_pos>(), n_swa), n_swa, swa_rollback_win);
-                    if (reuse > n_reusable && reuse >= min_reuse) {
+                    const llama_pos pos_min = cache_restored_pos_min(prompt, meta.at("pos_min").get<llama_pos>(), n_swa);
+                    const size_t reuse = server_cache_reusable(prompt, input, pos_min, n_swa, swa_rollback_win);
+                    // the entries are ranked by the prefill they save: with SWA replay, the prompt resumes from a
+                    // checkpoint within one replay window of the reuse, otherwise the replay costs about a window
+                    size_t eff = reuse;
+                    if (swa_rollback_win > 0) {
+                        const size_t ckpt = server_cache_reusable(prompt, input, pos_min, n_swa);
+                        eff = reuse - ckpt <= swa_rollback_win ? ckpt : reuse - std::min<size_t>(reuse, swa_rollback_win);
+                    }
+                    if (reuse > n_live && reuse >= min_reuse &&
+                            (best.empty() || eff > best_eff || (eff == best_eff && reuse > n_reusable))) {
                         best = entry;
                         n_reusable = reuse;
+                        best_eff   = eff;
                     }
                 } catch (const std::exception & error) {
                     SRV_WRN("ignoring disk cache entry '%s': %s\n", entry.filename().u8string().c_str(), error.what());

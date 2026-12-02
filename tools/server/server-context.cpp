@@ -5220,6 +5220,17 @@ private:
 
                                 if (const uint32_t swa_win = llama_dsv4_swa_rollback_window(ctx_tgt); swa_win > 0) {
                                     int32_t n_target = has_new_tokens ? n_past : (n_past > 0 ? n_past - 1 : 0);
+                                    // without a checkpoint at the end of the system/tool prefix, roll back to it instead of past
+                                    // it: the prompt then starts there and checkpoints it, so the next chat on the prefix
+                                    // restores the checkpoint instead of replaying the SWA window again
+                                    const int32_t first_user_pos = slot.task->params.message_spans.first_user_message_pos();
+                                    if (params_base.n_ctx_checkpoints > 0 && slot.task->type == SERVER_TASK_TYPE_COMPLETION &&
+                                            first_user_pos > 0 && n_target > first_user_pos &&
+                                            (int64_t) n_target - first_user_pos <= (int64_t) swa_win &&
+                                            std::none_of(slot.prompt.checkpoints.begin(), slot.prompt.checkpoints.end(),
+                                                [&](const auto & ckpt) { return ckpt->n_tokens == first_user_pos; })) {
+                                        n_target = first_user_pos;
+                                    }
                                     if (n_target > 0 && n_target < (int32_t) input_tokens.size() && input_tokens[n_target] == LLAMA_TOKEN_NULL) {
                                         const auto [c_ptr, c_start] = input_tokens.find_chunk_start(n_target);
                                         if (c_ptr) {
