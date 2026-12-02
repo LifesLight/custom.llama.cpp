@@ -171,6 +171,12 @@ struct llama_memory_i {
     virtual llama_pos seq_pos_min(llama_seq_id seq_id) const = 0;
     virtual llama_pos seq_pos_max(llama_seq_id seq_id) const = 0;
 
+    // memories with a stream (buffer) per sequence: the stream that holds seq_id, -1 if the sequences share one
+    virtual int32_t seq_stream(llama_seq_id seq_id) const { GGML_UNUSED(seq_id); return -1; }
+    // exchange the streams of two sequences: each one keeps its contents, which move to the stream of the other.
+    // a ubatch of several sequences needs them in consecutive streams (in the order of their ids)
+    virtual void seq_stream_swap(llama_seq_id seq_id_a, llama_seq_id seq_id_b) { GGML_UNUSED(seq_id_a); GGML_UNUSED(seq_id_b); }
+
     virtual std::map<ggml_backend_buffer_type_t, size_t> memory_breakdown() const = 0;
 
     //
@@ -199,6 +205,20 @@ struct llama_memory_sparse_scope {
     llama_memory_sparse_scope & operator=(const llama_memory_sparse_scope &) = delete;
 
     bool prev;
+};
+
+// the streams that the graphs reserved with init_full() view, from the first one (0 = all): a prompt of one sequence in
+// a memory with a stream per sequence (workspace switching reserves the prompt graphs for one sequence)
+uint32_t llama_memory_reserve_n_streams();
+
+struct llama_memory_reserve_streams_scope {
+    explicit llama_memory_reserve_streams_scope(uint32_t n_streams);
+    ~llama_memory_reserve_streams_scope();
+
+    llama_memory_reserve_streams_scope(const llama_memory_reserve_streams_scope &) = delete;
+    llama_memory_reserve_streams_scope & operator=(const llama_memory_reserve_streams_scope &) = delete;
+
+    uint32_t prev;
 };
 
 struct llama_memory_reserve_scope {

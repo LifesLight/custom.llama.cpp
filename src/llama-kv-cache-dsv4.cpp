@@ -12,6 +12,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <map>
+#include <numeric>
 #include <sstream>
 #include <stdexcept>
 
@@ -59,15 +60,16 @@ static uint32_t dsv4_state_n_used_k_rows(llama_pos pos_max, uint32_t ratio, uint
     return (uint32_t) std::min<uint64_t>(kv_size, n_rows);
 }
 
-static int64_t dsv4_stream_offset(uint32_t n_stream, llama_seq_id seq_id, uint32_t size) {
+// seq_map: the stream of each sequence (llama_memory_i::seq_stream_swap)
+static int64_t dsv4_stream_offset(const std::vector<uint32_t> & seq_map, uint32_t n_stream, llama_seq_id seq_id, uint32_t size) {
     if (n_stream <= 1) {
         return 0;
     }
-    if (seq_id < 0 || (uint32_t) seq_id >= n_stream) {
+    if (seq_id < 0 || (uint32_t) seq_id >= n_stream || (size_t) seq_id >= seq_map.size()) {
         throw std::runtime_error("DSV4 sequence id out of stream range");
     }
 
-    return (int64_t) seq_id*size;
+    return (int64_t) seq_map[seq_id]*size;
 }
 
 static bool dsv4_ubatch_has_coupled(const llama_ubatch & ubatch) {
@@ -220,16 +222,17 @@ static int64_t dsv4_comp_graph_n_stream(const llama_ubatch & ubatch, uint32_t n_
 }
 
 static void dsv4_state_src_stream_range(
+        const std::vector<uint32_t> & seq_map,
         uint32_t       n_stream,
         llama_seq_id   seq_id,
         uint32_t     & s0,
         uint32_t     & ns) {
     if (seq_id >= 0 && n_stream > 1) {
-        if ((uint32_t) seq_id >= n_stream) {
+        if ((uint32_t) seq_id >= n_stream || (size_t) seq_id >= seq_map.size()) {
             throw std::runtime_error("DSV4 state sequence id out of stream range");
         }
 
-        s0 = (uint32_t) seq_id;
+        s0 = seq_map[seq_id];
         ns = 1;
         return;
     }
@@ -239,6 +242,7 @@ static void dsv4_state_src_stream_range(
 }
 
 static void dsv4_state_dst_stream_range(
+        const std::vector<uint32_t> & seq_map,
         uint32_t       n_stream,
         llama_seq_id   seq_id,
         uint32_t       ns,
@@ -247,11 +251,11 @@ static void dsv4_state_dst_stream_range(
         if (ns != 1) {
             throw std::runtime_error("DSV4 sequence state stream count mismatch");
         }
-        if (n_stream > 1 && (uint32_t) seq_id >= n_stream) {
+        if (n_stream > 1 && ((uint32_t) seq_id >= n_stream || (size_t) seq_id >= seq_map.size())) {
             throw std::runtime_error("DSV4 state sequence id out of stream range");
         }
 
-        s0 = n_stream > 1 ? (uint32_t) seq_id : 0;
+        s0 = n_stream > 1 ? seq_map[seq_id] : 0;
         return;
     }
 
@@ -367,7 +371,16 @@ static void dsv4_state_write_k_cache(
 
     uint32_t s0;
     uint32_t ns;
-    dsv4_state_src_stream_range(kv->get_n_stream(), seq_id, s0, ns);
+    const auto & seq_map = kv->get_seq_to_stream();
+    dsv4_state_src_stream_range(seq_map, kv->get_n_stream(), seq_id, s0, ns);
+
+    std::vector<uint32_t> stream_ids;
+    if (seq_id < 0 && kv->get_n_stream() > 1) {
+        stream_ids.resize(ns);
+        for (uint32_t s = 0; s < ns; ++s) {
+            stream_ids[s] = seq_map[s];
+        }
+    }
 
     const uint32_t version = DSV4_K_CACHE_STATE_VER;
     const uint32_t kv_size = kv->get_size();
@@ -386,7 +399,8 @@ static void dsv4_state_write_k_cache(
 
     for (uint32_t il : layer_ids) {
         io.write(&il, sizeof(il));
-        dsv4_state_write_tensor_streams(io, kv->get_k_storage(il), kv_size, n_rows, s0, ns);
+        dsv4_state_write_tensor_streams(io, kv->get_k_storage(il), kv_size, n_rows, s0, ns,
+                stream_ids.empty() ? nullptr : &stream_ids);
     }
 }
 
@@ -423,7 +437,7 @@ static void dsv4_state_read_k_cache(
     }
 
     uint32_t s0;
-    dsv4_state_dst_stream_range(kv->get_n_stream(), seq_id, ns, s0);
+    dsv4_state_dst_stream_range(kv->get_seq_to_stream(), kv->get_n_stream(), seq_id, ns, s0);
 
     const auto layer_ids = dsv4_k_cache_state_layers(kv, kv_src);
     if (n_layer_ref != layer_ids.size()) {
@@ -463,7 +477,8 @@ static llama_kv_cache_dsv4_context::comp_plan dsv4_build_comp_plan(
         uint32_t kv_size,
         uint32_t n_stream,
         uint32_t n_rs_seq,
-        const std::vector<uint32_t> & rs_idx) {
+        const std::vector<uint32_t> & rs_idx,
+        const std::vector<uint32_t> & seq_map) {
     llama_kv_cache_dsv4_context::comp_plan plan;
     plan.n_visible.resize(ubatch.n_tokens);
     plan.n_stream = dsv4_comp_graph_n_stream(ubatch, n_stream);
@@ -514,7 +529,7 @@ static llama_kv_cache_dsv4_context::comp_plan dsv4_build_comp_plan(
             return (int32_t) (state_rows + curr_token_idx_map.at(key));
         }
 
-        const int64_t stream_off = dsv4_stream_offset(n_stream, seq_id, state_size);
+        const int64_t stream_off = dsv4_stream_offset(seq_map, n_stream, seq_id, state_size);
         return (int32_t) (stream_off + pos%state_size);
     };
 
@@ -533,7 +548,7 @@ static llama_kv_cache_dsv4_context::comp_plan dsv4_build_comp_plan(
 
         for (int32_t s = 0; s < ubatch.n_seq_id[i]; ++s) {
             const llama_seq_id seq_id = ubatch.seq_id[i][s];
-            const int64_t stream_off = dsv4_stream_offset(n_stream, seq_id, state_size);
+            const int64_t stream_off = dsv4_stream_offset(seq_map, n_stream, seq_id, state_size);
             const int32_t state_idx = (int32_t) (stream_off + pos%state_size);
 
             const auto it = std::find_if(persist_rows.begin(), persist_rows.end(),
@@ -552,7 +567,7 @@ static llama_kv_cache_dsv4_context::comp_plan dsv4_build_comp_plan(
             }
 
             const llama_pos source_start = pos + 1 - ratio;
-            const int64_t cache_off = dsv4_stream_offset(n_stream, seq_id, kv_size);
+            const int64_t cache_off = dsv4_stream_offset(seq_map, n_stream, seq_id, kv_size);
 
             plan.state_write_idxs.push_back(cache_off + pos/ratio);
             plan.state_write_pos.push_back((int32_t) source_start);
@@ -580,7 +595,7 @@ static llama_kv_cache_dsv4_context::comp_plan dsv4_build_comp_plan(
 
         // Pad each stream to the reserve plan's block count.
         const auto append_dummy_block = [&](llama_seq_id seq_id, uint32_t i) {
-            const int64_t cache_off = dsv4_stream_offset(n_stream, seq_id, kv_size);
+            const int64_t cache_off = dsv4_stream_offset(seq_map, n_stream, seq_id, kv_size);
             const int32_t source_idx = state_source_idx(seq_id, ubatch.pos[i]);
 
             plan.state_write_idxs.push_back(cache_off + kv_size - 1);
@@ -646,7 +661,7 @@ static llama_kv_cache_dsv4_context::comp_plan dsv4_build_comp_plan(
         assert(i < ubatch.n_tokens);
 
         const llama_seq_id seq_id = ubatch.seq_id[i][0];
-        const int64_t cache_off = dsv4_stream_offset(n_stream, seq_id, kv_size);
+        const int64_t cache_off = dsv4_stream_offset(seq_map, n_stream, seq_id, kv_size);
         const int32_t source_idx = state_source_idx(seq_id, ubatch.pos[i]);
 
         plan.state_write_idxs.push_back(cache_off + kv_size - 1);
@@ -692,7 +707,7 @@ static llama_kv_cache_dsv4_context::comp_plan dsv4_build_comp_plan(
                 seq_id = ubatch.n_seqs_unq > 0 ? ubatch.seq_id_unq[0] : -1;
             } else {
                 for (uint32_t s = 0; s < ubatch.n_seqs_unq; ++s) {
-                    if (ubatch.seq_id_unq[s] == (llama_seq_id) stream) {
+                    if (seq_map[ubatch.seq_id_unq[s]] == stream) {
                         seq_id = ubatch.seq_id_unq[s];
                         break;
                     }
@@ -776,14 +791,15 @@ static std::vector<llama_kv_cache_dsv4_context::comp_plan> dsv4_build_comp_plans
         uint32_t kv_size,
         uint32_t n_stream,
         uint32_t n_rs_seq,
-        const std::vector<uint32_t> & rs_idx) {
+        const std::vector<uint32_t> & rs_idx,
+        const std::vector<uint32_t> & seq_map) {
     std::vector<llama_kv_cache_dsv4_context::comp_plan> plans;
     plans.reserve(ubatches.size());
 
     // the first ubatch touching a seq consumes its rollback restore
     std::vector<uint32_t> rs(rs_idx);
     for (const llama_ubatch & ubatch : ubatches) {
-        plans.push_back(dsv4_build_comp_plan(ubatch, ratio, overlap, pad_blocks, state_size, kv_size, n_stream, n_rs_seq, rs));
+        plans.push_back(dsv4_build_comp_plan(ubatch, ratio, overlap, pad_blocks, state_size, kv_size, n_stream, n_rs_seq, rs, seq_map));
 
         for (uint32_t s = 0; s < ubatch.n_seqs_unq; ++s) {
             const llama_seq_id seq_id = ubatch.seq_id_unq[s];
@@ -798,7 +814,8 @@ static std::vector<llama_kv_cache_dsv4_context::comp_plan> dsv4_build_comp_plans
 
 static llama_kv_cache::slot_info_vec_t dsv4_build_comp_sinfos(
         const std::vector<llama_ubatch> & ubatches,
-        uint32_t n_stream) {
+        uint32_t n_stream,
+        const std::vector<uint32_t> & seq_map) {
     llama_kv_cache::slot_info_vec_t sinfos;
     sinfos.reserve(ubatches.size());
 
@@ -815,7 +832,7 @@ static llama_kv_cache::slot_info_vec_t dsv4_build_comp_sinfos(
 
         for (uint32_t s = 0; s < ns; ++s) {
             const llama_seq_id seq_id = n_stream > 1 ? ubatch.seq_id_unq[s] : 0;
-            const uint32_t strm = (uint32_t) dsv4_stream_offset(n_stream, seq_id, 1);
+            const uint32_t strm = (uint32_t) dsv4_stream_offset(seq_map, n_stream, seq_id, 1);
 
             sinfo.s0 = std::min(sinfo.s0, strm);
             sinfo.s1 = std::max(sinfo.s1, strm);
@@ -1732,7 +1749,7 @@ llama_memory_context_ptr llama_kv_cache_dsv4::init_enc_replay(
     const uint32_t  kv_csa_size     = kv_csa->get_size();
     const uint32_t  state_size      = csa_state->get_state_size();
     const llama_pos p_persist_start = std::max<llama_pos>(0, target_pos + 1 - (llama_pos) state_size);
-    const int64_t   stream_off      = dsv4_stream_offset(csa_state->get_n_stream(), seq_id, state_size);
+    const int64_t   stream_off      = dsv4_stream_offset(seq_map, csa_state->get_n_stream(), seq_id, state_size);
 
     std::vector<llama_kv_cache_dsv4_context::comp_plan> plans_csa(ubatches.size());
     std::vector<llama_kv_cache_dsv4_context::comp_plan> plans_hca(ubatches.size());
@@ -2932,14 +2949,14 @@ llama_kv_cache_dsv4_context::llama_kv_cache_dsv4_context(
     ubatches(std::move(ubatches)),
     plans_csa(dsv4_build_comp_plans(this->ubatches, kv->get_csa_state()->get_ratio(), kv->get_csa_state()->is_overlap(), true,
                 kv->get_csa_state()->get_state_size(), kv->get_csa()->get_size(), kv->get_csa_state()->get_n_stream(),
-                kv->get_n_rs_seq(), kv->get_rs_idx())),
+                kv->get_n_rs_seq(), kv->get_rs_idx(), kv->get_seq_map())),
     plans_hca(dsv4_build_comp_plans(this->ubatches, kv->get_hca_state()->get_ratio(), kv->get_hca_state()->is_overlap(), false,
                 kv->get_hca_state()->get_state_size(), kv->get_hca()->get_size(), kv->get_hca_state()->get_n_stream(),
-                kv->get_n_rs_seq(), kv->get_rs_idx())),
+                kv->get_n_rs_seq(), kv->get_rs_idx(), kv->get_seq_map())),
     plans_lid(ced_plans.empty() || ced_plans[0].mode != LLAMA_DSV4_CED_ENC_ONLY
             ? dsv4_build_comp_plans(this->ubatches, kv->get_lid_state()->get_ratio(), kv->get_lid_state()->is_overlap(), true,
                 kv->get_lid_state()->get_state_size(), kv->get_lid()->get_size(), kv->get_lid_state()->get_n_stream(),
-                kv->get_n_rs_seq(), kv->get_rs_idx())
+                kv->get_n_rs_seq(), kv->get_rs_idx(), kv->get_seq_map())
             : std::vector<comp_plan>{}),
     ced_plans(std::move(ced_plans)),
     ctx_raw(std::make_unique<llama_kv_cache_dsv4_raw_context>(
@@ -2959,15 +2976,15 @@ llama_kv_cache_dsv4_context::llama_kv_cache_dsv4_context(
     ctx_lid_mem(nullptr),
     ctx_csa(std::make_unique<llama_kv_cache_dsv4_comp_context>(
                 kv->get_csa(),
-                dsv4_build_comp_sinfos(this->ubatches, kv->get_csa()->get_n_stream()),
+                dsv4_build_comp_sinfos(this->ubatches, kv->get_csa()->get_n_stream(), kv->get_seq_map()),
                 this->ubatches)),
     ctx_hca(std::make_unique<llama_kv_cache_dsv4_comp_context>(
                 kv->get_hca(),
-                dsv4_build_comp_sinfos(this->ubatches, kv->get_hca()->get_n_stream()),
+                dsv4_build_comp_sinfos(this->ubatches, kv->get_hca()->get_n_stream(), kv->get_seq_map()),
                 this->ubatches)),
     ctx_lid(std::make_unique<llama_kv_cache_dsv4_comp_context>(
                 kv->get_lid(),
-                dsv4_build_comp_sinfos(this->ubatches, kv->get_lid()->get_n_stream()),
+                dsv4_build_comp_sinfos(this->ubatches, kv->get_lid()->get_n_stream(), kv->get_seq_map()),
                 this->ubatches)),
     csa_state(kv->get_csa_state()),
     hca_state(kv->get_hca_state()),
@@ -3011,7 +3028,7 @@ llama_kv_cache_dsv4_context::llama_kv_cache_dsv4_context(
     ctx_csa(nullptr),
     ctx_hca(std::make_unique<llama_kv_cache_dsv4_comp_context>(
                 kv->get_hca(),
-                dsv4_build_comp_sinfos(this->ubatches, kv->get_hca()->get_n_stream()),
+                dsv4_build_comp_sinfos(this->ubatches, kv->get_hca()->get_n_stream(), kv->get_seq_map()),
                 this->ubatches)),
     ctx_lid(nullptr),
     csa_state(kv->get_csa_state()),
@@ -3053,11 +3070,11 @@ llama_kv_cache_dsv4_context::llama_kv_cache_dsv4_context(
     ctx_lid_mem(nullptr),
     ctx_csa(std::make_unique<llama_kv_cache_dsv4_comp_context>(
                 kv->get_csa(),
-                dsv4_build_comp_sinfos(this->ubatches, kv->get_csa()->get_n_stream()),
+                dsv4_build_comp_sinfos(this->ubatches, kv->get_csa()->get_n_stream(), kv->get_seq_map()),
                 this->ubatches)),
     ctx_hca(std::make_unique<llama_kv_cache_dsv4_comp_context>(
                 kv->get_hca(),
-                dsv4_build_comp_sinfos(this->ubatches, kv->get_hca()->get_n_stream()),
+                dsv4_build_comp_sinfos(this->ubatches, kv->get_hca()->get_n_stream(), kv->get_seq_map()),
                 this->ubatches)),
     ctx_lid(nullptr),
     csa_state(kv->get_csa_state()),

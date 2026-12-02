@@ -26,6 +26,20 @@ llama_memory_reserve_scope::~llama_memory_reserve_scope() {
     g_reserve_n_cells = prev;
 }
 
+static thread_local uint32_t g_reserve_n_streams = 0;
+
+uint32_t llama_memory_reserve_n_streams() {
+    return g_reserve_n_streams;
+}
+
+llama_memory_reserve_streams_scope::llama_memory_reserve_streams_scope(uint32_t n_streams) : prev(g_reserve_n_streams) {
+    g_reserve_n_streams = n_streams;
+}
+
+llama_memory_reserve_streams_scope::~llama_memory_reserve_streams_scope() {
+    g_reserve_n_streams = prev;
+}
+
 static thread_local bool g_sparse = false;
 
 bool llama_memory_sparse() {

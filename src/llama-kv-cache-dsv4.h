@@ -69,6 +69,11 @@ public:
     void seq_cp(llama_seq_id seq_id_src, llama_seq_id seq_id_dst);
     void apply_copies(const stream_copy_info & sc_info) const;
 
+    // the stream of each sequence, owned by the DSV4 cache (seq_stream_swap)
+    void set_seq_map(const std::vector<uint32_t> * map) { seq_map = map; }
+    // exchange the contents of two streams (with their rollback snapshots)
+    void swap_streams(uint32_t sa, uint32_t sb);
+
     uint32_t get_ratio()      const;
     bool     is_overlap()     const; // V4 CSA: state holds 2*ratio rows of 2x width
     uint32_t get_state_size() const;
@@ -105,6 +110,8 @@ private:
     const uint32_t n_embd_state;
     const uint32_t n_stream;
     const uint32_t n_rs_seq;
+
+    const std::vector<uint32_t> * seq_map = nullptr;
 
     llama_memory_bufs ctxs_bufs;
 
@@ -196,6 +203,9 @@ public:
     llama_pos seq_pos_min(llama_seq_id seq_id) const override;
     llama_pos seq_pos_max(llama_seq_id seq_id) const override;
 
+    int32_t seq_stream(llama_seq_id seq_id) const override;
+    void    seq_stream_swap(llama_seq_id seq_id_a, llama_seq_id seq_id_b) override;
+
     std::map<ggml_backend_buffer_type_t, size_t> memory_breakdown() const override;
 
     void state_write(llama_io_write_i & io, llama_seq_id seq_id = -1, llama_state_seq_flags flags = 0) const override;
@@ -204,6 +214,9 @@ public:
     //
     // llama_kv_cache_dsv4 specific API
     //
+
+    // the stream of each sequence in the compressed caches and states (the token caches keep their own copy)
+    const std::vector<uint32_t> & get_seq_map() const { return seq_map; }
 
     llama_kv_cache_iswa * get_raw() const;
     llama_kv_cache      * get_csa() const;
@@ -304,6 +317,8 @@ private:
     // [n_seq_max] largest rollback whose snapshot the last ubatch of the seq wrote: snapshot d is
     // exact for d <= n tokens of the seq in that ubatch (d == n is the state before the ubatch)
     std::vector<uint32_t> rs_max;
+
+    std::vector<uint32_t> seq_map;
 
     // temporary seq_pos_max override during SWA rollback reservation (after kv_swa is cleared)
     std::vector<llama_pos> replay_pos_max;

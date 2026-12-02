@@ -152,6 +152,12 @@ public:
     llama_pos seq_pos_min(llama_seq_id seq_id) const override;
     llama_pos seq_pos_max(llama_seq_id seq_id) const override;
 
+    int32_t seq_stream(llama_seq_id seq_id) const override;
+    void    seq_stream_swap(llama_seq_id seq_id_a, llama_seq_id seq_id_b) override;
+    // with the rows [0, n_rows) of the two streams, for a cache whose rows are written outside of its cells (DSV4)
+    void    seq_stream_swap(llama_seq_id seq_id_a, llama_seq_id seq_id_b, uint32_t n_rows);
+    const std::vector<uint32_t> & get_seq_to_stream() const { return seq_to_stream; }
+
     std::map<ggml_backend_buffer_type_t, size_t> memory_breakdown() const override;
 
     // state write/load

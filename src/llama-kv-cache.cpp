@@ -11,6 +11,7 @@
 #include <cstring>
 #include <limits>
 #include <map>
+#include <numeric>
 #include <stdexcept>
 #include <unordered_map>
 
@@ -515,6 +516,10 @@ void llama_kv_cache::clear(bool data) {
         v_heads[s] = 0;
     }
 
+    if (n_stream > 1) {
+        std::iota(seq_to_stream.begin(), seq_to_stream.end(), 0);
+    }
+
     if (data) {
         for (auto & [_, buf] : ctxs_bufs) {
             ggml_backend_buffer_clear(buf.get(), 0);
@@ -811,6 +816,65 @@ llama_pos llama_kv_cache::seq_pos_max(llama_seq_id seq_id) const {
     const auto & cells = v_cells[seq_to_stream[seq_id]];
 
     return cells.seq_pos_max(seq_id);
+}
+
+int32_t llama_kv_cache::seq_stream(llama_seq_id seq_id) const {
+    if (n_stream == 1 || seq_id < 0 || (size_t) seq_id >= seq_to_stream.size()) {
+        return -1;
+    }
+    return (int32_t) seq_to_stream[seq_id];
+}
+
+void llama_kv_cache::seq_stream_swap(llama_seq_id seq_id_a, llama_seq_id seq_id_b) {
+    if (n_stream == 1 || seq_id_a == seq_id_b || other) {
+        seq_stream_swap(seq_id_a, seq_id_b, 0);
+        return;
+    }
+    const uint32_t sa = seq_to_stream[seq_id_a];
+    const uint32_t sb = seq_to_stream[seq_id_b];
+    seq_stream_swap(seq_id_a, seq_id_b, std::max(v_cells[sa].used_max_p1(), v_cells[sb].used_max_p1()));
+}
+
+void llama_kv_cache::seq_stream_swap(llama_seq_id seq_id_a, llama_seq_id seq_id_b, uint32_t n_rows) {
+    if (n_stream == 1 || seq_id_a == seq_id_b) {
+        return;
+    }
+    GGML_ASSERT(seq_id_a >= 0 && (size_t) seq_id_a < seq_to_stream.size());
+    GGML_ASSERT(seq_id_b >= 0 && (size_t) seq_id_b < seq_to_stream.size());
+
+    const uint32_t sa = seq_to_stream[seq_id_a];
+    const uint32_t sb = seq_to_stream[seq_id_b];
+    std::swap(seq_to_stream[seq_id_a], seq_to_stream[seq_id_b]);
+
+    // TODO: refactor [TAG_KV_CACHE_SHARE_CELLS]
+    // the cache that owns the cells and the tensors moves them
+    if (other) {
+        return;
+    }
+
+    // the rows in use of the two streams change places (through host memory, a swap is rare: when the sequences
+    // that decode together change)
+    n_rows = std::min(n_rows, get_size());
+    std::swap(v_cells[sa], v_cells[sb]);
+    std::swap(v_heads[sa], v_heads[sb]);
+
+    std::vector<uint8_t> buf_a;
+    std::vector<uint8_t> buf_b;
+    for (const auto & layer : layers) {
+        for (ggml_tensor * t : { layer.k, layer.v }) {
+            if (t == nullptr || n_rows == 0) {
+                continue;
+            }
+            // a transposed V holds the rows of a stream column-wise: all of its stream
+            const size_t n_bytes = t == layer.v && v_trans ? t->nb[2] : (size_t) n_rows*t->nb[1];
+            buf_a.resize(n_bytes);
+            buf_b.resize(n_bytes);
+            ggml_backend_tensor_get(t, buf_a.data(), sa*t->nb[2], n_bytes);
+            ggml_backend_tensor_get(t, buf_b.data(), sb*t->nb[2], n_bytes);
+            ggml_backend_tensor_set(t, buf_b.data(), sa*t->nb[2], n_bytes);
+            ggml_backend_tensor_set(t, buf_a.data(), sb*t->nb[2], n_bytes);
+        }
+    }
 }
 
 std::map<ggml_backend_buffer_type_t, size_t> llama_kv_cache::memory_breakdown() const {
@@ -2495,7 +2559,9 @@ void llama_kv_cache::state_write(llama_io_write_i & io, llama_seq_id seq_id, lla
 
     io.write(&n_stream, sizeof(n_stream));
 
-    for (uint32_t s = 0; s < n_stream; ++s) {
+    for (uint32_t seq = 0; seq < n_stream; ++seq) {
+        // for full state writes (seq_id == -1), write in logical sequence order so state is swap-invariant
+        const uint32_t s = (seq_id == -1 && n_stream > 1) ? seq_to_stream[seq] : seq;
         cell_ranges_t cr { s, {} };
 
         uint32_t cell_count = 0;
@@ -3258,7 +3324,8 @@ llama_kv_cache_context::llama_kv_cache_context(
     // worst case for graph reservation, only a unified cache splits into per-sequence lists
     n_kv_rows = kv->get_n_stream() == 1 ? n_kv : 0;
 
-    const uint32_t n_stream = kv->get_n_stream();
+    const uint32_t n_stream = llama_memory_reserve_n_streams() > 0 ?
+        std::min(kv->get_n_stream(), llama_memory_reserve_n_streams()) : kv->get_n_stream();
 
     // create a dummy slot info - the actual data is irrelevant. we just need to build the graph
     sinfos.resize(1);

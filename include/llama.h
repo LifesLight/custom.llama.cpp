@@ -883,6 +883,18 @@ extern "C" {
             llama_memory_t mem,
               llama_seq_id seq_id);
 
+    // Memories with a stream (buffer) per sequence (e.g. DeepSeek V4): the stream that holds seq_id, -1 otherwise
+    // The sequences of one ubatch must be in consecutive streams, in the order of their ids
+    LLAMA_API int32_t llama_memory_seq_stream(
+            llama_memory_t mem,
+              llama_seq_id seq_id);
+
+    // Exchange the streams of two sequences: each keeps its contents, which move to the stream of the other
+    LLAMA_API void llama_memory_seq_stream_swap(
+            llama_memory_t mem,
+              llama_seq_id seq_id_a,
+              llama_seq_id seq_id_b);
+
     // Check if the memory supports shifting
     LLAMA_API bool llama_memory_can_shift(llama_memory_t mem);
 

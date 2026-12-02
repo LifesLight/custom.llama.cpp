@@ -148,6 +148,15 @@ llama_pos llama_kv_cache_iswa::seq_pos_max(llama_seq_id seq_id) const {
     return kv_swa->seq_pos_max(seq_id);
 }
 
+int32_t llama_kv_cache_iswa::seq_stream(llama_seq_id seq_id) const {
+    return kv_swa->seq_stream(seq_id);
+}
+
+void llama_kv_cache_iswa::seq_stream_swap(llama_seq_id seq_id_a, llama_seq_id seq_id_b) {
+    kv_base->seq_stream_swap(seq_id_a, seq_id_b);
+    kv_swa ->seq_stream_swap(seq_id_a, seq_id_b);
+}
+
 std::map<ggml_backend_buffer_type_t, size_t> llama_kv_cache_iswa::memory_breakdown() const {
     std::map<ggml_backend_buffer_type_t, size_t> mb = kv_base->memory_breakdown();
     for (const auto & buft_size : kv_swa->memory_breakdown()) {

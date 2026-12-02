@@ -7887,6 +7887,27 @@ llama_pos llama_memory_seq_pos_max(
     return mem->seq_pos_max(seq_id);
 }
 
+int32_t llama_memory_seq_stream(
+        llama_memory_t mem,
+          llama_seq_id seq_id) {
+    if (!mem) {
+        return -1;
+    }
+
+    return mem->seq_stream(seq_id);
+}
+
+void llama_memory_seq_stream_swap(
+        llama_memory_t mem,
+          llama_seq_id seq_id_a,
+          llama_seq_id seq_id_b) {
+    if (!mem) {
+        return;
+    }
+
+    mem->seq_stream_swap(seq_id_a, seq_id_b);
+}
+
 bool llama_memory_can_shift(llama_memory_t mem) {
     if (!mem) {
         return false;
