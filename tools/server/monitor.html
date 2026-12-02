@@ -33,6 +33,8 @@
   --c-img: #a26e8b;
   --c-ws: #85825a;
   --c-kv: #7b8594;
+  --c-slot: #7fa39a;
+  --c-slot-wait: #2c3036;
   --p-cpu: #d6d9de;
   --p-gpu: #4974ad;
   --mark-save: #c2a25e;
@@ -266,7 +268,7 @@ canvas { display: block; }
 // event types and kinds, see include/llama.h (llama_monitor_event); 99 is the server's, 100 the page's own
 const T = {
   UBATCH: 1, PREFILL: 2, WORKSPACE: 3, KV_GROW: 4, CED_DEC: 5,
-  MOE: 6, MEDIA: 7, STATE: 8, UPLOAD: 9, REQUEST: 10, HOT: 11, DRAFT: 12, OFF: 99, RUN: 100
+  MOE: 6, MEDIA: 7, STATE: 8, UPLOAD: 9, REQUEST: 10, HOT: 11, DRAFT: 12, SLOT: 13, OFF: 99, RUN: 100
 };
 const TRIG = ["output needed", "state read (checkpoint/save)", "full-model batch"];
 const STK  = ["context checkpoint saved", "context checkpoint restored", "slot file saved", "slot file restored", "prompt cache saved"];
@@ -282,6 +284,7 @@ const esc = (s) => String(s).replace(/[&<>"]/g, (c) => ({ "&": "&amp;", "<": "&l
 
 // rows: the timeline lanes ("tracks") and the graphs below them, each can be resized and hidden
 const ROWS = [
+  { key: "slots", name: "slots",      part: "tracks", h: 7,  color: "--c-slot" }, // h: of each slot
   { key: "dec",  name: "decoder",     part: "tracks", h: 16, color: "--c-dec" },
   { key: "enc",  name: "encoder",     part: "tracks", h: 16, color: "--c-enc" },
   { key: "full", name: "full model",  part: "tracks", h: 16, color: "--c-full" },
@@ -329,7 +332,7 @@ const S = {
   layout: null, ev: [], gr: [], hot: [], marks: [], kv: [], reqs: [],
   now: 0, wall: null, mem: [], dropped: 0, tFirst: null,
   st: null,          // [graph start or -1, tokens, phase, kv used, kv mapped, suspended]
-  ced: false, has: {}, lastG: null, pendG: null, run: null,
+  ced: false, has: {}, lastG: null, pendG: null, run: null, reqOpen: {}, nSlots: 0,
   acc: [], pendUb: [],
   heat: [], where: [], lstat: [],
   selLayer: -1, lyFilter: -1,
@@ -364,6 +367,7 @@ function laneOf(e) {
     case T.CED_DEC:   return "dec";
     case T.MEDIA:     return "img";
     case T.WORKSPACE: return "ws";
+    case T.SLOT:      return "slots";
   }
   return null;
 }
@@ -388,7 +392,7 @@ function linkRequest(q) {
   for (let i = S.ev.length - 1; i >= 0; i--) {
     const e = S.ev[i];
     if (e.t + e.d < q.t - 1) break;
-    if (e.ty === T.RUN && e.t >= q.t - 1 && e.t <= q.t + q.d + 1) { e.req = q; return; }
+    if (e.ty === T.RUN && e.t >= q.t - 1 && e.t <= q.t + q.d + 1) { e.reqs = (e.reqs || []).concat(q); e.req = e.req || q; return; }
   }
 }
 const reqTps = (q) => q.n[2] > 1 && q.x[2] > 0 ? (q.n[2] - 1) / (q.x[2] / 1e6) : 0; // as the server log
@@ -396,7 +400,9 @@ const reqTps = (q) => q.n[2] > 1 && q.x[2] > 0 ? (q.n[2] - 1) / (q.x[2] / 1e6) :
 function onEvent(e) {
   if (e.ty === T.OFF) { S.ev.push(e); S.run = null; S.dataVer++; return; }
   if (e.ty === T.REQUEST) {
-    if (e.k === 0) { S.reqs.push(e); linkRequest(e); S.dataVer++; }
+    if (e.k === 0) { S.reqs.push(e); linkRequest(e); delete S.reqOpen[e.fl]; S.dataVer++; }
+    else S.reqOpen[e.fl] = e.t;
+    S.nSlots = Math.max(S.nSlots, e.fl + 1);
     return;
   }
   if (e.ty === T.DRAFT) { // of the step before it, one per slot
@@ -510,7 +516,7 @@ function trim() {
 }
 
 function clearData() {
-  S.ev = []; S.gr = []; S.hot = []; S.marks = []; S.kv = []; S.reqs = []; S.sel = null; S.has = {}; S.run = null;
+  S.ev = []; S.gr = []; S.hot = []; S.marks = []; S.kv = []; S.reqs = []; S.sel = null; S.has = {}; S.run = null; S.reqOpen = {}; S.nSlots = 0;
   S.pendUb = []; S.acc = []; S.tFirst = null; S.playheadT = null; S.zoomStack = []; S.dataVer++;
   $("btn-zback").disabled = true;
 }
@@ -853,6 +859,10 @@ function labelOf(e, short) {
     case T.RUN: {
       const q = e.req; // known once the request is done
       if (!q) return short ? "decode" : `decode · ${e.steps.length} steps`;
+      if (e.reqs && e.reqs.length > 1) {
+        const n = e.reqs.reduce((a, r) => a + r.n[2], 0);
+        return short ? `${n} tok` : `decode · ${e.reqs.length} requests · ${n} tok`;
+      }
       const tps = reqTps(q);
       return short ? `${q.n[2]} tok` : `decode · ${q.n[2]} tok` + (tps ? ` · ${tps.toFixed(1)} tok/s` : "");
     }
@@ -1059,6 +1069,12 @@ function drawRowNames(g, part, h) {
     if (spec.color) { g.fillStyle = css(spec.color); g.fillRect(0, r.y, 3, r.h); }
     g.fillStyle = css("--fg");
     g.fillText(spec.name, 9, r.y + Math.min(r.h, 18) / 2);
+    if (r.key === "slots") {
+      g.font = `9px ${css("--mono")}`; g.fillStyle = css("--dim");
+      const rh = rowH("slots");
+      for (let i = 0; i < S.nSlots; i++) if (rh >= 7) g.fillText(String(i), LW - 30, r.y + i * (rh + 1) + rh / 2 + 0.5);
+      g.font = `11px ${css("--sans")}`;
+    }
     if (r.key === "full") { // the decode steps
       g.strokeStyle = css("--rule-hi"); g.strokeRect(LW - 33.5, r.y + 1.5, 13, 13);
       g.fillStyle = css("--fg"); g.fillText(S.expandSteps ? "−" : "+", LW - 30, r.y + 8);
@@ -1086,7 +1102,9 @@ function drawTracks(W, tk, w, evs) {
   for (const r of ROWS) {
     if (r.part !== "tracks" || !rowShown(r.key) || !S.has[r.key]) continue;
     if ((r.key === "enc" || r.key === "dec") && !S.ced) continue;
+    if (r.key === "slots" && S.nSlots < 2) continue;
     let lh = rowH(r.key);
+    if (r.key === "slots") lh = S.nSlots * (lh + 1) - 1;
     if (r.key === "full" && S.expandSteps) lh = Math.max(lh, 52);
     else if (r.key === "dec" && (by.dec || []).some((e) => e.ty === T.UBATCH)) lh = Math.max(lh, 22);
     lanes.push({ key: r.key, y, h: lh });
@@ -1105,6 +1123,7 @@ function drawTracks(W, tk, w, evs) {
   const cpuCol = css("--p-cpu"), gpuCol = css("--p-gpu");
 
   for (const { key, y: ly, h: lh } of lanes) {
+    if (key === "slots") { drawSlots(g, tk, W, ly, by.slots || []); continue; }
     const items = (by[key] || []).slice().sort((a, b) => (b.ty === T.CED_DEC) - (a.ty === T.CED_DEC) || a.t - b.t);
     const chunks = key === "dec" && items.some((e) => e.ty === T.UBATCH);
 
@@ -1187,6 +1206,28 @@ function drawTracks(W, tk, w, evs) {
   drawCrosshairAndBrush(g, tk, w, h);
   g.restore();
   drawRowNames(g, "tracks", h);
+}
+
+// one row per slot: its requests (dim, waiting for the others) and its parts of the batches, prompt or decode
+function drawSlots(g, tk, W, ly, items) {
+  const rh = rowH("slots");
+  const vt0 = W.invU(S.u0), vt1 = W.invU(S.u1);
+  g.fillStyle = css("--c-slot-wait");
+  const span = (slot, t0, t1) => {
+    if (t1 < vt0 || t0 > vt1) return;
+    const x1 = tk.xOfT(t0), x2 = tk.xOfT(t1);
+    g.fillRect(x1, ly + slot * (rh + 1), Math.max(1, x2 - x1), rh);
+  };
+  for (const q of S.reqs) span(q.fl, q.t, q.t + q.d);
+  for (const [slot, t] of Object.entries(S.reqOpen)) span(+slot, t, S.now);
+  const pCol = css("--c-enc"), dCol = css("--c-slot");
+  for (const e of items) {
+    const x1 = tk.xOfT(e.t), x2 = tk.xOfT(e.t + e.d), y = ly + e.fl * (rh + 1);
+    const bw = Math.max(1.5, x2 - x1 - 0.5);
+    g.fillStyle = S.sel === e ? css("--sel") : e.k === 0 ? pCol : dCol;
+    g.fillRect(x1, y, bw, rh);
+    TL.rects.push([x1, y, Math.max(bw, 3), rh, e, null]);
+  }
 }
 
 const GRAPHS = {
@@ -1488,6 +1529,7 @@ function blockTitle(e, parentRun) {
     case T.WORKSPACE: return "GPU buffers for " + (e.k ? "prefill" : "decode");
     case T.KV_GROW:   return e.k ? "KV cells unmapped" : "KV cells mapped";
     case T.MEDIA:     return (["Image", "Video", "Audio"][e.k] || "Media") + " encoded";
+    case T.SLOT:      return `Slot ${e.fl} · ` + (e.k ? "decode" : "prompt");
   }
   return "Event";
 }
@@ -1510,7 +1552,9 @@ function inspectEvent(e, parentRun = null) {
     case T.RUN: {
       const toks = e.steps.reduce((a, s) => a + s.n[0], 0), q = e.req;
       rows.push(["steps", String(e.steps.length)], ["verified per step", (toks / Math.max(e.steps.length, 1)).toFixed(2)]);
-      if (q) {
+      if (q && e.reqs && e.reqs.length > 1) { // several slots decoded together
+        rows.push(["requests", String(e.reqs.length)], ["generated", `${e.reqs.reduce((a, r) => a + r.n[2], 0)} tok`]);
+      } else if (q) {
         rows.push(["generated", `${q.n[2]} tok`]);
         if (reqTps(q)) rows.push(["generation", `${reqTps(q).toFixed(2)} tok/s`]);
         if (q.x[0]) rows.push(["drafts accepted", `${q.n[3]} of ${q.x[0]} (${Math.round(100 * q.n[3] / q.x[0])}%)`]);
@@ -1536,6 +1580,10 @@ function inspectEvent(e, parentRun = null) {
       break;
     case T.MEDIA:
       rows.push(["tokens", String(e.n[0])], ["chunks in the batch", String(e.n[1])], ["positions", `${e.x[0]} .. ${e.x[1]}`]);
+      break;
+    case T.SLOT:
+      rows.push(["tokens in the batch", String(e.n[0])]);
+      rows.push(e.k ? ["generated", `${e.n[1]} tok`] : ["prompt", `${e.n[1]} of ${e.n[2]} tok`]);
       break;
   }
   const table = (r) => `<table class="kv-tbl">${r.map(([a, b]) => `<tr><td>${esc(a)}</td><td>${esc(b)}</td></tr>`).join("")}</table>`;
@@ -1817,6 +1865,9 @@ function formatBlockTip(e, parentRun) {
     lines.push(`batch ${e.n[0]} tok`);
   } else if (e.ty === T.KV_GROW) {
     lines.push(`${e.n[0]} → ${e.n[1]} cells`);
+  } else if (e.ty === T.SLOT) {
+    head += ` · ${e.n[0]} tok`;
+    lines.push(e.k ? `${e.n[1]} generated` : `prompt ${e.n[1]} of ${e.n[2]} tok`);
   }
   return `<div class="th">${esc(head)}</div><div class="td">${lines.map(esc).join("\n")}</div>`;
 }

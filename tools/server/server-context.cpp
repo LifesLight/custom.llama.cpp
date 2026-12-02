@@ -1582,13 +1582,21 @@ private:
     // ubatch_auto: before the batches of the prompts, the cells they end at, and the device memory the projector
     // takes back when it is restored for a media chunk of a prompt
     void update_ubatch_hints() {
+        // the slots with a prompt (they run together, the longest one bounds the cells), else all of them
         uint32_t n_hint = 0;
+        uint32_t n_hint_prompt = 0;
+        std::vector<llama_seq_id> seqs_prompt;
         for (const auto & slot : slots) {
             if (slot.is_processing() && slot.task) {
-                n_hint += (uint32_t) std::max<size_t>(slot.task->n_tokens(), slot.prompt.n_tokens());
+                const uint32_t n = (uint32_t) std::max<size_t>(slot.task->n_tokens(), slot.prompt.n_tokens());
+                n_hint += n;
+                if (!use_mixed_batch() && (slot.state == SLOT_STATE_STARTED || slot.state == SLOT_STATE_PROCESSING_PROMPT)) {
+                    seqs_prompt.push_back(slot.id);
+                    n_hint_prompt = std::max(n_hint_prompt, n);
+                }
             }
         }
-        llama_set_prompt_hint(ctx_tgt, n_hint);
+        llama_set_prompt_hint(ctx_tgt, seqs_prompt.data(), (int32_t) seqs_prompt.size(), seqs_prompt.empty() ? n_hint : n_hint_prompt);
 
         if (mctx != nullptr && !mmproj_resident) {
             const bool restore_ahead = mtmd_device_memory_released(mctx) && std::any_of(slots.begin(), slots.end(), slot_has_media_ahead);
@@ -1596,6 +1604,57 @@ private:
                 llama_set_device_reserve(ctx_tgt, dev, restore_ahead ? size : 0);
             }
         }
+    }
+
+    // the time the latest prompt took a slot, and how long a new group of prompts waits after it for more
+    // (LLAMA_SERVER_GROUP_WAIT_MS, default 200, 0: off): prompts sent at once reach their slots one after the other
+    int64_t t_prompt_started_us = 0;
+    const int64_t group_wait_us = []() {
+        const char * e = getenv("LLAMA_SERVER_GROUP_WAIT_MS");
+        return (int64_t) (e ? atoi(e) : 200) * 1000;
+    }();
+
+    // the slots with a prompt to process (new or in progress), in the order of their ids
+    std::vector<server_slot *> prompt_slots() {
+        std::vector<server_slot *> res;
+        for (auto & slot : slots) {
+            if (slot.task && slot.task->type != SERVER_TASK_TYPE_TTS && slot.task->type != SERVER_TASK_TYPE_REALTIME &&
+                    slot.task->type != SERVER_TASK_TYPE_TRANSCRIBE_RT &&
+                    (slot.state == SLOT_STATE_STARTED || slot.state == SLOT_STATE_PROCESSING_PROMPT)) {
+                res.push_back(&slot);
+            }
+        }
+        return res;
+    }
+
+    // move the sequences of gen (in increasing order) to the streams 0, 1, ..., the others take their streams
+    void compact_streams(llama_memory_t mem, const std::vector<server_slot *> & gen) {
+        if (mem == nullptr || llama_memory_seq_stream(mem, gen[0]->id) < 0) {
+            return;
+        }
+        bool consecutive = true;
+        for (size_t i = 1; i < gen.size(); ++i) {
+            consecutive = consecutive && llama_memory_seq_stream(mem, gen[i]->id) == llama_memory_seq_stream(mem, gen[0]->id) + (int32_t) i;
+        }
+        if (consecutive) {
+            return;
+        }
+        const int64_t t_start = ggml_time_us();
+        // the sequence in each stream
+        std::vector<llama_seq_id> seq_at(slots.size(), -1);
+        for (const auto & slot : slots) {
+            seq_at[llama_memory_seq_stream(mem, slot.id)] = slot.id;
+        }
+        for (size_t i = 0; i < gen.size(); ++i) {
+            const int32_t s = llama_memory_seq_stream(mem, gen[i]->id);
+            if (s != (int32_t) i) {
+                const llama_seq_id other = seq_at[i];
+                llama_memory_seq_stream_swap(mem, gen[i]->id, other);
+                seq_at[s] = other;
+                seq_at[i] = gen[i]->id;
+            }
+        }
+        SRV_INF("moved %zu sequences to consecutive streams in %.1f ms\n", gen.size(), (ggml_time_us() - t_start)/1000.0);
     }
 
     // ubatch_auto: the size of the prompt batches, a multiple of the ubatch the prompt runs with. every ubatch costs
@@ -1607,7 +1666,8 @@ private:
             return n_batch;
         }
         int64_t n_pending = batch.size(); // the sampled and drafted tokens of the generating slots
-        bool media = false;
+        bool media     = false;
+        bool prompting = false;
         for (const auto & slot : slots) {
             // a new prompt selects its ubatch once its cached prefix is known and its media are encoded
             if (slot.state == SLOT_STATE_STARTED && !starting) {
@@ -1615,8 +1675,13 @@ private:
             }
             if (slot.is_processing() && slot.task && slot.state != SLOT_STATE_GENERATING && slot.state != SLOT_STATE_DONE_PROMPT) {
                 n_pending += std::max<int64_t>(0, (int64_t) slot.task->n_tokens() - (int64_t) slot.prompt.n_tokens());
-                media = media || slot.task->tokens.has_mtmd;
+                media     = media || slot.task->tokens.has_mtmd;
+                prompting = true;
             }
+        }
+        // decode only: the context picks the decode workspace per sequence, a prompt plan here would switch every step
+        if (!prompting) {
+            return n_batch;
         }
         const uint32_t n_ubatch = n_pending > 0 ? llama_ubatch_prepare(ctx_tgt, (uint32_t) std::min<int64_t>(n_pending, n_batch), media) : 0;
         if (n_ubatch == 0 || (int32_t) n_ubatch >= n_batch) {
@@ -2724,6 +2789,7 @@ private:
             slot.state = slot.task->is_child()
                 ? SLOT_STATE_WAIT_OTHER // wait for the parent to process prompt
                 : SLOT_STATE_STARTED;
+            t_prompt_started_us = ggml_time_us();
         }
 
         // no prompt, the rows come from the audio stream, which audio controls reach from now on
@@ -4597,6 +4663,7 @@ private:
         int32_t n_batch = llama_n_batch(ctx_tgt);
         for (int32_t off = 0; off < batch.size(); off = off_next) {
             const int32_t n_tokens = std::min(n_batch, batch.size() - off);
+            const int64_t t_mon    = llama_monitor_now_us();
             try {
                 scoped_timer t(t_decode, n_decode);
                 // TODO @ngxson : maybe handle n_batch == 1 here instead of inside decode()
@@ -4633,6 +4700,36 @@ private:
                 abort_all_slots("post_decode() failed: " + std::string(e.what()));
                 break; // stop any further processing
             }
+
+            monitor_slots(t_mon, off, n_tokens);
+        }
+    }
+
+    // the monitor: the part of each slot in the sub-batch [off, off + n_tokens)
+    void monitor_slots(int64_t t_start, int32_t off, int32_t n_tokens) {
+        std::vector<int32_t> n_slot(slots.size(), 0);
+        std::vector<bool>    prompt(slots.size(), false);
+        for (int32_t i = off; i < off + n_tokens; ++i) {
+            const auto & tok = batch.tokens[i];
+            if (tok.id_slot >= 0 && (size_t) tok.id_slot < slots.size()) {
+                n_slot[tok.id_slot]++;
+                prompt[tok.id_slot] = prompt[tok.id_slot] || tok.is_prompt;
+            }
+        }
+        for (const auto & slot : slots) {
+            if (n_slot[slot.id] == 0) {
+                continue;
+            }
+            llama_monitor_event ev = {};
+            ev.type   = LLAMA_MONITOR_EV_SLOT;
+            ev.kind   = prompt[slot.id] ? 0 : 1;
+            ev.flags  = (uint16_t) slot.id;
+            ev.t_us   = t_start;
+            ev.dur_us = llama_monitor_now_us() - t_start;
+            ev.n[0]   = n_slot[slot.id];
+            ev.n[1]   = prompt[slot.id] ? (int32_t) slot.prompt.n_tokens() : (int32_t) slot.stats.n_gen;
+            ev.n[2]   = prompt[slot.id] && slot.task ? (int32_t) slot.task->n_tokens() : 0;
+            llama_monitor_emit(ctx_tgt, &ev);
         }
     }
 
@@ -4807,8 +4904,51 @@ private:
         std::vector<server_slot *> generating;
         std::vector<server_slot *> drafting;
 
+        // the prompts run together, each with an equal share of the batch, and before the generating slots: their
+        // decode waits until no prompt is left (a mixed batch would take the prompt workspace for the decode steps). a
+        // prompt that comes later joins at the next batch
+        const bool prompt_alone = !use_mixed_batch();
+        std::vector<server_slot *> prompting = prompt_alone ? prompt_slots() : std::vector<server_slot *>();
+        const bool prompt_pending = !prompting.empty();
+
+        // a new group (no prompt of it has started) waits for prompts sent with it, while a slot is free
+        if (prompt_pending && group_wait_us > 0 && ggml_time_us() - t_prompt_started_us < group_wait_us) {
+            bool fresh = true;
+            for (const auto * p : prompting) {
+                fresh = fresh && p->state == SLOT_STATE_STARTED && p->task->params.kv_append.empty();
+            }
+            bool free_slot = false;
+            for (const auto & slot : slots) {
+                free_slot = free_slot || slot.state == SLOT_STATE_IDLE;
+            }
+            if (fresh && free_slot) {
+                std::this_thread::sleep_for(std::chrono::milliseconds(2));
+                return; // the next response task brings it back here, the queue hands the new prompts to slots
+            }
+        }
+
+        // the paused slots: their next step does not count the prompt in the time of the adaptive drafts
+        if (prompt_pending && spec) {
+            for (auto & slot : slots) {
+                if (slot.state == SLOT_STATE_GENERATING) {
+                    common_speculative_reset_step(spec.get(), slot.id);
+                }
+            }
+        }
+
+        // the prompts of a batch share its ubatches from consecutive streams
+        if (prompting.size() > 1) {
+            compact_streams(llama_get_memory(ctx_tgt), prompting);
+            if (ctx_dft) {
+                compact_streams(llama_get_memory(ctx_dft), prompting);
+            }
+        }
+
         // determine which slots are generating and drafting
         iterate(slots, [&](server_slot & slot) {
+            if (prompt_pending) {
+                return;
+            }
             if (slot.state != SLOT_STATE_GENERATING || slot.task->type == SERVER_TASK_TYPE_TTS || slot.task->type == SERVER_TASK_TYPE_REALTIME) {
                 return;
             }
@@ -4878,6 +5018,15 @@ private:
                 }
             }
         });
+
+        // a memory with a stream per sequence decodes several sequences in one ubatch only from consecutive streams:
+        // the generating slots take the first ones, in the order of their ids
+        if (generating.size() > 1) {
+            compact_streams(llama_get_memory(ctx_tgt), generating);
+            if (ctx_dft) {
+                compact_streams(llama_get_memory(ctx_dft), generating);
+            }
+        }
 
         // generate the actual drafts (if any)
         if (!drafting.empty()) {
@@ -4952,7 +5101,21 @@ private:
         if (params_base.cont_batching || batch.size() == 0) {
             bool add_ok = true; // false means the batch is full, skip remaining slots
 
-            iterate(slots, [&](server_slot & slot) {
+            // the parents before their children (see iterate()), and with the prompts together the new prompts first:
+            // they plan the ubatch of the batch once their cached prefixes are known
+            std::vector<server_slot *> order;
+            for (int pass = 0; pass < 4; ++pass) {
+                for (auto & slot : slots) {
+                    const bool is_child = slot.is_processing() && slot.task->is_child();
+                    const bool later    = !prompt_alone || slot.state != SLOT_STATE_STARTED;
+                    if ((is_child ? 2 : 0) + (later ? 1 : 0) == pass) {
+                        order.push_back(&slot);
+                    }
+                }
+            }
+            const int32_t n_prompting = std::max<int32_t>(1, (int32_t) prompting.size());
+
+            iterate(order, [&](server_slot & slot) {
                 if (!add_ok || batch.size() >= n_batch) {
                     return; // batch is full, skip remaining slots
                 }
@@ -5662,8 +5825,10 @@ private:
                                pos > std::max<int64_t>(last, 0) + params_base.checkpoint_min_step;
                     };
 
-                    // add prompt tokens for processing in the current batch
-                    while (slot.prompt.n_tokens() < slot.task->n_tokens() && batch.size() < n_batch) {
+                    // add prompt tokens for processing in the current batch (its share with the prompts together)
+                    const int32_t n_share = prompt_alone ? n_batch/n_prompting : n_batch;
+                    while (slot.prompt.n_tokens() < slot.task->n_tokens() && batch.size() < n_batch &&
+                            (int32_t) (batch.size() - n_tokens_prev) < n_share) {
                         // get next token to process
                         llama_token cur_tok = input_tokens[slot.prompt.n_tokens()];
                         if (cur_tok == LLAMA_TOKEN_NULL) {
@@ -5718,7 +5883,11 @@ private:
                         // (for DeepSeek-V4.1 SWA rollback, only break once at the end of the system/tool prefix)
                         if (dsv4_swa) {
                             if (dsv4_sys_ckpt && slot.prompt.n_tokens() == first_user_pos && slot.prompt.checkpoints.empty()) {
-                                break;
+                                // When prompting multiple slots together, do not break on a short BOS-only prefix (<= 64 tokens)
+                                // so slots stay synchronized across prefill ubatches and flush CED together.
+                                if (!(prompt_alone && prompting.size() > 1 && first_user_pos <= 64)) {
+                                    break;
+                                }
                             }
                         } else {
                             if (do_checkpoint && spans.is_user_start(slot.prompt.n_tokens()) && ckpt_break(slot.prompt.n_tokens(), ckpt_last)) {
