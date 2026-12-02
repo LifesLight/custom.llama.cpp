@@ -92,6 +92,9 @@ bool common_speculative_process(common_speculative * spec, const common_batch & 
 // flush any CED-deferred target layer inputs into the draft model for seq_id (e.g. before checkpointing)
 bool common_speculative_flush_ced(common_speculative * spec, llama_seq_id seq_id);
 
+// the time since the last draft of seq_id is not a step (e.g. it waited for a prompt of another sequence)
+void common_speculative_reset_step(common_speculative * spec, llama_seq_id seq_id);
+
 // generate drafts for the sequences specified with `common_speculative_get_draft_params`
 void common_speculative_draft(common_speculative * spec);
 
