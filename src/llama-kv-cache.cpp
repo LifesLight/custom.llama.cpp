@@ -2996,7 +2996,8 @@ bool llama_kv_cache::state_read_meta(llama_io_read_i & io, uint32_t strm, uint32
                 }
             }
             auto caps = v_cap;
-            caps[strm] = std::max(caps[strm], need);
+            const uint32_t target = (swa_type != LLAMA_SWA_TYPE_NONE && n_swa > 0 && cell_count > 0) ? get_size() : need;
+            caps[strm] = std::max(caps[strm], target);
             if (!set_stream_caps(caps)) {
                 LLAMA_LOG_ERROR("%s: failed to map %u cells of the kv cache\n", __func__, need);
                 return false;
@@ -3119,7 +3120,8 @@ bool llama_kv_cache::state_read_meta(llama_io_read_i & io, uint32_t strm, uint32
 
         if (sparse) {
             auto caps = v_cap;
-            caps[strm] = std::max(caps[strm], cell_count);
+            const uint32_t target = (swa_type != LLAMA_SWA_TYPE_NONE && n_swa > 0 && cell_count > 0) ? get_size() : cell_count;
+            caps[strm] = std::max(caps[strm], target);
             if (!set_stream_caps(caps)) {
                 LLAMA_LOG_ERROR("%s: failed to map %u cells of the kv cache\n", __func__, cell_count);
                 return false;

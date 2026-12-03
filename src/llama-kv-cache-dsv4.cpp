@@ -1393,7 +1393,7 @@ llama_kv_cache_dsv4::llama_kv_cache_dsv4(
     dsv4_make_k_only(hparams_raw);
 
     {
-        llama_memory_sparse_scope raw_scope(false);
+        llama_memory_sparse_scope raw_scope(llama_memory_sparse() && n_seq_max > 1);
         kv_raw = std::make_unique<llama_kv_cache_iswa>(
                 model, no_alloc, hparams_raw, type_k, type_v,
                 v_trans, offload, swa_full, unified_raw, kv_size, n_seq_max, n_ubatch,
@@ -2033,6 +2033,12 @@ bool llama_kv_cache_dsv4::set_caps(const std::vector<uint32_t> & seq_caps) {
     const uint32_t ratio_hca = hca_state->get_ratio();
     const uint32_t ratio_lid = lid_state->get_ratio();
 
+    llama_kv_cache * kv_raw_swa = kv_raw ? kv_raw->get_swa() : nullptr;
+    const bool sp_raw = kv_raw_swa && kv_raw_swa->is_sparse();
+    const bool sp_dec = kv_raw_dec && kv_raw_dec->is_sparse();
+
+    std::vector<uint32_t> prev_raw(n_seq_max, 0), prev_dec(n_seq_max, 0);
+    std::vector<uint32_t> next_raw(n_seq_max, 0), next_dec(n_seq_max, 0);
     std::vector<uint32_t> prev_csa(n_seq_max, 0), prev_hca(n_seq_max, 0), prev_lid(n_seq_max, 0);
     std::vector<uint32_t> next_csa(n_seq_max, 0), next_hca(n_seq_max, 0), next_lid(n_seq_max, 0);
     for (uint32_t s = 0; s < n_seq_max; ++s) {
@@ -2044,6 +2050,20 @@ bool llama_kv_cache_dsv4::set_caps(const std::vector<uint32_t> & seq_caps) {
         const uint32_t req  = s < seq_caps.size() ? seq_caps[s] : 0;
         const uint32_t used = get_seq_cells_end((llama_seq_id) s);
         const uint32_t tok  = std::max(req, used);
+        if (sp_raw) {
+            const uint32_t strm_r = kv_raw_swa->get_n_stream() > 1 ? kv_raw_swa->get_seq_to_stream()[s] : 0;
+            prev_raw[strm_r] = kv_raw_swa->get_stream_cap(strm_r);
+            if (tok > 0) {
+                next_raw[strm_r] = kv_raw_swa->get_size();
+            }
+        }
+        if (sp_dec) {
+            const uint32_t strm_d = kv_raw_dec->get_n_stream() > 1 ? kv_raw_dec->get_seq_to_stream()[s] : 0;
+            prev_dec[strm_d] = kv_raw_dec->get_stream_cap(strm_d);
+            if (tok > 0) {
+                next_dec[strm_d] = kv_raw_dec->get_size();
+            }
+        }
         if (tok > 0) {
             next_csa[strm] = std::max(next_csa[strm], kv_csa ? std::min(kv_csa->get_size(), GGML_PAD(dsv4_comp_size(tok, ratio_csa) + 1, 256u)) : 0u);
             next_hca[strm] = std::max(next_hca[strm], kv_hca ? std::min(kv_hca->get_size(), GGML_PAD(dsv4_comp_size(tok, ratio_hca) + 1, 256u)) : 0u);
@@ -2051,12 +2071,33 @@ bool llama_kv_cache_dsv4::set_caps(const std::vector<uint32_t> & seq_caps) {
         }
     }
 
+    if (sp_raw && !kv_raw_swa->set_stream_caps(next_raw)) {
+        return false;
+    }
+    if (sp_dec && !kv_raw_dec->set_stream_caps(next_dec)) {
+        if (sp_raw) {
+            kv_raw_swa->set_stream_caps(prev_raw);
+        }
+        return false;
+    }
     if (kv_csa && !kv_csa->set_stream_caps(next_csa)) {
+        if (sp_dec) {
+            kv_raw_dec->set_stream_caps(prev_dec);
+        }
+        if (sp_raw) {
+            kv_raw_swa->set_stream_caps(prev_raw);
+        }
         return false;
     }
     if (kv_hca && !kv_hca->set_stream_caps(next_hca)) {
         if (kv_csa) {
             kv_csa->set_stream_caps(prev_csa);
+        }
+        if (sp_dec) {
+            kv_raw_dec->set_stream_caps(prev_dec);
+        }
+        if (sp_raw) {
+            kv_raw_swa->set_stream_caps(prev_raw);
         }
         return false;
     }
@@ -2066,6 +2107,12 @@ bool llama_kv_cache_dsv4::set_caps(const std::vector<uint32_t> & seq_caps) {
         }
         if (kv_csa) {
             kv_csa->set_stream_caps(prev_csa);
+        }
+        if (sp_dec) {
+            kv_raw_dec->set_stream_caps(prev_dec);
+        }
+        if (sp_raw) {
+            kv_raw_swa->set_stream_caps(prev_raw);
         }
         return false;
     }
