@@ -8662,6 +8662,10 @@ void llama_memory_seq_stream_swap(
     mem->seq_stream_swap(seq_id_a, seq_id_b);
 }
 
+bool llama_memory_is_sparse(llama_memory_t mem) {
+    return mem && mem->is_sparse();
+}
+
 bool llama_memory_can_shift(llama_memory_t mem) {
     if (!mem) {
         return false;

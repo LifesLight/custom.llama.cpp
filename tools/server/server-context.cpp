@@ -2301,7 +2301,9 @@ private:
         }
 
         if (!params_base.cache_disk_path.empty()) {
-            if (params_base.n_parallel > 1) {
+            // with per-stream sparse KV, flush_idle_slots() moves the idle slots to the disk cache
+            if (params_base.n_parallel > 1 && !(llama_memory_is_sparse(llama_get_memory(ctx_tgt)) &&
+                    llama_memory_seq_stream(llama_get_memory(ctx_tgt), 0) >= 0)) {
                 SRV_WRN("%s", "disk cache with multiple slots: idle slots keep their KV, so a restore can fail for lack of space; -np 1 is recommended\n");
             }
             if (params_base.cache_ram_mib != 0) {
@@ -2611,6 +2613,27 @@ private:
         }
 
         return res;
+    }
+
+    // -np > 1 with per-stream sparse KV (LLAMA_KV_GROW): a new prompt group moves the idle slots to the disk cache and
+    // clears them, so their streams unmap and the VRAM goes to the workspace and the GPU tier. a slot with an unused
+    // kv_append handle stays, its follow-up task is on the way
+    void flush_idle_slots() {
+        if (slots.size() < 2 || !llama_memory_is_sparse(llama_get_memory(ctx_tgt)) ||
+                llama_memory_seq_stream(llama_get_memory(ctx_tgt), 0) < 0) {
+            return;
+        }
+        for (auto & slot : slots) {
+            if (slot.is_processing() || slot.prompt.n_tokens() == 0 || !slot.kv_handle.id.empty()) {
+                continue;
+            }
+            const int64_t t_start = ggml_time_us();
+            const bool saved = disk_cache && server_cache_should_save(slot.n_tokens_input_cached(), 0, params_base.cache_disk_min_loss) &&
+                save_disk_slot(slot);
+            SLT_INF(slot, "idle slot flushed (%zu tokens, %s) in %.1f ms\n", slot.prompt.tokens.size(),
+                    saved ? "saved to the disk cache" : "not saved", (ggml_time_us() - t_start)/1000.0);
+            slot.prompt_clear();
+        }
     }
 
     std::vector<common_adapter_lora_info> construct_lora_list(const std::map<int, float> & config) const {
@@ -4934,6 +4957,10 @@ private:
                 std::this_thread::sleep_for(std::chrono::milliseconds(2));
                 return; // the next response task brings it back here, the queue hands the new prompts to slots
             }
+        }
+
+        if (prompt_pending) {
+            flush_idle_slots();
         }
 
         // the paused slots: their next step does not count the prompt in the time of the adaptive drafts

@@ -897,6 +897,9 @@ extern "C" {
               llama_seq_id seq_id_a,
               llama_seq_id seq_id_b);
 
+    // Whether the device memory is mapped for the cells in use only (LLAMA_KV_GROW): removing a sequence frees memory
+    LLAMA_API bool llama_memory_is_sparse(llama_memory_t mem);
+
     // Check if the memory supports shifting
     LLAMA_API bool llama_memory_can_shift(llama_memory_t mem);
 
