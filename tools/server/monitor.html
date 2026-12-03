@@ -543,7 +543,7 @@ function trim() {
 
 function clearData() {
   S.ev = []; S.gr = []; S.hot = []; S.marks = []; S.kv = []; S.kvSlot = {}; S.reqs = []; S.sel = null; S.has = {}; S.lastG = null; S.lastUb = null; S.run = null; S.reqOpen = {}; S.nSlots = 0;
-  S.pendUb = []; S.acc = []; S.tFirst = null; S.playheadT = null; S.zoomStack = []; S.dataVer++;
+  S.liveU1 = 0; S.pendUb = []; S.acc = []; S.tFirst = null; S.playheadT = null; S.zoomStack = []; S.dataVer++;
   $("btn-zback").disabled = true;
 }
 
@@ -721,6 +721,7 @@ function popZoom() {
 }
 function setMode(m, keepRange = false) {
   S.mode = m;
+  S.liveU1 = 0;
   if (m !== "hold") S.unseenNew = false;
   for (const k of ["all", "follow", "hold"]) $("m-" + k).classList.toggle("on", k === m);
   if (m === "follow" && !keepRange) {
@@ -752,7 +753,10 @@ function syncViewport() {
     S.u1 = W.uMin + Math.max(total * 1.015, SPAN_MIN);
   } else if (S.mode === "follow") {
     const span = S.followU;
-    S.u1 = total * 1.015 < span ? W.uMin + span : W.uMax + span * 0.01;
+    // the right edge never moves back: the room of a running block (a fixed tail) is replaced by the block's real
+    // width when it ends, which is narrower, and the edge would jump left at every step
+    S.liveU1 = Math.max(S.liveU1 || 0, total * 1.015 < span ? W.uMin + span : W.uMax + span * 0.01);
+    S.u1 = S.liveU1;
     S.u0 = S.u1 - span;
   } else {
     clampView(W);
