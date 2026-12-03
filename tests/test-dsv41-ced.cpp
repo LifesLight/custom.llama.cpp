@@ -1625,13 +1625,35 @@ static void run_suite_for_device(ggml_backend_dev_t dev, const char * dev_name, 
                     GGML_ASSERT(llama_state_seq_set_data(ctx_rt.get(), buf.data(), buf.size(), (llama_seq_id) s) == sz);
                 }
 
+                // a single sequence state restores under another stream count: 1 stream -> n_seq streams and back
+                auto ctx_x = make_ctx(model.get(), true, n_ub, n_batch, n_seq, n_rs, false);
+                std::vector<decltype(ctx_x)> ctx_y;
+                for (uint32_t s = 0; s < n_seq; ++s) {
+                    {
+                        const size_t sz = llama_state_seq_get_size(ctx_one[s].get(), 0);
+                        std::vector<uint8_t> buf(sz);
+                        GGML_ASSERT(llama_state_seq_get_data(ctx_one[s].get(), buf.data(), buf.size(), 0) == sz);
+                        GGML_ASSERT(llama_state_seq_set_data(ctx_x.get(), buf.data(), buf.size(), (llama_seq_id) s) == sz);
+                    }
+                    ctx_y.push_back(make_ctx(model.get(), true, n_ub, n_batch, 1, n_rs, false));
+                    const size_t sz = llama_state_seq_get_size(ctx_np.get(), (llama_seq_id) s);
+                    std::vector<uint8_t> buf(sz);
+                    GGML_ASSERT(llama_state_seq_get_data(ctx_np.get(), buf.data(), buf.size(), (llama_seq_id) s) == sz);
+                    GGML_ASSERT(llama_state_seq_set_data(ctx_y[s].get(), buf.data(), buf.size(), 0) == sz);
+                }
+
                 for (uint32_t step = 0; step < 3; ++step) {
-                    for (llama_context * c : { ctx_np.get(), ctx_rt.get() }) {
+                    for (llama_context * c : { ctx_np.get(), ctx_rt.get(), ctx_x.get() }) {
                         common_batch batch(c);
                         for (uint32_t s = 0; s < n_seq; ++s) {
                             batch.add((llama_token) ((step*13 + s*5 + 3) % n_vocab), (llama_pos) (lens[s] + step), (llama_seq_id) s, true);
                         }
                         GGML_ASSERT(llama_process(c, LLAMA_PROCESS_TYPE_DECODE, batch.get()) == 0);
+                    }
+                    for (uint32_t s = 0; s < n_seq; ++s) {
+                        common_batch by(ctx_y[s].get());
+                        by.add((llama_token) ((step*13 + s*5 + 3) % n_vocab), (llama_pos) (lens[s] + step), 0, true);
+                        GGML_ASSERT(llama_process(ctx_y[s].get(), LLAMA_PROCESS_TYPE_DECODE, by.get()) == 0);
                     }
                     for (uint32_t s = 0; s < n_seq; ++s) {
                         common_batch b1(ctx_one[s].get());
@@ -1642,6 +1664,10 @@ static void run_suite_for_device(ggml_backend_dev_t dev, const char * dev_name, 
                         assert_vec_close(llama_get_logits_ith(ctx_one[s].get(), 0), llama_get_logits_ith(ctx_np.get(), (int32_t) s), n_vocab, tol, lbl);
                         snprintf(lbl, sizeof(lbl), "18 %s ub=%u round trip step %u seq %u", name, n_ub, step, s);
                         assert_vec_close(llama_get_logits_ith(ctx_one[s].get(), 0), llama_get_logits_ith(ctx_rt.get(), (int32_t) s), n_vocab, tol, lbl);
+                        snprintf(lbl, sizeof(lbl), "18 %s ub=%u 1->n streams step %u seq %u", name, n_ub, step, s);
+                        assert_vec_close(llama_get_logits_ith(ctx_one[s].get(), 0), llama_get_logits_ith(ctx_x.get(), (int32_t) s), n_vocab, tol, lbl);
+                        snprintf(lbl, sizeof(lbl), "18 %s ub=%u n->1 streams step %u seq %u", name, n_ub, step, s);
+                        assert_vec_close(llama_get_logits_ith(ctx_one[s].get(), 0), llama_get_logits_ith(ctx_y[s].get(), 0), n_vocab, tol, lbl);
                     }
                 }
                 printf("[PASS] Scenario 18: %s prompts %s ub %u (%d batches, %d enc + %d dec)\n",

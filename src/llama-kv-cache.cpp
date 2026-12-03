@@ -2794,7 +2794,8 @@ const slot_info_vec_t *   sinfos_in) {
 
     uint32_t n_stream_cur;
     io.read(&n_stream_cur, sizeof(n_stream_cur));
-    if (n_stream_cur != n_stream) {
+    // a single sequence only has cells in one stream, so its state restores under any stream count
+    if (seq_id == -1 && n_stream_cur != n_stream) {
         throw std::runtime_error("n_stream mismatch");
     }
 
@@ -2804,7 +2805,7 @@ const slot_info_vec_t *   sinfos_in) {
         clear(true);
     }
 
-    for (uint32_t s = 0; s < n_stream; ++s) {
+    for (uint32_t s = 0; s < n_stream_cur; ++s) {
         uint32_t cell_count;
         io.read(&cell_count, sizeof(cell_count));
 
@@ -2817,11 +2818,12 @@ const slot_info_vec_t *   sinfos_in) {
         }
 
         const uint32_t strm = seq_id == -1 ? s : seq_to_stream[seq_id];
+        const uint32_t sx   = seq_id == -1 ? s : strm;
 
         slot_info sinfo;
 
         bool res = true;
-        res = res && state_read_meta(io, strm, cell_count, sinfo, seq_id, sinfos_in ? &(*sinfos_in)[s] : nullptr);
+        res = res && state_read_meta(io, strm, cell_count, sinfo, seq_id, sinfos_in ? &(*sinfos_in)[sx] : nullptr);
 
         try {
             res = res && state_read_data(io, strm, cell_count, sinfo);
@@ -2835,7 +2837,7 @@ const slot_info_vec_t *   sinfos_in) {
         }
 
         if (sinfos_out) {
-            (*sinfos_out)[s] = sinfo;
+            (*sinfos_out)[sx] = sinfo;
         }
     }
 }
