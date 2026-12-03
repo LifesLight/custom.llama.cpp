@@ -469,6 +469,7 @@ struct server_slot {
             llama_monitor_event ev = {};
             ev.type   = LLAMA_MONITOR_EV_STATE;
             ev.kind   = 4;
+            ev.flags  = id >= 0 ? (uint16_t) (id + 1) : 0;
             ev.t_us   = t_save_us;
             ev.dur_us = llama_monitor_now_us() - t_save_us;
             ev.n[0]   = (int32_t) prompt.tokens.size();
@@ -3422,10 +3423,11 @@ private:
 
     // n_tokens_cur: the number of tokens added to the batch for the current slot
     // the monitor: a state save or restore of kind (see LLAMA_MONITOR_EV_STATE) that started at t_us
-    void monitor_state(uint8_t kind, int64_t t_us, int32_t n_tokens, size_t bytes) const {
+    void monitor_state(int32_t id_slot, uint8_t kind, int64_t t_us, int32_t n_tokens, size_t bytes) const {
         llama_monitor_event ev = {};
         ev.type   = LLAMA_MONITOR_EV_STATE;
         ev.kind   = kind;
+        ev.flags  = id_slot >= 0 ? (uint16_t) (id_slot + 1) : 0;
         ev.t_us   = t_us;
         ev.dur_us = llama_monitor_now_us() - t_us;
         ev.n[0]   = n_tokens;
@@ -3499,7 +3501,7 @@ private:
         // stash the draft's speculative state with the checkpoint
         common_speculative_get_state(spec.get(), slot.id, cur.data_spec);
 
-        monitor_state(0, t_ckpt_us, (int32_t) cur.n_tokens, cur.size());
+        monitor_state(slot.id, 0, t_ckpt_us, (int32_t) cur.n_tokens, cur.size());
         slot.prompt.checkpoints.push_back(std::move(ckpt));
 
         SLT_TRC(slot,
@@ -3872,7 +3874,7 @@ private:
             throw std::runtime_error("Unable to save slot: incomplete draft state");
         }
 
-        monitor_state(2, t_mon_us, (int32_t) slot.prompt.tokens.size(), nwrite + nwrite_ckpt + nwrite_dft);
+        monitor_state(slot.id, 2, t_mon_us, (int32_t) slot.prompt.tokens.size(), nwrite + nwrite_ckpt + nwrite_dft);
         return nwrite + nwrite_ckpt + nwrite_dft;
     }
 
@@ -3908,7 +3910,7 @@ private:
         const size_t nread_ckpt = load_slot_checkpoints(filepath, nread, slot);
         const size_t nread_dft  = load_slot_draft(filepath, nread + nread_ckpt, slot);
         slot.disk_cache_key = disk_cache ? server_cache_adapter_key(disk_model_key, slot.lora) : "";
-        monitor_state(3, t_mon_us, (int32_t) slot.prompt.tokens.size(), nread + nread_ckpt + nread_dft);
+        monitor_state(slot.id, 3, t_mon_us, (int32_t) slot.prompt.tokens.size(), nread + nread_ckpt + nread_dft);
         return nread + nread_ckpt + nread_dft;
     }
 
@@ -5587,7 +5589,7 @@ private:
                                     } else {
                                         // restore the draft's speculative state
                                         common_speculative_set_state(spec.get(), slot.id, cur.data_spec);
-                                        monitor_state(1, t_rest_us, (int32_t) cur.n_tokens, cur.size());
+                                        monitor_state(slot.id, 1, t_rest_us, (int32_t) cur.n_tokens, cur.size());
 
                                         SLT_TRC(slot, "restored context checkpoint (pos_min = %d, pos_max = %d, n_tokens = %" PRId64 ", n_past = %d, size = %.3f MiB)\n", cur.pos_min, cur.pos_max, cur.n_tokens, reuse.n_past, (float) cur.size() / 1024 / 1024);
                                     }

@@ -1885,19 +1885,19 @@ extern "C" {
     #define LLAMA_MONITOR_TOPIC_EXPERTS  2 // per layer and expert selection counters
 
     enum llama_monitor_event_type {
-        LLAMA_MONITOR_EV_UBATCH         = 1, // a graph computed. kind: LLAMA_MONITOR_UB_*; n[0] tokens, n[1] outputs, n[2] cells used, n[3] 1 if the graph was reused; x[0] first position, x[1] KV cells mapped
+        LLAMA_MONITOR_EV_UBATCH         = 1, // a graph computed. kind: LLAMA_MONITOR_UB_*; flags: bitmask of active seq_ids (0..15); n[0] tokens, n[1] outputs, n[2] cells used, n[3] 1 if the graph was reused; x[0] first position, x[1] KV cells mapped, x[2] padded tokens
         LLAMA_MONITOR_EV_PREFILL        = 2, // kind 0 begin, 1 end; n[0] tokens, n[1] ubatches (end), x[0] cells at the start
         LLAMA_MONITOR_EV_WORKSPACE      = 3, // workspace switch/reservation. kind 0 small, 1 large; n[0] tokens, n[1..3] MiB of the first 3 devices after
         LLAMA_MONITOR_EV_KV_GROW        = 4, // KV cells mapped. kind 0 grow, 1 shrink; n[0] cells before, n[1] cells after
-        LLAMA_MONITOR_EV_CED_DECODER    = 5, // DeepSeek-V4.1 CED decoder pass. kind: trigger LLAMA_MONITOR_TRIG_*; n[0] sequences (rows), n[1] ubatches (chunks)
+        LLAMA_MONITOR_EV_CED_DECODER    = 5, // DeepSeek-V4.1 CED decoder pass. kind: trigger LLAMA_MONITOR_TRIG_*; n[0] sequences (rows), n[1] ubatches (chunks), n[2] sequences flushed
         LLAMA_MONITOR_EV_MOE_GRAPH      = 6, // expert reads of one graph. kind 0 mostly CPU experts, 1 mostly GPU upload; n[0] tokens, n[1] layers on the CPU path, n[2] layers on the GPU path; x[0] bytes read ahead and used, x[1] bytes read on demand (the graph waited), x[2] bytes read ahead and not selected
         LLAMA_MONITOR_EV_MEDIA          = 7, // (server) a media chunk encoded. kind 0 image, 2 audio; n[0] tokens, n[1] chunks in the batch, x[0] first position, x[1] last position
-        LLAMA_MONITOR_EV_STATE          = 8, // (server) kind 0 ctx checkpoint save, 1 ctx checkpoint restore, 2 slot/disk file save, 3 slot/disk file restore, 4 prompt cache save; n[0] tokens, x[0] bytes
+        LLAMA_MONITOR_EV_STATE          = 8, // (server) kind 0 ctx checkpoint save, 1 ctx checkpoint restore, 2 slot/disk file save, 3 slot/disk file restore, 4 prompt cache save; flags: slot_id + 1 (0 if unknown); n[0] tokens, x[0] bytes
         LLAMA_MONITOR_EV_MOE_UPLOAD     = 9, // RAM to GPU transfers of one graph. n[0] stalls on a missing expert, n[1] read-ahead wanted, n[2] read-ahead done; x[0] bytes uploaded from the read buffers, x[1] bytes uploaded from the RAM cache, x[2] us the graph waited for reads
         LLAMA_MONITOR_EV_REQUEST        = 10, // (server) a task. kind 1 started: n[0] prompt tokens; kind 0 done: n[0] prompt tokens processed, n[1] prompt tokens cached, n[2] generated tokens, n[3] draft accepted; x[0] draft generated, x[1] us of the prompt, x[2] us of the generation
         LLAMA_MONITOR_EV_HOT            = 11, // GPU expert tier transfers since the previous report: n[0] experts promoted, n[1] failed, n[2] experts seeded, n[3] MiB RAM to GPU of the seeding; x[0] bytes RAM to GPU (without the seeding), x[1] bytes GPU to RAM, x[2] bytes file to RAM
         LLAMA_MONITOR_EV_DRAFT          = 12, // (server) a draft verified, after the ubatch that computed it: n[0] tokens drafted, n[1] accepted
-        LLAMA_MONITOR_EV_SLOT           = 13, // (server) the part of a slot (flags) in a batch. kind 0 prompt, 1 decode; n[0] its tokens in the batch; kind 0: n[1] prompt tokens done, n[2] of the prompt; kind 1: n[1] generated
+        LLAMA_MONITOR_EV_SLOT           = 13, // (server/ctx) the part of a slot (flags) in a batch. kind 0 prompt, 1 decode, 2 ubatch slice; kind 0/1: n[0] tokens, n[1] prompt done / generated, n[2] prompt total; kind 2: n[0] tokens, n[1] padded, n[2] outputs, n[3] ubatch kind
     };
 
     enum llama_monitor_ubatch_kind {

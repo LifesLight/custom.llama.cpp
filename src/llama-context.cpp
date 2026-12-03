@@ -4218,13 +4218,74 @@ llm_graph_result * llama_context::process_ubatch(const llama_ubatch & ubatch, ll
 
     monitor_kv();
     if (mon_t0 != 0) {
+        const int64_t mon_dur = ggml_time_us() - mon_t0;
+        const int32_t n_pad   = (int32_t) (ubatch.n_tokens - ubatch.n_real());
         if (monitor_ub_kind == LLAMA_MONITOR_UB_DECODER) {
             monitor_dec_tokens += (int32_t) ubatch.n_tokens;
             monitor_dec_chunks++;
         }
-        monitor->emit(LLAMA_MONITOR_EV_UBATCH, monitor_ub_kind, mon_t0, ggml_time_us() - mon_t0, (int32_t) ubatch.n_tokens, n_outputs,
-                memory ? (int32_t) cells_used() : -1, mon_reused, ubatch.n_tokens > 0 && ubatch.pos ? (int64_t) ubatch.pos[0] : -1,
-                memory ? (int64_t) memory->get_cap() : 0);
+        struct mon_seq_stat {
+            llama_seq_id seq_id;
+            int32_t n_tok;
+            int32_t n_pad;
+            int32_t n_out;
+        };
+        uint16_t seq_mask = 0;
+        std::vector<mon_seq_stat> seq_stats;
+        if (ubatch.seq_id && ubatch.n_seq_id) {
+            for (uint32_t i = 0; i < ubatch.n_tokens; ++i) {
+                if (ubatch.n_seq_id[i] <= 0 || !ubatch.seq_id[i]) {
+                    continue;
+                }
+                const llama_seq_id s = ubatch.seq_id[i][0];
+                if (s >= 0 && s < 16) {
+                    seq_mask |= (uint16_t) (1u << s);
+                }
+                const bool is_pad = ubatch.pad && ubatch.pad[i];
+                const bool is_out = ubatch.output && ubatch.output[i];
+                auto it = std::find_if(seq_stats.begin(), seq_stats.end(),
+                        [s](const mon_seq_stat & st) { return st.seq_id == s; });
+                if (it == seq_stats.end()) {
+                    seq_stats.push_back({ s, 1, is_pad ? 1 : 0, is_out ? 1 : 0 });
+                } else {
+                    it->n_tok++;
+                    if (is_pad) { it->n_pad++; }
+                    if (is_out) { it->n_out++; }
+                }
+            }
+        }
+        llama_monitor_event ev = {};
+        ev.type   = LLAMA_MONITOR_EV_UBATCH;
+        ev.kind   = monitor_ub_kind;
+        ev.flags  = seq_mask;
+        ev.t_us   = mon_t0;
+        ev.dur_us = mon_dur;
+        ev.n[0]   = (int32_t) ubatch.n_tokens;
+        ev.n[1]   = n_outputs;
+        ev.n[2]   = memory ? (int32_t) cells_used() : -1;
+        ev.n[3]   = mon_reused;
+        ev.x[0]   = ubatch.n_tokens > 0 && ubatch.pos ? (int64_t) ubatch.pos[0] : -1;
+        ev.x[1]   = memory ? (int64_t) memory->get_cap() : 0;
+        ev.x[2]   = (int64_t) n_pad;
+        monitor->emit(ev);
+
+        if (seq_stats.size() > 1 || n_pad > 0) {
+            std::sort(seq_stats.begin(), seq_stats.end(),
+                    [](const mon_seq_stat & a, const mon_seq_stat & b) { return a.seq_id < b.seq_id; });
+            for (const auto & st : seq_stats) {
+                llama_monitor_event sev = {};
+                sev.type   = LLAMA_MONITOR_EV_SLOT;
+                sev.kind   = 2;
+                sev.flags  = st.seq_id >= 0 ? (uint16_t) st.seq_id : 0;
+                sev.t_us   = mon_t0;
+                sev.dur_us = mon_dur;
+                sev.n[0]   = st.n_tok;
+                sev.n[1]   = st.n_pad;
+                sev.n[2]   = st.n_out;
+                sev.n[3]   = monitor_ub_kind;
+                monitor->emit(sev);
+            }
+        }
     }
 
     return res;

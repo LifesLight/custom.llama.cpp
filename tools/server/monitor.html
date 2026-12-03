@@ -332,7 +332,7 @@ const S = {
   layout: null, ev: [], gr: [], hot: [], marks: [], kv: [], reqs: [],
   now: 0, wall: null, mem: [], dropped: 0, tFirst: null,
   st: null,          // [graph start or -1, tokens, phase, kv used, kv mapped, suspended]
-  ced: false, has: {}, lastG: null, pendG: null, run: null, reqOpen: {}, nSlots: 0,
+  ced: false, has: {}, lastG: null, lastUb: null, pendG: null, run: null, reqOpen: {}, nSlots: 0,
   acc: [], pendUb: [],
   heat: [], where: [], lstat: [],
   selLayer: -1, lyFilter: -1,
@@ -407,7 +407,19 @@ function onEvent(e) {
   }
   if (e.ty === T.DRAFT) { // of the step before it, one per slot
     const s = S.run && S.run.steps[S.run.steps.length - 1];
-    if (s) { s.drafted = (s.drafted || 0) + e.n[0]; s.acc = (s.acc || 0) + e.n[1]; }
+    if (s) {
+      s.drafted = (s.drafted || 0) + e.n[0]; s.acc = (s.acc || 0) + e.n[1];
+      (s.drafts || (s.drafts = {}))[e.fl] = { drafted: e.n[0], acc: e.n[1] };
+      S.nSlots = Math.max(S.nSlots, e.fl + 1);
+    }
+    return;
+  }
+  if (e.ty === T.SLOT && e.k === 2) { // per-slot ubatch slice emitted right after T.UBATCH
+    S.nSlots = Math.max(S.nSlots, e.fl + 1);
+    if (S.lastUb && Math.abs(e.t - S.lastUb.t) < 1) {
+      (S.lastUb.slots || (S.lastUb.slots = [])).push({ slot: e.fl, tok: e.n[0], pad: e.n[1], out: e.n[2] });
+      S.dataVer++;
+    }
     return;
   }
   if (S.tFirst === null || e.t < S.tFirst) S.tFirst = e.t;
@@ -415,6 +427,8 @@ function onEvent(e) {
   S.dataVer++;
   switch (e.ty) {
     case T.UBATCH:
+      S.lastUb = e;
+      for (let b = 0; b < 16; b++) if (e.fl & (1 << b)) S.nSlots = Math.max(S.nSlots, b + 1);
       kvSample(e.t + e.d, e.n[2], e.x[1]);
       if (e.k === 1 || e.k === 2 || e.k === 4) S.ced = true;
       if (S.lastG && S.lastG.t >= e.t - 5 && S.lastG.t <= e.t + e.d + 5) e.g = S.lastG;
@@ -453,6 +467,7 @@ function onEvent(e) {
       S.hot.push({ t: e.t, promoted: e.n[0], failed: e.n[1], seeded: e.n[2], seed: e.n[3] * 2**20, up: e.x[0], down: e.x[1], file: e.x[2] });
       return;
     case T.STATE:
+      if (e.fl > 0) S.nSlots = Math.max(S.nSlots, e.fl);
       S.marks.push(e);
       return;
     case T.KV_GROW: {
@@ -516,7 +531,7 @@ function trim() {
 }
 
 function clearData() {
-  S.ev = []; S.gr = []; S.hot = []; S.marks = []; S.kv = []; S.reqs = []; S.sel = null; S.has = {}; S.run = null; S.reqOpen = {}; S.nSlots = 0;
+  S.ev = []; S.gr = []; S.hot = []; S.marks = []; S.kv = []; S.reqs = []; S.sel = null; S.has = {}; S.lastG = null; S.lastUb = null; S.run = null; S.reqOpen = {}; S.nSlots = 0;
   S.pendUb = []; S.acc = []; S.tFirst = null; S.playheadT = null; S.zoomStack = []; S.dataVer++;
   $("btn-zback").disabled = true;
 }
@@ -848,6 +863,51 @@ function getSwaStripe(g) {
   return swaStripePat;
 }
 
+let padStripePat = null;
+function getPadStripe(g) {
+  if (!padStripePat) {
+    const p = document.createElement("canvas");
+    p.width = p.height = 6;
+    const pg = p.getContext("2d");
+    pg.fillStyle = "rgba(15, 16, 19, 0.55)";
+    pg.fillRect(0, 0, 6, 6);
+    pg.strokeStyle = "rgba(255, 255, 255, 0.22)";
+    pg.lineWidth = 1.2;
+    pg.beginPath();
+    pg.moveTo(-1, 7); pg.lineTo(7, -1);
+    pg.moveTo(-1, 1); pg.lineTo(1, -1);
+    pg.moveTo(5, 7);  pg.lineTo(7, 5);
+    pg.stroke();
+    padStripePat = g.createPattern(p, "repeat");
+  }
+  return padStripePat;
+}
+
+function ubSlots(e) {
+  if (e.slots && e.slots.length) return e.slots;
+  if (!e.fl) return [];
+  const ids = [];
+  for (let b = 0; b < 16; b++) if (e.fl & (1 << b)) ids.push(b);
+  if (!ids.length) return [];
+  const per = Math.floor(e.n[0] / ids.length);
+  return ids.map((slot, i) => ({
+    slot,
+    tok: ids.length === 1 ? e.n[0] : (i === ids.length - 1 ? e.n[0] - per * (ids.length - 1) : per),
+    pad: ids.length === 1 ? (e.x[2] || 0) : 0,
+    out: ids.length === 1 ? e.n[1] : 0,
+  }));
+}
+
+function runSlotIds(run) {
+  const set = new Set();
+  for (const s of run.steps) {
+    for (const sl of ubSlots(s)) set.add(sl.slot);
+    if (s.drafts) for (const k of Object.keys(s.drafts)) set.add(+k);
+  }
+  if (run.reqs) for (const r of run.reqs) set.add(r.fl);
+  return Array.from(set).sort((a, b) => a - b);
+}
+
 function labelOf(e, short) {
   switch (e.ty) {
     case T.UBATCH: {
@@ -1025,14 +1085,37 @@ function drawGridAndOverlays(g, tk, w, h) {
   }
 }
 
-// state saved or restored (checkpoints, slot files, prompt cache): a line across the rows
-function drawMarks(g, tk, w, h) {
+// state saved or restored (checkpoints, slot files, prompt cache): a line across the rows + dot on the slot row
+function drawMarks(g, tk, w, h, inTracks = false) {
+  const slotLane = inTracks && S.nSlots > 1 ? TL.rows.tracks.find((r) => r.key === "slots") : null;
+  const rh = rowH("slots");
   for (const m of S.marks) {
     const x = Math.round(tk.xOfT(m.t)) + 0.5;
     if (x < LW || x > w) continue;
-    g.strokeStyle = markColor(m);
+    const col = markColor(m);
+    g.strokeStyle = col;
     g.lineWidth = S.sel === m ? 2 : 1;
     g.beginPath(); g.moveTo(x, 0); g.lineTo(x, h); g.stroke();
+    if (m.fl > 0 && slotLane) {
+      const sid = m.fl - 1;
+      const cy = slotLane.y + sid * (rh + 1) + rh / 2;
+      if (cy >= slotLane.y && cy <= slotLane.y + slotLane.h) {
+        g.fillStyle = col;
+        g.strokeStyle = css("--bg");
+        g.lineWidth = 1.2;
+        g.beginPath();
+        g.moveTo(x, cy - 3.5); g.lineTo(x + 3.5, cy); g.lineTo(x, cy + 3.5); g.lineTo(x - 3.5, cy);
+        g.closePath();
+        g.fill();
+        g.stroke();
+      }
+    }
+    if (inTracks && m.fl > 0 && S.nSlots > 1) {
+      g.font = `9px ${css("--mono")}`;
+      g.fillStyle = col;
+      g.fillText(`s${m.fl - 1}`, x + 3, 7);
+      g.font = `11px ${css("--mono")}`;
+    }
   }
   g.lineWidth = 1;
 }
@@ -1105,8 +1188,9 @@ function drawTracks(W, tk, w, evs) {
     if (r.key === "slots" && S.nSlots < 2) continue;
     let lh = rowH(r.key);
     if (r.key === "slots") lh = S.nSlots * (lh + 1) - 1;
-    if (r.key === "full" && S.expandSteps) lh = Math.max(lh, 52);
-    else if (r.key === "dec" && (by.dec || []).some((e) => e.ty === T.UBATCH)) lh = Math.max(lh, 22);
+    if (r.key === "full" && S.expandSteps) lh = Math.max(lh, S.nSlots > 1 ? Math.max(52, 16 + Math.min(S.nSlots, 8) * 16) : 52);
+    else if ((r.key === "full" || r.key === "enc") && S.nSlots > 1) lh = Math.max(lh, Math.min(S.nSlots, 8) * 6);
+    else if (r.key === "dec" && (by.dec || []).some((e) => e.ty === T.UBATCH)) lh = Math.max(lh, S.nSlots > 1 ? Math.max(22, 14 + Math.min(S.nSlots, 8) * 3) : 22);
     lanes.push({ key: r.key, y, h: lh });
     y += lh + 3;
   }
@@ -1131,31 +1215,87 @@ function drawTracks(W, tk, w, evs) {
       const x1 = tk.xOfT(e.t), x2 = tk.xOfT(e.t + dur(e));
       const bw = Math.max(2, x2 - x1);
       const isChunk = key === "dec" && e.ty === T.UBATCH;
-      const by0 = isChunk ? ly + lh - 6 : ly;
-      const bh  = isChunk ? 6 : (chunks ? lh - 7 : lh);
+      const chunkH = S.nSlots > 1 ? Math.min(Math.floor(lh / 2), Math.max(6, Math.min(S.nSlots, 8) * 3)) : 6;
+      const by0 = isChunk ? ly + lh - chunkH : ly;
+      const bh  = isChunk ? chunkH : (chunks ? lh - chunkH - 1 : lh);
       g.fillStyle = evColor(e, key);
 
       if (e.ty === T.RUN && S.expandSteps) {
         g.globalAlpha = 0.18;
         g.fillRect(x1, by0, bw, bh);
         g.globalAlpha = 1;
-        const mx = Math.max(...e.steps.map((s) => s.n[0]), 1);
         TL.rects.push([x1, by0, Math.max(bw, 4), bh, e, null]);
-        for (const s of e.steps) {
-          const sx = tk.xOfT(s.t), sw = Math.max(1.5, tk.xOfT(s.t + s.d) - sx - 0.8);
-          const sh = Math.max(4, (bh - 14) * s.n[0] / mx);
-          const sy0 = by0 + bh - sh - 1;
-          g.fillStyle = S.sel === s ? css("--sel") : css("--c-acc");
-          g.fillRect(sx, sy0, sw, sh);
-          if (rejected(s) && S.sel !== s) { // the rejected drafts, from the top
-            g.fillStyle = evColor(e, key);
-            g.fillRect(sx, sy0, sw, sh * rejected(s) / s.n[0]);
+        const rSlots = runSlotIds(e);
+        if (rSlots.length > 1) {
+          const topH = 14, bodyY = by0 + topH, bodyH = Math.max(8, bh - topH);
+          const stripH = (bodyH - (rSlots.length - 1)) / rSlots.length;
+          let mx = 1;
+          for (const s of e.steps) {
+            const slMap = {};
+            for (const sl of ubSlots(s)) slMap[sl.slot] = sl.tok;
+            for (const sid of rSlots) {
+              const d = s.drafts && s.drafts[sid];
+              const tok = slMap[sid] || (d ? d.drafted + 1 : 0);
+              if (tok > mx) mx = tok;
+            }
           }
-          if (sw > 14 && sh > 10) {
-            g.fillStyle = css("--bg");
-            g.fillText(String(s.n[0]), sx + 2, sy0 + Math.min(8, sh / 2));
+          for (let i = 0; i < rSlots.length; i++) {
+            const sid = rSlots[i], syTop = bodyY + i * (stripH + 1);
+            if (i > 0) {
+              g.strokeStyle = css("--rule");
+              g.beginPath(); g.moveTo(x1, syTop - 0.5); g.lineTo(x1 + bw, syTop - 0.5); g.stroke();
+            }
+            if (bw > 24 && stripH >= 9) {
+              g.font = `9px ${css("--mono")}`; g.fillStyle = css("--dim");
+              g.fillText(`s${sid}`, Math.max(LW + 2, x1 + 2), syTop + Math.min(6, stripH / 2));
+              g.font = `11px ${css("--mono")}`;
+            }
           }
-          TL.rects.push([sx, sy0, Math.max(sw, 3), sh, s, e]);
+          for (const s of e.steps) {
+            const sx = tk.xOfT(s.t), sw = Math.max(1.5, tk.xOfT(s.t + s.d) - sx - 0.8);
+            const slMap = {};
+            for (const sl of ubSlots(s)) slMap[sl.slot] = sl.tok;
+            for (let i = 0; i < rSlots.length; i++) {
+              const sid = rSlots[i], syTop = bodyY + i * (stripH + 1);
+              const d = s.drafts && s.drafts[sid];
+              const tok = slMap[sid] || (d ? d.drafted + 1 : 0);
+              if (!tok) continue;
+              const sh = Math.max(3, (stripH - 2) * tok / mx);
+              const sy0 = syTop + stripH - sh - 1;
+              g.fillStyle = S.sel === s ? css("--sel") : css("--c-acc");
+              g.fillRect(sx, sy0, sw, sh);
+              const rej = d ? Math.max(0, d.drafted - d.acc) : 0;
+              if (rej > 0 && S.sel !== s) {
+                g.fillStyle = evColor(e, key);
+                g.fillRect(sx, sy0, sw, sh * rej / tok);
+              }
+              if (sw > 14 && sh >= 9) {
+                g.fillStyle = css("--bg");
+                g.font = `9px ${css("--mono")}`;
+                g.fillText(d ? `${d.acc}/${d.drafted}` : String(tok), sx + 1.5, sy0 + Math.min(6, sh / 2));
+                g.font = `11px ${css("--mono")}`;
+              }
+              TL.rects.push([sx, sy0, Math.max(sw, 3), sh, s, e]);
+            }
+          }
+        } else {
+          const mx = Math.max(...e.steps.map((s) => s.n[0]), 1);
+          for (const s of e.steps) {
+            const sx = tk.xOfT(s.t), sw = Math.max(1.5, tk.xOfT(s.t + s.d) - sx - 0.8);
+            const sh = Math.max(4, (bh - 14) * s.n[0] / mx);
+            const sy0 = by0 + bh - sh - 1;
+            g.fillStyle = S.sel === s ? css("--sel") : css("--c-acc");
+            g.fillRect(sx, sy0, sw, sh);
+            if (rejected(s) && S.sel !== s) { // the rejected drafts, from the top
+              g.fillStyle = evColor(e, key);
+              g.fillRect(sx, sy0, sw, sh * rejected(s) / s.n[0]);
+            }
+            if (sw > 14 && sh > 10) {
+              g.fillStyle = css("--bg");
+              g.fillText(String(s.n[0]), sx + 2, sy0 + Math.min(8, sh / 2));
+            }
+            TL.rects.push([sx, sy0, Math.max(sw, 3), sh, s, e]);
+          }
         }
         const vx = Math.max(LW, x1), vw = Math.min(w, x1 + bw) - vx;
         const lbl = labelOf(e, false);
@@ -1163,32 +1303,135 @@ function drawTracks(W, tk, w, evs) {
           g.fillStyle = css("--fg");
           g.fillText(vw > g.measureText(lbl).width + 8 ? lbl : labelOf(e, true), vx + 4, by0 + 7);
         }
-      } else {
-        g.fillRect(x1, by0, bw, bh);
-        if (e.ty === T.UBATCH && e.k === 4 && !isChunk) {
-          g.fillStyle = getSwaStripe(g);
+      } else if (e.ty === T.RUN) {
+        const rSlots = runSlotIds(e);
+        if (rSlots.length > 1) {
+          const K = rSlots.length, gap = K <= 4 && bh >= 12 ? 1 : 0;
+          const bandH = Math.max(1.5, (bh - gap * (K - 1)) / K);
+          const col = evColor(e, key);
+          for (let i = 0; i < K; i++) {
+            const sid = rSlots[i], ry = by0 + i * (bandH + gap);
+            let t0 = Infinity, t1 = -Infinity;
+            for (const s of e.steps) {
+              const hasS = ubSlots(s).some((sl) => sl.slot === sid) || (s.drafts && s.drafts[sid]);
+              if (hasS) { t0 = Math.min(t0, s.t); t1 = Math.max(t1, s.t + s.d); }
+            }
+            g.fillStyle = col; g.globalAlpha = 0.22;
+            g.fillRect(x1, ry, bw, bandH);
+            if (Number.isFinite(t0)) {
+              const sx1 = tk.xOfT(t0), sx2 = tk.xOfT(t1);
+              g.globalAlpha = 1;
+              g.fillRect(sx1, ry, Math.max(2, sx2 - sx1), bandH);
+            }
+            g.globalAlpha = 1;
+            const vx = Math.max(LW, x1), vw = Math.min(w, x1 + bw) - vx;
+            if (bandH >= 10 && vw > 36) {
+              const rq = e.reqs && e.reqs.find((r) => r.fl === sid);
+              const bTxt = rq ? `s${sid} · ${rq.n[2]} tok` : `s${sid}`;
+              if (vw >= g.measureText(bTxt).width + 8) {
+                g.fillStyle = css("--bg");
+                g.font = `9px ${css("--mono")}`;
+                g.fillText(bTxt, vx + 3, ry + bandH / 2);
+                g.font = `11px ${css("--mono")}`;
+              }
+            }
+          }
+          if (bw > 4) { g.strokeStyle = css("--bg"); g.strokeRect(x1 + 0.5, by0 + 0.5, bw - 1, bh - 1); }
+          const vx = Math.max(LW, x1), vw = Math.min(w, x1 + bw) - vx;
+          if (bandH < 10 && vw > 18) {
+            let txt = labelOf(e, false), tw = g.measureText(txt).width;
+            if (vw < tw + 10) { txt = labelOf(e, true); tw = g.measureText(txt).width; }
+            if (txt && vw >= tw + 8) { g.fillStyle = css("--bg"); g.fillText(txt, vx + 4, by0 + Math.min(bh, 16) / 2); }
+          }
+        } else {
           g.fillRect(x1, by0, bw, bh);
+          if (bw > 4) { g.strokeStyle = css("--bg"); g.strokeRect(x1 + 0.5, by0 + 0.5, bw - 1, bh - 1); }
+          const vx = Math.max(LW, x1), vw = Math.min(w, x1 + bw) - vx;
+          if (vw > 18) {
+            let txt = labelOf(e, false), tw = g.measureText(txt).width;
+            if (vw < tw + 10) { txt = labelOf(e, true); tw = g.measureText(txt).width; }
+            if (txt && vw >= tw + 8) { g.fillStyle = css("--bg"); g.fillText(txt, vx + 4, by0 + Math.min(bh, 16) / 2); }
+          }
         }
-        if (bw > 4 && !isChunk) {
-          g.strokeStyle = css("--bg");
-          g.strokeRect(x1 + 0.5, by0 + 0.5, bw - 1, bh - 1);
+        TL.rects.push([x1, by0, Math.max(bw, 4), bh, e, null]);
+      } else {
+        const slots = e.ty === T.UBATCH ? ubSlots(e) : [];
+        if (slots.length > 1) {
+          const K = slots.length, gap = !isChunk && K <= 4 && bh >= 12 ? 1 : 0;
+          const bandH = Math.max(1.5, (bh - gap * (K - 1)) / K);
+          const col = evColor(e, key);
+          for (let i = 0; i < K; i++) {
+            const sl = slots[i], ry = by0 + i * (bandH + gap);
+            g.fillStyle = col;
+            g.fillRect(x1, ry, bw, bandH);
+            if (sl.pad > 0 && sl.tok > 0) {
+              const pw = bw * Math.min(1, sl.pad / sl.tok);
+              g.fillStyle = getPadStripe(g);
+              g.fillRect(x1, ry, pw, bandH);
+              if (pw > 1 && pw < bw - 1) {
+                g.fillStyle = css("--bg");
+                g.fillRect(x1 + pw, ry, 1, bandH);
+              }
+            }
+            if (!isChunk && bandH >= 10) {
+              const vx = Math.max(LW, x1), vw = Math.min(w, x1 + bw) - vx;
+              const bTxt = sl.pad > 0 ? `s${sl.slot} · ${sl.tok - sl.pad}+${sl.pad}p` : `s${sl.slot} · ${sl.tok}`;
+              if (vw >= g.measureText(bTxt).width + 8) {
+                g.fillStyle = css("--bg");
+                g.font = `9px ${css("--mono")}`;
+                g.fillText(bTxt, vx + 3, ry + bandH / 2);
+                g.font = `11px ${css("--mono")}`;
+              }
+            }
+          }
+          if (e.ty === T.UBATCH && e.k === 4 && !isChunk) {
+            g.fillStyle = getSwaStripe(g);
+            g.fillRect(x1, by0, bw, bh);
+          }
+          if (bw > 4 && !isChunk) {
+            g.strokeStyle = css("--bg");
+            g.strokeRect(x1 + 0.5, by0 + 0.5, bw - 1, bh - 1);
+          }
+          if (!isChunk && bandH < 10) {
+            const vx = Math.max(LW, x1), vw = Math.min(w, x1 + bw) - vx;
+            if (vw > 18) {
+              let txt = labelOf(e, false), tw = g.measureText(txt).width;
+              if (vw < tw + 10) { txt = labelOf(e, true); tw = g.measureText(txt).width; }
+              if (txt && vw >= tw + 8) { g.fillStyle = css("--bg"); g.fillText(txt, vx + 4, by0 + Math.min(bh, 16) / 2); }
+            }
+          }
+        } else {
+          g.fillRect(x1, by0, bw, bh);
+          if (e.ty === T.UBATCH && e.x[2] > 0 && e.n[0] > 0) {
+            const pw = bw * Math.min(1, e.x[2] / e.n[0]);
+            g.fillStyle = getPadStripe(g);
+            g.fillRect(x1, by0, pw, bh);
+          }
+          if (e.ty === T.UBATCH && e.k === 4 && !isChunk) {
+            g.fillStyle = getSwaStripe(g);
+            g.fillRect(x1, by0, bw, bh);
+          }
+          if (bw > 4 && !isChunk) {
+            g.strokeStyle = css("--bg");
+            g.strokeRect(x1 + 0.5, by0 + 0.5, bw - 1, bh - 1);
+          }
+          if (!isChunk) {
+            const vx = Math.max(LW, x1), vw = Math.min(w, x1 + bw) - vx;
+            if (vw > 18) {
+              let txt = labelOf(e, false), tw = g.measureText(txt).width;
+              if (vw < tw + 10) { txt = labelOf(e, true); tw = g.measureText(txt).width; }
+              if (txt && vw >= tw + 8) {
+                g.fillStyle = css("--bg");
+                g.fillText(txt, vx + 4, by0 + Math.min(bh, 16) / 2);
+              }
+            }
+          }
         }
         // the experts of the graph: layers computed on the CPU, layers uploaded to the GPU
         if (e.ty === T.UBATCH && !isChunk && e.g && e.g.cpuL + e.g.gpuL > 0) {
           const sh = e.g.cpuL / (e.g.cpuL + e.g.gpuL);
           g.fillStyle = cpuCol; g.fillRect(x1, by0 + bh - 2, bw * sh, 2);
           g.fillStyle = gpuCol; g.fillRect(x1 + bw * sh, by0 + bh - 2, bw * (1 - sh), 2);
-        }
-        if (!isChunk) {
-          const vx = Math.max(LW, x1), vw = Math.min(w, x1 + bw) - vx;
-          if (vw > 18) {
-            let txt = labelOf(e, false), tw = g.measureText(txt).width;
-            if (vw < tw + 10) { txt = labelOf(e, true); tw = g.measureText(txt).width; }
-            if (txt && vw >= tw + 8) {
-              g.fillStyle = css("--bg");
-              g.fillText(txt, vx + 4, by0 + Math.min(bh, 16) / 2);
-            }
-          }
         }
         TL.rects.push([x1, by0, Math.max(bw, 4), bh, e, null]);
       }
@@ -1200,7 +1443,7 @@ function drawTracks(W, tk, w, evs) {
       }
     }
   }
-  drawMarks(g, tk, w, h);
+  drawMarks(g, tk, w, h, true);
   // hit last: the lines win over the blocks under them
   for (const m of S.marks) TL.rects.push([tk.xOfT(m.t) - 2, 0, 5, h, m, null]);
   drawCrosshairAndBrush(g, tk, w, h);
@@ -1525,7 +1768,7 @@ function blockTitle(e, parentRun) {
     case T.UBATCH:    return parentRun ? "Decode step" : ["Prefill ubatch", "CED encoder ubatch", "CED decoder chunk", "Encode ubatch", "SWA rollback replay"][e.k] || "Ubatch";
     case T.RUN:       return "Decode";
     case T.CED_DEC:   return "CED decoder pass";
-    case T.STATE:     return STK[e.k] || "State";
+    case T.STATE:     return (e.fl > 0 && S.nSlots > 1 ? `Slot ${e.fl - 1} · ` : "") + (STK[e.k] || "State");
     case T.WORKSPACE: return "GPU buffers for " + (e.k ? "prefill" : "decode");
     case T.KV_GROW:   return e.k ? "KV cells unmapped" : "KV cells mapped";
     case T.MEDIA:     return (["Image", "Video", "Audio"][e.k] || "Media") + " encoded";
@@ -1542,18 +1785,40 @@ function inspectEvent(e, parentRun = null) {
   const rows = [["at", clock(e.t, 2)], ["took", fmtMs(d)]];
 
   switch (e.ty) {
-    case T.UBATCH:
+    case T.UBATCH: {
+      const pad = e.x[2] || 0;
+      const slots = ubSlots(e);
       rows.push(["tokens", `${e.n[0]} (${e.n[1]} out)`], ["rate", `${(e.n[0] / Math.max(d / 1000, 1e-4)).toFixed(1)} tok/s`]);
+      if (pad > 0) rows.push(["padded", `${pad} of ${e.n[0]} (${Math.round(100 * pad / Math.max(e.n[0], 1))}%)`]);
       rows.push(["positions", `${e.x[0]} .. ${e.x[0] + e.n[0] - 1}`]);
       if (e.drafted) rows.push(["drafts accepted", `${e.acc} of ${e.drafted}`]);
+      if (slots.length > 1 || pad > 0 || (e.drafts && Object.keys(e.drafts).length > 1)) {
+        const ids = Array.from(new Set([
+          ...slots.map((s) => s.slot),
+          ...Object.keys(e.drafts || {}).map((k) => +k),
+        ])).sort((a, b) => a - b);
+        for (const sid of ids) {
+          const sl = slots.find((s) => s.slot === sid);
+          const dr = e.drafts && e.drafts[sid];
+          const parts = [];
+          if (sl) parts.push(sl.pad > 0 ? `${sl.tok - sl.pad} real + ${sl.pad} pad` : `${sl.tok} tok`);
+          if (dr) parts.push(`${dr.acc}/${dr.drafted} draft`);
+          rows.push([`  slot ${sid}`, parts.join(" · ")]);
+        }
+      }
       if (e.n[2] >= 0) rows.push(["KV cells", `${e.n[2]}${e.x[1] ? " of " + e.x[1] + " mapped" : ""}`]);
       rows.push(["graph reused", e.n[3] ? "yes" : "no"]);
       break;
+    }
     case T.RUN: {
       const toks = e.steps.reduce((a, s) => a + s.n[0], 0), q = e.req;
       rows.push(["steps", String(e.steps.length)], ["verified per step", (toks / Math.max(e.steps.length, 1)).toFixed(2)]);
       if (q && e.reqs && e.reqs.length > 1) { // several slots decoded together
         rows.push(["requests", String(e.reqs.length)], ["generated", `${e.reqs.reduce((a, r) => a + r.n[2], 0)} tok`]);
+        for (const r of e.reqs.slice().sort((a, b) => a.fl - b.fl)) {
+          const dr = r.x[0] ? ` · ${r.n[3]}/${r.x[0]} (${Math.round(100 * r.n[3] / r.x[0])}%)` : "";
+          rows.push([`  slot ${r.fl}`, `${r.n[2]} tok · ${reqTps(r).toFixed(2)} tok/s${dr}`]);
+        }
       } else if (q) {
         rows.push(["generated", `${q.n[2]} tok`]);
         if (reqTps(q)) rows.push(["generation", `${reqTps(q).toFixed(2)} tok/s`]);
@@ -1565,8 +1830,10 @@ function inspectEvent(e, parentRun = null) {
     }
     case T.CED_DEC:
       rows.push(["rows", String(e.n[0])], ["chunks", String(e.n[1])], ["needed for", TRIG[e.k] || String(e.k)]);
+      if (e.n[2] > 1) rows.push(["sequences", String(e.n[2])]);
       break;
     case T.STATE:
+      if (e.fl > 0) rows.push(["slot", String(e.fl - 1)]);
       rows.push(["size", fmtB(e.x[0])], ["rate", d > 0 ? fmtB(e.x[0] / (d / 1000)) + "/s" : "-"], ["tokens", String(e.n[0])]);
       break;
     case T.WORKSPACE:
@@ -1849,16 +2116,30 @@ function formatBlockTip(e, parentRun) {
   let head = blockTitle(e, parentRun);
   const lines = [`${clock(e.t, 2)}  ·  ${fmtMs(d)}`];
   if (e.ty === T.UBATCH) {
-    head += ` · ${e.n[0]} tok`;
+    const pad = e.x[2] || 0;
+    head += pad > 0 ? ` · ${e.n[0]} tok (${pad} pad)` : ` · ${e.n[0]} tok`;
     lines.push(`pos ${e.x[0]}..${e.x[0] + e.n[0] - 1}  ·  ${(e.n[0] / Math.max(d / 1000, 1e-3)).toFixed(0)} tok/s`);
+    const slots = ubSlots(e);
+    if (slots.length > 1 || pad > 0) {
+      for (const sl of slots) {
+        const dr = e.drafts && e.drafts[sl.slot];
+        lines.push(`s${sl.slot}: ${sl.pad > 0 ? `${sl.tok - sl.pad}+${sl.pad}p` : sl.tok}` + (dr ? ` · ${dr.acc}/${dr.drafted} draft` : ""));
+      }
+    }
     if (e.drafted) lines.push(`drafts: ${e.acc} of ${e.drafted} accepted`);
     if (e.g) lines.push(`SSD ${fmtB(e.g.used + e.g.demand + e.g.wasted)}  ·  waited ${fmtMs(e.g.stall)}`);
   } else if (e.ty === T.RUN) {
     head = labelOf(e, false);
     lines.push(`${e.steps.length} steps`);
+    if (e.reqs && e.reqs.length > 1) {
+      for (const r of e.reqs.slice().sort((a, b) => a.fl - b.fl)) {
+        const dr = r.x[0] ? ` · ${r.n[3]}/${r.x[0]}` : "";
+        lines.push(`s${r.fl}: ${r.n[2]} tok · ${reqTps(r).toFixed(1)}/s${dr}`);
+      }
+    }
   } else if (e.ty === T.CED_DEC) {
     head += ` · ${e.n[0]} rows`;
-    lines.push(`${e.n[1]} chunks · ${TRIG[e.k] || e.k}`);
+    lines.push(`${e.n[1]} chunks · ${TRIG[e.k] || e.k}` + (e.n[2] > 1 ? ` · ${e.n[2]} seqs` : ""));
   } else if (e.ty === T.STATE) {
     lines.push(`${e.n[0]} tok  ·  ${fmtB(e.x[0])}`);
   } else if (e.ty === T.WORKSPACE) {
