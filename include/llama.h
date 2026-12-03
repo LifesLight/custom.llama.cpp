@@ -1888,7 +1888,7 @@ extern "C" {
         LLAMA_MONITOR_EV_UBATCH         = 1, // a graph computed. kind: LLAMA_MONITOR_UB_*; flags: bitmask of active seq_ids (0..15); n[0] tokens, n[1] outputs, n[2] cells used, n[3] 1 if the graph was reused; x[0] first position, x[1] KV cells mapped, x[2] padded tokens
         LLAMA_MONITOR_EV_PREFILL        = 2, // kind 0 begin, 1 end; n[0] tokens, n[1] ubatches (end), x[0] cells at the start
         LLAMA_MONITOR_EV_WORKSPACE      = 3, // workspace switch/reservation. kind 0 small, 1 large; n[0] tokens, n[1..3] MiB of the first 3 devices after
-        LLAMA_MONITOR_EV_KV_GROW        = 4, // KV cells mapped. kind 0 grow, 1 shrink; n[0] cells before, n[1] cells after
+        LLAMA_MONITOR_EV_KV_GROW        = 4, // KV cells mapped. kind 0 grow, 1 shrink: n[0] cells before, n[1] cells after; kind 2 per-slot sample: flags = slot_id, n[0] cells used, n[1] cells mapped
         LLAMA_MONITOR_EV_CED_DECODER    = 5, // DeepSeek-V4.1 CED decoder pass. kind: trigger LLAMA_MONITOR_TRIG_*; n[0] sequences (rows), n[1] ubatches (chunks), n[2] sequences flushed
         LLAMA_MONITOR_EV_MOE_GRAPH      = 6, // expert reads of one graph. kind 0 mostly CPU experts, 1 mostly GPU upload; n[0] tokens, n[1] layers on the CPU path, n[2] layers on the GPU path; x[0] bytes read ahead and used, x[1] bytes read on demand (the graph waited), x[2] bytes read ahead and not selected
         LLAMA_MONITOR_EV_MEDIA          = 7, // (server) a media chunk encoded. kind 0 image, 2 audio; n[0] tokens, n[1] chunks in the batch, x[0] first position, x[1] last position

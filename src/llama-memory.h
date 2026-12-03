@@ -145,11 +145,20 @@ struct llama_memory_i {
     virtual bool get_can_shift() const = 0;
 
     // sparse memory (LLAMA_KV_GROW): the device memory is mapped for the cells [0, cap) only, 0 = not sparse
+    virtual bool     is_sparse() const { return get_cap() > 0; }
     virtual uint32_t get_cap() const { return 0; }
     // whether this memory would map its cells in steps with LLAMA_KV_GROW (also when it was not allocated so)
     virtual bool get_can_cap() const { return false; }
     // map the cells [0, n_cells), at least the cells in use, and unmap the others. false if out of memory (unchanged)
     virtual bool set_cap(uint32_t n_cells) { GGML_UNUSED(n_cells); return true; }
+    // per-sequence sparse capacities (indexed by logical seq_id); single-stream fallback uses the max
+    virtual bool set_caps(const std::vector<uint32_t> & seq_caps) {
+        uint32_t m = 0;
+        for (uint32_t c : seq_caps) { m = std::max(m, c); }
+        return seq_caps.empty() ? true : set_cap(m);
+    }
+    virtual uint32_t get_seq_cap(llama_seq_id seq_id) const { GGML_UNUSED(seq_id); return get_cap(); }
+    virtual uint32_t get_seq_cells_end(llama_seq_id seq_id) const { GGML_UNUSED(seq_id); return get_cells_end(); }
     // one past the last cell in use
     virtual uint32_t get_cells_end() const { return 0; }
     // the device memory per cell of the sparse buffers, by buffer type

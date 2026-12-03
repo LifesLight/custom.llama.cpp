@@ -329,7 +329,7 @@ const MIN_VIEW_U = 5;
 
 const qParam = new URLSearchParams(location.search);
 const S = {
-  layout: null, ev: [], gr: [], hot: [], marks: [], kv: [], reqs: [],
+  layout: null, ev: [], gr: [], hot: [], marks: [], kv: [], kvSlot: {}, reqs: [],
   now: 0, wall: null, mem: [], dropped: 0, tFirst: null,
   st: null,          // [graph start or -1, tokens, phase, kv used, kv mapped, suspended]
   ced: false, has: {}, lastG: null, lastUb: null, pendG: null, run: null, reqOpen: {}, nSlots: 0,
@@ -471,6 +471,17 @@ function onEvent(e) {
       S.marks.push(e);
       return;
     case T.KV_GROW: {
+      if (e.k === 2) {
+        const sid = e.fl;
+        const arr = S.kvSlot[sid] || (S.kvSlot[sid] = []);
+        const prev = arr[arr.length - 1];
+        const t = e.t + e.d;
+        if (!prev || (t >= prev.t && (prev.used !== e.n[0] || prev.cap !== e.n[1]))) {
+          arr.push({ t, used: e.n[0], cap: e.n[1] });
+        }
+        S.nSlots = Math.max(S.nSlots, sid + 1);
+        return;
+      }
       const last = S.kv[S.kv.length - 1];
       kvSample(e.t + e.d, last ? last.used : 0, e.n[1]);
       S.ev.push(e);
@@ -518,7 +529,7 @@ function onExperts(ex) {
 
 function trim() {
   let trimmed = false;
-  for (const a of [S.ev, S.gr, S.hot, S.kv, S.reqs, S.marks]) {
+  for (const a of [S.ev, S.gr, S.hot, S.kv, S.reqs, S.marks, ...Object.values(S.kvSlot)]) {
     if (a.length > 120000) { a.splice(0, a.length - 100000); trimmed = true; }
   }
   if (trimmed) {
@@ -531,7 +542,7 @@ function trim() {
 }
 
 function clearData() {
-  S.ev = []; S.gr = []; S.hot = []; S.marks = []; S.kv = []; S.reqs = []; S.sel = null; S.has = {}; S.lastG = null; S.lastUb = null; S.run = null; S.reqOpen = {}; S.nSlots = 0;
+  S.ev = []; S.gr = []; S.hot = []; S.marks = []; S.kv = []; S.kvSlot = {}; S.reqs = []; S.sel = null; S.has = {}; S.lastG = null; S.lastUb = null; S.run = null; S.reqOpen = {}; S.nSlots = 0;
   S.pendUb = []; S.acc = []; S.tFirst = null; S.playheadT = null; S.zoomStack = []; S.dataVer++;
   $("btn-zback").disabled = true;
 }
@@ -1481,29 +1492,52 @@ const GRAPHS = {
   wait: { series: [["stall", "--demand", "read stall"], ["hit", "--fg-hi", "read-ahead hit %", true]] },
 };
 
-// KV cells: in use (area) and mapped (line), steps at the samples
+const SLOT_COLS = ["#62a8d8", "#d68c54", "#7fc48a", "#c47fb8", "#d4be5b", "#5bc4c0", "#e07070", "#a68be0"];
+
+// KV cells: in use (area) and mapped (line), plus per-slot step lines when multi-slot data is present
 function drawKv(g, tk, w, y0, gh) {
   const k = S.kv;
+  const slotIds = Object.keys(S.kvSlot).map((x) => +x).sort((a, b) => a - b);
   let max = 1;
-  for (const s of k) max = Math.max(max, s.cap);
+  for (const s of k) max = Math.max(max, s.cap, s.used);
+  for (const sid of slotIds) for (const s of S.kvSlot[sid]) max = Math.max(max, s.cap, s.used);
   const yOf = (v) => y0 + gh - 1 - (v / max) * (gh - 3);
   const xEnd = tk.xOfU(Math.max(S.warp.uMax, S.u0));
-  const path = (field) => {
+  const path = (arr, field) => {
     let prev = null;
-    for (const s of k) {
+    for (const s of arr) {
       const x = tk.xOfT(s.t), y = yOf(s[field]);
       if (prev === null) g.moveTo(x, y);
       else { g.lineTo(x, prev); g.lineTo(x, y); }
       prev = y;
     }
-    g.lineTo(Math.max(xEnd, k.length ? tk.xOfT(k[k.length - 1].t) : LW), prev);
+    g.lineTo(Math.max(xEnd, arr.length ? tk.xOfT(arr[arr.length - 1].t) : LW), prev);
   };
-  if (!k.length) return;
-  g.beginPath(); path("used");
-  g.lineTo(Math.max(xEnd, tk.xOfT(k[k.length - 1].t)), y0 + gh); g.lineTo(tk.xOfT(k[0].t), y0 + gh); g.closePath();
-  g.fillStyle = css("--c-kv"); g.globalAlpha = 0.55; g.fill(); g.globalAlpha = 1;
-  g.beginPath(); path("cap");
-  g.strokeStyle = css("--fg-hi"); g.lineWidth = 1.2; g.stroke(); g.lineWidth = 1;
+  if (k.length) {
+    g.beginPath(); path(k, "used");
+    g.lineTo(Math.max(xEnd, tk.xOfT(k[k.length - 1].t)), y0 + gh); g.lineTo(tk.xOfT(k[0].t), y0 + gh); g.closePath();
+    g.fillStyle = css("--c-kv"); g.globalAlpha = slotIds.length > 1 ? 0.25 : 0.55; g.fill(); g.globalAlpha = 1;
+    g.beginPath(); path(k, "cap");
+    g.strokeStyle = css("--fg-hi"); g.lineWidth = 1.2; g.stroke(); g.lineWidth = 1;
+  }
+  if (slotIds.length > 1) {
+    for (const sid of slotIds) {
+      const arr = S.kvSlot[sid];
+      if (!arr || !arr.length) continue;
+      const col = SLOT_COLS[sid % SLOT_COLS.length];
+      g.strokeStyle = col;
+      g.globalAlpha = 0.55;
+      g.setLineDash([3, 3]);
+      g.lineWidth = 1;
+      g.beginPath(); path(arr, "cap"); g.stroke();
+      g.setLineDash([]);
+      g.globalAlpha = 0.95;
+      g.lineWidth = 1.3;
+      g.beginPath(); path(arr, "used"); g.stroke();
+    }
+    g.globalAlpha = 1;
+    g.lineWidth = 1;
+  }
 }
 
 // the GPU tier: bytes per column of a few pixels, into the tier above the axis, out of it below
@@ -1573,10 +1607,21 @@ function drawGraphs(W, tk, w, gv) {
     if (key === "kv") {
       const last = S.kv[S.kv.length - 1];
       maxTxt = last ? `${last.used} in use · ${last.cap} mapped` + (S.layout ? ` of ${S.layout.n_ctx}` : "") : "";
+      const slotIds = Object.keys(S.kvSlot).map((x) => +x).sort((a, b) => a - b);
       if (S.cur && S.cur.x >= LW) {
-        let s = null;
-        for (const q of S.kv) { if (q.t <= S.cur.t) s = q; else break; }
-        if (s) readout = `${s.used} / ${s.cap}`;
+        if (slotIds.length > 1) {
+          const parts = [];
+          for (const sid of slotIds) {
+            let ss = null;
+            for (const q of S.kvSlot[sid]) { if (q.t <= S.cur.t) ss = q; else break; }
+            if (ss) parts.push(`s${sid} ${ss.used}/${ss.cap}`);
+          }
+          if (parts.length) readout = parts.join(" · ");
+        } else {
+          let s = null;
+          for (const q of S.kv) { if (q.t <= S.cur.t) s = q; else break; }
+          if (s) readout = `${s.used} / ${s.cap}`;
+        }
       }
     } else if (key === "tier") {
       maxTxt = `${fmtB(max)} max`;

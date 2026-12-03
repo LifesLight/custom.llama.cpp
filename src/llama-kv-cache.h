@@ -135,11 +135,19 @@ public:
 
     bool get_can_shift() const override;
 
+    bool     is_sparse() const override;
     uint32_t get_cap() const override;
     bool     get_can_cap() const override;
     bool     set_cap(uint32_t n_cells) override;
+    bool     set_caps(const std::vector<uint32_t> & seq_caps) override;
+    uint32_t get_seq_cap(llama_seq_id seq_id) const override;
+    uint32_t get_seq_cells_end(llama_seq_id seq_id) const override;
     uint32_t get_cells_end() const override;
     void     get_cell_bytes(std::map<ggml_backend_buffer_type_t, size_t> & out) const override;
+
+    bool     set_stream_caps(const std::vector<uint32_t> & caps);
+    uint32_t get_stream_cap(uint32_t strm) const;
+    uint32_t get_stream_cells_end(uint32_t strm) const;
 
     void clear(bool data) override;
 
@@ -352,14 +360,15 @@ private:
     // ggml contexts for the KV cache along with the allocated backend buffers:
     llama_memory_bufs ctxs_bufs;
 
-    // sparse buffers (LLAMA_KV_GROW): the memory of the cells [n_cap, size) is not mapped, and find_slot() does not
+    // sparse buffers (LLAMA_KV_GROW): the memory of the cells [v_cap[s], size) is not mapped, and find_slot() does not
     // use these cells
-    bool     sparse  = false;
-    bool     can_cap = false;
-    uint32_t n_cap  = 0;
+    bool                  sparse  = false;
+    bool                  can_cap = false;
+    uint32_t              n_cap   = 0;
+    std::vector<uint32_t> v_cap;
 
-    // the ranges of the cells [0, n_cells) of the tensors in buf
-    std::vector<size_t> cap_ranges(ggml_backend_buffer_t buf, uint32_t n_cells) const;
+    // the ranges of the cells [0, caps[s]) of each stream of the tensors in buf
+    std::vector<size_t> cap_ranges_streams(ggml_backend_buffer_t buf, const std::vector<uint32_t> & caps) const;
 
     // the current index from where we start searching for a free slot in the ring buffer of KV cells (see find_slot())
     // note: this is not part of the KV state and it's only used to speed-up the find_slot() method

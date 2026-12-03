@@ -513,6 +513,12 @@ private:
     uint32_t kv_grow_ahead   = 64;
     uint32_t kv_cap_pending  = 0; // mapped once the workspace (and the GPU tier) made room
     uint32_t kv_used_last    = 0; // cells in use at the previous batch: fewer starts a new prompt
+    std::vector<uint32_t> kv_cap_pending_seqs;
+    std::vector<uint32_t> kv_used_last_seqs;
+    const std::vector<uint32_t> * kv_seq_tok = nullptr;
+
+    mutable std::vector<uint32_t> mon_kv_seq_used;
+    mutable std::vector<uint32_t> mon_kv_seq_cap;
 
     // the MTP draft context of a target with LLAMA_KV_GROW follows the cap of the target (kv_lead), which plans the
     // memory of both
@@ -521,6 +527,7 @@ private:
 
     void kv_grow(uint32_t n_tokens, bool small);
     bool kv_set_cap(uint32_t n_cells);
+    bool kv_set_caps(const std::vector<uint32_t> & seq_caps);
     // the device memory of the KV cells [from, to) of this context (and its followers), per buffer type
     std::map<ggml_backend_buffer_type_t, int64_t> kv_bytes(uint64_t from, uint64_t to, bool followers = true) const;
     void kv_log_cap(uint32_t from, uint32_t to, int64_t t_start_us, bool followers, const char * what) const;
