@@ -68,6 +68,9 @@ public:
     // prioritize tasks that use the specified slot (otherwise, pop the first deferred task)
     void pop_deferred_task(int id_slot);
 
+    // Move all deferred tasks back to the front of the main queue in their original FIFO order
+    void pop_all_deferred_tasks();
+
     // if sleeping, request exiting sleep state and wait until it is done
     // returns immediately if not sleeping
     // the server then stays awake until the caller calls release_inflight()

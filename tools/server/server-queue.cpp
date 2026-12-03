@@ -112,6 +112,20 @@ void server_queue::pop_deferred_task(int id_slot) {
     condition_tasks.notify_one();
 }
 
+void server_queue::pop_all_deferred_tasks() {
+    std::unique_lock<std::mutex> lock(mutex_tasks);
+    if (queue_tasks_deferred.empty()) {
+        return;
+    }
+    QUE_DBG("popping %zu deferred tasks\n", queue_tasks_deferred.size());
+    while (!queue_tasks_deferred.empty()) {
+        queue_tasks.emplace_front(std::move(queue_tasks_deferred.back()));
+        queue_tasks_deferred.pop_back();
+    }
+    time_last_task = ggml_time_ms();
+    condition_tasks.notify_one();
+}
+
 void server_queue::wait_until_no_sleep() {
     std::unique_lock<std::mutex> lock(mutex_tasks);
     if (sleeping) {

@@ -1337,6 +1337,7 @@ private:
     ggml_backend_cuda_suspend_release_t gpu_suspend_release = nullptr;
     std::atomic<bool> gpu_suspended{false};
     bool gpu_resume_waiting_logged = false;
+    int64_t t_gpu_resume_fail_us = 0;
     std::vector<int> gpu_suspend_tasks;
 
     int64_t t_last_load_progress_ms = 0;
@@ -1507,25 +1508,34 @@ private:
     }
 
     // A failed handoff leaves the model suspended so a later request can retry.
-    const char * resume_gpu(bool run_hook = true, bool quiet = false) {
+    const char * resume_gpu(bool run_hook = true, bool quiet = false, bool force_hook = false) {
         if (!gpu_suspended) {
             return nullptr;
         }
-        if (run_hook && gpu_suspend_target && !run_gpu_resume_hook(quiet)) {
-            return "CUDA resume hook failed; model remains suspended";
+        if (run_hook && gpu_suspend_target) {
+            if (!force_hook && t_gpu_resume_fail_us > 0 && ggml_time_us() - t_gpu_resume_fail_us < 500 * 1000) {
+                return "CUDA resume hook failed; model remains suspended";
+            }
+            if (!run_gpu_resume_hook(quiet)) {
+                t_gpu_resume_fail_us = ggml_time_us();
+                return "CUDA resume hook failed; model remains suspended";
+            }
         }
         if (!gpu_suspend_set(false)) {
             SRV_ERR("%s", "failed to restore GPU buffers; model stays suspended\n");
+            t_gpu_resume_fail_us = ggml_time_us();
             return "Failed to restore CUDA buffers";
         }
         gpu_suspended = false;
         gpu_resume_waiting_logged = false;
+        t_gpu_resume_fail_us = 0;
         if (params_base.suspend_free_ram > 0) {
             // the backups are not needed once restored; the RAM lent out comes back in the background, the expert
             // misses fill it, and the most used experts fill the rest when idle (on_idle)
             gpu_suspend_release();
             llama_moe_stream_grow(ctx_tgt);
         }
+        queue_tasks.pop_all_deferred_tasks();
         return nullptr;
     }
 
@@ -4022,11 +4032,8 @@ private:
                 if (!gpu_suspend_tasks.empty()) {
                     send_error(task, "GPU suspension in progress", ERROR_TYPE_UNAVAILABLE);
                 } else {
-                    const char * error = resume_gpu();
+                    const char * error = resume_gpu(true, false, true);
                     reply_gpu_suspend(task.id, error == nullptr, error);
-                    if (error == nullptr) {
-                        queue_tasks.pop_deferred_task(-1);
-                    }
                 }
                 break;
             case SERVER_TASK_TYPE_COMPLETION:
