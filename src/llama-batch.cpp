@@ -975,13 +975,19 @@ llama_ubatch llama_batch_allocr::split_equal_pad(uint32_t n_ubatch, uint32_t n_k
 
     std::vector<llama_seq_id> seqs;
     uint32_t n_max = 0;
+    uint32_t n_min = UINT32_MAX;
     for (int64_t t = lo; t <= hi; ++t) {
         seqs.push_back(by_stream[t]);
-        n_max = std::max(n_max, n_left(by_stream[t]));
+        const uint32_t rem = n_left(by_stream[t]);
+        n_max = std::max(n_max, rem);
+        if (rem > 0) {
+            n_min = std::min(n_min, rem);
+        }
     }
     const uint32_t n_seqs = (uint32_t) seqs.size();
     const uint32_t L = std::min(n_ubatch/n_seqs, n_max);
-    if (L == 0 || (n_keep_tail > 0 && L <= n_keep_tail && n_max > L)) {
+    if (L == 0 || (n_keep_tail > 0 && L <= n_keep_tail && n_max > L) ||
+            (n_seqs > 1 && n_min <= 256 && L > 512 && L > 4*n_min)) {
         return split_equal(n_ubatch, true, n_keep_tail, seq_map);
     }
 
