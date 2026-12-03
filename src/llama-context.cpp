@@ -1310,6 +1310,11 @@ bool llama_context::sched_reserve_for_batch(uint32_t n_tokens, bool media, bool 
         sched_workspace_small = small;
         sched_workspace_recreate = true;
         sched_need_reserve = true;
+        if (small) {
+            sched_small_seqs = std::min(cparams.n_seq_max, std::max(1u, n_seqs));
+        }
+    } else if (small) {
+        small_seqs_grow(n_seqs);
     }
 
     // ubatch_auto: the prompt workspace plans for the cells after this batch, rounded up, and covers the next batches
@@ -1482,6 +1487,22 @@ void llama_context::moe_hot_release() {
     }
 }
 
+bool llama_context::small_seqs_grow(uint32_t n_seqs) {
+    n_seqs = std::min(cparams.n_seq_max, std::max(1u, n_seqs));
+    if (sched_decode_workspace == 0 || !sched_workspace_small || n_seqs <= sched_small_seqs) {
+        return false;
+    }
+    LLAMA_LOG_INFO("workspace_switch: the decode workspace grows from %u to %u sequences\n", sched_small_seqs, n_seqs);
+    sched_small_seqs = n_seqs;
+    // the tier holds the free memory the larger workspace needs
+    if (moe_hot) {
+        moe_hot_drop = true;
+    }
+    sched_workspace_recreate = true;
+    sched_need_reserve = true;
+    return true;
+}
+
 void llama_context::workspace_shrink() {
     moe_hot_attempted = false;
     moe_hot_n_small = 0;
@@ -1502,6 +1523,7 @@ void llama_context::workspace_shrink() {
     if (need_shrink) {
         sched_workspace_small = true;
     }
+    sched_small_seqs = 1;
     sched_workspace_recreate = true;
     sched_need_reserve = true;
     try {
@@ -3006,6 +3028,14 @@ int llama_context::ced_flush_decoder_run(const std::vector<ced_flush_req> & reqs
         }
         if (sched_need_reserve || (sched_workspace_small && sched_decode_workspace > 0 && max_flush > sched_decode_workspace)) {
             if (!sched_reserve_for_batch(0, false, false, true)) {
+                return -2;
+            }
+        } else if (small_seqs_grow((uint32_t) reqs.size())) {
+            // a merged flush of more sequences than decode together
+            try {
+                sched_reserve();
+            } catch (const std::exception & e) {
+                LLAMA_LOG_ERROR("%s: reservation failed: %s\n", __func__, e.what());
                 return -2;
             }
         }

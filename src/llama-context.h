@@ -337,9 +337,17 @@ private:
     // the sequences of the graphs of the current workspace: with workspace switching a large batch is the prompts of the
     // prompt hint (the server does not batch prompts with decode steps)
     uint32_t n_seqs_reserve() const {
-        return sched_decode_workspace > 0 && !sched_workspace_small ?
-            std::min<uint32_t>(cparams.n_seq_max, std::max<uint32_t>(1, (uint32_t) ubatch_seqs.size())) : cparams.n_seq_max;
+        if (sched_decode_workspace == 0) {
+            return cparams.n_seq_max;
+        }
+        return sched_workspace_small ? std::min(cparams.n_seq_max, sched_small_seqs) :
+            std::min<uint32_t>(cparams.n_seq_max, std::max<uint32_t>(1, (uint32_t) ubatch_seqs.size()));
     }
+    // the small workspace holds the decode steps of this many sequences (not -np): set at the switch from a prompt,
+    // grown when more sequences decode together (see small_seqs_grow)
+    uint32_t sched_small_seqs = 1;
+    // grow the small workspace to n_seqs sequences, true if it needs a reservation (the GPU tier is rebuilt)
+    bool small_seqs_grow(uint32_t n_seqs);
 
     // ubatch_auto: the largest ubatch from n_min to ubatch_max whose compute buffers fit in the free device memory,
     // for the graphs of mctx (see ubatch_cells); n_min if none fits
