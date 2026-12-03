@@ -124,7 +124,7 @@ struct server_monitor::impl {
         append(r, "\"n_layer\":%d,\"n_expert\":%d,\"n_expert_used\":%d,\"n_moe_layer\":%d,", lo.n_layer, lo.n_expert, lo.n_expert_used, lo.n_moe_layer);
         llama_monitor_status st = {};
         llama_monitor_get_status(ctx, &st);
-        append(r, "\"n_ctx\":%u,\"n_batch\":%u,\"n_ubatch\":%u,\"now\":%.1f,", llama_n_ctx(ctx), llama_n_batch(ctx), llama_n_ubatch(ctx), ms(llama_monitor_now_us()));
+        append(r, "\"n_ctx\":%u,\"n_ctx_seq\":%u,\"n_batch\":%u,\"n_ubatch\":%u,\"now\":%.1f,", llama_n_ctx(ctx), llama_n_ctx_seq(ctx), llama_n_batch(ctx), llama_n_ubatch(ctx), ms(llama_monitor_now_us()));
         append(r, "\"kv_used\":%d,\"kv_cap\":%d,", st.kv_used, st.kv_cap);
         r += "\"devices\":[";
         bool first = true;

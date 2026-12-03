@@ -4479,7 +4479,7 @@ llm_graph_result * llama_context::process_ubatch(const llama_ubatch & ubatch, ll
         ev.n[2]   = memory ? (int32_t) cells_used() : -1;
         ev.n[3]   = mon_reused;
         ev.x[0]   = ubatch.n_tokens > 0 && ubatch.pos ? (int64_t) ubatch.pos[0] : -1;
-        ev.x[1]   = memory ? (int64_t) memory->get_cap() : 0;
+        ev.x[1]   = memory ? (int64_t) (memory->is_sparse() ? memory->get_cap() : cparams.n_ctx) : 0;
         ev.x[2]   = (int64_t) n_pad;
         monitor->emit(ev);
 
@@ -8267,7 +8267,8 @@ void llama_context::monitor_kv() const {
     } else {
         tot_used = (uint32_t) cells_used();
     }
-    monitor->kv_cap.store((int32_t) (cap > 0 ? cap : cparams.n_ctx), std::memory_order_relaxed);
+    // sparse: the cells mapped (0 while nothing is mapped), otherwise all cells
+    monitor->kv_cap.store((int32_t) (memory->is_sparse() ? cap : cparams.n_ctx), std::memory_order_relaxed);
     monitor->kv_used.store((int32_t) tot_used, std::memory_order_relaxed);
 }
 

@@ -381,7 +381,7 @@ function mkEv(a) {
 // the KV cells in use and mapped, a sample when they change
 function kvSample(t, used, cap) {
   const n_ctx = S.layout ? S.layout.n_ctx : 0;
-  if (!(cap > 0)) cap = n_ctx;
+  if (!(cap >= 0)) cap = n_ctx; // 0: a sparse cache with nothing mapped
   if (used < 0) return;
   const last = S.kv[S.kv.length - 1];
   if (last && (t < last.t || (last.used === used && last.cap === cap))) return;
@@ -821,8 +821,18 @@ function drawHeader() {
     $("hdr-arch").title = `${L.model || ""}\nlayers: ${L.n_layer} (${L.n_moe_layer} MoE), experts: ${L.n_expert} (top-${L.n_expert_used})\nctx: ${L.n_ctx}, batch: ${L.n_batch}, ubatch: ${L.n_ubatch}`;
     const kv = S.kv[S.kv.length - 1];
     const it = hdrItem("ctx", "ctx", true, 0);
-    setText(it.v, `${kv ? kv.used : "-"} / ${L.n_ctx}`);
-    setWidth(it.i, kv && L.n_ctx ? clamp(100 * kv.used / L.n_ctx, 0, 100) : 0);
+    const slotKv = Object.values(S.kvSlot);
+    if (slotKv.length > 1) {
+      // several slots: the fullest slot, of the context of one slot
+      const nSeq = L.n_ctx_seq || L.n_ctx;
+      let used = 0;
+      for (const a of slotKv) if (a.length) used = Math.max(used, a[a.length - 1].used);
+      setText(it.v, `${used} / ${nSeq} (fullest slot)`);
+      setWidth(it.i, nSeq ? clamp(100 * used / nSeq, 0, 100) : 0);
+    } else {
+      setText(it.v, `${kv ? kv.used : "-"} / ${L.n_ctx}`);
+      setWidth(it.i, kv && L.n_ctx ? clamp(100 * kv.used / L.n_ctx, 0, 100) : 0);
+    }
   }
   for (const [name, used, total] of S.mem) {
     const it = hdrItem("dev " + name, name, true, 1);
@@ -1498,10 +1508,24 @@ const SLOT_COLS = ["#62a8d8", "#d68c54", "#7fc48a", "#c47fb8", "#d4be5b", "#5bc4
 function drawKv(g, tk, w, y0, gh) {
   const k = S.kv;
   const slotIds = Object.keys(S.kvSlot).map((x) => +x).sort((a, b) => a - b);
-  let max = 1;
-  for (const s of k) max = Math.max(max, s.cap, s.used);
-  for (const sid of slotIds) for (const s of S.kvSlot[sid]) max = Math.max(max, s.cap, s.used);
-  const yOf = (v) => y0 + gh - 1 - (v / max) * (gh - 3);
+  // several slots: the per-slot lines only (the totals are in the header text). the scale is the min-max of the
+  // values in view, so a peak elsewhere on the timeline or the startup state does not flatten the lines
+  const multi = slotIds.length > 1;
+  const series = multi ? slotIds.map((sid) => S.kvSlot[sid]) : [k];
+  let lo = Infinity, hi = -Infinity;
+  for (const arr of series) {
+    let i = 0;
+    while (i + 1 < arr.length && tk.xOfT(arr[i + 1].t) <= LW) i++; // the sample in effect at the left edge
+    for (; i < arr.length && tk.xOfT(arr[i].t) <= w; i++) {
+      lo = Math.min(lo, arr[i].cap, arr[i].used);
+      hi = Math.max(hi, arr[i].cap, arr[i].used);
+    }
+  }
+  if (!(hi >= lo)) { lo = 0; hi = 1; }
+  const pad = Math.max(1, (hi - lo) * 0.05);
+  if (lo > 0) lo = Math.max(0, lo - pad);
+  hi += pad;
+  const yOf = (v) => y0 + gh - 1 - ((v - lo) / (hi - lo)) * (gh - 3);
   const xEnd = tk.xOfU(Math.max(S.warp.uMax, S.u0));
   const path = (arr, field) => {
     let prev = null;
@@ -1513,14 +1537,14 @@ function drawKv(g, tk, w, y0, gh) {
     }
     g.lineTo(Math.max(xEnd, arr.length ? tk.xOfT(arr[arr.length - 1].t) : LW), prev);
   };
-  if (k.length) {
+  if (k.length && !multi) {
     g.beginPath(); path(k, "used");
     g.lineTo(Math.max(xEnd, tk.xOfT(k[k.length - 1].t)), y0 + gh); g.lineTo(tk.xOfT(k[0].t), y0 + gh); g.closePath();
-    g.fillStyle = css("--c-kv"); g.globalAlpha = slotIds.length > 1 ? 0.25 : 0.55; g.fill(); g.globalAlpha = 1;
+    g.fillStyle = css("--c-kv"); g.globalAlpha = 0.55; g.fill(); g.globalAlpha = 1;
     g.beginPath(); path(k, "cap");
     g.strokeStyle = css("--fg-hi"); g.lineWidth = 1.2; g.stroke(); g.lineWidth = 1;
   }
-  if (slotIds.length > 1) {
+  if (multi) {
     for (const sid of slotIds) {
       const arr = S.kvSlot[sid];
       if (!arr || !arr.length) continue;
@@ -1606,8 +1630,14 @@ function drawGraphs(W, tk, w, gv) {
     let maxTxt = "", readout = "";
     if (key === "kv") {
       const last = S.kv[S.kv.length - 1];
-      maxTxt = last ? `${last.used} in use · ${last.cap} mapped` + (S.layout ? ` of ${S.layout.n_ctx}` : "") : "";
       const slotIds = Object.keys(S.kvSlot).map((x) => +x).sort((a, b) => a - b);
+      if (slotIds.length > 1) {
+        // the totals of all slots; each slot has a context of n_ctx_seq
+        const nSeq = S.layout ? (S.layout.n_ctx_seq || S.layout.n_ctx) : 0;
+        maxTxt = last ? `all ${slotIds.length} slots: ${last.used} in use · ${last.cap} mapped` + (nSeq ? ` · ${nSeq} per slot` : "") : "";
+      } else {
+        maxTxt = last ? `${last.used} in use · ${last.cap} mapped` + (S.layout ? ` of ${S.layout.n_ctx}` : "") : "";
+      }
       if (S.cur && S.cur.x >= LW) {
         if (slotIds.length > 1) {
           const parts = [];
