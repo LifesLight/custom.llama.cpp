@@ -1245,8 +1245,7 @@ function drawTracks(W, tk, w, evs) {
     let lh = rowH(r.key);
     if (r.key === "slots") lh = S.slotIds.length * (slotRH() + 1) - 1 + 2 * SLOT_PAD;
     if (r.key === "full" && S.expandSteps) lh = Math.max(lh, S.nSlots > 1 ? Math.max(52, 16 + Math.min(S.nSlots, 8) * 16) : 52);
-    else if ((r.key === "full" || r.key === "enc") && S.nSlots > 1) lh = Math.max(lh, Math.min(S.nSlots, 8) * 6);
-    else if (r.key === "dec" && (by.dec || []).some((e) => e.ty === T.UBATCH)) lh = Math.max(lh, S.nSlots > 1 ? Math.max(22, 14 + Math.min(S.nSlots, 8) * 3) : 22);
+    else if ((r.key === "full" || r.key === "enc" || r.key === "dec") && S.nSlots > 1) lh = Math.max(lh, Math.min(S.nSlots, 8) * 6);
     lanes.push({ key: r.key, y, h: lh });
     y += lh + 3;
   }
@@ -1265,15 +1264,12 @@ function drawTracks(W, tk, w, evs) {
   for (const { key, y: ly, h: lh } of lanes) {
     if (key === "slots") { drawSlots(g, tk, W, ly, by.slots || [], (by.dec || []).filter((e) => e.ty === T.CED_DEC)); continue; }
     const items = (by[key] || []).slice().sort((a, b) => (b.ty === T.CED_DEC) - (a.ty === T.CED_DEC) || a.t - b.t);
-    const chunks = key === "dec" && items.some((e) => e.ty === T.UBATCH);
-
     for (const e of items) {
+      // the decoder lane as the encoder lane: its blocks are the ubatches that ran (the pass event only spans them)
+      if (e.ty === T.CED_DEC) continue;
       const x1 = tk.xOfT(e.t), x2 = tk.xOfT(e.t + dur(e));
       const bw = Math.max(2, x2 - x1);
-      const isChunk = key === "dec" && e.ty === T.UBATCH;
-      const chunkH = S.nSlots > 1 ? Math.min(Math.floor(lh / 2), Math.max(6, Math.min(S.nSlots, 8) * 3)) : 6;
-      const by0 = isChunk ? ly + lh - chunkH : ly;
-      const bh  = isChunk ? chunkH : (chunks ? lh - chunkH - 1 : lh);
+      const by0 = ly, bh = lh;
       g.fillStyle = evColor(e, key);
 
       if (e.ty === T.RUN && S.expandSteps) {
@@ -1358,7 +1354,7 @@ function drawTracks(W, tk, w, evs) {
       } else {
         const slots = e.ty === T.UBATCH ? ubSlots(e) : [];
         if (slots.length > 1) {
-          const K = slots.length, gap = !isChunk && K <= 4 && bh >= 12 ? 1 : 0;
+          const K = slots.length, gap = K <= 4 && bh >= 12 ? 1 : 0;
           const bandH = Math.max(1.5, (bh - gap * (K - 1)) / K);
           const col = evColor(e, key);
           for (let i = 0; i < K; i++) {
@@ -1374,7 +1370,7 @@ function drawTracks(W, tk, w, evs) {
                 g.fillRect(x1 + pw, ry, 1, bandH);
               }
             }
-            if (!isChunk && bandH >= 10) {
+            if (bandH >= 10) {
               const vx = Math.max(LW, x1), vw = Math.min(w, x1 + bw) - vx;
               const bTxt = sl.pad > 0 ? `s${sl.slot} · ${sl.tok - sl.pad}+${sl.pad}p` : `s${sl.slot} · ${sl.tok}`;
               if (vw >= g.measureText(bTxt).width + 8) {
@@ -1385,15 +1381,15 @@ function drawTracks(W, tk, w, evs) {
               }
             }
           }
-          if (e.ty === T.UBATCH && e.k === 4 && !isChunk) {
+          if (e.ty === T.UBATCH && e.k === 4) {
             g.fillStyle = getSwaStripe(g);
             g.fillRect(x1, by0, bw, bh);
           }
-          if (bw > 4 && !isChunk) {
+          if (bw > 4) {
             g.strokeStyle = css("--bg");
             g.strokeRect(x1 + 0.5, by0 + 0.5, bw - 1, bh - 1);
           }
-          if (!isChunk && bandH < 10) {
+          if (bandH < 10) {
             const vx = Math.max(LW, x1), vw = Math.min(w, x1 + bw) - vx;
             if (vw > 18) {
               let txt = labelOf(e, false), tw = g.measureText(txt).width;
@@ -1408,15 +1404,15 @@ function drawTracks(W, tk, w, evs) {
             g.fillStyle = getPadStripe(g);
             g.fillRect(x1, by0, pw, bh);
           }
-          if (e.ty === T.UBATCH && e.k === 4 && !isChunk) {
+          if (e.ty === T.UBATCH && e.k === 4) {
             g.fillStyle = getSwaStripe(g);
             g.fillRect(x1, by0, bw, bh);
           }
-          if (bw > 4 && !isChunk) {
+          if (bw > 4) {
             g.strokeStyle = css("--bg");
             g.strokeRect(x1 + 0.5, by0 + 0.5, bw - 1, bh - 1);
           }
-          if (!isChunk) {
+          {
             const vx = Math.max(LW, x1), vw = Math.min(w, x1 + bw) - vx;
             if (vw > 18) {
               let txt = labelOf(e, false), tw = g.measureText(txt).width;
@@ -1429,7 +1425,7 @@ function drawTracks(W, tk, w, evs) {
           }
         }
         // the experts of the graph: layers computed on the CPU, layers uploaded to the GPU
-        if (e.ty === T.UBATCH && !isChunk && e.g && e.g.cpuL + e.g.gpuL > 0) {
+        if (e.ty === T.UBATCH && e.g && e.g.cpuL + e.g.gpuL > 0) {
           const sh = e.g.cpuL / (e.g.cpuL + e.g.gpuL);
           g.fillStyle = cpuCol; g.fillRect(x1, by0 + bh - 2, bw * sh, 2);
           g.fillStyle = gpuCol; g.fillRect(x1 + bw * sh, by0 + bh - 2, bw * (1 - sh), 2);
