@@ -322,9 +322,9 @@ const WNAME = ["model file", "RAM cache", "GPU tier"];
 
 const IDLE_MS = 1500;     // longer without work is collapsed
 const BUSY_MS = 700;      // a graph running longer than this is shown as running
-const TAIL_U  = 1300;     // of the one after the last block, room for its label
 const SPAN_MIN = 20000;   // "all" never stretches less than this across the width
 const LW      = 112;      // row names
+const SLOT_PAD = 2;       // above and below the rows of the slots lane
 const MIN_VIEW_U = 5;
 
 const qParam = new URLSearchParams(location.search);
@@ -358,6 +358,7 @@ const clock = (t, frac = 0) => {
 };
 const dur = (e) => e.d;
 const rejected = (s) => (s.drafted || 0) - (s.acc || 0); // tokens of a decode step that were rejected drafts
+const slotRowY = (ly, i) => ly + SLOT_PAD + i * (rowH("slots") + 1);
 const isStep = (e) => e.ty === T.UBATCH && e.k === 0 && e.n[1] === e.n[0] && e.n[0] <= 64;
 
 function laneOf(e) {
@@ -547,12 +548,12 @@ function clearData() {
   $("btn-zback").disabled = true;
 }
 
-// what follows the last recorded block: work in progress, or nothing
-function trailState() {
-  return S.st && S.st[0] >= 0 && S.now - S.st[0] > BUSY_MS ? "running" : "";
+// a graph in progress for a while: its start, or -1. it takes the real time up to now on the timeline
+function runningSince() {
+  return S.st && S.st[0] >= 0 && S.now - S.st[0] > BUSY_MS ? S.st[0] : -1;
 }
 
-let es = null, clientId = 0, expertsOn = true, lastTrail = "", lastStKey = "", lastMemKey = "";
+let es = null, clientId = 0, expertsOn = true, lastStKey = "", lastMemKey = "";
 function setExperts(on) {
   if (on === expertsOn) return;
   expertsOn = on;
@@ -602,8 +603,7 @@ function connect() {
       onExperts(d.ex);
       if (S.view !== "timeline" && (Object.keys(d.ex.h || {}).length || d.ex.w)) dirty = true;
     }
-    const trail = trailState();
-    if (trail !== lastTrail) { lastTrail = trail; S.dataVer++; dirty = true; }
+    if (runningSince() >= 0) dirty = true; // the block in progress grows with the time
     trim();
   };
 }
@@ -612,7 +612,8 @@ function connect() {
 // Invariant to pan & zoom so cursor-anchored wheel zoom and dragging never jump!
 // Spans without work are a fixed width, and so is what follows the last block: the view only moves with new blocks.
 function ensureWarp() {
-  const key = `${S.dataVer}`;
+  const live = runningSince();
+  const key = live >= 0 ? `${S.dataVer}:${S.now}` : `${S.dataVer}`;
   if (S.warp && S.warpVer === key) return S.warp;
   S.warpVer = key;
 
@@ -640,8 +641,8 @@ function ensureWarp() {
   let cur = tMin, segStart = tMin, u = 0;
   const pushSeg = (a, b, gap, label) => {
     if (b <= a) return;
-    // idle gaps collapse to a 0-width line so LIVE doesn't jump; only the running tail gets width
-    const du = !gap ? b - a : label === "running" ? Math.max(TAIL_U, u * 0.05) : 0;
+    // idle gaps collapse to a 0-width line
+    const du = gap ? 0 : b - a;
     segs.push({ a, b, u0: u, u1: u + du, gap, label });
     u += du;
   };
@@ -657,9 +658,19 @@ function ensureWarp() {
     }
     if (b > cur) cur = b;
   }
+  // the graph in progress: real time up to now, nothing after it
+  let liveSpan = null;
+  if (live >= 0 && S.now > cur) {
+    const ca = Math.max(live, tMin, cur);
+    if (ca - cur > IDLE_MS) {
+      pushSeg(segStart, cur, false);
+      pushSeg(cur, ca, true, gapLabel(cur, ca));
+      segStart = ca;
+    }
+    liveSpan = { a: ca, b: S.now };
+    cur = S.now;
+  }
   pushSeg(segStart, cur, false);
-  const trail = trailState();
-  if (trail) pushSeg(cur, Math.max(S.now, cur + 1), true, trail);
   if (!segs.length) pushSeg(tMin, tMin + 1, false);
 
   const uMin = 0, uMax = Math.max(u, 1);
@@ -690,7 +701,7 @@ function ensureWarp() {
     }
     return tMax;
   };
-  S.warp = { segs, uMin, uMax, tMin, tMax, U, invU };
+  S.warp = { segs, uMin, uMax, tMin, tMax, U, invU, live: liveSpan };
   return S.warp;
 }
 
@@ -753,9 +764,10 @@ function syncViewport() {
     S.u1 = W.uMin + Math.max(total * 1.015, SPAN_MIN);
   } else if (S.mode === "follow") {
     const span = S.followU;
-    // the right edge never moves back: the room of a running block (a fixed tail) is replaced by the block's real
-    // width when it ends, which is narrower, and the edge would jump left at every step
-    S.liveU1 = Math.max(S.liveU1 || 0, total * 1.015 < span ? W.uMin + span : W.uMax + span * 0.01);
+    // the right edge only moves forward: a block that ends takes the place of the running time up to now, which can be
+    // a little longer. a big step back is a new recording or a trim
+    const tgt = total * 1.015 < span ? W.uMin + span : W.uMax + span * 0.01;
+    S.liveU1 = S.liveU1 && tgt < S.liveU1 && tgt > S.liveU1 - span * 0.05 ? S.liveU1 : tgt;
     S.u1 = S.liveU1;
     S.u0 = S.u1 - span;
   } else {
@@ -933,6 +945,13 @@ function runSlotIds(run) {
   return Array.from(set).sort((a, b) => a - b);
 }
 
+// the tokens a decode run generated: of each step its real rows without the rejected drafts
+function runTokens(run) {
+  let n = 0;
+  for (const s of run.steps) n += s.n[0] - (s.x[2] || 0) - rejected(s);
+  return n;
+}
+
 function labelOf(e, short) {
   switch (e.ty) {
     case T.UBATCH: {
@@ -942,12 +961,14 @@ function labelOf(e, short) {
     case T.CED_DEC: return short ? `${e.n[0]}r` : `decoder pass · ${e.n[0]} rows`;
     case T.MEDIA:   return short ? `${e.n[0]}` : `${["image", "video", "audio"][e.k] || "media"} ${e.n[0]} tok`;
     case T.RUN: {
+      // several slots: the tokens of all of them, at the rate of the run (all slots together)
+      const nSl = runSlotIds(e).length;
+      if (nSl > 1) {
+        const n = runTokens(e), tps = e.d > 0 ? n / (e.d / 1000) : 0;
+        return short ? `${n} tok` : `decode · ${nSl} slots · ${n} tok` + (tps ? ` · ${tps.toFixed(1)} tok/s total` : "");
+      }
       const q = e.req; // known once the request is done
       if (!q) return short ? "decode" : `decode · ${e.steps.length} steps`;
-      if (e.reqs && e.reqs.length > 1) {
-        const n = e.reqs.reduce((a, r) => a + r.n[2], 0);
-        return short ? `${n} tok` : `decode · ${e.reqs.length} requests · ${n} tok`;
-      }
       const tps = reqTps(q);
       return short ? `${q.n[2]} tok` : `decode · ${q.n[2]} tok` + (tps ? ` · ${tps.toFixed(1)} tok/s` : "");
     }
@@ -996,6 +1017,10 @@ function computeTicks(W, pw) {
         ticks.push({ x, t, lab: "", major: false });
       }
     }
+  }
+  if (W.live) {
+    const x0 = xOfU(W.U(W.live.a)), x1 = xOfU(W.U(W.live.b));
+    if (x1 > LW && x0 < LW + pw) gaps.push({ x: x0, w: x1 - x0, dur: W.live.b - W.live.a, a: W.live.a, b: W.live.b, label: "running" });
   }
   return { ticks, gaps, k, xOfU, xOfT: (t) => xOfU(W.U(t)) };
 }
@@ -1123,7 +1148,7 @@ function drawMarks(g, tk, w, h, inTracks = false) {
     g.beginPath(); g.moveTo(x, 0); g.lineTo(x, h); g.stroke();
     if (m.fl > 0 && slotLane) {
       const sid = m.fl - 1;
-      const cy = slotLane.y + sid * (rh + 1) + rh / 2;
+      const cy = slotRowY(slotLane.y, sid) + rh / 2;
       if (cy >= slotLane.y && cy <= slotLane.y + slotLane.h) {
         g.fillStyle = col;
         g.strokeStyle = css("--bg");
@@ -1180,7 +1205,7 @@ function drawRowNames(g, part, h) {
     if (r.key === "slots") {
       g.font = `9px ${css("--mono")}`; g.fillStyle = css("--dim");
       const rh = rowH("slots");
-      for (let i = 0; i < S.nSlots; i++) if (rh >= 7) g.fillText(String(i), LW - 30, r.y + i * (rh + 1) + rh / 2 + 0.5);
+      for (let i = 0; i < S.nSlots; i++) if (rh >= 7) g.fillText(String(i), LW - 30, slotRowY(r.y, i) + rh / 2 + 0.5);
       g.font = `11px ${css("--sans")}`;
     }
     if (r.key === "full") { // the decode steps
@@ -1212,7 +1237,7 @@ function drawTracks(W, tk, w, evs) {
     if ((r.key === "enc" || r.key === "dec") && !S.ced) continue;
     if (r.key === "slots" && S.nSlots < 2) continue;
     let lh = rowH(r.key);
-    if (r.key === "slots") lh = S.nSlots * (lh + 1) - 1;
+    if (r.key === "slots") lh = S.nSlots * (lh + 1) - 1 + 2 * SLOT_PAD;
     if (r.key === "full" && S.expandSteps) lh = Math.max(lh, S.nSlots > 1 ? Math.max(52, 16 + Math.min(S.nSlots, 8) * 16) : 52);
     else if ((r.key === "full" || r.key === "enc") && S.nSlots > 1) lh = Math.max(lh, Math.min(S.nSlots, 8) * 6);
     else if (r.key === "dec" && (by.dec || []).some((e) => e.ty === T.UBATCH)) lh = Math.max(lh, S.nSlots > 1 ? Math.max(22, 14 + Math.min(S.nSlots, 8) * 3) : 22);
@@ -1232,7 +1257,7 @@ function drawTracks(W, tk, w, evs) {
   const cpuCol = css("--p-cpu"), gpuCol = css("--p-gpu");
 
   for (const { key, y: ly, h: lh } of lanes) {
-    if (key === "slots") { drawSlots(g, tk, W, ly, by.slots || []); continue; }
+    if (key === "slots") { drawSlots(g, tk, W, ly, by.slots || [], (by.dec || []).filter((e) => e.ty === T.CED_DEC)); continue; }
     const items = (by[key] || []).slice().sort((a, b) => (b.ty === T.CED_DEC) - (a.ty === T.CED_DEC) || a.t - b.t);
     const chunks = key === "dec" && items.some((e) => e.ty === T.UBATCH);
 
@@ -1252,41 +1277,27 @@ function drawTracks(W, tk, w, evs) {
         TL.rects.push([x1, by0, Math.max(bw, 4), bh, e, null]);
         const rSlots = runSlotIds(e);
         if (rSlots.length > 1) {
+          // each step split among the slots that are in it: with fewer slots left, each gets more of the height
           const topH = 14, bodyY = by0 + topH, bodyH = Math.max(8, bh - topH);
-          const stripH = (bodyH - (rSlots.length - 1)) / rSlots.length;
+          const stepSlots = (s) => {
+            const m = {};
+            for (const sl of ubSlots(s)) m[sl.slot] = sl.tok - (sl.pad || 0);
+            if (s.drafts) for (const k of Object.keys(s.drafts)) if (!m[k]) m[k] = s.drafts[k].drafted + 1;
+            return Object.keys(m).map((k) => [+k, m[k]]).filter(([, tok]) => tok > 0).sort((p, q) => p[0] - q[0]);
+          };
           let mx = 1;
-          for (const s of e.steps) {
-            const slMap = {};
-            for (const sl of ubSlots(s)) slMap[sl.slot] = sl.tok;
-            for (const sid of rSlots) {
-              const d = s.drafts && s.drafts[sid];
-              const tok = slMap[sid] || (d ? d.drafted + 1 : 0);
-              if (tok > mx) mx = tok;
-            }
-          }
-          for (let i = 0; i < rSlots.length; i++) {
-            const sid = rSlots[i], syTop = bodyY + i * (stripH + 1);
-            if (i > 0) {
-              g.strokeStyle = css("--rule");
-              g.beginPath(); g.moveTo(x1, syTop - 0.5); g.lineTo(x1 + bw, syTop - 0.5); g.stroke();
-            }
-            if (bw > 24 && stripH >= 9) {
-              g.font = `9px ${css("--mono")}`; g.fillStyle = css("--dim");
-              g.fillText(`s${sid}`, Math.max(LW + 2, x1 + 2), syTop + Math.min(6, stripH / 2));
-              g.font = `11px ${css("--mono")}`;
-            }
-          }
+          for (const s of e.steps) for (const [, tok] of stepSlots(s)) mx = Math.max(mx, tok);
+          g.font = `9px ${css("--mono")}`;
           for (const s of e.steps) {
             const sx = tk.xOfT(s.t), sw = Math.max(1.5, tk.xOfT(s.t + s.d) - sx - 0.8);
-            const slMap = {};
-            for (const sl of ubSlots(s)) slMap[sl.slot] = sl.tok;
-            for (let i = 0; i < rSlots.length; i++) {
-              const sid = rSlots[i], syTop = bodyY + i * (stripH + 1);
+            if (sx + sw < LW || sx > w) continue;
+            const sl = stepSlots(s), K = Math.max(1, sl.length);
+            const stripH = (bodyH - (K - 1)) / K;
+            for (let i = 0; i < sl.length; i++) {
+              const [sid, tok] = sl[i], syTop = bodyY + i * (stripH + 1);
               const d = s.drafts && s.drafts[sid];
-              const tok = slMap[sid] || (d ? d.drafted + 1 : 0);
-              if (!tok) continue;
-              const sh = Math.max(3, (stripH - 2) * tok / mx);
-              const sy0 = syTop + stripH - sh - 1;
+              const sh = Math.max(2, (stripH - 1) * tok / mx);
+              const sy0 = syTop + stripH - sh;
               g.fillStyle = S.sel === s ? css("--sel") : css("--c-acc");
               g.fillRect(sx, sy0, sw, sh);
               const rej = d ? Math.max(0, d.drafted - d.acc) : 0;
@@ -1296,13 +1307,12 @@ function drawTracks(W, tk, w, evs) {
               }
               if (sw > 14 && sh >= 9) {
                 g.fillStyle = css("--bg");
-                g.font = `9px ${css("--mono")}`;
                 g.fillText(d ? `${d.acc}/${d.drafted}` : String(tok), sx + 1.5, sy0 + Math.min(6, sh / 2));
-                g.font = `11px ${css("--mono")}`;
               }
               TL.rects.push([sx, sy0, Math.max(sw, 3), sh, s, e]);
             }
           }
+          g.font = `11px ${css("--mono")}`;
         } else {
           const mx = Math.max(...e.steps.map((s) => s.n[0]), 1);
           for (const s of e.steps) {
@@ -1329,54 +1339,14 @@ function drawTracks(W, tk, w, evs) {
           g.fillText(vw > g.measureText(lbl).width + 8 ? lbl : labelOf(e, true), vx + 4, by0 + 7);
         }
       } else if (e.ty === T.RUN) {
-        const rSlots = runSlotIds(e);
-        if (rSlots.length > 1) {
-          const K = rSlots.length, gap = K <= 4 && bh >= 12 ? 1 : 0;
-          const bandH = Math.max(1.5, (bh - gap * (K - 1)) / K);
-          const col = evColor(e, key);
-          for (let i = 0; i < K; i++) {
-            const sid = rSlots[i], ry = by0 + i * (bandH + gap);
-            let t0 = Infinity, t1 = -Infinity;
-            for (const s of e.steps) {
-              const hasS = ubSlots(s).some((sl) => sl.slot === sid) || (s.drafts && s.drafts[sid]);
-              if (hasS) { t0 = Math.min(t0, s.t); t1 = Math.max(t1, s.t + s.d); }
-            }
-            g.fillStyle = col; g.globalAlpha = 0.22;
-            g.fillRect(x1, ry, bw, bandH);
-            if (Number.isFinite(t0)) {
-              const sx1 = tk.xOfT(t0), sx2 = tk.xOfT(t1);
-              g.globalAlpha = 1;
-              g.fillRect(sx1, ry, Math.max(2, sx2 - sx1), bandH);
-            }
-            g.globalAlpha = 1;
-            const vx = Math.max(LW, x1), vw = Math.min(w, x1 + bw) - vx;
-            if (bandH >= 10 && vw > 36) {
-              const rq = e.reqs && e.reqs.find((r) => r.fl === sid);
-              const bTxt = rq ? `s${sid} · ${rq.n[2]} tok` : `s${sid}`;
-              if (vw >= g.measureText(bTxt).width + 8) {
-                g.fillStyle = css("--bg");
-                g.font = `9px ${css("--mono")}`;
-                g.fillText(bTxt, vx + 3, ry + bandH / 2);
-                g.font = `11px ${css("--mono")}`;
-              }
-            }
-          }
-          if (bw > 4) { g.strokeStyle = css("--bg"); g.strokeRect(x1 + 0.5, by0 + 0.5, bw - 1, bh - 1); }
-          const vx = Math.max(LW, x1), vw = Math.min(w, x1 + bw) - vx;
-          if (bandH < 10 && vw > 18) {
-            let txt = labelOf(e, false), tw = g.measureText(txt).width;
-            if (vw < tw + 10) { txt = labelOf(e, true); tw = g.measureText(txt).width; }
-            if (txt && vw >= tw + 8) { g.fillStyle = css("--bg"); g.fillText(txt, vx + 4, by0 + Math.min(bh, 16) / 2); }
-          }
-        } else {
-          g.fillRect(x1, by0, bw, bh);
-          if (bw > 4) { g.strokeStyle = css("--bg"); g.strokeRect(x1 + 0.5, by0 + 0.5, bw - 1, bh - 1); }
-          const vx = Math.max(LW, x1), vw = Math.min(w, x1 + bw) - vx;
-          if (vw > 18) {
-            let txt = labelOf(e, false), tw = g.measureText(txt).width;
-            if (vw < tw + 10) { txt = labelOf(e, true); tw = g.measureText(txt).width; }
-            if (txt && vw >= tw + 8) { g.fillStyle = css("--bg"); g.fillText(txt, vx + 4, by0 + Math.min(bh, 16) / 2); }
-          }
+        // the slots of the run are on the slots lane, here the run is one block
+        g.fillRect(x1, by0, bw, bh);
+        if (bw > 4) { g.strokeStyle = css("--bg"); g.strokeRect(x1 + 0.5, by0 + 0.5, bw - 1, bh - 1); }
+        const vx = Math.max(LW, x1), vw = Math.min(w, x1 + bw) - vx;
+        if (vw > 18) {
+          let txt = labelOf(e, false), tw = g.measureText(txt).width;
+          if (vw < tw + 10) { txt = labelOf(e, true); tw = g.measureText(txt).width; }
+          if (txt && vw >= tw + 8) { g.fillStyle = css("--bg"); g.fillText(txt, vx + 4, by0 + Math.min(bh, 16) / 2); }
         }
         TL.rects.push([x1, by0, Math.max(bw, 4), bh, e, null]);
       } else {
@@ -1476,26 +1446,63 @@ function drawTracks(W, tk, w, evs) {
   drawRowNames(g, "tracks", h);
 }
 
+// the parts of a slot in back-to-back batches of one kind as one block: a prompt (to the end of the decoder pass that
+// follows it) or a generation. a block is an event of its own (T.SLOT, n: tokens in it, done, prompt length)
+function slotBlocks(items, decs) {
+  const res = [], open = {};
+  for (const e of items.slice().sort((a, b) => a.t - b.t)) {
+    const b = open[e.fl];
+    if (b && b.k === e.k && e.t - (b.t + b.d) < IDLE_MS) {
+      b.d = Math.max(b.d, e.t + e.d - b.t);
+      b.n[0] += e.n[0]; b.n[1] = e.n[1]; b.n[2] = e.n[2]; b.parts++;
+      continue;
+    }
+    res.push(open[e.fl] = { ty: T.SLOT, k: e.k, fl: e.fl, t: e.t, d: e.d, n: [e.n[0], e.n[1], e.n[2], 0], x: [0, 0, 0], parts: 1, first: e });
+  }
+  // a prompt ends with the decoder pass of its last rows, which runs with the first batch after it
+  for (const b of res) {
+    if (b.k !== 0) continue;
+    const end = b.t + b.d;
+    for (const c of decs) {
+      if (c.t >= end - 5 && c.t <= end + IDLE_MS) b.d = Math.max(b.d, c.t + c.d - b.t);
+    }
+  }
+  return res;
+}
+
 // one row per slot: its requests (dim, waiting for the others) and its parts of the batches, prompt or decode
-function drawSlots(g, tk, W, ly, items) {
+function drawSlots(g, tk, W, ly, items, decs) {
   const rh = rowH("slots");
   const vt0 = W.invU(S.u0), vt1 = W.invU(S.u1);
   g.fillStyle = css("--c-slot-wait");
   const span = (slot, t0, t1) => {
-    if (t1 < vt0 || t0 > vt1) return;
+    t1 = Math.min(t1, W.tMax); // nothing right of now
+    if (t1 <= t0 || t1 < vt0 || t0 > vt1) return;
     const x1 = tk.xOfT(t0), x2 = tk.xOfT(t1);
-    g.fillRect(x1, ly + slot * (rh + 1), Math.max(1, x2 - x1), rh);
+    g.fillRect(x1, slotRowY(ly, slot), Math.max(1, x2 - x1), rh);
   };
   for (const q of S.reqs) span(q.fl, q.t, q.t + q.d);
   for (const [slot, t] of Object.entries(S.reqOpen)) span(+slot, t, S.now);
   const pCol = css("--c-enc"), dCol = css("--c-slot");
-  for (const e of items) {
-    const x1 = tk.xOfT(e.t), x2 = tk.xOfT(e.t + e.d), y = ly + e.fl * (rh + 1);
+  g.font = `9px ${css("--mono")}`;
+  for (const b of slotBlocks(items, decs)) {
+    if (b.t + b.d < vt0 || b.t > vt1) continue;
+    const x1 = tk.xOfT(b.t), x2 = tk.xOfT(b.t + b.d), y = slotRowY(ly, b.fl);
     const bw = Math.max(1.5, x2 - x1 - 0.5);
-    g.fillStyle = S.sel === e ? css("--sel") : e.k === 0 ? pCol : dCol;
+    const sel = S.sel && S.sel.first === b.first;
+    g.fillStyle = sel ? css("--sel") : b.k === 0 ? pCol : dCol;
     g.fillRect(x1, y, bw, rh);
-    TL.rects.push([x1, y, Math.max(bw, 3), rh, e, null]);
+    if (rh >= 9) {
+      const txt = b.k === 0 ? `${b.n[2]} tok` + (b.n[0] < b.n[2] ? ` (${b.n[0]} new)` : "") : `${b.n[1]} tok`;
+      const vx = Math.max(LW, x1), vw = Math.min(tk.xOfT(vt1), x1 + bw) - vx;
+      if (vw >= g.measureText(txt).width + 6) {
+        g.fillStyle = css("--bg");
+        g.fillText(txt, vx + 3, y + rh / 2 + 0.5);
+      }
+    }
+    TL.rects.push([x1, y, Math.max(bw, 3), rh, b, null]);
   }
+  g.font = `11px ${css("--mono")}`;
 }
 
 const GRAPHS = {
@@ -1549,16 +1556,24 @@ function drawKv(g, tk, w, y0, gh) {
     g.strokeStyle = css("--fg-hi"); g.lineWidth = 1.2; g.stroke(); g.lineWidth = 1;
   }
   if (multi) {
+    // the mapped cells: dashes of the slots take turns, so lines on top of each other (the same size) show all colors
+    const withCap = slotIds.filter((sid) => S.kvSlot[sid].some((x) => x.cap > 0));
+    const DASH = 5, period = DASH * Math.max(1, withCap.length);
     for (const sid of slotIds) {
       const arr = S.kvSlot[sid];
       if (!arr || !arr.length) continue;
       const col = SLOT_COLS[sid % SLOT_COLS.length];
       g.strokeStyle = col;
-      g.globalAlpha = 0.55;
-      g.setLineDash([3, 3]);
-      g.lineWidth = 1;
-      g.beginPath(); path(arr, "cap"); g.stroke();
-      g.setLineDash([]);
+      const di = withCap.indexOf(sid);
+      if (di >= 0) {
+        g.globalAlpha = 0.95;
+        g.setLineDash(withCap.length > 1 ? [DASH, period - DASH] : [DASH, DASH]);
+        g.lineDashOffset = -di * DASH;
+        g.lineWidth = 1.5;
+        g.beginPath(); path(arr, "cap"); g.stroke();
+        g.setLineDash([]);
+        g.lineDashOffset = 0;
+      }
       g.globalAlpha = 0.95;
       g.lineWidth = 1.3;
       g.beginPath(); path(arr, "used"); g.stroke();
@@ -1928,7 +1943,7 @@ function inspectEvent(e, parentRun = null) {
       rows.push(["tokens", String(e.n[0])], ["chunks in the batch", String(e.n[1])], ["positions", `${e.x[0]} .. ${e.x[1]}`]);
       break;
     case T.SLOT:
-      rows.push(["tokens in the batch", String(e.n[0])]);
+      rows.push(["tokens", `${e.n[0]} in ${e.parts || 1} batches`]);
       rows.push(e.k ? ["generated", `${e.n[1]} tok`] : ["prompt", `${e.n[1]} of ${e.n[2]} tok`]);
       break;
   }
@@ -2226,8 +2241,9 @@ function formatBlockTip(e, parentRun) {
   } else if (e.ty === T.KV_GROW) {
     lines.push(`${e.n[0]} → ${e.n[1]} cells`);
   } else if (e.ty === T.SLOT) {
-    head += ` · ${e.n[0]} tok`;
-    lines.push(e.k ? `${e.n[1]} generated` : `prompt ${e.n[1]} of ${e.n[2]} tok`);
+    head += e.k ? ` · ${e.n[1]} tok generated` : ` · prompt ${e.n[2]} tok`;
+    lines.push((e.k ? `${e.n[0]} tok in ${e.parts || 1} batches` : `${e.n[0]} tok processed in ${e.parts || 1} batches`) +
+      (e.d > 0 ? `  ·  ${(e.n[0] / (e.d / 1000)).toFixed(1)} tok/s` : ""));
   }
   return `<div class="th">${esc(head)}</div><div class="td">${lines.map(esc).join("\n")}</div>`;
 }
