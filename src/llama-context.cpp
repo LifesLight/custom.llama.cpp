@@ -3112,13 +3112,19 @@ int llama_context::ced_flush_decoder_run(const std::vector<ced_flush_req> & reqs
         std::vector<llama_ubatch>        ubatches;
         std::vector<llama_dsv4_ced_plan> ced_plans;
 
-        // the chunks are pruned, each a graph of its own shape, and the allocator lays each out on its own: the layouts
-        // of the prompt workspace must hold them (the dec_ub of the reservation is measured on one unpruned shape; DS4.1
+        // the chunks are pruned, each a graph of its own shape, and the allocator lays each out on its own: a chunk must
+        // fit what the prompt workspace may take (the dec_ub of the reservation is measured on one unpruned shape; DS4.1
         // at 176k cells: a 1536-row chunk needed 9.2 GB with 6.9 GB reserved). measured at the cells of the reservation,
-        // as the chunks are laid out below; a chunk that does not fit lowers the chunk size by 256 rows
+        // as the chunks are laid out below; a chunk that does not fit lowers the chunk size by 256 rows. the budget is
+        // taken before the first measurement: a measurement larger than a buffer frees it (the allocator lays the next
+        // graph out again), so the buffer sizes read after one are 0
+        std::vector<int64_t> fit_budget;
         const auto chunks_fit = [&]() -> bool {
             if (!ubatch_res_valid || sched_workspace_small) {
                 return true;
+            }
+            if (fit_budget.empty()) {
+                fit_budget = ubatch_budget(ubatch_res_cells);
             }
             llama_memory_reserve_scope scope(ubatch_res_cells);
             for (size_t u = 0; u < ubatches.size(); ++u) {
@@ -3131,9 +3137,7 @@ int llama_context::ced_flush_decoder_run(const std::vector<ced_flush_req> & reqs
                     return false;
                 }
                 for (size_t i = 0; i < backend_ptrs.size(); ++i) {
-                    const auto type = ggml_backend_dev_type(ggml_backend_get_device(backend_ptrs[i]));
-                    if ((type == GGML_BACKEND_DEVICE_TYPE_GPU || type == GGML_BACKEND_DEVICE_TYPE_IGPU) &&
-                            sizes[i] > ggml_backend_sched_get_buffer_size(sched.get(), backend_ptrs[i])) {
+                    if ((int64_t) sizes[i] > fit_budget[i]) {
                         return false;
                     }
                 }
@@ -3384,9 +3388,14 @@ int llama_context::ced_flush_decoder_run(const std::vector<ced_flush_req> & reqs
         std::vector<uint32_t>            chunk_lo;
         std::vector<uint32_t>            chunk_hi;
 
+        // as in the decoder flush of one sequence: the budget is taken before the first measurement
+        std::vector<int64_t> fit_budget;
         const auto chunks_fit = [&]() -> bool {
             if (!ubatch_res_valid || sched_workspace_small) {
                 return true;
+            }
+            if (fit_budget.empty()) {
+                fit_budget = ubatch_budget(ubatch_res_cells);
             }
             llama_memory_reserve_scope scope(ubatch_res_cells);
             for (size_t u = 0; u < ubatches.size(); ++u) {
@@ -3402,9 +3411,7 @@ int llama_context::ced_flush_decoder_run(const std::vector<ced_flush_req> & reqs
                     return false;
                 }
                 for (size_t i = 0; i < backend_ptrs.size(); ++i) {
-                    const auto type = ggml_backend_dev_type(ggml_backend_get_device(backend_ptrs[i]));
-                    if ((type == GGML_BACKEND_DEVICE_TYPE_GPU || type == GGML_BACKEND_DEVICE_TYPE_IGPU) &&
-                            sizes[i] > ggml_backend_sched_get_buffer_size(sched.get(), backend_ptrs[i])) {
+                    if ((int64_t) sizes[i] > fit_budget[i]) {
                         return false;
                     }
                 }
