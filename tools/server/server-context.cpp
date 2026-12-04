@@ -2617,7 +2617,8 @@ private:
 
     // -np > 1 with per-stream sparse KV (LLAMA_KV_GROW): a new prompt group moves the idle slots to the disk cache and
     // clears them, so their streams unmap and the VRAM goes to the workspace and the GPU tier. a slot with an unused
-    // kv_append handle stays, its follow-up task is on the way
+    // kv_append handle stays, its follow-up task is on the way. every slot the disk cache can load again is saved
+    // (--cache-disk-min-reuse, not --cache-disk-min-loss: the slot is cleared, so all of it would be lost)
     void flush_idle_slots() {
         if (slots.size() < 2 || !llama_memory_is_sparse(llama_get_memory(ctx_tgt)) ||
                 llama_memory_seq_stream(llama_get_memory(ctx_tgt), 0) < 0) {
@@ -2628,7 +2629,7 @@ private:
                 continue;
             }
             const int64_t t_start = ggml_time_us();
-            const bool saved = disk_cache && server_cache_should_save(slot.n_tokens_input_cached(), 0, params_base.cache_disk_min_loss) &&
+            const bool saved = disk_cache && slot.n_tokens_input_cached() >= (size_t) std::max(1, params_base.cache_disk_min_reuse) &&
                 save_disk_slot(slot);
             SLT_INF(slot, "idle slot flushed (%zu tokens, %s) in %.1f ms\n", slot.prompt.tokens.size(),
                     saved ? "saved to the disk cache" : "not saved", (ggml_time_us() - t_start)/1000.0);
