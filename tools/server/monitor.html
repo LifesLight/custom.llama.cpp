@@ -332,7 +332,7 @@ const S = {
   layout: null, ev: [], gr: [], hot: [], marks: [], kv: [], kvSlot: {}, reqs: [],
   now: 0, wall: null, mem: [], dropped: 0, tFirst: null,
   st: null,          // [graph start or -1, tokens, phase, kv used, kv mapped, suspended]
-  ced: false, has: {}, lastG: null, lastUb: null, pendG: null, run: null, reqOpen: {}, nSlots: 0,
+  ced: false, has: {}, lastG: null, lastUb: null, pendG: null, run: null, reqOpen: {}, nSlots: 0, slotIds: [],
   acc: [], pendUb: [],
   heat: [], where: [], lstat: [],
   selLayer: -1, lyFilter: -1,
@@ -358,7 +358,11 @@ const clock = (t, frac = 0) => {
 };
 const dur = (e) => e.d;
 const rejected = (s) => (s.drafted || 0) - (s.acc || 0); // tokens of a decode step that were rejected drafts
-const slotRowY = (ly, i) => ly + SLOT_PAD + i * (rowH("slots") + 1);
+// the slots lane has a row for each slot that had a request or a part of a batch, in slot order (the KV events name
+// every slot of -np); with few rows they are tall enough for their labels
+const slotRH = () => (S.slotIds.length <= 4 && !rowCfg("slots").h ? Math.max(ROW.slots.h, 12) : rowH("slots"));
+const slotRowY = (ly, sid) => { const i = S.slotIds.indexOf(sid); return i < 0 ? -1 : ly + SLOT_PAD + i * (slotRH() + 1); };
+const useSlot = (sid) => { if (sid >= 0 && !S.slotIds.includes(sid)) { S.slotIds.push(sid); S.slotIds.sort((a, b) => a - b); } };
 const isStep = (e) => e.ty === T.UBATCH && e.k === 0 && e.n[1] === e.n[0] && e.n[0] <= 64;
 
 function laneOf(e) {
@@ -404,6 +408,7 @@ function onEvent(e) {
     if (e.k === 0) { S.reqs.push(e); linkRequest(e); delete S.reqOpen[e.fl]; S.dataVer++; }
     else S.reqOpen[e.fl] = e.t;
     S.nSlots = Math.max(S.nSlots, e.fl + 1);
+    useSlot(e.fl);
     return;
   }
   if (e.ty === T.DRAFT) { // of the step before it, one per slot
@@ -417,6 +422,7 @@ function onEvent(e) {
   }
   if (e.ty === T.SLOT && e.k === 2) { // per-slot ubatch slice emitted right after T.UBATCH
     S.nSlots = Math.max(S.nSlots, e.fl + 1);
+    useSlot(e.fl);
     if (S.lastUb && Math.abs(e.t - S.lastUb.t) < 1) {
       (S.lastUb.slots || (S.lastUb.slots = [])).push({ slot: e.fl, tok: e.n[0], pad: e.n[1], out: e.n[2] });
       S.dataVer++;
@@ -543,7 +549,7 @@ function trim() {
 }
 
 function clearData() {
-  S.ev = []; S.gr = []; S.hot = []; S.marks = []; S.kv = []; S.kvSlot = {}; S.reqs = []; S.sel = null; S.has = {}; S.lastG = null; S.lastUb = null; S.run = null; S.reqOpen = {}; S.nSlots = 0;
+  S.ev = []; S.gr = []; S.hot = []; S.marks = []; S.kv = []; S.kvSlot = {}; S.reqs = []; S.sel = null; S.has = {}; S.lastG = null; S.lastUb = null; S.run = null; S.reqOpen = {}; S.nSlots = 0; S.slotIds = [];
   S.liveU1 = 0; S.pendUb = []; S.acc = []; S.tFirst = null; S.playheadT = null; S.zoomStack = []; S.dataVer++;
   $("btn-zback").disabled = true;
 }
@@ -1138,7 +1144,7 @@ function drawGridAndOverlays(g, tk, w, h) {
 // state saved or restored (checkpoints, slot files, prompt cache): a line across the rows + dot on the slot row
 function drawMarks(g, tk, w, h, inTracks = false) {
   const slotLane = inTracks && S.nSlots > 1 ? TL.rows.tracks.find((r) => r.key === "slots") : null;
-  const rh = rowH("slots");
+  const rh = slotRH();
   for (const m of S.marks) {
     const x = Math.round(tk.xOfT(m.t)) + 0.5;
     if (x < LW || x > w) continue;
@@ -1148,8 +1154,8 @@ function drawMarks(g, tk, w, h, inTracks = false) {
     g.beginPath(); g.moveTo(x, 0); g.lineTo(x, h); g.stroke();
     if (m.fl > 0 && slotLane) {
       const sid = m.fl - 1;
-      const cy = slotRowY(slotLane.y, sid) + rh / 2;
-      if (cy >= slotLane.y && cy <= slotLane.y + slotLane.h) {
+      const ry = slotRowY(slotLane.y, sid), cy = ry + rh / 2;
+      if (ry >= 0 && cy >= slotLane.y && cy <= slotLane.y + slotLane.h) {
         g.fillStyle = col;
         g.strokeStyle = css("--bg");
         g.lineWidth = 1.2;
@@ -1204,8 +1210,8 @@ function drawRowNames(g, part, h) {
     g.fillText(spec.name, 9, r.y + Math.min(r.h, 18) / 2);
     if (r.key === "slots") {
       g.font = `9px ${css("--mono")}`; g.fillStyle = css("--dim");
-      const rh = rowH("slots");
-      for (let i = 0; i < S.nSlots; i++) if (rh >= 7) g.fillText(String(i), LW - 30, slotRowY(r.y, i) + rh / 2 + 0.5);
+      const rh = slotRH();
+      for (const sid of S.slotIds) if (rh >= 7) g.fillText(String(sid), LW - 30, slotRowY(r.y, sid) + rh / 2 + 0.5);
       g.font = `11px ${css("--sans")}`;
     }
     if (r.key === "full") { // the decode steps
@@ -1235,9 +1241,9 @@ function drawTracks(W, tk, w, evs) {
   for (const r of ROWS) {
     if (r.part !== "tracks" || !rowShown(r.key) || !S.has[r.key]) continue;
     if ((r.key === "enc" || r.key === "dec") && !S.ced) continue;
-    if (r.key === "slots" && S.nSlots < 2) continue;
+    if (r.key === "slots" && (S.nSlots < 2 || !S.slotIds.length)) continue;
     let lh = rowH(r.key);
-    if (r.key === "slots") lh = S.nSlots * (lh + 1) - 1 + 2 * SLOT_PAD;
+    if (r.key === "slots") lh = S.slotIds.length * (slotRH() + 1) - 1 + 2 * SLOT_PAD;
     if (r.key === "full" && S.expandSteps) lh = Math.max(lh, S.nSlots > 1 ? Math.max(52, 16 + Math.min(S.nSlots, 8) * 16) : 52);
     else if ((r.key === "full" || r.key === "enc") && S.nSlots > 1) lh = Math.max(lh, Math.min(S.nSlots, 8) * 6);
     else if (r.key === "dec" && (by.dec || []).some((e) => e.ty === T.UBATCH)) lh = Math.max(lh, S.nSlots > 1 ? Math.max(22, 14 + Math.min(S.nSlots, 8) * 3) : 22);
@@ -1472,14 +1478,14 @@ function slotBlocks(items, decs) {
 
 // one row per slot: its requests (dim, waiting for the others) and its parts of the batches, prompt or decode
 function drawSlots(g, tk, W, ly, items, decs) {
-  const rh = rowH("slots");
+  const rh = slotRH();
   const vt0 = W.invU(S.u0), vt1 = W.invU(S.u1);
   g.fillStyle = css("--c-slot-wait");
   const span = (slot, t0, t1) => {
     t1 = Math.min(t1, W.tMax); // nothing right of now
     if (t1 <= t0 || t1 < vt0 || t0 > vt1) return;
-    const x1 = tk.xOfT(t0), x2 = tk.xOfT(t1);
-    g.fillRect(x1, slotRowY(ly, slot), Math.max(1, x2 - x1), rh);
+    const x1 = tk.xOfT(t0), x2 = tk.xOfT(t1), y = slotRowY(ly, slot);
+    if (y >= 0) g.fillRect(x1, y, Math.max(1, x2 - x1), rh);
   };
   for (const q of S.reqs) span(q.fl, q.t, q.t + q.d);
   for (const [slot, t] of Object.entries(S.reqOpen)) span(+slot, t, S.now);
@@ -1488,6 +1494,7 @@ function drawSlots(g, tk, W, ly, items, decs) {
   for (const b of slotBlocks(items, decs)) {
     if (b.t + b.d < vt0 || b.t > vt1) continue;
     const x1 = tk.xOfT(b.t), x2 = tk.xOfT(b.t + b.d), y = slotRowY(ly, b.fl);
+    if (y < 0) continue;
     const bw = Math.max(1.5, x2 - x1 - 0.5);
     const sel = S.sel && S.sel.first === b.first;
     g.fillStyle = sel ? css("--sel") : b.k === 0 ? pCol : dCol;
