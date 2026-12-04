@@ -532,7 +532,7 @@ static void run_suite_for_device(ggml_backend_dev_t dev, const char * dev_name, 
         printf("[PASS] Scenario 3: Final 4-token batch after deferred ENC_ONLY\n");
     }
 
-    // 4. Short prompt P=25 <= n_ubatch=64 (single-ubatch pruned FULL)
+    // 4. Short prompt P=25 <= n_ubatch=64 (split, the decoder pruned to the output's rows)
     {
         auto toks = make_tokens(25, n_vocab, 404);
         eval_counter ec_ref, ec_ced;
@@ -541,10 +541,10 @@ static void run_suite_for_device(ggml_backend_dev_t dev, const char * dev_name, 
         std::vector<float> l_ref, l_ced;
         feed_tokens_split(ctx_ref.get(), toks, 0, 0, { 25 }, true, l_ref, n_vocab);
         feed_tokens_split(ctx_ced.get(), toks, 0, 0, { 25 }, true, l_ced, n_vocab);
-        assert_vec_close(l_ref.data(), l_ced.data(), n_vocab, tol, "4 short pruned FULL");
+        assert_vec_close(l_ref.data(), l_ced.data(), n_vocab, tol, "4 short split");
         GGML_ASSERT(ec_ced.dec_tokens < ec_ref.dec_tokens);
-        check_decode_steps(ctx_ref.get(), ctx_ced.get(), 25, 16, 0, n_vocab, tol, "4 short pruned FULL");
-        printf("[PASS] Scenario 4: Short prompt P=25 pruned FULL (dec ops %d vs ref %d)\n", ec_ced.dec_tokens, ec_ref.dec_tokens);
+        check_decode_steps(ctx_ref.get(), ctx_ced.get(), 25, 16, 0, n_vocab, tol, "4 short split");
+        printf("[PASS] Scenario 4: Short prompt P=25 split (dec ops %d vs ref %d)\n", ec_ced.dec_tokens, ec_ref.dec_tokens);
     }
 
     // 5. MIXED MTMD (token + embd interleaved with distinct exp_probs_b vs exp_probs_b_vl)

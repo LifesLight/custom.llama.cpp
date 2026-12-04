@@ -1644,15 +1644,14 @@ llama_memory_context_ptr llama_kv_cache_dsv4::init_batch(
             llama_batch_allocr & balloc,
             uint32_t n_ubatch,
             bool embd_all) {
-    return init_batch_ced(balloc, n_ubatch, embd_all, false, nullptr);
+    return init_batch_ced(balloc, n_ubatch, embd_all, false);
 }
 
 llama_memory_context_ptr llama_kv_cache_dsv4::init_batch_ced(
             llama_batch_allocr & balloc,
             uint32_t n_ubatch,
             bool embd_all,
-            bool enc_only,
-            const llama_dsv4_ced_plan * full_plan) {
+            bool enc_only) {
     GGML_UNUSED(embd_all);
 
     const auto & batch = balloc.get_batch();
@@ -1703,9 +1702,6 @@ llama_memory_context_ptr llama_kv_cache_dsv4::init_batch_ced(
                 p.mode          = LLAMA_DSV4_CED_ENC_ONLY;
                 p.tail_keep_max = ced_tail_cap;
             }
-        } else if (full_plan && ubatches.size() == 1) {
-            ced_plans[0] = *full_plan;
-            ced_plans[0].mode = LLAMA_DSV4_CED_FULL;
         }
 
         return std::make_unique<llama_kv_cache_dsv4_context>(

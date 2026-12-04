@@ -165,8 +165,7 @@ public:
             llama_batch_allocr & balloc,
             uint32_t n_ubatch,
             bool embd_all,
-            bool enc_only,
-            const llama_dsv4_ced_plan * full_plan = nullptr);
+            bool enc_only);
 
     llama_memory_context_ptr init_dec_only(
             llama_seq_id seq_id,

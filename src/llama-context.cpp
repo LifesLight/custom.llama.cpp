@@ -5036,7 +5036,7 @@ int llama_context::decode(const llama_batch_ext & batch_inp, bool startup_probe)
     auto init_enc_only_mctx = [&]() -> llama_memory_context_ptr {
         bool did_optimize = false;
         while (true) {
-            auto mc = kv_dsv4->init_batch_ced(*balloc, cparams.n_ubatch, embd_all, true, nullptr);
+            auto mc = kv_dsv4->init_batch_ced(*balloc, cparams.n_ubatch, embd_all, true);
             if (!mc) {
                 return nullptr;
             }
@@ -5193,27 +5193,12 @@ int llama_context::decode(const llama_batch_ext & batch_inp, bool startup_probe)
         return 0;
     }
 
-    auto calc_ced_full_ub = [&]() -> uint32_t {
-        uint32_t ub = cparams.n_ubatch;
-        if (ced_active && cparams.causal_attn) {
-            if (ced_full_n_ubatch > 0) {
-                ub = std::min(ub, ced_full_n_ubatch);
-            }
-            const uint32_t dec_cap = kv_dsv4->get_ced_dec_ubatch_cap();
-            if (dec_cap > 0) {
-                ub = std::min(ub, dec_cap);
-            }
-            ub = std::max<uint32_t>(1, ub);
-        }
-        return ub;
-    };
-
     // Branch 2: CED Stage A (ENC_ONLY) + Stage B (DEC_ONLY flush for tail outputs)
     if (ced_eligible && n_outputs_all > 0 && outputs_at_tail_only &&
             // a batch of the decode workspace runs there, which holds it whole: only split when there are
             // non-output tokens to skip in the decoder, or deferred encoder rows already waiting
-            (any_seq_deferred || (n_tokens_all > calc_ced_full_ub() && n_tokens_all > sched_decode_workspace * std::max(1u, n_seqs_all)) ||
-             (seq_list.size() > 1 && n_tokens_all > n_outputs_all) ||
+            (any_seq_deferred ||
+             (n_tokens_all > n_outputs_all && (seq_list.size() > 1 || n_tokens_all > sched_decode_workspace * std::max(1u, n_seqs_all))) ||
              (want_li_ced && n_tokens_all > cparams.embeddings_layer_inp_tail && n_tokens_all > n_outputs_all))) {
         uint32_t n_flush_max = 0;
         const uint32_t tail_cap = kv_dsv4->get_ced_tail_cap();
@@ -5308,7 +5293,7 @@ int llama_context::decode(const llama_batch_ext & batch_inp, bool startup_probe)
         return 0;
     }
 
-    // Branch 3: Flush any deferred sequences used by this batch, then run FULL (pruned single-ubatch when eligible)
+    // Branch 3: Flush any deferred sequences used by this batch, then run FULL
     if (ced_active) {
         const auto & batch = balloc->get_batch();
         std::vector<bool> seen(n_seq_max, false);
@@ -5361,30 +5346,23 @@ int llama_context::decode(const llama_batch_ext & batch_inp, bool startup_probe)
     // handle any pending shifts/copies
     memory_update(false);
 
-    const uint32_t full_ub = calc_ced_full_ub();
-
-    llama_dsv4_ced_plan full_plan;
-    bool use_full_pruned = false;
-    if (ced_eligible && seq_list.size() == 1 && n_tokens_all > 1 && n_tokens_all <= full_ub &&
-            n_outputs_all == 1 && outputs_at_tail_only && !has_any_li) {
-        const llama_seq_id s = seq_list[0];
-        const llama_pos p_enc = seq_last_pos[s];
-        const llama_pos p_dec = kv_dsv4->seq_dec_pos_max(s);
-        std::vector<llama_pos> K_min, O_min;
-        kv_dsv4->ced_compute_layer_bounds(p_enc, p_dec, seq_out_pos[s], {}, K_min, O_min);
-        kv_dsv4->ced_map_chunk_bounds(balloc->get_batch().pos, n_tokens_all, K_min, O_min, full_plan.k_start, full_plan.o_start);
-        if (full_plan.o_start[hparams.n_layer() - 1] > 0) {
-            full_plan.mode = LLAMA_DSV4_CED_FULL;
-            use_full_pruned = true;
+    // the unpruned full graph has a workspace of its own (sched_reserve), smaller than the encoder's
+    uint32_t full_ub = cparams.n_ubatch;
+    if (ced_active && cparams.causal_attn) {
+        if (ced_full_n_ubatch > 0) {
+            full_ub = std::min(full_ub, ced_full_n_ubatch);
         }
+        const uint32_t dec_cap = kv_dsv4->get_ced_dec_ubatch_cap();
+        if (dec_cap > 0) {
+            full_ub = std::min(full_ub, dec_cap);
+        }
+        full_ub = std::max<uint32_t>(1, full_ub);
     }
 
     llama_memory_context_ptr mctx;
 
     while (true) {
-        mctx = use_full_pruned
-            ? kv_dsv4->init_batch_ced(*balloc, full_ub, embd_all, false, &full_plan)
-            : memory->init_batch(*balloc, full_ub, embd_all);
+        mctx = memory->init_batch(*balloc, full_ub, embd_all);
         if (!mctx) {
             return -2;
         }

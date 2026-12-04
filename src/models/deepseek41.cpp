@@ -1147,10 +1147,9 @@ llama_model_deepseek41::graph::graph(const llm_graph_params & params) :
     const int32_t L_dec = hparams.dsv41_ced_dec_layer;
     const int32_t enc_end = ced_mode == LLAMA_DSV4_CED_ENC_ONLY ? L_dec : (ced_mode == LLAMA_DSV4_CED_DEC_ONLY ? 0 : n_layer);
     const bool has_bounds = !ced.k_start.empty() && !ced.o_start.empty();
-    const int32_t split_dec = (L_dec >= 0 && ced_mode == LLAMA_DSV4_CED_FULL && has_bounds) ? L_dec : enc_end;
 
-    // 1) Encoder loop: [0 .. split_dec) (for FULL unpruned: [0 .. n_layer); ENC_ONLY: [0 .. L_dec); DEC_ONLY: empty)
-    for (int il = 0; il < split_dec; ++il) {
+    // 1) Encoder loop: [0 .. enc_end) (FULL: [0 .. n_layer); ENC_ONLY: [0 .. L_dec); DEC_ONLY: empty)
+    for (int il = 0; il < enc_end; ++il) {
         const auto & layer = model.layers[il];
 
         const int e = model.engram_index(il);
@@ -1214,8 +1213,6 @@ llama_model_deepseek41::graph::graph(const llm_graph_params & params) :
 
         if (ced_mode == LLAMA_DSV4_CED_ENC_ONLY && il + 1 == L_dec) {
             moe_stream_next_n_tokens = 0;
-        } else if (ced_mode == LLAMA_DSV4_CED_FULL && has_bounds && il + 1 == L_dec) {
-            moe_stream_next_n_tokens = std::max<int32_t>(0, (int32_t) n_tokens - ced.o_start[L_dec]);
         } else {
             moe_stream_next_n_tokens = -1;
         }
@@ -1301,19 +1298,9 @@ llama_model_deepseek41::graph::graph(const llm_graph_params & params) :
         return;
     }
 
-    // 3) Global KV write for pruned FULL before entering sliced decoder pyramid
-    if (ced_mode == LLAMA_DSV4_CED_FULL && has_bounds && L_dec >= 0) {
-        ggml_tensor * cur = build_hc_pre(inpL, pre_prev, L_dec);
-        cb(cur, "hc_attn_pre", L_dec);
-        cur = build_norm(cur, model.layers[L_dec].attn_norm, nullptr, LLM_NORM_RMS, L_dec);
-        cb(cur, "attn_norm", L_dec);
-        build_comp_kv_write(model, inp_dsv4, cur, L_dec);
-        build_comp_kv_mirrors(model, inp_dsv4, L_dec);
-    }
-
-    // 4) Decoder pyramid loop (used for DEC_ONLY and pruned FULL; unpruned FULL already ran split_dec == n_layer above)
+    // 3) Decoder pyramid loop (DEC_ONLY; FULL already ran all layers above)
     int32_t in_start = 0;
-    const int dec_beg = ced_mode == LLAMA_DSV4_CED_DEC_ONLY ? L_dec : split_dec;
+    const int dec_beg = ced_mode == LLAMA_DSV4_CED_DEC_ONLY ? L_dec : enc_end;
     for (int il = dec_beg; il < n_layer; ++il) {
         const auto & layer = model.layers[il];
 
@@ -1440,7 +1427,7 @@ llama_model_deepseek41::graph::graph(const llm_graph_params & params) :
         cb(logits, "ffn_moe_logits", il);
 
         ggml_tensor * exp_probs_b = layer.ffn_exp_probs_b;
-        const bool all_vl = ced_mode == LLAMA_DSV4_CED_DEC_ONLY ? ced.dec_all_vl : (ubatch.embd != nullptr);
+        const bool all_vl = ced.dec_all_vl;
         if (!rbi_o && all_vl && layer.ffn_exp_probs_b_vl) {
             exp_probs_b = layer.ffn_exp_probs_b_vl;
         }
@@ -1483,7 +1470,7 @@ llama_model_deepseek41::graph::graph(const llm_graph_params & params) :
         cb(inpL, "l_out", il);
     }
 
-    // 5) Output head
+    // 4) Output head
     res->ced_skip_layer_inp = ced.li_start >= (int32_t) ubatch.n_seq_tokens;
     if (!res->ced_skip_layer_inp && ced_mode == LLAMA_DSV4_CED_DEC_ONLY) {
         for (size_t il = 0; il < cparams.embeddings_layer_inp.size(); ++il) {
