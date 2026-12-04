@@ -1388,6 +1388,12 @@ llama_kv_cache_dsv4::llama_kv_cache_dsv4(
     hparams_hca.n_layer_nextn = 0;
     hparams_lid.n_layer_nextn = 0;
 
+    // -ctk mxfp8: DeepSeek's reference KV formats, the window in MXFP8 and the compressed rows in NVFP4
+    if (type_k == GGML_TYPE_MXFP8 && model.arch != LLM_ARCH_DEEPSEEK41) {
+        throw std::runtime_error("the mxfp8 K cache (DeepSeek reference formats) is implemented for DeepSeek-V4.1 only");
+    }
+    const ggml_type type_k_comp = type_k == GGML_TYPE_MXFP8 ? GGML_TYPE_NVFP4 : type_k;
+
     LLAMA_LOG_INFO("%s: creating DSV4 raw KV cache\n", __func__);
 
     dsv4_make_k_only(hparams_raw);
@@ -1521,7 +1527,7 @@ llama_kv_cache_dsv4::llama_kv_cache_dsv4(
             __func__, dsv4_comp_size(kv_size, ratio_csa));
 
     kv_csa = std::make_unique<llama_kv_cache>(
-            model, no_alloc, hparams_csa, type_k, type_v,
+            model, no_alloc, hparams_csa, type_k_comp, type_v,
             v_trans, offload, unified_compressed, GGML_PAD(dsv4_comp_size(kv_size, ratio_csa) + 1, 256u), n_seq_max,
             0, LLAMA_SWA_TYPE_NONE, nullptr, filter_csa, nullptr, nullptr);
 
@@ -1529,7 +1535,7 @@ llama_kv_cache_dsv4::llama_kv_cache_dsv4(
             __func__, dsv4_comp_size(kv_size, ratio_hca));
 
     kv_hca = std::make_unique<llama_kv_cache>(
-            model, no_alloc, hparams_hca, type_k, type_v,
+            model, no_alloc, hparams_hca, type_k_comp, type_v,
             v_trans, offload, unified_compressed, GGML_PAD(dsv4_comp_size(kv_size, ratio_hca) + 1, 256u), n_seq_max,
             0, LLAMA_SWA_TYPE_NONE, nullptr, filter_hca, nullptr, nullptr);
 
@@ -1537,7 +1543,7 @@ llama_kv_cache_dsv4::llama_kv_cache_dsv4(
             __func__, dsv4_comp_size(kv_size, ratio_csa));
 
     kv_lid = std::make_unique<llama_kv_cache>(
-            model, no_alloc, hparams_lid, type_k, type_v,
+            model, no_alloc, hparams_lid, type_k_comp, type_v,
             v_trans, offload, unified_compressed, GGML_PAD(dsv4_comp_size(kv_size, ratio_csa) + 1, 256u), n_seq_max,
             0, LLAMA_SWA_TYPE_NONE, nullptr, filter_lid, nullptr, nullptr);
 

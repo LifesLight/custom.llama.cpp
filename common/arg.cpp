@@ -283,6 +283,7 @@ const std::vector<ggml_type> kv_cache_types = {
     GGML_TYPE_F16,
     GGML_TYPE_BF16,
     GGML_TYPE_F8_E4M3,
+    GGML_TYPE_MXFP8, // DeepSeek-V4: the reference formats (fp8 window, fp4 compressed rows)
     GGML_TYPE_Q8_0,
     GGML_TYPE_Q4_0,
     GGML_TYPE_Q4_1,
@@ -2510,6 +2511,7 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
         string_format(
             "KV cache data type for K\n"
             "allowed values: %s\n"
+            "(mxfp8: DeepSeek-V4 only, the reference KV formats: window MXFP8, compressed rows NVFP4)\n"
             "(default: %s)",
             get_all_kv_cache_types().c_str(),
             ggml_type_name(params.cache_type_k)

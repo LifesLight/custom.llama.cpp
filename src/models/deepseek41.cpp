@@ -755,7 +755,7 @@ ggml_tensor * llama_model_deepseek41::graph::build_attention41(
             ggml_tensor * k_idxs_k = ks > 0 ? ggml_view_1d(ctx0, k_idxs, nk, (size_t) ks * ggml_element_size(k_idxs)) : k_idxs;
             ggml_build_forward_expand(gf, inp_attn->mctx->cpy_k(ctx0, kv, k_idxs_k, il));
             ggml_tensor * raw_mask = raw_mask_o ? raw_mask_o : inp_attn->self_attn_mask.raw;
-            ggml_tensor * k        = inp_attn->mctx->get_k(ctx0, il);
+            ggml_tensor * k        = llama_dsv4_kv_f16(ctx0, inp_attn->mctx->get_k(ctx0, il));
             out = build_attn_mha(q, k, k, nullptr, raw_mask, nullptr, layer.attn_sinks, nullptr, 0, kq_scale, il);
             if (k_rot) {
                 out = llama_mul_mat_hadamard(ctx0, out, k_rot);
@@ -780,7 +780,9 @@ ggml_tensor * llama_model_deepseek41::graph::build_attention41(
                     comp_all->nb[1], comp_all->nb[2], comp_all->nb[3], ggml_row_size(comp_all->type, n_embd_head));
             // the fused indexer reads the strided view in place, the unfused path needs it contiguous; CUDA has no same-type copy of quantized views, so dequantize them
             const bool fused_idx = sparse && cparams.fused_lid && comp_mask->type == GGML_TYPE_F16;
-            if (ggml_is_quantized(ik->type)) {
+            if (ik->type == GGML_TYPE_NVFP4) {
+                ik = ggml_cast(ctx0, ik, GGML_TYPE_F16); // the reference format: no indexer kernel reads it
+            } else if (ggml_is_quantized(ik->type)) {
                 ik = ggml_cast(ctx0, ik, GGML_TYPE_F32);
             } else if (!fused_idx) {
                 ik = ggml_cont(ctx0, ik);
@@ -897,7 +899,7 @@ ggml_tensor * llama_model_deepseek41::graph::build_attention41(
         ggml_tensor * k_idxs_k = ks > 0 ? ggml_view_1d(ctx0, k_idxs, nk, (size_t) ks * ggml_element_size(k_idxs)) : k_idxs;
         ggml_build_forward_expand(gf, inp_attn->mctx->cpy_k(ctx0, kv, k_idxs_k, il));
 
-        ggml_tensor * raw_k    = inp_attn->mctx->get_k(ctx0, il);
+        ggml_tensor * raw_k    = llama_dsv4_kv_f16(ctx0, inp_attn->mctx->get_k(ctx0, il));
         ggml_tensor * raw_mask = raw_mask_o ? raw_mask_o : inp_attn->self_attn_mask.raw;
 
         const int64_t k_sel    = top_k->ne[0];
@@ -987,6 +989,9 @@ ggml_tensor * llama_model_deepseek41::graph::build_attention41(
                 if (comp_k->type != raw_k->type) {
                     comp_k = ggml_cast(ctx0, comp_k, raw_k->type);
                 }
+            } else if (ggml_is_quantized(comp_k->type) && !ggml_is_quantized(raw_k->type)) {
+                // NVFP4 rows (the reference formats) next to the F16 window
+                comp_k = ggml_cast(ctx0, comp_k, raw_k->type);
             } else if (ggml_is_quantized(comp_k->type)) {
                 // quantized cache without rotation (LLAMA_ATTN_ROT_DISABLE=1): via F32 for the same reason
                 comp_k = ggml_cast(ctx0, ggml_cast(ctx0, comp_k, GGML_TYPE_F32), raw_k->type);

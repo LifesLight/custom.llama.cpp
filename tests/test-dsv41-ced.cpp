@@ -289,6 +289,10 @@ static llama_context_ptr make_ctx(
         ggml_backend_sched_eval_callback cb_eval = nullptr,
         void * cb_eval_user_data = nullptr) {
     set_env_str("LLAMA_DSV41_CED", ced_enabled ? "1" : "0");
+    // TEST_DSV41_TYPE_K=mxfp8 runs every scenario with the reference KV formats
+    if (const char * tk = getenv("TEST_DSV41_TYPE_K"); tk && type_k == GGML_TYPE_F16 && std::string(tk) == "mxfp8") {
+        type_k = GGML_TYPE_MXFP8;
+    }
     llama_context_params cp = llama_context_default_params();
     cp.n_ctx           = 512 * n_seq_max;
     cp.n_batch         = n_batch;
@@ -483,8 +487,11 @@ static void run_suite_for_device(ggml_backend_dev_t dev, const char * dev_name, 
     const uint32_t n_embd  = (uint32_t) llama_model_n_embd(model.get());
     g_worst_abs  = 0.0f;
     g_worst_nmse = 0.0;
-    g_tol_nmse   = is_gpu ? 2e-5 : 1e-6;
-    const float tol = is_gpu ? 2e-3f : 1e-4f;
+    // TEST_DSV41_TOL_MUL scales both tolerances: FP4 KV rows round at boundaries, so two exact paths whose floats
+    // differ in the last bits can store different codes
+    const float tol_mul = getenv("TEST_DSV41_TOL_MUL") ? (float) atof(getenv("TEST_DSV41_TOL_MUL")) : 1.0f;
+    g_tol_nmse   = (is_gpu ? 2e-5 : 1e-6) * tol_mul;
+    const float tol = (is_gpu ? 2e-3f : 1e-4f) * tol_mul;
 
     // 1. Long prompt P=200, n_ubatch=16 (< 43): multi-chunk ENC_ONLY + multi-chunk DEC_ONLY (single batch & split batch)
     {

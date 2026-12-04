@@ -334,10 +334,11 @@ llama_kv_cache::llama_kv_cache(
                     model.attn_rot ? "LLAMA_ATTN_ROT_DISABLE" : "llama_model_set_attn_rot");
         }
 
+        // MXFP8 and NVFP4 are DeepSeek-V4's reference KV formats, which quantize the unrotated K
         bool attn_rot_k =
             !attn_rot_disable &&
             n_embd_head_k_all > 0 &&
-            ggml_is_quantized(type_k) &&
+            ggml_is_quantized(type_k) && type_k != GGML_TYPE_MXFP8 && type_k != GGML_TYPE_NVFP4 &&
             hparams.n_embd_head_k() % 64 == 0;
 
         // always create Hadamard rotation tensors for DeepSeek lightning indexers

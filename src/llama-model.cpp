@@ -3269,10 +3269,11 @@ llama_memory_i * llama_model::create_memory(const llama_memory_params & params, 
                         return il >= (int32_t) hparams.n_layer();
                     };
 
+                    // the MTP layer attends through build_attn (FA reads its K directly): keep the reference formats to the main cache
                     res = new llama_kv_cache_iswa(
                             *this,
                             params.no_alloc,
-                            params.type_k,
+                            params.type_k == GGML_TYPE_MXFP8 ? GGML_TYPE_F16 : params.type_k,
                             params.type_v,
                             !cparams.flash_attn,
                             cparams.offload_kqv,
