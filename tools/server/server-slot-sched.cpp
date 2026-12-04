@@ -385,6 +385,15 @@ server_slot_plan server_slot_sched::select(const std::vector<server_slot_info> &
 
             SLT_TRC(slot, " - checking sim = %.3f (%zu/%zu) > %.3f\n", f_sim_cur, lcp_len, task.tokens.size(), slot_prompt_similarity);
 
+            // with several slots, a few shared tokens (the start of the chat template) are no reason to take the slot of
+            // another chat: a short prompt would replace it to reuse almost nothing (and, with an SWA rollback, replay
+            // those tokens in a pass of their own). an empty or the least recently used slot takes the task instead.
+            // a short prompt that is mostly the slot's (a regenerated reply of a short chat) keeps it
+            if (slots.size() > 1 && task.id_slot == -1 && lcp_len < 256 && f_sim_cur < 0.5f) {
+                SLT_TRC(slot, " - skipping, only %zu tokens in common\n", lcp_len);
+                continue;
+            }
+
             // select the current slot if the criteria match
             if (f_sim_cur > f_sim_best && f_sim_cur > slot_prompt_similarity) {
                 f_sim_best = f_sim_cur;
