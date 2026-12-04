@@ -1599,21 +1599,26 @@ private:
     // ubatch_auto: before the batches of the prompts, the cells they end at, and the device memory the projector
     // takes back when it is restored for a media chunk of a prompt
     void update_ubatch_hints() {
-        // the slots with a prompt (they run together, the longest one bounds the cells), else all of them
+        // the slots with a prompt (they run together, the longest one bounds the cells), else all of them. a prompt
+        // that is all in the batch (DONE_PROMPT) still runs with the others
         uint32_t n_hint = 0;
         uint32_t n_hint_prompt = 0;
         std::vector<llama_seq_id> seqs_prompt;
+        std::vector<uint32_t>     ends_prompt;
         for (const auto & slot : slots) {
             if (slot.is_processing() && slot.task) {
                 const uint32_t n = (uint32_t) std::max<size_t>(slot.task->n_tokens(), slot.prompt.n_tokens());
                 n_hint += n;
-                if (!use_mixed_batch() && (slot.state == SLOT_STATE_STARTED || slot.state == SLOT_STATE_PROCESSING_PROMPT)) {
+                if (!use_mixed_batch() && (slot.state == SLOT_STATE_STARTED || slot.state == SLOT_STATE_PROCESSING_PROMPT ||
+                            slot.state == SLOT_STATE_DONE_PROMPT)) {
                     seqs_prompt.push_back(slot.id);
+                    ends_prompt.push_back(n);
                     n_hint_prompt = std::max(n_hint_prompt, n);
                 }
             }
         }
-        llama_set_prompt_hint(ctx_tgt, seqs_prompt.data(), (int32_t) seqs_prompt.size(), seqs_prompt.empty() ? n_hint : n_hint_prompt);
+        llama_set_prompt_hint(ctx_tgt, seqs_prompt.data(), ends_prompt.data(), (int32_t) seqs_prompt.size(),
+                seqs_prompt.empty() ? n_hint : n_hint_prompt);
 
         if (mctx != nullptr && !mmproj_resident) {
             const bool restore_ahead = mtmd_device_memory_released(mctx) && std::any_of(slots.begin(), slots.end(), slot_has_media_ahead);

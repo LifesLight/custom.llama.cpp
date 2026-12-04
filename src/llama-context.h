@@ -501,13 +501,14 @@ private:
     uint32_t ubatch_min_embd   = 0;     // llama_set_n_ubatch_min_embd
     uint32_t ubatch_hint       = 0;     // llama_set_prompt_hint
     std::vector<llama_seq_id> ubatch_seqs; // and the sequences of the prompts (they prefill together)
+    std::vector<uint32_t> ubatch_seq_ends; // and where each of their prompts ends (empty: unknown)
     uint32_t ubatch_res_seqs   = 0;     // the sequences the prompt workspace is reserved for
     uint32_t ubatch_need       = 0;     // cells the next prompt reservation plans for, 0 = the full context
     uint32_t ubatch_need_end   = 0;     // cells at the end of the prompt: how far that reservation may cover
     uint32_t ubatch_need_min   = 0;     // smallest ubatch of the next prompt reservation
     uint64_t ubatch_need_used  = 0;     // cells in use when it is planned
     uint64_t ubatch_need_tok   = 0;     // the cells at the end of the prompt, not padded
-    uint64_t ubatch_need_left  = 0;     // tokens left of the prompt when it is planned, 0 = unknown
+    uint64_t ubatch_need_left  = 0;     // rows left of the prompt when it is planned, 0 = unknown
     bool     ubatch_need_plan  = false; // the first reservation of a prompt: staged or for its end
     bool     ubatch_probe      = false; // reserving for ubatch_prepare(): the caller cuts its batch at the ubatch
     uint32_t ubatch_res_cells  = 0;     // cells the current prompt reservation plans for, 0 = the full context
@@ -558,12 +559,17 @@ private:
     // prompt: the longest sequence of the prompt hint (with several sequences, a stream each), the cells a prompt
     // reservation plans for
     uint64_t cells_used(bool prompt = false) const;
+    uint64_t rows_left(uint64_t used) const;
     // main, mtp or draft
     const char * log_name() const;
 
 public:
-    void set_prompt_hint(const llama_seq_id * seqs, int32_t n_seqs, uint32_t n_tokens) {
+    void set_prompt_hint(const llama_seq_id * seqs, const uint32_t * ends, int32_t n_seqs, uint32_t n_tokens) {
         ubatch_seqs.assign(seqs, seqs + std::max(0, n_seqs));
+        ubatch_seq_ends.clear();
+        if (ends) {
+            ubatch_seq_ends.assign(ends, ends + std::max(0, n_seqs));
+        }
         ubatch_hint = n_tokens;
     }
     void set_device_reserve(ggml_backend_dev_t dev, size_t size) { ubatch_dev_reserve[dev] = size; }

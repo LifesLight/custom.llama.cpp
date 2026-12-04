@@ -1488,7 +1488,7 @@ static void run_suite_for_device(ggml_backend_dev_t dev, const char * dev_name, 
             n_max = std::max(n_max, n_prompt[s]);
         }
         llama_memory_seq_stream_swap(llama_get_memory(ctx_np.get()), 1, 2);
-        llama_set_prompt_hint(ctx_np.get(), group.data(), (int32_t) group.size(), n_max);
+        llama_set_prompt_hint(ctx_np.get(), group.data(), nullptr, (int32_t) group.size(), n_max);
         std::vector<uint32_t> done(n_seq, 0);
         std::vector<int32_t>  out_idx(n_seq, -1);
         while (true) {

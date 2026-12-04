@@ -986,8 +986,10 @@ llama_ubatch llama_batch_allocr::split_equal_pad(uint32_t n_ubatch, uint32_t n_k
     }
     const uint32_t n_seqs = (uint32_t) seqs.size();
     const uint32_t L = std::min(n_ubatch/n_seqs, n_max);
+    // a short sequence padded to a long one only pays off when the padding finishes all of them in this ubatch (one
+    // pass less): otherwise the long one needs another ubatch anyway, and the split without padding takes no more
     if (L == 0 || (n_keep_tail > 0 && L <= n_keep_tail && n_max > L) ||
-            (n_seqs > 1 && n_min <= 256 && L > 512 && L > 4*n_min)) {
+            (n_seqs > 1 && n_min <= 256 && L > 512 && L > 4*n_min && n_max > L)) {
         return split_equal(n_ubatch, true, n_keep_tail, seq_map);
     }
 

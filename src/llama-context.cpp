@@ -1282,6 +1282,25 @@ void llama_context::prefill_end() {
 
 }
 
+// the rows of the ubatches the rest of the prompt needs: its tokens, but DSV4 runs the prompts of sequences in streams
+// of their own side by side, each padded to the longest (llama_batch_allocr::split_equal_pad)
+uint64_t llama_context::rows_left(uint64_t used) const {
+    const uint64_t left = ubatch_need_tok > used ? ubatch_need_tok - used : 0;
+    if (!get_kv_dsv4() || ubatch_seq_ends.size() < 2 || memory->seq_stream(ubatch_seqs[0]) < 0) {
+        return left;
+    }
+    uint64_t n = 0;
+    uint64_t longest = 0;
+    for (size_t i = 0; i < ubatch_seqs.size(); ++i) {
+        const uint64_t pos = (uint64_t) (memory->seq_pos_max(ubatch_seqs[i]) + 1);
+        if (ubatch_seq_ends[i] > pos) {
+            n++;
+            longest = std::max<uint64_t>(longest, ubatch_seq_ends[i] - pos);
+        }
+    }
+    return n > 1 ? std::max(left, n*longest) : left;
+}
+
 bool llama_context::sched_reserve_for_batch(uint32_t n_tokens, bool media, bool startup_probe, bool force_large, uint32_t n_seqs) {
     const bool small = !force_large && !startup_probe && sched_decode_workspace > 0 && !cparams.training &&
         n_tokens <= sched_decode_workspace*std::max(1u, n_seqs);
@@ -1380,7 +1399,7 @@ bool llama_context::sched_reserve_for_batch(uint32_t n_tokens, bool media, bool 
         const bool covered = ubatch_res_valid && used >= ubatch_res_used && !tail && ubatch_res_seqs == n_seqs_reserve() &&
             (ubatch_res_cells == 0 || (need > 0 && need <= ubatch_res_cells)) &&
             cparams.n_ubatch >= std::min(need_min, ubatch_max) &&
-            (!ubatch_res_short || ubatch_need_tok - used <= cparams.n_ubatch);
+            (!ubatch_res_short || rows_left(used) <= cparams.n_ubatch);
         if (sched_need_reserve || !covered) {
             if (!sched_need_reserve) {
                 LLAMA_LOG_DEBUG("%s: ubatch_auto: the prompt needs %s cells (reserved: %s), reserving again\n", __func__,
@@ -1396,7 +1415,7 @@ bool llama_context::sched_reserve_for_batch(uint32_t n_tokens, bool media, bool 
             ubatch_need_plan = !ubatch_res_valid || used < ubatch_res_used;
             ubatch_need_used = used;
             // a reservation without a batch (the CED decoder flush) does not know what it will run
-            ubatch_need_left = memory && n_tokens > 0 ? ubatch_need_tok - used : 0;
+            ubatch_need_left = memory && n_tokens > 0 ? rows_left(used) : 0;
         }
     }
 
@@ -8160,8 +8179,8 @@ int32_t llama_ubatch_measure(llama_context * ctx, uint32_t n_cells, uint32_t n_u
     return ctx->ubatch_measure(n_cells, n_ubatch, devs, sizes, n_max);
 }
 
-void llama_set_prompt_hint(llama_context * ctx, const llama_seq_id * seqs, int32_t n_seqs, uint32_t n_tokens) {
-    ctx->set_prompt_hint(seqs, n_seqs, n_tokens);
+void llama_set_prompt_hint(llama_context * ctx, const llama_seq_id * seqs, const uint32_t * ends, int32_t n_seqs, uint32_t n_tokens) {
+    ctx->set_prompt_hint(seqs, ends, n_seqs, n_tokens);
 }
 
 void llama_set_device_reserve(llama_context * ctx, ggml_backend_dev_t dev, size_t size) {
