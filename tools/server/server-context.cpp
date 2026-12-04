@@ -1052,6 +1052,7 @@ static int encode_mtmd_chunk(const server_slot & slot, mtmd::batch_ptr & mbatch,
     {
         llama_monitor_event ev = {};
         ev.type   = LLAMA_MONITOR_EV_MEDIA;
+        ev.flags  = (uint16_t) slot.id;
         ev.t_us   = t_enc_us;
         ev.dur_us = llama_monitor_now_us() - t_enc_us;
         ev.n[1]   = n_added;

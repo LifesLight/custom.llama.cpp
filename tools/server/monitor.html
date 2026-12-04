@@ -376,7 +376,18 @@ function laneOf(e) {
   }
   return null;
 }
-const evColor = (e, key) => css(LANE_COLOR[key] || "--dim");
+// every slot has a color of its own, its blocks in all lanes take it (several slots in a block: a band each)
+const SLOT_COLS = ["#8fa3b8", "#b3a17e", "#93ab92", "#ad8f9c", "#86aaa8", "#a99f74", "#9d94b8", "#b39582"];
+const slotCol = (sid) => SLOT_COLS[Math.max(0, sid) % SLOT_COLS.length];
+// the slot of an event, null if it has several or none
+function evSlot(e) {
+  if (e.ty === T.UBATCH) { const s = ubSlots(e); return s.length <= 1 ? (s.length ? s[0].slot : 0) : null; }
+  if (e.ty === T.RUN)    { const s = runSlotIds(e); return s.length <= 1 ? (s.length ? s[0] : 0) : null; }
+  if (e.ty === T.MEDIA)  return e.fl || 0;
+  return null;
+}
+const evColor = (e, key) => { const s = evSlot(e); return s !== null ? slotCol(s) : css(LANE_COLOR[key] || "--dim"); };
+const REJ_SHADE = "rgba(15, 16, 19, 0.5)"; // over the rejected drafts of a decode step
 const markColor = (e) => css(e.k === 1 || e.k === 3 ? "--mark-rest" : "--mark-save");
 
 // ---- Events & Stream ----
@@ -906,24 +917,27 @@ function getSwaStripe(g) {
   return swaStripePat;
 }
 
-let padStripePat = null;
-function getPadStripe(g) {
-  if (!padStripePat) {
+// padding rows: dark stripes in the color of their slot
+const padStripePats = {};
+function getPadStripe(g, col) {
+  if (!padStripePats[col]) {
     const p = document.createElement("canvas");
     p.width = p.height = 6;
     const pg = p.getContext("2d");
+    pg.fillStyle = col;
+    pg.fillRect(0, 0, 6, 6);
     pg.fillStyle = "rgba(15, 16, 19, 0.55)";
     pg.fillRect(0, 0, 6, 6);
-    pg.strokeStyle = "rgba(255, 255, 255, 0.22)";
-    pg.lineWidth = 1.2;
+    pg.strokeStyle = col;
+    pg.lineWidth = 1.4;
     pg.beginPath();
     pg.moveTo(-1, 7); pg.lineTo(7, -1);
     pg.moveTo(-1, 1); pg.lineTo(1, -1);
     pg.moveTo(5, 7);  pg.lineTo(7, 5);
     pg.stroke();
-    padStripePat = g.createPattern(p, "repeat");
+    padStripePats[col] = g.createPattern(p, "repeat");
   }
-  return padStripePat;
+  return padStripePats[col];
 }
 
 function ubSlots(e) {
@@ -962,7 +976,9 @@ function labelOf(e, short) {
   switch (e.ty) {
     case T.UBATCH: {
       const pre = e.k === 4 ? (short ? "SWA " : "SWA replay · ") : "";
-      return short ? `${pre}${e.n[0]}` : `${pre}${e.n[0]} tok` + (e.d > 0 ? ` · ${(e.n[0] / Math.max(e.d / 1000, 1e-3)).toFixed(0)}/s` : "");
+      const pad = e.x[2] || 0, real = e.n[0] - pad; // the padding rows of shorter slots are not tokens
+      return short ? `${pre}${real}` : `${pre}${real} tok` + (pad > 0 ? ` + ${pad} pad` : "") +
+        (e.d > 0 ? ` · ${(real / Math.max(e.d / 1000, 1e-3)).toFixed(0)}/s` : "");
     }
     case T.CED_DEC: return short ? `${e.n[0]}r` : `decoder pass · ${e.n[0]} rows`;
     case T.MEDIA:   return short ? `${e.n[0]}` : `${["image", "video", "audio"][e.k] || "media"} ${e.n[0]} tok`;
@@ -1245,6 +1261,8 @@ function drawTracks(W, tk, w, evs) {
     let lh = rowH(r.key);
     if (r.key === "slots") lh = S.slotIds.length * (slotRH() + 1) - 1 + 2 * SLOT_PAD;
     if (r.key === "full" && S.expandSteps) lh = Math.max(lh, S.nSlots > 1 ? Math.max(52, 16 + Math.min(S.nSlots, 8) * 16) : 52);
+    // several slots: the prompt lanes have room for a band per slot under the label (unless the row was resized)
+    if ((r.key === "enc" || r.key === "dec") && S.nSlots > 1 && !rowCfg(r.key).h) lh = 30;
     lanes.push({ key: r.key, y, h: lh });
     y += lh + 3;
   }
@@ -1299,11 +1317,11 @@ function drawTracks(W, tk, w, evs) {
               const d = s.drafts && s.drafts[sid];
               const sh = Math.max(2, (stripH - 1) * tok / mx);
               const sy0 = syTop + stripH - sh;
-              g.fillStyle = S.sel === s ? css("--sel") : css("--c-acc");
+              g.fillStyle = S.sel === s ? css("--sel") : slotCol(sid);
               g.fillRect(sx, sy0, sw, sh);
               const rej = d ? Math.max(0, d.drafted - d.acc) : 0;
               if (rej > 0 && S.sel !== s) {
-                g.fillStyle = evColor(e, key);
+                g.fillStyle = REJ_SHADE;
                 g.fillRect(sx, sy0, sw, sh * rej / tok);
               }
               if (sw > 14 && sh >= 9) {
@@ -1320,10 +1338,10 @@ function drawTracks(W, tk, w, evs) {
             const sx = tk.xOfT(s.t), sw = Math.max(1.5, tk.xOfT(s.t + s.d) - sx - 0.8);
             const sh = Math.max(4, (bh - 14) * s.n[0] / mx);
             const sy0 = by0 + bh - sh - 1;
-            g.fillStyle = S.sel === s ? css("--sel") : css("--c-acc");
+            g.fillStyle = S.sel === s ? css("--sel") : evColor(e, key);
             g.fillRect(sx, sy0, sw, sh);
             if (rejected(s) && S.sel !== s) { // the rejected drafts, from the top
-              g.fillStyle = evColor(e, key);
+              g.fillStyle = REJ_SHADE;
               g.fillRect(sx, sy0, sw, sh * rejected(s) / s.n[0]);
             }
             if (sw > 14 && sh > 10) {
@@ -1351,13 +1369,21 @@ function drawTracks(W, tk, w, evs) {
         }
         TL.rects.push([x1, by0, Math.max(bw, 4), bh, e, null]);
       } else {
-        // one block per ubatch, also when slots share it (the slots lane shows their parts, the inspector their tokens)
+        // one block per ubatch. its height is its rows: a band per slot, the real rows of the slot on top, its
+        // padding hatched under them (only the end of a block is a vertical edge)
         {
           g.fillRect(x1, by0, bw, bh);
-          if (e.ty === T.UBATCH && e.x[2] > 0 && e.n[0] > 0) {
-            const pw = bw * Math.min(1, e.x[2] / e.n[0]);
-            g.fillStyle = getPadStripe(g);
-            g.fillRect(x1, by0, pw, bh);
+          const bands = e.ty === T.UBATCH ? ubSlots(e) : [];
+          const rows = bands.reduce((a, b) => a + b.tok, 0);
+          if (rows > 0 && (bands.length > 1 || bands.some((b) => b.pad > 0))) {
+            let yy = by0;
+            for (const b of bands) {
+              const hb = bh * b.tok / rows, col = slotCol(b.slot);
+              const hr = b.pad > 0 ? Math.max(Math.min(2, hb), hb * (b.tok - b.pad) / b.tok) : hb;
+              g.fillStyle = col; g.fillRect(x1, yy, bw, hr);
+              if (b.pad > 0) { g.fillStyle = getPadStripe(g, col); g.fillRect(x1, yy + hr, bw, hb - hr); }
+              yy += hb;
+            }
           }
           if (e.ty === T.UBATCH && e.k === 4) {
             g.fillStyle = getSwaStripe(g);
@@ -1440,7 +1466,7 @@ function drawSlots(g, tk, W, ly, items, decs) {
   };
   for (const q of S.reqs) span(q.fl, q.t, q.t + q.d);
   for (const [slot, t] of Object.entries(S.reqOpen)) span(+slot, t, S.now);
-  const pCol = css("--c-enc"), dCol = css("--c-slot");
+  // a prompt in the color of its slot, a generation dimmer
   g.font = `9px ${css("--mono")}`;
   for (const b of slotBlocks(items, decs)) {
     if (b.t + b.d < vt0 || b.t > vt1) continue;
@@ -1448,8 +1474,10 @@ function drawSlots(g, tk, W, ly, items, decs) {
     if (y < 0) continue;
     const bw = Math.max(1.5, x2 - x1 - 0.5);
     const sel = S.sel && S.sel.first === b.first;
-    g.fillStyle = sel ? css("--sel") : b.k === 0 ? pCol : dCol;
+    g.fillStyle = sel ? css("--sel") : slotCol(b.fl);
+    g.globalAlpha = sel || b.k === 0 ? 1 : 0.6;
     g.fillRect(x1, y, bw, rh);
+    g.globalAlpha = 1;
     if (rh >= 9) {
       const txt = b.k === 0 ? `${b.n[2]} tok` + (b.n[0] < b.n[2] ? ` (${b.n[0]} new)` : "") : `${b.n[1]} tok`;
       const vx = Math.max(LW, x1), vw = Math.min(tk.xOfT(vt1), x1 + bw) - vx;
@@ -1470,8 +1498,6 @@ const GRAPHS = {
   tier: { series: [["up", "--gpu", "into the tier (up)"], ["seed", "--seed", "seeding"], ["down", "--ram", "out to RAM (down)"]] },
   wait: { series: [["stall", "--demand", "read stall"], ["hit", "--fg-hi", "read-ahead hit %", true]] },
 };
-
-const SLOT_COLS = ["#62a8d8", "#d68c54", "#7fc48a", "#c47fb8", "#d4be5b", "#5bc4c0", "#e07070", "#a68be0"];
 
 // KV cells: in use (area) and mapped (line), plus per-slot step lines when multi-slot data is present
 function drawKv(g, tk, w, y0, gh) {
@@ -1520,7 +1546,7 @@ function drawKv(g, tk, w, y0, gh) {
     for (const sid of slotIds) {
       const arr = S.kvSlot[sid];
       if (!arr || !arr.length) continue;
-      const col = SLOT_COLS[sid % SLOT_COLS.length];
+      const col = slotCol(sid);
       g.strokeStyle = col;
       const di = withCap.indexOf(sid);
       if (di >= 0) {
