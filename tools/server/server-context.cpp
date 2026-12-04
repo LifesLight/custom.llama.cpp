@@ -6021,6 +6021,9 @@ private:
                                 // When prompting multiple slots together, do not break on a short BOS-only prefix (<= 64 tokens)
                                 // so slots stay synchronized across prefill ubatches and flush CED together.
                                 if (!(prompt_alone && prompting.size() > 1 && first_user_pos <= 64)) {
+                                    // an output at the cut: the CED decoder of these rows runs in the flush of the
+                                    // batch, with the other slots, not on its own when the checkpoint reads the state
+                                    batch.set_output(batch.size() - 1, true);
                                     break;
                                 }
                             }

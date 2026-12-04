@@ -389,6 +389,9 @@ function evSlot(e) {
 const evColor = (e, key) => { const s = evSlot(e); return s !== null ? slotCol(s) : css(LANE_COLOR[key] || "--dim"); };
 const REJ_SHADE = "rgba(15, 16, 19, 0.5)"; // over the rejected drafts of a decode step
 const markColor = (e) => css(e.k === 1 || e.k === 3 ? "--mark-rest" : "--mark-save");
+// a mark is where the state was saved or is back: the end of the event (a DS4.1 save runs the decoder rows still
+// owed first, which can take seconds)
+const markT = (m) => m.t + dur(m);
 
 // ---- Events & Stream ----
 function mkEv(a) {
@@ -1087,7 +1090,7 @@ function drawRuler(W, tk, w) {
   }
 
   for (const m of S.marks) {
-    const x = tk.xOfT(m.t);
+    const x = tk.xOfT(markT(m));
     if (x < LW || x > w) continue;
     g.fillStyle = markColor(m);
     g.beginPath(); g.moveTo(x - 4, h - 7); g.lineTo(x + 4, h - 7); g.lineTo(x, h); g.closePath(); g.fill();
@@ -1162,7 +1165,7 @@ function drawMarks(g, tk, w, h, inTracks = false) {
   const slotLane = inTracks && S.nSlots > 1 ? TL.rows.tracks.find((r) => r.key === "slots") : null;
   const rh = slotRH();
   for (const m of S.marks) {
-    const x = Math.round(tk.xOfT(m.t)) + 0.5;
+    const x = Math.round(tk.xOfT(markT(m))) + 0.5;
     if (x < LW || x > w) continue;
     const col = markColor(m);
     g.strokeStyle = col;
@@ -1423,7 +1426,7 @@ function drawTracks(W, tk, w, evs) {
   }
   drawMarks(g, tk, w, h, true);
   // hit last: the lines win over the blocks under them
-  for (const m of S.marks) TL.rects.push([tk.xOfT(m.t) - 2, 0, 5, h, m, null]);
+  for (const m of S.marks) TL.rects.push([tk.xOfT(markT(m)) - 2, 0, 5, h, m, null]);
   drawCrosshairAndBrush(g, tk, w, h);
   g.restore();
   drawRowNames(g, "tracks", h);
@@ -2519,7 +2522,7 @@ window.addEventListener("mouseup", () => {
     let hit = null;
     if (d.zone === "tracks") hit = hitTrack(d.startX, d.startY);
     else {
-      const tk = TL.lastTk, m = tk && S.marks.find((m) => Math.abs(tk.xOfT(m.t) - d.startX) <= 3);
+      const tk = TL.lastTk, m = tk && S.marks.find((m) => Math.abs(tk.xOfT(markT(m)) - d.startX) <= 3);
       if (m) hit = [0, 0, 0, 0, m, null];
     }
     if (hit) inspectEvent(hit[4], hit[5]);
