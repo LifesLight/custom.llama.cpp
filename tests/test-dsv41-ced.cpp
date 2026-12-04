@@ -1933,6 +1933,155 @@ static void run_suite_for_device(ggml_backend_dev_t dev, const char * dev_name, 
         printf("[PASS] Scenario 22: Multi-seq multi-token sparse gather decode + asymmetric seq_rm + stream swap\n");
     }
 
+    // 23. The server flow of a slot that takes over another slot's chat (prod log, -np 8): seq 0 holds a chat that a
+    //     short prompt replaces after an SWA rollback to its first tokens, while the chat moves to seq 1 through its
+    //     state (saved from a 1-stream context) and continues with text + media rows, both prompts in shared batches,
+    //     then decode together
+    {
+        set_env_str("LLAMA_DSV41_SWA_ROLLBACK", "1");
+        set_env_str("LLAMA_DSV4_PAD", "1");
+        set_env_str("LLAMA_DSV4_CED_MERGE", "1");
+        set_env_str("LLAMA_DECODE_WORKSPACE", "6");
+
+        const uint32_t L  = 170;  // the chat
+        const int32_t  P0 = 8;    // seq 0 keeps the first tokens of the chat
+        const uint32_t M0 = 37;   // and adds a short prompt
+        const uint32_t T1 = 30, E1 = 40, U1 = 25; // the chat continues: text, media rows, text
+        const uint32_t n_batch = 96;
+        auto chat = make_tokens(L, n_vocab, 2300);
+        auto suf0 = make_tokens(M0, n_vocab, 2301);
+        auto txt1 = make_tokens(T1 + U1, n_vocab, 2302);
+        auto emb1 = make_embd(E1, n_embd, 2303);
+        const uint32_t n1 = T1 + E1 + U1;
+
+        // the rows of the continuation: (is_embd, index)
+        std::vector<std::pair<bool, uint32_t>> rows1;
+        for (uint32_t i = 0; i < T1; ++i) rows1.push_back({ false, i });
+        for (uint32_t i = 0; i < E1; ++i) rows1.push_back({ true,  i });
+        for (uint32_t i = 0; i < U1; ++i) rows1.push_back({ false, T1 + i });
+
+        const auto add_row1 = [&](llama_batch_ext * b, llama_seq_id s, uint32_t i, bool out) {
+            const auto [is_emb, j] = rows1[i];
+            const int32_t idx = is_emb ? llama_batch_ext_add_embd(b, s, { emb1.data() + (size_t) j * n_embd, 1, n_embd })
+                                       : llama_batch_ext_add_token(b, s, txt1[j]);
+            GGML_ASSERT(idx >= 0);
+            const llama_pos p = (llama_pos) (L + i);
+            const llama_pos pp[4] = { p, p, p, 0 };
+            llama_batch_ext_set_pos(b, idx, pp);
+            llama_batch_ext_set_output_logits(b, idx, out);
+            return idx;
+        };
+
+        // references, each sequence alone
+        auto ctx_c = make_ctx(model.get(), true, 48, n_batch, 1, 4, true); // the chat at -np 1
+        std::vector<float> l_tmp;
+        feed_tokens_split(ctx_c.get(), chat, 0, 0, { 96u, L }, true, l_tmp, n_vocab);
+        const size_t sz_c = llama_state_seq_get_size(ctx_c.get(), 0);
+        std::vector<uint8_t> st_c(sz_c);
+        GGML_ASSERT(llama_state_seq_get_data(ctx_c.get(), st_c.data(), st_c.size(), 0) == sz_c);
+
+        auto ref1 = make_ctx(model.get(), true, 48, n_batch, 1, 4, true);
+        GGML_ASSERT(llama_state_seq_set_data(ref1.get(), st_c.data(), st_c.size(), 0) == sz_c);
+        std::vector<float> l_ref1;
+        for (uint32_t beg = 0; beg < n1; beg += n_batch/2) {
+            const uint32_t end = std::min(n1, beg + n_batch/2);
+            llama_batch_ext_ptr b(llama_batch_ext_init(ref1.get()));
+            int32_t out = -1;
+            for (uint32_t i = beg; i < end; ++i) {
+                const int32_t idx = add_row1(b.get(), 0, i, i + 1 == n1);
+                if (i + 1 == n1) out = idx;
+            }
+            GGML_ASSERT(llama_process(ref1.get(), LLAMA_PROCESS_TYPE_DECODE, b.get()) == 0);
+            if (out >= 0) {
+                l_ref1.assign(llama_get_logits_ith(ref1.get(), out), llama_get_logits_ith(ref1.get(), out) + n_vocab);
+            }
+        }
+
+        auto ref0 = make_ctx(model.get(), true, 48, n_batch, 1, 4, true);
+        std::vector<float> l_ref0;
+        {
+            std::vector<llama_token> r0(chat.begin(), chat.begin() + P0);
+            r0.insert(r0.end(), suf0.begin(), suf0.end());
+            feed_tokens_split(ref0.get(), r0, 0, 0, { (uint32_t) P0, (uint32_t) (P0 + M0) }, true, l_ref0, n_vocab);
+        }
+
+        // the server: seq 0 holds the chat, seq 1 gets it from the 1-stream state
+        auto ctx_np = make_ctx(model.get(), true, 48, n_batch, 3, 4, true);
+        feed_tokens_split(ctx_np.get(), chat, 0, 0, { 96u, L }, true, l_tmp, n_vocab);
+        GGML_ASSERT(llama_state_seq_set_data(ctx_np.get(), st_c.data(), st_c.size(), 1) == sz_c);
+
+        const uint32_t win = llama_dsv4_swa_rollback_window(ctx_np.get());
+        const int32_t idx0 = std::max<int32_t>(0, P0 - (int32_t) win);
+        common_batch rb(ctx_np.get(), P0 - idx0);
+        for (int32_t k = idx0; k < P0; ++k) {
+            rb.add(chat[k], (llama_pos) k, 0, false);
+        }
+        GGML_ASSERT(llama_dsv4_swa_rollback_replay(ctx_np.get(), 0, (llama_pos) (P0 - 1), rb.get()) == 0);
+        GGML_ASSERT(llama_memory_seq_rm(llama_get_memory(ctx_np.get()), 0, P0, -1));
+
+        // the prompts together, an equal share of each batch
+        uint32_t done0 = 0, done1 = 0;
+        int32_t out0 = -1, out1 = -1;
+        while (done0 < M0 || done1 < n1) {
+            const uint32_t n_left = (done0 < M0) + (done1 < n1);
+            const uint32_t share  = n_batch/n_left;
+            llama_batch_ext_ptr b(llama_batch_ext_init(ctx_np.get()));
+            int32_t o0 = -1, o1 = -1;
+            for (uint32_t i = done0; i < std::min(M0, done0 + share); ++i) {
+                const int32_t idx = llama_batch_ext_add_token(b.get(), 0, suf0[i]);
+                const llama_pos p = (llama_pos) (P0 + i);
+                const llama_pos pp[4] = { p, p, p, 0 };
+                llama_batch_ext_set_pos(b.get(), idx, pp);
+                llama_batch_ext_set_output_logits(b.get(), idx, i + 1 == M0);
+                if (i + 1 == M0) o0 = idx;
+            }
+            done0 = std::min(M0, done0 + share);
+            for (uint32_t i = done1; i < std::min(n1, done1 + share); ++i) {
+                const int32_t idx = add_row1(b.get(), 1, i, i + 1 == n1);
+                if (i + 1 == n1) o1 = idx;
+            }
+            done1 = std::min(n1, done1 + share);
+            GGML_ASSERT(llama_process(ctx_np.get(), LLAMA_PROCESS_TYPE_DECODE, b.get()) == 0);
+            if (o0 >= 0) {
+                out0 = o0;
+                assert_vec_close(l_ref0.data(), llama_get_logits_ith(ctx_np.get(), o0), n_vocab, tol, "23 short prompt after SWA rollback");
+            }
+            if (o1 >= 0) {
+                out1 = o1;
+                assert_vec_close(l_ref1.data(), llama_get_logits_ith(ctx_np.get(), o1), n_vocab, tol, "23 restored chat + media");
+            }
+        }
+        GGML_ASSERT(out0 >= 0 && out1 >= 0);
+
+        // decode together, the chat with drafts of unequal lengths
+        llama_pos pos0 = P0 + (llama_pos) M0, pos1 = (llama_pos) (L + n1);
+        for (uint32_t step = 0; step < 4; ++step) {
+            const uint32_t k1 = step % 2 ? 3 : 1;
+            common_batch b_np(ctx_np.get()), b0(ref0.get()), b1(ref1.get());
+            const llama_token t0 = (llama_token) ((step*19 + 5) % n_vocab);
+            b_np.add(t0, pos0, 0, true);
+            b0.add(t0, pos0, 0, true);
+            for (uint32_t i = 0; i < k1; ++i) {
+                const llama_token t1 = (llama_token) ((step*23 + i*7 + 9) % n_vocab);
+                b_np.add(t1, pos1 + (llama_pos) i, 1, true);
+                b1.add(t1, pos1 + (llama_pos) i, 0, true);
+            }
+            GGML_ASSERT(llama_process(ctx_np.get(), LLAMA_PROCESS_TYPE_DECODE, b_np.get()) == 0);
+            GGML_ASSERT(llama_process(ref0.get(),   LLAMA_PROCESS_TYPE_DECODE, b0.get())   == 0);
+            GGML_ASSERT(llama_process(ref1.get(),   LLAMA_PROCESS_TYPE_DECODE, b1.get())   == 0);
+            char lbl[96];
+            snprintf(lbl, sizeof(lbl), "23 decode step %u seq 0", step);
+            assert_vec_close(llama_get_logits_ith(ref0.get(), 0), llama_get_logits_ith(ctx_np.get(), 0), n_vocab, tol, lbl);
+            for (uint32_t i = 0; i < k1; ++i) {
+                snprintf(lbl, sizeof(lbl), "23 decode step %u seq 1 token %u", step, i);
+                assert_vec_close(llama_get_logits_ith(ref1.get(), (int32_t) i), llama_get_logits_ith(ctx_np.get(), (int32_t) (1 + i)), n_vocab, tol, lbl);
+            }
+            pos0 += 1;
+            pos1 += (llama_pos) k1;
+        }
+        printf("[PASS] Scenario 23: chat moved by state to another seq + media, short prompt after SWA rollback, together\n");
+    }
+
     set_env_str("LLAMA_DSV4_PAD", nullptr);
     set_env_str("LLAMA_DSV4_CED_MERGE", nullptr);
     set_env_str("LLAMA_DECODE_WORKSPACE", nullptr);
