@@ -614,6 +614,37 @@ void dequantize_row_nvfp4(const block_nvfp4 * GGML_RESTRICT x, float * GGML_REST
     }
 }
 
+// DeepSeek-V4 reference rule (inference/kernel.py act_quant, scale_fmt ue8m0): amax at least 1e-4, scale the power of
+// two 2^ceil(log2(amax/448)), values clamped to +-448 and rounded to nearest even E4M3
+void quantize_row_mxfp8_ref(const float * GGML_RESTRICT x, block_mxfp8 * GGML_RESTRICT y, int64_t k) {
+    static const int qk = QK_MXFP8;
+
+    assert(k % qk == 0);
+
+    const int64_t nb = k / qk;
+
+    for (int64_t i = 0; i < nb; i++) {
+        float amax = 1e-4f;
+        for (int j = 0; j < qk; ++j) {
+            amax = fmaxf(amax, fabsf(x[i*qk + j]));
+        }
+
+        // ceil(log2(t)) from the bits, as the reference's fast_log2_ceil
+        const float t = amax*(1.0f/448.0f);
+        uint32_t bits;
+        memcpy(&bits, &t, sizeof(bits));
+        const int e = (int) ((bits >> 23) & 0xFF) - 127 + ((bits & 0x7FFFFF) != 0);
+
+        y[i].e = (uint8_t) (e + 127);
+        const float inv = ldexpf(1.0f, -e); // exact: a power of two
+
+        for (int j = 0; j < qk; ++j) {
+            const float v = fminf(fmaxf(x[i*qk + j]*inv, -448.0f), 448.0f);
+            y[i].qs[j] = ggml_fp32_to_f8_e4m3(v);
+        }
+    }
+}
+
 void dequantize_row_mxfp8(const block_mxfp8 * GGML_RESTRICT x, float * GGML_RESTRICT y, int64_t k) {
     static const int qk = QK_MXFP8;
 
@@ -2336,6 +2367,12 @@ size_t quantize_nvfp4(const float * GGML_RESTRICT src, void * GGML_RESTRICT dst,
     GGML_UNUSED(quant_weights);
     quantize_row_nvfp4_ref(src, dst, (int64_t)nrow*n_per_row);
     return nrow * ggml_row_size(GGML_TYPE_NVFP4, n_per_row);
+}
+
+size_t quantize_mxfp8(const float * GGML_RESTRICT src, void * GGML_RESTRICT dst, int64_t nrow, int64_t n_per_row, const float * quant_weights) {
+    GGML_UNUSED(quant_weights);
+    quantize_row_mxfp8_ref(src, dst, (int64_t)nrow*n_per_row);
+    return nrow * ggml_row_size(GGML_TYPE_MXFP8, n_per_row);
 }
 
 size_t quantize_f8_e4m3(const float * GGML_RESTRICT src, void * GGML_RESTRICT dst, int64_t nrow, int64_t n_per_row, const float * quant_weights) {

@@ -119,6 +119,31 @@ static __device__ __forceinline__ void dequantize_q8_0(const void * vx, const in
     v.y *= d;
 }
 
+// two neighbouring values (iqs even) for QR 1 callers
+static __device__ __forceinline__ void dequantize_mxfp8(const void * vx, const int64_t ib, const int iqs, float2 & v){
+    const block_mxfp8 * x = (const block_mxfp8 *) vx;
+
+    const float d = ggml_cuda_e8m0_to_fp32(x[ib].e);
+
+    v.x = ggml_cuda_f8_e4m3_to_fp32(x[ib].qs[iqs + 0])*d;
+    v.y = ggml_cuda_f8_e4m3_to_fp32(x[ib].qs[iqs + 1])*d;
+}
+
+// two neighbouring values (iqs even) for QR 1 callers: byte j of a 16-value sub-block holds values j and j + 8
+static __device__ __forceinline__ void dequantize_nvfp4_pair(const void * vx, const int64_t ib, const int iqs, float2 & v){
+    const block_nvfp4 * x = (const block_nvfp4 *) vx;
+
+    const int s = iqs / QK_NVFP4_SUB;
+    const int w = iqs % QK_NVFP4_SUB;
+
+    const float     d  = ggml_cuda_ue4m3_to_fp32(x[ib].d[s]);
+    const int       sh = w < QK_NVFP4_SUB/2 ? 0 : 4;
+    const uint8_t * q  = x[ib].qs + s*(QK_NVFP4_SUB/2) + w % (QK_NVFP4_SUB/2);
+
+    v.x = d*kvalues_mxfp4[(q[0] >> sh) & 0xF];
+    v.y = d*kvalues_mxfp4[(q[1] >> sh) & 0xF];
+}
+
 //================================== k-quants
 
 // Each call dequantizes one super-block of QK_K values into y using the

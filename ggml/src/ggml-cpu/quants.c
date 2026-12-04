@@ -67,6 +67,10 @@ void quantize_row_f8_e4m3(const float * GGML_RESTRICT x, void * GGML_RESTRICT y,
     quantize_row_f8_e4m3_ref(x, y, k);
 }
 
+void quantize_row_mxfp8(const float * GGML_RESTRICT x, void * GGML_RESTRICT y, int64_t k) {
+    quantize_row_mxfp8_ref(x, y, k);
+}
+
 //
 // 2-6 bit quantization in super-blocks
 //

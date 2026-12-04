@@ -153,6 +153,54 @@ static __device__ void quantize_f32_q8_0_block(const float * __restrict__ x, blo
     }
 }
 
+// DeepSeek-V4 reference KV formats (inference/kernel.py), every rounding to nearest even
+
+// E2M1 code of x / scale already clamped to +-6
+static __device__ __forceinline__ uint8_t ggml_cuda_fp32_to_e2m1_rne(const float x) {
+    const float a = fabsf(x);
+    const uint8_t q = (a > 0.25f) + (a >= 0.75f) + (a > 1.25f) + (a >= 1.75f) + (a > 2.5f) + (a >= 3.5f) + (a > 5.0f);
+    return q | (x < 0.0f ? 0x8 : 0x0);
+}
+
+// window K (act_quant, ue8m0): amax at least 1e-4, scale 2^ceil(log2(amax/448)), values clamped to +-448
+static __device__ void quantize_f32_mxfp8_block(const float * __restrict__ x, block_mxfp8 * __restrict__ y) {
+    float amax = 1e-4f;
+    for (int j = 0; j < QK_MXFP8; ++j) {
+        amax = fmaxf(amax, fabsf(x[j]));
+    }
+
+    const uint32_t bits = __float_as_uint(amax*(1.0f/448.0f));
+    const int      e    = (int) ((bits >> 23) & 0xFF) - 127 + ((bits & 0x7FFFFF) != 0);
+    const float    inv  = __uint_as_float((uint32_t) (127 - e) << 23); // 2^-e, exact
+
+    y->e = (uint8_t) (e + 127);
+    for (int j = 0; j < QK_MXFP8; ++j) {
+        y->qs[j] = ggml_cuda_fp32_to_f8_e4m3(fminf(fmaxf(x[j]*inv, -448.0f), 448.0f));
+    }
+}
+
+// compressed KV (fp4_act_quant, block 16, E4M3 scale): amax at least 6*2^-9, scale e4m3(amax/6), values clamped to +-6
+static __device__ void quantize_f32_nvfp4_block(const float * __restrict__ x, block_nvfp4 * __restrict__ y) {
+    for (int s = 0; s < QK_NVFP4/QK_NVFP4_SUB; ++s) {
+        const float * xs = x + s*QK_NVFP4_SUB;
+
+        float amax = 6.0f/512.0f;
+        for (int j = 0; j < QK_NVFP4_SUB; ++j) {
+            amax = fmaxf(amax, fabsf(xs[j]));
+        }
+
+        const uint8_t sc = ggml_cuda_fp32_to_f8_e4m3(__fdiv_rn(amax, 6.0f));
+        const float   d  = ggml_cuda_f8_e4m3_to_fp32(sc);
+
+        y->d[s] = sc; // ggml's UE4M3 code: the value e4m3(sc)*e2m1(q)
+        for (int j = 0; j < QK_NVFP4_SUB/2; ++j) {
+            const uint8_t q0 = ggml_cuda_fp32_to_e2m1_rne(fminf(fmaxf(__fdiv_rn(xs[j],                  d), -6.0f), 6.0f));
+            const uint8_t q1 = ggml_cuda_fp32_to_e2m1_rne(fminf(fmaxf(__fdiv_rn(xs[j + QK_NVFP4_SUB/2], d), -6.0f), 6.0f));
+            y->qs[s*(QK_NVFP4_SUB/2) + j] = q0 | (q1 << 4);
+        }
+    }
+}
+
 static __device__ void quantize_f32_iq4_nl_block(const float * __restrict__ x, block_iq4_nl * __restrict__ y) {
     float amax = 0.0f;
     float vmax = 0.0f;

@@ -2812,13 +2812,18 @@ struct test_set_rows : public test_case {
 
     double max_nmse_err() override {
         if (type_dst == GGML_TYPE_Q2_0 || type_dst == GGML_TYPE_Q4_0 || type_dst == GGML_TYPE_Q4_1 ||
-            type_dst == GGML_TYPE_IQ4_NL ||
+            type_dst == GGML_TYPE_IQ4_NL || type_dst == GGML_TYPE_NVFP4 ||
             type_dst == GGML_TYPE_Q5_0 || type_dst == GGML_TYPE_Q5_1 || type_dst == GGML_TYPE_Q8_0) {
             // estimate what the max nmse error would be if one quantized value is
             // off by one. The test values are distributed in [-1,1], so it'll be
             // roughly (2.0 / 2^bits)^2, divided by the mean square value of the reference,
             // which is roughly 0.25 times the number of elements.
             double err_estimate = 1.0f/8.0f;
+            if (type_dst == GGML_TYPE_NVFP4) {
+                // CUDA rounds exact E2M1 ties to even (DeepSeek-V4's KV rule), the CPU toward zero: the top step is
+                // 2 (4 -> 6) at a scale of about 1/6
+                err_estimate = 1.0f/3.0f;
+            }
             if (type_src == GGML_TYPE_F16 && type_dst == GGML_TYPE_Q2_0) {
                 err_estimate *= 4.0f;
             }
@@ -10862,6 +10867,20 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
                     }
                 }
             }
+        }
+    }
+    // DeepSeek-V4 reference KV formats (-ctk mxfp8): writes of 640-wide rows, gathers, casts to F32 and F16
+    for (ggml_type type : {GGML_TYPE_MXFP8, GGML_TYPE_NVFP4}) {
+        for (int b : {1, 7}) {
+            for (bool v : {false, true}) {
+                test_cases.emplace_back(new test_set_rows(GGML_TYPE_F32, type, GGML_TYPE_I64, { 640, 5, b, 3 }, { 1, 1, }, 1, v));
+                test_cases.emplace_back(new test_set_rows(GGML_TYPE_F32, type, GGML_TYPE_I32, { 640, 11, 1, b }, { 2, 3, }, 7, v));
+                test_cases.emplace_back(new test_get_rows(type, 640, 5, 4, b, 1, v));
+            }
+        }
+        for (ggml_type type_dst : {GGML_TYPE_F32, GGML_TYPE_F16}) {
+            test_cases.emplace_back(new test_cpy(type, type_dst, {640, 4, 4, 4}));
+            test_cases.emplace_back(new test_cpy(type, type_dst, {640, 2, 3, 4}, {-1,-1,-1,-1}, {0, 2, 1, 3}));
         }
     }
     test_cases.emplace_back(new test_set_rows(GGML_TYPE_F16, GGML_TYPE_F16, GGML_TYPE_I64, { 1, 8, 1, 3 }, { 1, 1 }, 2, false));

@@ -122,6 +122,20 @@ static __device__ void cpy_blck_q_f32(const char * cxi, char * cdsti) {
     }
 }
 
+// QR 1 dequantizers (two neighbouring values per call) to F32 or F16
+template<dequantize_kernel_t dequant, int qk, typename dst_t>
+static __device__ void cpy_blck_q_pairs(const char * cxi, char * cdsti) {
+    dst_t * cdst = (dst_t *) cdsti;
+
+#pragma unroll
+    for (int j = 0; j < qk; j += 2) {
+        float2 dq;
+        dequant(cxi, 0, j, dq);
+        cdst[j + 0] = ggml_cuda_cast<dst_t>(dq.x);
+        cdst[j + 1] = ggml_cuda_cast<dst_t>(dq.y);
+    }
+}
+
 template <cpy_kernel_t cpy_blck, int qk>
 static __global__ void cpy_f32_q(const char * cx, char * cdst, const int64_t ne,
                                  const int64_t ne00, const int64_t ne01, const int64_t ne02, const int64_t nb00, const int64_t nb01, const int64_t nb02,
@@ -245,6 +259,21 @@ static void ggml_cpy_scalar_cuda(
     } else {
         launch_scalar_generic();
     }
+}
+
+template<dequantize_kernel_t dequant, int qk, typename dst_t>
+static void ggml_cpy_q_pairs_cuda(
+    const char * cx, char * cdst, const int64_t ne,
+    const int64_t ne00, const int64_t ne01, const int64_t ne02,
+    const int64_t nb00, const int64_t nb01, const int64_t nb02,
+    const int64_t nb03, const int64_t ne10, const int64_t ne11, const int64_t ne12,
+    const int64_t nb10, const int64_t nb11, const int64_t nb12, const int64_t nb13,
+    cudaStream_t stream) {
+    const int64_t num_blocks = (ne/qk + CUDA_CPY_BLOCK_SIZE - 1) / CUDA_CPY_BLOCK_SIZE;
+    GGML_ASSERT(num_blocks <= INT_MAX);
+    cpy_q_f32<cpy_blck_q_pairs<dequant, qk, dst_t>, qk><<<num_blocks, CUDA_CPY_BLOCK_SIZE, 0, stream>>>(
+        cx, cdst, ne, ne00, ne01, ne02, nb00, nb01, nb02, nb03,
+         ne10, ne11, ne12, nb10, nb11, nb12, nb13);
 }
 
 static void ggml_cpy_f32_q8_0_cuda(
@@ -536,6 +565,18 @@ void ggml_cuda_cpy(ggml_backend_cuda_context & ctx, const ggml_tensor * src0, gg
             ggml_cpy_scalar_cuda<float, half>
                 (src0_ddc, src1_ddc, ne, ne00, ne01, ne02, nb00, nb01, nb02, nb03, ne10, ne11, ne12, nb10, nb11, nb12, nb13, main_stream);
         }
+    } else if (src0->type == GGML_TYPE_MXFP8 && src1->type == GGML_TYPE_F32) {
+        ggml_cpy_q_pairs_cuda<dequantize_mxfp8, QK_MXFP8, float>
+                (src0_ddc, src1_ddc, ne, ne00, ne01, ne02, nb00, nb01, nb02, nb03, ne10, ne11, ne12, nb10, nb11, nb12, nb13, main_stream);
+    } else if (src0->type == GGML_TYPE_MXFP8 && src1->type == GGML_TYPE_F16) {
+        ggml_cpy_q_pairs_cuda<dequantize_mxfp8, QK_MXFP8, half>
+                (src0_ddc, src1_ddc, ne, ne00, ne01, ne02, nb00, nb01, nb02, nb03, ne10, ne11, ne12, nb10, nb11, nb12, nb13, main_stream);
+    } else if (src0->type == GGML_TYPE_NVFP4 && src1->type == GGML_TYPE_F32) {
+        ggml_cpy_q_pairs_cuda<dequantize_nvfp4_pair, QK_NVFP4, float>
+                (src0_ddc, src1_ddc, ne, ne00, ne01, ne02, nb00, nb01, nb02, nb03, ne10, ne11, ne12, nb10, nb11, nb12, nb13, main_stream);
+    } else if (src0->type == GGML_TYPE_NVFP4 && src1->type == GGML_TYPE_F16) {
+        ggml_cpy_q_pairs_cuda<dequantize_nvfp4_pair, QK_NVFP4, half>
+                (src0_ddc, src1_ddc, ne, ne00, ne01, ne02, nb00, nb01, nb02, nb03, ne10, ne11, ne12, nb10, nb11, nb12, nb13, main_stream);
     } else if (src0->type == GGML_TYPE_F32 && src1->type == GGML_TYPE_Q8_0) {
         ggml_cpy_f32_q8_0_cuda
                 (src0_ddc, src1_ddc, ne, ne00, ne01, ne02, nb00, nb01, nb02, nb03, ne10, ne11, ne12, nb10, nb11, nb12, nb13, main_stream);
