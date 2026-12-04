@@ -8017,6 +8017,12 @@ llama_context * llama_init_from_model(
         }
     }
 
+    // MXFP8 is the type of -ctk deepseek, which only the DeepSeek-V4.1 cache implements (llama_kv_cache_dsv4)
+    if ((params.type_k == GGML_TYPE_MXFP8 || params.type_v == GGML_TYPE_MXFP8) && model->arch != LLM_ARCH_DEEPSEEK41) {
+        LLAMA_LOG_ERROR("%s: -ctk deepseek (MXFP8) is implemented for DeepSeek-V4.1 only\n", __func__);
+        return nullptr;
+    }
+
     if ((model->hparams.is_mla() || model->arch == LLM_ARCH_DEEPSEEK4 || model->arch == LLM_ARCH_DEEPSEEK41) && params.type_k != params.type_v) {
         LLAMA_LOG_ERROR("%s: model does not support different K (%s) and V (%s) cache types\n", __func__, ggml_type_name(params.type_k), ggml_type_name(params.type_v));
         return nullptr;

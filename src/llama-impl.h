@@ -54,7 +54,7 @@ static inline dst_t llama_cast(src_t v) {
     }
 }
 
-// DeepSeek-V4's reference KV formats (-ctk mxfp8: MXFP8 window, NVFP4 compressed rows) have no attention kernels:
+// DeepSeek-V4's reference KV formats (-ctk deepseek: MXFP8 window, NVFP4 compressed rows) have no attention kernels:
 // attention reads them as F16, exact for every value of magnitude 2^-24 and up
 static inline ggml_tensor * llama_dsv4_kv_f16(ggml_context * ctx, ggml_tensor * k) {
     return k->type == GGML_TYPE_MXFP8 || k->type == GGML_TYPE_NVFP4 ? ggml_cast(ctx, k, GGML_TYPE_F16) : k;

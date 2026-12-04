@@ -289,8 +289,8 @@ static llama_context_ptr make_ctx(
         ggml_backend_sched_eval_callback cb_eval = nullptr,
         void * cb_eval_user_data = nullptr) {
     set_env_str("LLAMA_DSV41_CED", ced_enabled ? "1" : "0");
-    // TEST_DSV41_TYPE_K=mxfp8 runs every scenario with the reference KV formats
-    if (const char * tk = getenv("TEST_DSV41_TYPE_K"); tk && type_k == GGML_TYPE_F16 && std::string(tk) == "mxfp8") {
+    // TEST_DSV41_TYPE_K=deepseek runs every scenario with the reference KV formats
+    if (const char * tk = getenv("TEST_DSV41_TYPE_K"); tk && type_k == GGML_TYPE_F16 && std::string(tk) == "deepseek") {
         type_k = GGML_TYPE_MXFP8;
     }
     llama_context_params cp = llama_context_default_params();

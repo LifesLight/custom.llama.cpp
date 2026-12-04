@@ -1388,9 +1388,9 @@ llama_kv_cache_dsv4::llama_kv_cache_dsv4(
     hparams_hca.n_layer_nextn = 0;
     hparams_lid.n_layer_nextn = 0;
 
-    // -ctk mxfp8: DeepSeek's reference KV formats, the window in MXFP8 and the compressed rows in NVFP4
+    // -ctk deepseek (type MXFP8): DeepSeek's reference KV formats, the window in MXFP8 and the compressed rows in NVFP4
     if (type_k == GGML_TYPE_MXFP8 && model.arch != LLM_ARCH_DEEPSEEK41) {
-        throw std::runtime_error("the mxfp8 K cache (DeepSeek reference formats) is implemented for DeepSeek-V4.1 only");
+        throw std::runtime_error("-ctk deepseek (the reference KV formats) is implemented for DeepSeek-V4.1 only");
     }
     const ggml_type type_k_comp = type_k == GGML_TYPE_MXFP8 ? GGML_TYPE_NVFP4 : type_k;
 
