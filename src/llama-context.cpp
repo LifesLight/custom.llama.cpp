@@ -1227,11 +1227,15 @@ uint64_t llama_context::cells_used(bool prompt) const {
     }
     // the cells up to the last position: the first position of a memory can be that of a part that keeps fewer
     // cells (the recurrent part of a hybrid memory, the raw window of DSV4)
-    // a prompt attends to the cells of its own sequence, and to all cells in use of a unified KV cache (cells end)
+    // a prompt attends to the cells of its own sequence, and to all cells in use of a unified KV cache (cells end). with
+    // a stream per sequence only to those of its own stream: the other slots do not count, however long they are
     uint64_t used = 0;
     if (prompt && cparams.n_seq_max > 1 && !ubatch_seqs.empty()) {
         for (const llama_seq_id s : ubatch_seqs) {
             used = std::max<uint64_t>(used, (uint64_t) (memory->seq_pos_max(s) + 1));
+        }
+        if (memory->seq_stream(ubatch_seqs[0]) >= 0) {
+            return used;
         }
     } else {
         for (uint32_t s = 0; s < cparams.n_seq_max; ++s) {
