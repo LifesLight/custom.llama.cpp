@@ -1245,7 +1245,6 @@ function drawTracks(W, tk, w, evs) {
     let lh = rowH(r.key);
     if (r.key === "slots") lh = S.slotIds.length * (slotRH() + 1) - 1 + 2 * SLOT_PAD;
     if (r.key === "full" && S.expandSteps) lh = Math.max(lh, S.nSlots > 1 ? Math.max(52, 16 + Math.min(S.nSlots, 8) * 16) : 52);
-    else if ((r.key === "full" || r.key === "enc" || r.key === "dec") && S.nSlots > 1) lh = Math.max(lh, Math.min(S.nSlots, 8) * 6);
     lanes.push({ key: r.key, y, h: lh });
     y += lh + 3;
   }
@@ -1352,52 +1351,8 @@ function drawTracks(W, tk, w, evs) {
         }
         TL.rects.push([x1, by0, Math.max(bw, 4), bh, e, null]);
       } else {
-        const slots = e.ty === T.UBATCH ? ubSlots(e) : [];
-        if (slots.length > 1) {
-          const K = slots.length, gap = K <= 4 && bh >= 12 ? 1 : 0;
-          const bandH = Math.max(1.5, (bh - gap * (K - 1)) / K);
-          const col = evColor(e, key);
-          for (let i = 0; i < K; i++) {
-            const sl = slots[i], ry = by0 + i * (bandH + gap);
-            g.fillStyle = col;
-            g.fillRect(x1, ry, bw, bandH);
-            if (sl.pad > 0 && sl.tok > 0) {
-              const pw = bw * Math.min(1, sl.pad / sl.tok);
-              g.fillStyle = getPadStripe(g);
-              g.fillRect(x1, ry, pw, bandH);
-              if (pw > 1 && pw < bw - 1) {
-                g.fillStyle = css("--bg");
-                g.fillRect(x1 + pw, ry, 1, bandH);
-              }
-            }
-            if (bandH >= 10) {
-              const vx = Math.max(LW, x1), vw = Math.min(w, x1 + bw) - vx;
-              const bTxt = sl.pad > 0 ? `s${sl.slot} · ${sl.tok - sl.pad}+${sl.pad}p` : `s${sl.slot} · ${sl.tok}`;
-              if (vw >= g.measureText(bTxt).width + 8) {
-                g.fillStyle = css("--bg");
-                g.font = `9px ${css("--mono")}`;
-                g.fillText(bTxt, vx + 3, ry + bandH / 2);
-                g.font = `11px ${css("--mono")}`;
-              }
-            }
-          }
-          if (e.ty === T.UBATCH && e.k === 4) {
-            g.fillStyle = getSwaStripe(g);
-            g.fillRect(x1, by0, bw, bh);
-          }
-          if (bw > 4) {
-            g.strokeStyle = css("--bg");
-            g.strokeRect(x1 + 0.5, by0 + 0.5, bw - 1, bh - 1);
-          }
-          if (bandH < 10) {
-            const vx = Math.max(LW, x1), vw = Math.min(w, x1 + bw) - vx;
-            if (vw > 18) {
-              let txt = labelOf(e, false), tw = g.measureText(txt).width;
-              if (vw < tw + 10) { txt = labelOf(e, true); tw = g.measureText(txt).width; }
-              if (txt && vw >= tw + 8) { g.fillStyle = css("--bg"); g.fillText(txt, vx + 4, by0 + Math.min(bh, 16) / 2); }
-            }
-          }
-        } else {
+        // one block per ubatch, also when slots share it (the slots lane shows their parts, the inspector their tokens)
+        {
           g.fillRect(x1, by0, bw, bh);
           if (e.ty === T.UBATCH && e.x[2] > 0 && e.n[0] > 0) {
             const pw = bw * Math.min(1, e.x[2] / e.n[0]);
