@@ -1912,9 +1912,12 @@ void llama_context::sched_reserve() {
             const uint32_t full_max = std::max(n_seqs, (dec_ub / n_seqs) * n_seqs);
             uint32_t full_ub = full_max;
             if (full_max > n_seqs) {
+                // measured with one output, as the enc and dec workspaces: the logit rows of a batch that wants them
+                // all are memory of their own (the real reservation below includes them), not workspace to fit
+                // into the split peak, where the output device holds almost nothing
                 auto full_fits = [&](uint32_t u) -> bool {
                     std::vector<size_t> full_sz(backend_ptrs.size(), 0);
-                    ggml_cgraph * gf_f = graph_reserve(u, n_seqs, std::min(u, cparams.n_outputs_max), mctx.get(), true, full_sz.data());
+                    ggml_cgraph * gf_f = graph_reserve(u, n_seqs, 1, mctx.get(), true, full_sz.data());
                     if (!gf_f) {
                         return false;
                     }
