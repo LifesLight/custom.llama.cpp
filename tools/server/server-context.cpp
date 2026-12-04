@@ -1,4 +1,5 @@
 #include "server-context.h"
+#include "../../src/llama-ext.h" // staging API: llama_kv_grow_due
 #include <atomic>
 #include <thread>
 #include "base64.hpp"
@@ -2621,10 +2622,11 @@ private:
         return res;
     }
 
-    // -np > 1 with per-stream sparse KV (LLAMA_KV_GROW): a new prompt group moves the idle slots to the disk cache and
-    // clears them, so their streams unmap and the VRAM goes to the workspace and the GPU tier. every slot the disk cache
-    // can load again is saved (--cache-disk-min-reuse, not --cache-disk-min-loss: the slot is cleared, so all of it would
-    // be lost). An unused kv_append handle goes along (keep_kv_handle_on_disk()); a slot whose handle cannot, stays
+    // -np > 1 with per-stream sparse KV (LLAMA_KV_GROW): a new prompt group, or a decode step that grows the KV, moves
+    // the idle slots to the disk cache and clears them, so their streams unmap and the VRAM goes to the workspace and
+    // the GPU tier. every slot the disk cache can load again is saved (--cache-disk-min-reuse, not --cache-disk-min-loss:
+    // the slot is cleared, so all of it would be lost). An unused kv_append handle goes along (keep_kv_handle_on_disk());
+    // a slot whose handle cannot, stays
     void flush_idle_slots() {
         if (slots.size() < 2 || !llama_memory_is_sparse(llama_get_memory(ctx_tgt)) ||
                 llama_memory_seq_stream(llama_get_memory(ctx_tgt), 0) < 0) {
@@ -5136,6 +5138,15 @@ private:
                 }
             }
         });
+
+        // a decode step that maps more KV cells rebuilds the GPU tier: the idle slots go to the disk cache first, so
+        // the tier gets their memory, as at a new prompt
+        for (const auto * slot : generating) {
+            if (llama_kv_grow_due(ctx_tgt, slot->id)) {
+                flush_idle_slots();
+                break;
+            }
+        }
 
         // a memory with a stream per sequence decodes several sequences in one ubatch only from consecutive streams:
         // the generating slots take the first ones, in the order of their ids

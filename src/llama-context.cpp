@@ -1169,11 +1169,16 @@ void llama_context::kv_grow(uint32_t n_tokens, bool small) {
             cur_tot  += cur_cap[s];
             want_tot += want[s];
         }
+        bool grows = false;
+        for (uint32_t s = 0; s < n_seq; ++s) {
+            grows = grows || want[s] > cur_cap[s];
+        }
         kv_used_last_seqs = used;
         if (want == cur_cap) {
             return;
         }
-        if (!kv_set_caps(want) && want_tot > cur_tot) {
+        // the GPU tier is rebuilt after the cells are mapped: they do not take its headroom
+        if ((grows && moe_hot) || (!kv_set_caps(want) && want_tot > cur_tot)) {
             kv_cap_pending_seqs = std::move(want);
             if (moe_hot) {
                 moe_hot_drop = true;
@@ -1196,8 +1201,8 @@ void llama_context::kv_grow(uint32_t n_tokens, bool small) {
     if (target == cap || (target < cap && (small || !fewer))) {
         return;
     }
-    if (!kv_set_cap(target) && target > cap) {
-        // the workspace, and the GPU tier with it, make room
+    // the workspace, and the GPU tier with it, make room: the tier is rebuilt after the cells are mapped
+    if ((target > cap && moe_hot) || (!kv_set_cap(target) && target > cap)) {
         kv_cap_pending = target;
         if (moe_hot) {
             moe_hot_drop = true;
@@ -1205,6 +1210,15 @@ void llama_context::kv_grow(uint32_t n_tokens, bool small) {
         sched_workspace_recreate = true;
         sched_need_reserve = true;
     }
+}
+
+bool llama_context::kv_grow_due(llama_seq_id seq_id) const {
+    if (kv_grow_step == 0 || cparams.training || !memory || seq_id < 0 || (uint32_t) seq_id >= cparams.n_seq_max) {
+        return false;
+    }
+    const uint64_t end    = (uint64_t) memory->get_seq_cells_end(seq_id) + std::max(1u, sched_decode_workspace) + kv_grow_ahead;
+    const uint64_t target = std::min<uint64_t>(cparams.n_ctx_seq, std::max<uint64_t>(kv_grow_step, GGML_PAD(end, (uint64_t) kv_grow_step)));
+    return target > memory->get_seq_cap(seq_id);
 }
 
 uint64_t llama_context::cells_used(bool prompt) const {
@@ -8933,6 +8947,10 @@ int32_t llama_decode_startup_probe(llama_context * ctx, llama_batch_ext * batch)
 
 llama_memory_breakdown llama_get_memory_breakdown(const struct llama_context * ctx) {
     return ctx->memory_breakdown();
+}
+
+bool llama_kv_grow_due(const struct llama_context * ctx, llama_seq_id seq_id) {
+    return ctx->kv_grow_due(seq_id);
 }
 
 bool llama_kv_can_grow(const struct llama_context * ctx) {
