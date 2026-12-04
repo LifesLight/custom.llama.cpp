@@ -1315,6 +1315,11 @@ private:
     std::unique_ptr<server_disk_cache> disk_cache;
     std::string disk_model_key;
 
+    // kv_append handles whose slot state was moved to the disk cache: the packed tokens of the state, see
+    // keep_kv_handle_on_disk(). The newest 64 are kept; a kv_append on one runs as a prompt that the disk cache resumes
+    std::map<std::string, std::vector<char>> kv_handles_on_disk;
+    std::deque<std::string>                  kv_handles_on_disk_order;
+
     server_metrics metrics;
 
     // queued prompt stats - llama_decode() is async, so the timing is only valid after a sync
@@ -2600,7 +2605,8 @@ private:
             if (slot.prompt.n_tokens() > 0) {
                 SRV_WRN("purging slot %d with %zu tokens\n", slot.id, slot.prompt.tokens.size());
 
-                if (disk_cache && server_cache_should_save(slot.n_tokens_input_cached(), 0, params_base.cache_disk_min_loss)) {
+                if (!keep_kv_handle_on_disk(slot) &&
+                        disk_cache && server_cache_should_save(slot.n_tokens_input_cached(), 0, params_base.cache_disk_min_loss)) {
                     save_disk_slot(slot);
                 }
                 slot.prompt_clear();
@@ -2616,19 +2622,25 @@ private:
     }
 
     // -np > 1 with per-stream sparse KV (LLAMA_KV_GROW): a new prompt group moves the idle slots to the disk cache and
-    // clears them, so their streams unmap and the VRAM goes to the workspace and the GPU tier. a slot with an unused
-    // kv_append handle stays, its follow-up task is on the way. every slot the disk cache can load again is saved
-    // (--cache-disk-min-reuse, not --cache-disk-min-loss: the slot is cleared, so all of it would be lost)
+    // clears them, so their streams unmap and the VRAM goes to the workspace and the GPU tier. every slot the disk cache
+    // can load again is saved (--cache-disk-min-reuse, not --cache-disk-min-loss: the slot is cleared, so all of it would
+    // be lost). An unused kv_append handle goes along (keep_kv_handle_on_disk()); a slot whose handle cannot, stays
     void flush_idle_slots() {
         if (slots.size() < 2 || !llama_memory_is_sparse(llama_get_memory(ctx_tgt)) ||
                 llama_memory_seq_stream(llama_get_memory(ctx_tgt), 0) < 0) {
             return;
         }
         for (auto & slot : slots) {
-            if (slot.is_processing() || slot.prompt.n_tokens() == 0 || !slot.kv_handle.id.empty()) {
+            if (slot.is_processing() || slot.prompt.n_tokens() == 0) {
                 continue;
             }
             const int64_t t_start = ggml_time_us();
+            if (!slot.kv_handle.id.empty()) {
+                keep_kv_handle_on_disk(slot);
+                if (!slot.kv_handle.id.empty()) {
+                    continue;
+                }
+            }
             const bool saved = disk_cache && slot.n_tokens_input_cached() >= (size_t) std::max(1, params_base.cache_disk_min_reuse) &&
                 save_disk_slot(slot);
             SLT_INF(slot, "idle slot flushed (%zu tokens, %s) in %.1f ms\n", slot.prompt.tokens.size(),
@@ -2656,6 +2668,11 @@ private:
     }
 
     bool launch_slot_with_task(server_slot & slot, server_task && task) {
+        // another prompt takes the slot of an unused handle: the handle goes to the disk cache with the state. The
+        // next turn of the same chat (it continues the whole state) ends the handle, as any use of the state does
+        if (!slot.kv_handle.id.empty() && task.tokens.get_common_prefix(slot.prompt.tokens) < slot.kv_handle.n_tokens) {
+            keep_kv_handle_on_disk(slot);
+        }
         slot.kv_handle = {};
 
         if (disk_cache) {
@@ -3632,6 +3649,58 @@ private:
     }
 
     // the slot of the handle, with its tokens put before the prompt of the task, or nullptr
+    // the slot state of an unused handle is saved to the disk cache and the handle moves to kv_handles_on_disk with
+    // the tokens of the state; true if it did (the slot can then be cleared)
+    bool keep_kv_handle_on_disk(server_slot & slot) {
+        const auto issued = slot.kv_handle;
+        if (issued.id.empty()) {
+            return false;
+        }
+        if (issued.n_tokens != slot.prompt.tokens.size() || issued.hash != kv_state_hash(slot.prompt.tokens)) {
+            slot.kv_handle = {}; // the state already moved on, the handle is gone
+            return false;
+        }
+        if (!disk_cache || slot.prompt.tokens.size() < (size_t) std::max(1, params_base.cache_disk_min_reuse) ||
+                !save_disk_slot(slot)) {
+            return false;
+        }
+        slot.kv_handle = {};
+        kv_handles_on_disk[issued.id] = slot.prompt.tokens.serialize();
+        kv_handles_on_disk_order.push_back(issued.id);
+        while (kv_handles_on_disk_order.size() > 64) {
+            kv_handles_on_disk.erase(kv_handles_on_disk_order.front());
+            kv_handles_on_disk_order.pop_front();
+        }
+        SLT_INF(slot, "kv_append handle moved to the disk cache with the state (%zu tokens)\n", (size_t) issued.n_tokens);
+        return true;
+    }
+
+    // a handle of kv_handles_on_disk: the task becomes a prompt of the state's tokens and its own, which the disk cache
+    // resumes; false if there is no such handle
+    bool take_kv_handle_on_disk(server_task & task) {
+        std::string key;
+        for (const auto & item : kv_handles_on_disk) {
+            if (kv_handle_equal(item.first, task.params.kv_append)) {
+                key = item.first;
+            }
+        }
+        if (key.empty()) {
+            return false;
+        }
+        const auto packed_chars = std::move(kv_handles_on_disk[key]);
+        kv_handles_on_disk.erase(key);
+        kv_handles_on_disk_order.erase(std::find(kv_handles_on_disk_order.begin(), kv_handles_on_disk_order.end(), key));
+
+        llama_tokens packed(packed_chars.size() / sizeof(llama_token));
+        memcpy(packed.data(), packed_chars.data(), packed.size()*sizeof(llama_token));
+        server_tokens tokens = server_tokens::deserialize(packed, mctx != nullptr);
+        task.n_kv_append = (int32_t) tokens.size();
+        tokens.push_back(task.tokens);
+        task.tokens = std::move(tokens);
+        task.params.message_spans = {};
+        return true;
+    }
+
     server_slot * take_kv_handle(server_task & task) {
         server_slot * res = nullptr;
         for (auto & slot : slots) {
@@ -4100,15 +4169,27 @@ private:
 
                     const int id_task = task.id;
 
-                    // kv_append: the task runs on the slot of the handle or fails, it is never deferred
-                    if (!task.params.kv_append.empty()) {
+                    // kv_append: the task runs on the slot of the handle, or (its state moved to the disk cache) as a
+                    // prompt of that state and its own tokens, which the disk cache resumes, or fails. On the slot it is
+                    // never deferred; n_kv_append > 0: already resolved, a deferred one comes back here
+                    if (!task.params.kv_append.empty() && task.n_kv_append == 0) {
                         server_slot * slot = take_kv_handle(task);
-                        if (slot == nullptr) {
-                            send_error(task, "kv_append: the slot state of this handle is gone", ERROR_TYPE_INVALID_REQUEST);
-                        } else if (!launch_slot_with_task(*slot, std::move(task))) {
-                            SRV_ERR("failed to launch slot with task, id_task = %d\n", id_task);
+                        if (slot != nullptr) {
+                            if (!launch_slot_with_task(*slot, std::move(task))) {
+                                SRV_ERR("failed to launch slot with task, id_task = %d\n", id_task);
+                            }
+                            break;
                         }
-                        break;
+                        bool on_disk = false;
+                        try {
+                            on_disk = take_kv_handle_on_disk(task);
+                        } catch (const std::exception & error) {
+                            SRV_WRN("kv_append: cannot read the tokens of the handle: %s\n", error.what());
+                        }
+                        if (!on_disk) {
+                            send_error(task, "kv_append: the slot state of this handle is gone", ERROR_TYPE_INVALID_REQUEST);
+                            break;
+                        }
                     }
 
                     const auto plan = slot_sched.select(get_slot_infos(), task, get_task_lora(task));
