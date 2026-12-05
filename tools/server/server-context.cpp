@@ -5257,6 +5257,12 @@ private:
             }
             const int32_t n_prompting = std::max<int32_t>(1, (int32_t) prompting.size());
 
+            // several new prompts: each one is started (cached prefix, disk restore, media encode) before the buffers
+            // of the batch are reserved, else the first one plans while the others still hold the projector on the
+            // device and their cached prefixes are not known. this pass adds no tokens
+            const bool group_start = std::count_if(prompting.begin(), prompting.end(),
+                    [](const server_slot * s) { return s->state == SLOT_STATE_STARTED; }) > 1;
+
             iterate(order, [&](server_slot & slot) {
                 if (!add_ok || batch.size() >= n_batch) {
                     return; // batch is full, skip remaining slots
@@ -5788,11 +5794,13 @@ private:
                         // the ubatch of the new prompt, with the projector released. the cells after the cached
                         // prefix go first and the hint is the one of this prompt, so that the reservation plans for
                         // the cells the prompt uses (not for the previous prompt, which may be saved to disk by now)
-                        if (params_base.ubatch_auto && batch.size() == 0) {
+                        if (params_base.ubatch_auto && (batch.size() == 0 || group_start)) {
                             slot.mem.seq_rm(slot.id, slot.prompt.tokens.pos_next(), -1);
-                            update_ubatch_hints();
-                            n_batch  = n_batch_prompt(true);
-                            n_ubatch = llama_n_ubatch_cur(ctx_tgt);
+                            if (!group_start) {
+                                update_ubatch_hints();
+                                n_batch  = n_batch_prompt(true);
+                                n_ubatch = llama_n_ubatch_cur(ctx_tgt);
+                            }
                         }
 
                         SLT_INF(slot, "new prompt: %d tokens, %d cached, %d to process in batches of up to %d tokens (n_ubatch = %d)\n",
@@ -5809,6 +5817,11 @@ private:
                             }
                         }
                     } // end of SLOT_STATE_STARTED
+
+                    // several prompts start: the batch is planned in the next pass, once all of them are started
+                    if (group_start) {
+                        return;
+                    }
 
                     if (!slot.can_split()) {
                         // cannot fit the prompt in the current batch - will try next iter

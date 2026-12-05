@@ -988,21 +988,21 @@ function labelOf(e, short) {
       return short ? `${pre}${real}` : `${pre}${real} tok` + (pad > 0 ? ` + ${pad} pad` : "") +
         (e.d > 0 ? ` · ${(real / Math.max(e.d / 1000, 1e-3)).toFixed(0)}/s` : "");
     }
-    case T.CED_DEC: return short ? `${e.n[0]}r` : `decoder pass · ${e.n[0]} rows`;
-    case T.MEDIA:   return short ? `${e.n[0]}` : `${["image", "video", "audio"][e.k] || "media"} ${e.n[0]} tok`;
+    case T.CED_DEC: return short ? `${e.n[0]}r` : `${e.n[0]} rows`;
+    case T.MEDIA:   return short ? `${e.n[0]}` : (e.k ? `${["", "video", "audio"][e.k] || "media"} ` : "") + `${e.n[0]} tok`;
     case T.RUN: {
       // several slots: the tokens of all of them, at the rate of the run (all slots together)
       const nSl = runSlotIds(e).length;
       if (nSl > 1) {
         const n = runTokens(e), tps = e.d > 0 ? n / (e.d / 1000) : 0;
-        return short ? `${n} tok` : `decode · ${nSl} slots · ${n} tok` + (tps ? ` · ${tps.toFixed(1)} tok/s total` : "");
+        return short ? `${n} tok` : `${nSl} slots · ${n} tok` + (tps ? ` · ${tps.toFixed(1)} tok/s` : "");
       }
       const q = e.req; // known once the request is done
-      if (!q) return short ? "decode" : `decode · ${e.steps.length} steps`;
+      if (!q) return short ? "decode" : `${e.steps.length} steps`;
       const tps = reqTps(q);
-      return short ? `${q.n[2]} tok` : `decode · ${q.n[2]} tok` + (tps ? ` · ${tps.toFixed(1)} tok/s` : "");
+      return short ? `${q.n[2]} tok` : `${q.n[2]} tok` + (tps ? ` · ${tps.toFixed(1)} tok/s` : "");
     }
-    case T.WORKSPACE: return e.k ? `prefill (${e.n[0]})` : `decode (${e.n[0]})`;
+    case T.WORKSPACE: return `${e.k ? "prefill" : "decode"} ${e.n[0]}`;
   }
   return "";
 }
