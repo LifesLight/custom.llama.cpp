@@ -357,6 +357,8 @@ const clock = (t, frac = 0) => {
   return frac ? s + "." + pad(d.getMilliseconds(), 3).slice(0, frac) : s;
 };
 const dur = (e) => e.d;
+// the height of a full decode step: the longest draft and its sampled token (1 without drafts)
+const stepMax = () => 1 + Math.max(0, (S.layout && S.layout.n_draft_max) || 0);
 const rejected = (s) => (s.drafted || 0) - (s.acc || 0); // tokens of a decode step that were rejected drafts
 // the slots lane has a row for each slot that had a request or a part of a batch, in slot order (the KV events name
 // every slot of -np); with few rows they are tall enough for their labels
@@ -1307,9 +1309,8 @@ function drawTracks(W, tk, w, evs) {
             if (s.drafts) for (const k of Object.keys(s.drafts)) if (!m[k]) m[k] = s.drafts[k].drafted + 1;
             return Object.keys(m).map((k) => [+k, m[k]]).filter(([, tok]) => tok > 0).sort((p, q) => p[0] - q[0]);
           };
-          let mx = 1;
+          let mx = stepMax();
           for (const s of e.steps) for (const [, tok] of stepSlots(s)) mx = Math.max(mx, tok);
-          g.font = `9px ${css("--mono")}`;
           for (const s of e.steps) {
             const sx = tk.xOfT(s.t), sw = Math.max(1.5, tk.xOfT(s.t + s.d) - sx - 0.8);
             if (sx + sw < LW || sx > w) continue;
@@ -1327,16 +1328,11 @@ function drawTracks(W, tk, w, evs) {
                 g.fillStyle = REJ_SHADE;
                 g.fillRect(sx, sy0, sw, sh * rej / tok);
               }
-              if (sw > 14 && sh >= 9) {
-                g.fillStyle = css("--bg");
-                g.fillText(d ? `${d.acc}/${d.drafted}` : String(tok), sx + 1.5, sy0 + Math.min(6, sh / 2));
-              }
               TL.rects.push([sx, sy0, Math.max(sw, 3), sh, s, e]);
             }
           }
-          g.font = `11px ${css("--mono")}`;
         } else {
-          const mx = Math.max(...e.steps.map((s) => s.n[0]), 1);
+          const mx = Math.max(stepMax(), ...e.steps.map((s) => s.n[0]));
           for (const s of e.steps) {
             const sx = tk.xOfT(s.t), sw = Math.max(1.5, tk.xOfT(s.t + s.d) - sx - 0.8);
             const sh = Math.max(4, (bh - 14) * s.n[0] / mx);
@@ -1346,10 +1342,6 @@ function drawTracks(W, tk, w, evs) {
             if (rejected(s) && S.sel !== s) { // the rejected drafts, from the top
               g.fillStyle = REJ_SHADE;
               g.fillRect(sx, sy0, sw, sh * rejected(s) / s.n[0]);
-            }
-            if (sw > 14 && sh > 10) {
-              g.fillStyle = css("--bg");
-              g.fillText(String(s.n[0]), sx + 2, sy0 + Math.min(8, sh / 2));
             }
             TL.rects.push([sx, sy0, Math.max(sw, 3), sh, s, e]);
           }

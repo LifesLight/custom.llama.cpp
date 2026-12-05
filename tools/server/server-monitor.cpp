@@ -2,6 +2,7 @@
 
 #include "common.h"
 #include "log.h"
+#include "speculative.h"
 
 #include "ggml-backend.h"
 
@@ -126,6 +127,7 @@ struct server_monitor::impl {
         llama_monitor_get_status(ctx, &st);
         append(r, "\"n_ctx\":%u,\"n_ctx_seq\":%u,\"n_batch\":%u,\"n_ubatch\":%u,\"now\":%.1f,", llama_n_ctx(ctx), llama_n_ctx_seq(ctx), llama_n_batch(ctx), llama_n_ubatch(ctx), ms(llama_monitor_now_us()));
         append(r, "\"kv_used\":%d,\"kv_cap\":%d,", st.kv_used, st.kv_cap);
+        append(r, "\"n_draft_max\":%d,", common_speculative_n_max(&params.speculative));
         r += "\"devices\":[";
         bool first = true;
         for (size_t i = 0; i < ggml_backend_dev_count(); ++i) {
