@@ -5257,6 +5257,26 @@ private:
             }
             const int32_t n_prompting = std::max<int32_t>(1, (int32_t) prompting.size());
 
+            // DeepSeek-V4.1 CED: the batch where a prompt ends runs its decoder layers, a pass over the experts of its
+            // own when the other prompts go on. so the prompts of a group end in one batch, their decoders in one
+            // flush: a prompt keeps its last n_batch/n_prompting tokens until all of them are down to theirs (its
+            // generation waits for the other prompts anyway). n_tail 0: this batch ends them (or no group)
+            int32_t n_tail   = 0;
+            int32_t n_active = n_prompting;
+            if (prompt_alone && n_prompting > 1 && llama_dsv4_swa_rollback_window(ctx_tgt) > 0) {
+                const int32_t tail = n_batch / n_prompting;
+                // a new prompt counts as long, its cached prefix is not known yet
+                const auto parked = [&](const server_slot * p) {
+                    return p->state != SLOT_STATE_STARTED && p->task->n_tokens() - p->prompt.n_tokens() <= tail;
+                };
+                n_active = (int32_t) std::count_if(prompting.begin(), prompting.end(), [&](const server_slot * p) { return !parked(p); });
+                if (n_active > 0) {
+                    n_tail = tail;
+                } else {
+                    n_active = n_prompting;
+                }
+            }
+
             // several new prompts: each one is started (cached prefix, disk restore, media encode) before the buffers
             // of the batch are reserved, else the first one plans while the others still hold the projector on the
             // device and their cached prefixes are not known. this pass adds no tokens
@@ -5823,6 +5843,13 @@ private:
                         return;
                     }
 
+                    // the last tokens of a prompt of a group wait for the others (see n_tail)
+                    const int32_t n_end = slot.task->n_tokens() - n_tail;
+                    if (n_tail > 0 && slot.prompt.n_tokens() >= n_end) {
+                        SLT_DBG(slot, "the last %d tokens wait for the other prompts\n", slot.task->n_tokens() - slot.prompt.n_tokens());
+                        return;
+                    }
+
                     if (!slot.can_split()) {
                         // cannot fit the prompt in the current batch - will try next iter
                         if (batch.size() + slot.task->n_tokens() > n_batch) {
@@ -5981,8 +6008,8 @@ private:
                     };
 
                     // add prompt tokens for processing in the current batch (its share with the prompts together)
-                    const int32_t n_share = prompt_alone ? n_batch/n_prompting : n_batch;
-                    while (slot.prompt.n_tokens() < slot.task->n_tokens() && batch.size() < n_batch &&
+                    const int32_t n_share = prompt_alone ? n_batch/n_active : n_batch;
+                    while (slot.prompt.n_tokens() < n_end && batch.size() < n_batch &&
                             (int32_t) (batch.size() - n_tokens_prev) < n_share) {
                         // get next token to process
                         llama_token cur_tok = input_tokens[slot.prompt.n_tokens()];
