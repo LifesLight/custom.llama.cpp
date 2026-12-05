@@ -528,6 +528,7 @@ struct server_slot {
     std::unique_ptr<server_realtime_slot> rt;
 
     server_slot_stats stats;
+    server_slot_stats stats_done; // the monitor: stats of the last task, reset() clears them on release
 
     // accepted tokens per draft position
     // not in server_slot_stats to avoid copying to every task result
@@ -779,6 +780,8 @@ struct server_slot {
     void release() {
         if (is_processing()) {
             GGML_ASSERT(task);
+
+            stats_done = stats;
 
             // the monitor: close the request span on every completion, cancellation, or error
             if (t_mon_start > 0) {
@@ -4849,8 +4852,11 @@ private:
             ev.t_us   = t_start;
             ev.dur_us = llama_monitor_now_us() - t_start;
             ev.n[0]   = n_slot[slot.id];
-            ev.n[1]   = prompt[slot.id] ? (int32_t) slot.prompt.n_tokens() : (int32_t) slot.stats.n_gen;
-            ev.n[2]   = prompt[slot.id] && slot.task ? (int32_t) slot.task->n_tokens() : 0;
+            // a slot whose task ended in post_decode is released by now: its task and stats moved aside
+            const server_task * task = slot.task ? slot.task.get() : slot.task_prev.get();
+            const auto & st   = slot.task ? slot.stats : slot.stats_done;
+            ev.n[1]   = prompt[slot.id] ? (int32_t) slot.prompt.n_tokens() : (int32_t) st.n_gen;
+            ev.n[2]   = prompt[slot.id] && task ? (int32_t) task->n_tokens() : 0;
             llama_monitor_emit(ctx_tgt, &ev);
         }
     }
