@@ -486,9 +486,12 @@ function onEvent(e) {
         S.gr.push(g); S.lastG = g; S.pendG = null;
       }
       return;
-    case T.HOT:
-      S.hot.push({ t: e.t, promoted: e.n[0], failed: e.n[1], seeded: e.n[2], seed: e.n[3] * 2**20, up: e.x[0], down: e.x[1], file: e.x[2] });
+    case T.HOT: {
+      // reported between batches: drawn over the batch before it, so the bars move with the timeline
+      const g = S.lastG, ok = g && g.t + g.d <= e.t + 2 && e.t - (g.t + g.d) < IDLE_MS;
+      S.hot.push({ t: ok ? g.t : e.t, d: ok ? g.d : 0, promoted: e.n[0], failed: e.n[1], seeded: e.n[2], seed: e.n[3] * 2**20, up: e.x[0], down: e.x[1], file: e.x[2] });
       return;
+    }
     case T.STATE:
       if (e.fl > 0) S.nSlots = Math.max(S.nSlots, e.fl);
       S.marks.push(e);
@@ -1562,18 +1565,15 @@ function drawKv(g, tk, w, y0, gh) {
   }
 }
 
-// the GPU tier: bytes per column of a few pixels, into the tier above the axis, out of it below
+// the GPU tier: the bytes of each report over its batch, into the tier above the axis, out of it below
 function tierBins(tk, w) {
-  const BIN = 4, bins = new Map();
+  const res = [];
   for (const e of S.hot) {
-    const x = tk.xOfT(e.t);
-    if (x < LW - BIN || x > w) continue;
-    const i = Math.floor((x - LW) / BIN);
-    let b = bins.get(i);
-    if (!b) bins.set(i, b = { x: LW + i * BIN, w: BIN - 1, up: 0, seed: 0, down: 0, file: 0, promoted: 0, seeded: 0, failed: 0, t: e.t });
-    for (const k of ["up", "seed", "down", "file", "promoted", "seeded", "failed"]) b[k] += e[k];
+    const x = tk.xOfT(e.t), x2 = tk.xOfT(e.t + e.d);
+    if (x2 < LW || x > w) continue;
+    res.push({ ...e, x, w: Math.max(1.5, x2 - x - 0.5) });
   }
-  return [...bins.values()];
+  return res;
 }
 
 function drawGraphs(W, tk, w, gv) {
