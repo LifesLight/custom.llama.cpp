@@ -1433,12 +1433,14 @@ function slotBlocks(items, decs) {
   const res = [], open = {};
   for (const e of items.slice().sort((a, b) => a.t - b.t)) {
     const b = open[e.fl];
-    if (b && b.k === e.k && e.t - (b.t + b.d) < IDLE_MS) {
+    // a new request starts a new block: another prompt total, or the generated count starts over
+    const same = b && (e.k === 0 ? e.n[2] === b.n[2] : e.n[1] >= b.n[1]);
+    if (same && b.k === e.k && e.t - (b.t + b.d) < IDLE_MS) {
       b.d = Math.max(b.d, e.t + e.d - b.t);
-      b.n[0] += e.n[0]; b.n[1] = e.n[1]; b.n[2] = e.n[2]; b.parts++;
+      b.n[0] += e.n[0]; b.n[1] = e.n[1]; b.n[2] = e.n[2]; b.n[3] = e.n[3]; b.parts++;
       continue;
     }
-    res.push(open[e.fl] = { ty: T.SLOT, k: e.k, fl: e.fl, t: e.t, d: e.d, n: [e.n[0], e.n[1], e.n[2], 0], x: [0, 0, 0], parts: 1, first: e });
+    res.push(open[e.fl] = { ty: T.SLOT, k: e.k, fl: e.fl, t: e.t, d: e.d, n: [e.n[0], e.n[1], e.n[2], e.n[3] || 0], x: [0, 0, 0], parts: 1, first: e });
   }
   // a prompt ends with the decoder pass of its last rows, which runs with the first batch after it
   for (const b of res) {
@@ -1477,7 +1479,8 @@ function drawSlots(g, tk, W, ly, items, decs) {
     g.fillRect(x1, y, bw, rh);
     g.globalAlpha = 1;
     if (rh >= 9) {
-      const txt = b.k === 0 ? `${b.n[2]} tok` + (b.n[0] < b.n[2] ? ` (${b.n[0]} new)` : "") : `${b.n[1]} tok`;
+      // the new tokens are known at the start: the prompt minus its cached prefix
+      const txt = b.k === 0 ? `${b.n[2]} tok` + (b.n[3] > 0 ? ` (${b.n[2] - b.n[3]} new)` : "") : `${b.n[1]} tok`;
       const vx = Math.max(LW, x1), vw = Math.min(tk.xOfT(vt1), x1 + bw) - vx;
       if (vw >= g.measureText(txt).width + 6) {
         g.fillStyle = css("--bg");
@@ -1924,6 +1927,7 @@ function inspectEvent(e, parentRun = null) {
     case T.SLOT:
       rows.push(["tokens", `${e.n[0]} in ${e.parts || 1} batches`]);
       rows.push(e.k ? ["generated", `${e.n[1]} tok`] : ["prompt", `${e.n[1]} of ${e.n[2]} tok`]);
+      if (!e.k && e.n[3] > 0) rows.push(["cached", `${e.n[3]} tok, ${e.n[2] - e.n[3]} new`]);
       break;
   }
   const table = (r) => `<table class="kv-tbl">${r.map(([a, b]) => `<tr><td>${esc(a)}</td><td>${esc(b)}</td></tr>`).join("")}</table>`;
@@ -2220,7 +2224,7 @@ function formatBlockTip(e, parentRun) {
   } else if (e.ty === T.KV_GROW) {
     lines.push(`${e.n[0]} → ${e.n[1]} cells`);
   } else if (e.ty === T.SLOT) {
-    head += e.k ? ` · ${e.n[1]} tok generated` : ` · prompt ${e.n[2]} tok`;
+    head += e.k ? ` · ${e.n[1]} tok generated` : ` · prompt ${e.n[2]} tok` + (e.n[3] > 0 ? `, ${e.n[2] - e.n[3]} new` : "");
     lines.push((e.k ? `${e.n[0]} tok in ${e.parts || 1} batches` : `${e.n[0]} tok processed in ${e.parts || 1} batches`) +
       (e.d > 0 ? `  ·  ${(e.n[0] / (e.d / 1000)).toFixed(1)} tok/s` : ""));
   }

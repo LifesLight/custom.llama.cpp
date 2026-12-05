@@ -4857,6 +4857,7 @@ private:
             const auto & st   = slot.task ? slot.stats : slot.stats_done;
             ev.n[1]   = prompt[slot.id] ? (int32_t) slot.prompt.n_tokens() : (int32_t) st.n_gen;
             ev.n[2]   = prompt[slot.id] && task ? (int32_t) task->n_tokens() : 0;
+            ev.n[3]   = prompt[slot.id] ? (int32_t) st.n_prompt_cached : 0;
             llama_monitor_emit(ctx_tgt, &ev);
         }
     }
