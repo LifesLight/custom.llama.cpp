@@ -1303,6 +1303,13 @@ extern "C" {
     // Resets CED layer-input capture status for seq_id after consuming flushed buffers.
     LLAMA_API void llama_ced_clear_layer_inp_status(struct llama_context * ctx, llama_seq_id seq_id);
 
+    // Flushes deferred CED decoder rows for the specified sequences (or all deferred if seqs == NULL)
+    // in a merged decoder pass without requiring output logits. Extracts DSpark layer inputs if configured.
+    LLAMA_API int32_t llama_ced_flush_deferred(
+            struct llama_context * ctx,
+            const llama_seq_id * seqs,
+            int32_t n_seqs);
+
     // DeepSeek-V4.1 exact SWA rollback via read-only global KV encoder replay.
     // Returns the required replay window in tokens (0 if unsupported or disabled via LLAMA_DSV41_SWA_ROLLBACK=0).
     LLAMA_API uint32_t llama_dsv4_swa_rollback_window(const struct llama_context * ctx);

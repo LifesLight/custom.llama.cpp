@@ -2929,13 +2929,12 @@ llama_kv_cache_dsv4_raw_context::llama_kv_cache_dsv4_raw_context(
     n_kv(kv_swa ? kv_swa->get_size() : 0),
     n_kv_dec(this->kv_dec ? this->kv_dec->get_size() : 0),
     status(LLAMA_MEMORY_STATUS_SUCCESS) {
-    const bool dec_only = reserve_mode == LLAMA_DSV4_CED_DEC_ONLY;
     if (kv_swa) {
         sinfos_read.push_back(dsv4_build_full_sinfo(kv_swa));
         sinfos_write = sinfos_read;
     }
     if (this->kv_dec) {
-        sinfos_dec_read.push_back(dsv4_build_full_sinfo(this->kv_dec, dec_only));
+        sinfos_dec_read.push_back(dsv4_build_full_sinfo(this->kv_dec, false));
         sinfos_dec_write = sinfos_dec_read;
     }
 }
@@ -3231,7 +3230,7 @@ llama_kv_cache_dsv4_context::llama_kv_cache_dsv4_context(
     ctx_hca_mem(kv->get_hca()->init_full()),
     ctx_lid_mem(reserve_mode == LLAMA_DSV4_CED_FULL ? kv->get_lid()->init_full() : nullptr),
     ctx_csa(reserve_mode == LLAMA_DSV4_CED_DEC_ONLY ? nullptr : std::make_unique<llama_kv_cache_dsv4_comp_context>(kv->get_csa())),
-    ctx_hca(std::make_unique<llama_kv_cache_dsv4_comp_context>(kv->get_hca(), reserve_mode == LLAMA_DSV4_CED_DEC_ONLY)),
+    ctx_hca(std::make_unique<llama_kv_cache_dsv4_comp_context>(kv->get_hca(), false)),
     ctx_lid(reserve_mode == LLAMA_DSV4_CED_FULL ? std::make_unique<llama_kv_cache_dsv4_comp_context>(kv->get_lid()) : nullptr),
     csa_state(kv->get_csa_state()),
     hca_state(kv->get_hca_state()),

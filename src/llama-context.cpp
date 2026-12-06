@@ -972,11 +972,14 @@ int32_t llama_context::ubatch_measure(uint32_t n_cells, uint32_t n_ubatch, ggml_
             if (!mctx_dec) {
                 return -1;
             }
+            const uint32_t ns_dec     = sched_decode_workspace > 0 ? 1 : std::max<uint32_t>(1, cparams.n_seq_max);
             const uint32_t dec_kv_cap = kv_dsv4->get_ced_dec_ubatch_cap();
-            const uint32_t dec_ub = std::max<uint32_t>(1, std::min({
-                n_ub, kv_dsv4->get_ced_tail_cap(), dec_kv_cap > 0 ? dec_kv_cap : n_ub }));
+            const uint64_t dec_tail_t = (uint64_t) kv_dsv4->get_ced_tail_cap() * ns_dec;
+            const uint64_t dec_kv_t   = dec_kv_cap > 0 ? (uint64_t) dec_kv_cap * ns_dec : UINT64_MAX;
+            const uint32_t dec_ub     = std::max<uint32_t>(ns_dec, (uint32_t) (std::min<uint64_t>({
+                (uint64_t) n_ub, dec_tail_t, dec_kv_t }) / ns_dec) * ns_dec);
             std::vector<size_t> dec_sz(backend_ptrs.size(), 0);
-            ggml_cgraph * gf_dec = graph_reserve(dec_ub, 1, 1, mctx_dec.get(), true, dec_sz.data());
+            ggml_cgraph * gf_dec = graph_reserve(dec_ub, ns_dec, 1, mctx_dec.get(), true, dec_sz.data());
             if (!gf_dec) {
                 return -1;
             }
@@ -1848,9 +1851,11 @@ void llama_context::sched_reserve() {
         const uint32_t dec_want = n_tokens + kv_dsv4->get_ced_pending_tail_tokens();
         const uint64_t dec_tail_tot = (uint64_t) kv_dsv4->get_ced_tail_cap() * n_seqs;
         const uint64_t dec_kv_tot   = dec_kv_cap > 0 ? (uint64_t) dec_kv_cap * n_seqs : UINT64_MAX;
-        const uint64_t dec_cap      = std::min<uint64_t>({ dec_want, dec_tail_tot, dec_kv_tot, std::max(n_tokens, ubatch_max) });
-        const uint32_t dec_max      = std::max<uint32_t>(n_seqs, (uint32_t) std::min<uint64_t>(dec_cap, UINT32_MAX));
-        const uint32_t dec_min      = std::min(dec_max, std::max(n_seqs, 256u));
+        const uint64_t dec_cap      = ub_sel
+            ? std::min<uint64_t>({ dec_tail_tot, dec_kv_tot, (uint64_t) cparams.n_ctx })
+            : std::min<uint64_t>({ dec_want, dec_tail_tot, dec_kv_tot, std::max(n_tokens, ubatch_max) });
+        const uint32_t dec_max      = std::max<uint32_t>(n_seqs, (uint32_t) (std::min<uint64_t>(dec_cap, UINT32_MAX) / n_seqs) * n_seqs);
+        const uint32_t dec_min      = std::max<uint32_t>(n_seqs, (std::min(dec_max, std::max(n_seqs, 256u)) / n_seqs) * n_seqs);
 
         auto is_gpu_dev = [](ggml_backend_t b) {
             const auto dev_type = ggml_backend_dev_type(ggml_backend_get_device(b));
@@ -1879,14 +1884,14 @@ void llama_context::sched_reserve() {
             graph_has_logits   = get_gf_res_reserve()->get_logits() != nullptr;
 
             std::vector<size_t> dec_sizes(backend_ptrs.size(), 0);
-            if (!graph_reserve(dec_max, 1, 1, mctx_dec.get(), true, dec_sizes.data())) {
+            if (!graph_reserve(dec_max, n_seqs, 1, mctx_dec.get(), true, dec_sizes.data())) {
                 throw std::runtime_error("failed to reserve CED decoder graph");
             }
             for (size_t i = 0; i < backend_ptrs.size(); ++i) {
                 backend_buf_exp_size[i] = std::max(enc_sizes[i], dec_sizes[i]);
             }
             ced_dec_n_ubatch  = dec_max;
-            ced_full_n_ubatch = dec_max;
+            ced_full_n_ubatch = ub_sel ? std::min(ubatch_max, dec_max) : dec_max;
         } else {
             // Phase 1: run ALL split_only size probes before any real allocation
             // (ggml_gallocr_reserve_n_size frees galloc->buffers on growth).
@@ -1899,7 +1904,7 @@ void llama_context::sched_reserve() {
             std::vector<size_t> dec_sizes(backend_ptrs.size(), 0);
             auto dec_fits = [&](uint32_t u, std::vector<size_t> & raw_sz) -> bool {
                 raw_sz.assign(backend_ptrs.size(), 0);
-                ggml_cgraph * gf_d = graph_reserve(u, 1, 1, mctx_dec.get(), true, raw_sz.data());
+                ggml_cgraph * gf_d = graph_reserve(u, n_seqs, 1, mctx_dec.get(), true, raw_sz.data());
                 if (!gf_d) {
                     return false;
                 }
@@ -1934,10 +1939,12 @@ void llama_context::sched_reserve() {
                 if (best > 0) {
                     dec_ub    = best;
                     dec_sizes = std::move(best_sz);
-                } else {
+                } else if (dec_fits(dec_min, dec_sizes)) {
                     dec_ub = dec_min;
+                } else {
+                    dec_ub = n_seqs;
                     dec_sizes.assign(backend_ptrs.size(), 0);
-                    graph_reserve(dec_ub, 1, 1, mctx_dec.get(), true, dec_sizes.data());
+                    graph_reserve(dec_ub, n_seqs, 1, mctx_dec.get(), true, dec_sizes.data());
                 }
             }
 
@@ -1946,7 +1953,9 @@ void llama_context::sched_reserve() {
                 peak_gpu_sizes[i] = std::max(enc_sizes[i], dec_sizes[i]);
             }
 
-            const uint32_t full_max = std::max(n_seqs, (dec_ub / n_seqs) * n_seqs);
+            const uint32_t full_max = ub_sel
+                ? std::min(ubatch_max, std::max(n_seqs, (dec_ub / n_seqs) * n_seqs))
+                : std::max(n_seqs, (dec_ub / n_seqs) * n_seqs);
             uint32_t full_ub = full_max;
             if (full_max > n_seqs) {
                 // measured with one output, as the enc and dec workspaces: the logit rows of a batch that wants them
@@ -2040,11 +2049,11 @@ void llama_context::sched_reserve() {
 
             {
                 const uint32_t step_d = GGML_PAD(256u, n_seqs);
-                dec_ub = std::max<uint32_t>(n_seqs, std::min(dec_ub, dec_max));
-                ggml_cgraph * gf_dec = graph_reserve(dec_ub, 1, 1, mctx_dec.get(), false);
+                dec_ub = std::max<uint32_t>(n_seqs, (std::min(dec_ub, dec_max) / n_seqs) * n_seqs);
+                ggml_cgraph * gf_dec = graph_reserve(dec_ub, n_seqs, 1, mctx_dec.get(), false);
                 while (!gf_dec && dec_ub > n_seqs) {
                     dec_ub = dec_ub > step_d ? (dec_ub - 1)/step_d*step_d : std::max<uint32_t>(n_seqs, (dec_ub/2/n_seqs)*n_seqs);
-                    gf_dec = graph_reserve(dec_ub, 1, 1, mctx_dec.get(), false);
+                    gf_dec = graph_reserve(dec_ub, n_seqs, 1, mctx_dec.get(), false);
                 }
                 if (!gf_dec) {
                     throw std::runtime_error("failed to allocate compute dec_only buffers");
@@ -2150,14 +2159,16 @@ void llama_context::sched_reserve() {
             if (!mctx_dec) {
                 throw std::runtime_error("failed to initialize compute dec_only memory context");
             }
-            const uint32_t dec_max = std::max<uint32_t>(1, std::min({
-                n_tokens_pp, kv_dsv4->get_ced_tail_cap(), dec_kv_cap > 0 ? dec_kv_cap : n_tokens_pp }));
-            const uint32_t dec_min = std::min(dec_max, 256u);
+            const uint64_t dec_tail_tot = (uint64_t) kv_dsv4->get_ced_tail_cap() * n_seqs;
+            const uint64_t dec_kv_tot   = dec_kv_cap > 0 ? (uint64_t) dec_kv_cap * n_seqs : UINT64_MAX;
+            const uint64_t dec_cap_f    = std::min<uint64_t>({ (uint64_t) n_tokens_pp, dec_tail_tot, dec_kv_tot });
+            const uint32_t dec_max = std::max<uint32_t>(n_seqs, (uint32_t) (dec_cap_f / n_seqs) * n_seqs);
+            const uint32_t dec_min = std::max<uint32_t>(n_seqs, (std::min(dec_max, std::max(n_seqs, 256u)) / n_seqs) * n_seqs);
             uint32_t dec_ub = dec_max;
             if (!model.no_alloc()) {
                 auto dec_fits_full = [&](uint32_t u) -> bool {
                     std::vector<size_t> dec_sizes(backend_ptrs.size(), 0);
-                    ggml_cgraph * gf_dec = graph_reserve(u, 1, 1, mctx_dec.get(), true, dec_sizes.data());
+                    ggml_cgraph * gf_dec = graph_reserve(u, n_seqs, 1, mctx_dec.get(), true, dec_sizes.data());
                     if (!gf_dec) {
                         return false;
                     }
@@ -2171,7 +2182,7 @@ void llama_context::sched_reserve() {
                     return true;
                 };
                 if (!dec_fits_full(dec_max)) {
-                    const uint32_t step = 256u;
+                    const uint32_t step = GGML_PAD(256u, n_seqs);
                     uint32_t lo = 1;
                     uint32_t hi = dec_max > step ? (dec_max - 1)/step : 0;
                     uint32_t best = 0;
@@ -2184,13 +2195,14 @@ void llama_context::sched_reserve() {
                             hi = mid - 1;
                         }
                     }
-                    dec_ub = best > 0 ? best : dec_min;
+                    dec_ub = best > 0 ? best : (dec_fits_full(dec_min) ? dec_min : n_seqs);
                 }
             }
-            ggml_cgraph * gf_dec = graph_reserve(dec_ub, 1, 1, mctx_dec.get(), model.no_alloc());
-            while (!gf_dec && dec_ub > 1) {
-                dec_ub = dec_ub > 256 ? (dec_ub - 1)/256*256 : std::max<uint32_t>(1, dec_ub / 2);
-                gf_dec = graph_reserve(dec_ub, 1, 1, mctx_dec.get(), model.no_alloc());
+            const uint32_t step_fd = GGML_PAD(256u, n_seqs);
+            ggml_cgraph * gf_dec = graph_reserve(dec_ub, n_seqs, 1, mctx_dec.get(), model.no_alloc());
+            while (!gf_dec && dec_ub > n_seqs) {
+                dec_ub = dec_ub > step_fd ? (dec_ub - 1)/step_fd*step_fd : std::max<uint32_t>(n_seqs, (dec_ub/2/n_seqs)*n_seqs);
+                gf_dec = graph_reserve(dec_ub, n_seqs, 1, mctx_dec.get(), model.no_alloc());
             }
             if (!gf_dec) {
                 throw std::runtime_error("failed to allocate compute dec_only buffers");
@@ -2463,11 +2475,12 @@ bool llama_context::memory_update(bool optimize) {
 
         const uint32_t n_seqs   = n_seqs_reserve();
         const uint32_t n_tokens = std::min(cparams.n_ctx, cparams.n_ubatch);
-        const uint32_t dec_ub   = std::max<uint32_t>(1, std::min(n_tokens, ced_dec_n_ubatch > 0 ? ced_dec_n_ubatch : n_tokens));
+        const uint32_t dec_lim  = ced_dec_n_ubatch > 0 ? ced_dec_n_ubatch : n_tokens;
+        const uint32_t dec_ub   = std::max<uint32_t>(n_seqs, (dec_lim / n_seqs) * n_seqs);
         const uint32_t full_ub  = std::max<uint32_t>(n_seqs, std::min(n_tokens, ced_full_n_ubatch > 0 ? ced_full_n_ubatch : n_tokens));
 
         if (!graph_reserve(n_seqs, n_seqs, n_seqs, mctx.get()) ||
-                !graph_reserve(dec_ub, 1, 1, mctx_dec.get()) ||
+                !graph_reserve(dec_ub, n_seqs, 1, mctx_dec.get()) ||
                 (full_ub > n_seqs && !graph_reserve(full_ub, n_seqs, std::min(full_ub, cparams.n_outputs_max), mctx.get())) ||
                 !graph_reserve(n_tokens, n_seqs, 1, mctx_enc.get())) {
             LLAMA_LOG_ERROR("%s: failed to reserve graph after the memory update\n", __func__);
@@ -3363,6 +3376,8 @@ int llama_context::ced_flush_decoder_run(const std::vector<ced_flush_req> & reqs
             std::vector<float>     pre;
             std::vector<llama_pos> pos;
             std::vector<int8_t>    is_embd;
+            std::vector<llama_pos> K_min;
+            std::vector<llama_pos> O_min;
         };
 
         // the rows of each sequence as flush_one would take them
@@ -3388,9 +3403,8 @@ int llama_context::ced_flush_decoder_run(const std::vector<ced_flush_req> & reqs
                     }
                 }
             }
-            std::vector<llama_pos> K_min, O_min;
-            kv_dsv4->ced_compute_layer_bounds(p_enc, p_dec, req.out_pos >= 0 ? req.out_pos : p_enc + 1, p_li_min, K_min, O_min);
-            const llama_pos p_start = K_min[L_dec];
+            kv_dsv4->ced_compute_layer_bounds(p_enc, p_dec, req.out_pos >= 0 ? req.out_pos : p_enc + 1, p_li_min, t.K_min, t.O_min);
+            const llama_pos p_start = t.K_min[L_dec];
             if (p_start > p_enc) {
                 continue;
             }
@@ -3459,31 +3473,108 @@ int llama_context::ced_flush_decoder_run(const std::vector<ced_flush_req> & reqs
             return true;
         };
 
+        uint32_t max_li_rows = 0;
+        for (const auto & t : st) {
+            max_li_rows = std::max<uint32_t>(max_li_rows, (uint32_t) std::max<int32_t>(0, t.li_n_rows));
+        }
+
         uint32_t li_take = 0;
         const int64_t li_base = run.front().li_row_base;
         while (true) {
-            uint32_t C = std::max<uint32_t>(1, n_ub/k);
-            if (dec_kv_cap > 0) {
-                C = std::min(C, dec_kv_cap);
-            }
-            // the layer inputs of each sequence are the last rows of its stream in the last chunk
-            if (li_n > 0 && L_tot > C && li_n > C) {
+            const uint32_t C_last = std::min(dec_kv_cap > 0 ? dec_kv_cap : UINT32_MAX, std::max<uint32_t>(1, n_ub/k));
+            if (li_n > 0 && L_tot > C_last && max_li_rows > C_last) {
                 return 0;
             }
-            li_take = std::min(li_n, std::min(L_tot, C));
-            if (want_li && (size_t) (run.front().li_row_base) + (size_t) li_take*k > cparams.n_batch) {
+            li_take = want_li ? std::min(max_li_rows, std::min(L_tot, C_last)) : 0;
+            if (want_li && (size_t) li_base + (size_t) li_take*k > cparams.n_batch) {
                 return 0;
             }
 
-            // the chunks: the first one short, the last one full
+            const auto active_span = [&](uint32_t ce) -> std::pair<uint32_t, uint32_t> {
+                uint32_t i_lo = k;
+                uint32_t i_hi = 0;
+                for (uint32_t i = 0; i < k; ++i) {
+                    const uint32_t off = L_tot - (uint32_t) st[i].pos.size();
+                    if (off < ce) {
+                        i_lo = std::min(i_lo, i);
+                        i_hi = std::max(i_hi, i);
+                    }
+                }
+                return { i_lo, i_hi };
+            };
+
+            // Dynamic active-stream chunking minimizing (chunk_count, total_chunk_work) on [0..L_tot].
             std::vector<std::pair<uint32_t, uint32_t>> chunks;
             {
-                const uint32_t rem = L_tot % C;
-                for (uint32_t cb = 0; cb < L_tot; ) {
-                    const uint32_t nc = (cb == 0 && rem > 0) ? rem : std::min(C, L_tot - cb);
-                    chunks.emplace_back(cb, cb + nc);
-                    cb += nc;
+                struct dp_node {
+                    uint32_t chunks = UINT32_MAX/2;
+                    int64_t  work   = 0;
+                    uint32_t prev   = 0;
+                };
+                std::vector<dp_node> dp(L_tot + 1);
+                dp[0] = { 0, 0, 0 };
+                std::vector<uint32_t> dq;
+                uint32_t dq_head = 0;
+                uint32_t prev_kc = 0;
+
+                const auto key_of = [](const dp_node & node, uint32_t cb, uint32_t k_c) -> std::pair<uint32_t, int64_t> {
+                    return { node.chunks, node.work - (int64_t) cb * (int64_t) k_c };
+                };
+
+                for (uint32_t ce = 1; ce <= L_tot; ++ce) {
+                    const auto [i_lo, i_hi] = active_span(ce);
+                    const uint32_t k_c = i_hi - i_lo + 1;
+                    uint32_t C_c = std::max<uint32_t>(1, n_ub/k_c);
+                    if (dec_kv_cap > 0) {
+                        C_c = std::min(C_c, dec_kv_cap);
+                    }
+                    const uint32_t lo_cb = ce > C_c ? ce - C_c : 0;
+                    const uint32_t hi_cb = (ce == L_tot && li_take > 0) ? (L_tot - li_take) : (ce - 1);
+
+                    if (ce == L_tot) {
+                        uint32_t best_cb = lo_cb;
+                        std::pair<uint32_t, int64_t> best_key = { UINT32_MAX, 0 };
+                        for (uint32_t cb = lo_cb; cb <= hi_cb; ++cb) {
+                            const auto ky = key_of(dp[cb], cb, k_c);
+                            if (best_key.first == UINT32_MAX || ky <= best_key) {
+                                best_key = ky;
+                                best_cb  = cb;
+                            }
+                        }
+                        dp[ce] = { dp[best_cb].chunks + 1, dp[best_cb].work + (int64_t) (ce - best_cb) * (int64_t) k_c, best_cb };
+                        break;
+                    }
+
+                    if (k_c != prev_kc) {
+                        dq.clear();
+                        dq_head = 0;
+                        prev_kc = k_c;
+                        for (uint32_t cb = lo_cb; cb <= hi_cb; ++cb) {
+                            const auto ky = key_of(dp[cb], cb, k_c);
+                            while (dq.size() > dq_head && key_of(dp[dq.back()], dq.back(), k_c) > ky) {
+                                dq.pop_back();
+                            }
+                            dq.push_back(cb);
+                        }
+                    } else {
+                        while (dq.size() > dq_head && dq[dq_head] < lo_cb) {
+                            ++dq_head;
+                        }
+                        const uint32_t cb = hi_cb;
+                        const auto ky = key_of(dp[cb], cb, k_c);
+                        while (dq.size() > dq_head && key_of(dp[dq.back()], dq.back(), k_c) > ky) {
+                            dq.pop_back();
+                        }
+                        dq.push_back(cb);
+                    }
+                    const uint32_t best_cb = dq[dq_head];
+                    dp[ce] = { dp[best_cb].chunks + 1, dp[best_cb].work + (int64_t) (ce - best_cb) * (int64_t) k_c, best_cb };
                 }
+
+                for (uint32_t ce = L_tot; ce > 0; ce = dp[ce].prev) {
+                    chunks.emplace_back(dp[ce].prev, ce);
+                }
+                std::reverse(chunks.begin(), chunks.end());
             }
 
             ubatches.clear();
@@ -3500,16 +3591,7 @@ int llama_context::ced_flush_decoder_run(const std::vector<ced_flush_req> & reqs
                 const bool last = c + 1 == chunks.size();
 
                 // trim 100%-padded edge streams so early chunks only run active sequences
-                uint32_t i_lo = k;
-                uint32_t i_hi = 0;
-                for (uint32_t i = 0; i < k; ++i) {
-                    const uint32_t off = L_tot - (uint32_t) st[i].pos.size();
-                    const uint32_t beg = std::max(cb, off);
-                    if (ce > beg) {
-                        i_lo = std::min(i_lo, i);
-                        i_hi = std::max(i_hi, i);
-                    }
-                }
+                const auto [i_lo, i_hi] = active_span(ce);
                 const uint32_t k_c = i_hi - i_lo + 1;
                 chunk_lo.push_back(i_lo);
                 chunk_hi.push_back(i_hi);
@@ -3584,12 +3666,39 @@ int llama_context::ced_flush_decoder_run(const std::vector<ced_flush_req> & reqs
                 ub.data         = std::move(data);
 
                 llama_dsv4_ced_plan plan;
-                plan.mode         = LLAMA_DSV4_CED_DEC_ONLY; // no k_start/o_start: unpruned
+                plan.mode         = LLAMA_DSV4_CED_DEC_ONLY;
                 plan.dec_h_enc    = buf_h[c].data();
                 plan.dec_pre_prev = buf_pre[c].data();
                 plan.dec_is_embd  = buf_embd[c].data();
                 plan.dec_has_vl   = has_vl;
                 plan.dec_all_vl   = all_vl;
+                // right-aligned conservative per-layer pruning across active streams in this chunk
+                plan.k_start.assign(n_layer, (int32_t) nc);
+                plan.o_start.assign(n_layer, (int32_t) nc);
+                for (int32_t il = L_dec; il < n_layer; ++il) {
+                    int32_t ks_min = (int32_t) nc;
+                    int32_t os_min = (int32_t) nc;
+                    for (uint32_t ii = 0; ii < k_c; ++ii) {
+                        const uint32_t i    = i_lo + ii;
+                        const auto &   t    = st[i];
+                        const uint32_t n_i  = (uint32_t) t.pos.size();
+                        const uint32_t off  = L_tot - n_i;
+                        const uint32_t beg  = std::max(cb, off);
+                        const uint32_t real = ce - beg;
+                        const uint32_t pad_r = nc - real;
+                        const uint32_t j_beg = beg - off;
+                        const auto it_k = std::lower_bound(t.pos.begin() + j_beg, t.pos.begin() + j_beg + real, t.K_min[il]);
+                        const auto it_o = std::lower_bound(t.pos.begin() + j_beg, t.pos.begin() + j_beg + real, t.O_min[il]);
+                        ks_min = std::min(ks_min, (int32_t) pad_r + (int32_t) (it_k - (t.pos.begin() + j_beg)));
+                        os_min = std::min(os_min, (int32_t) pad_r + (int32_t) (it_o - (t.pos.begin() + j_beg)));
+                    }
+                    if (il > L_dec) {
+                        ks_min = std::max(ks_min, plan.o_start[il - 1]);
+                    }
+                    os_min = std::max(os_min, ks_min);
+                    plan.k_start[il] = ks_min;
+                    plan.o_start[il] = os_min;
+                }
                 // the layer inputs: the last li_take rows of each stream, to li_take rows per sequence from li_base
                 plan.li_start      = last && li_take > 0 ? (int32_t) (nc - li_take) : (int32_t) nc;
                 plan.li_dst_offset = last && li_take > 0 ? li_base : 0;
@@ -3648,7 +3757,8 @@ int llama_context::ced_flush_decoder_run(const std::vector<ced_flush_req> & reqs
                 // the outputs in the order of the ubatch (by sequence), each to the row of its request
                 int32_t i_out = 0;
                 for (uint32_t i = 0; i < k; ++i) {
-                    if (!ub.output[i*ub.n_seq_tokens + ub.n_seq_tokens - 1]) {
+                    const int32_t ii = ub.seq_idx ? ub.seq_idx[st[i].req.seq_id] : (int32_t) i;
+                    if (ii < 0 || !ub.output[(size_t) ii*ub.n_seq_tokens + ub.n_seq_tokens - 1]) {
                         continue;
                     }
                     const int64_t out_row = st[i].req.out_row;
@@ -3774,6 +3884,75 @@ int llama_context::ced_flush_decoder_run(const std::vector<ced_flush_req> & reqs
         synchronize();
     }
 
+    return 0;
+}
+
+int32_t llama_context::ced_flush_deferred(const llama_seq_id * seqs, int32_t n_seqs) {
+    auto * kv_dsv4 = get_kv_dsv4();
+    if (!kv_dsv4 || !kv_dsv4->ced_enabled()) {
+        return 0;
+    }
+
+    const int32_t  L_dec   = kv_dsv4->get_ced_dec_layer();
+    const int32_t  n_layer = (int32_t) model.hparams.n_layer();
+    const uint32_t tail    = cparams.embeddings_layer_inp_tail;
+    bool has_any_li = false;
+    bool has_enc_li = false;
+    for (size_t il = 0; il < cparams.embeddings_layer_inp.size(); ++il) {
+        if (cparams.embeddings_layer_inp[il]) {
+            has_any_li = true;
+            if ((int32_t) il < L_dec || (int32_t) il >= n_layer) {
+                has_enc_li = true;
+            }
+        }
+    }
+    const bool want_li = has_any_li && !has_enc_li && tail > 0 && tail <= cparams.n_batch;
+    std::vector<bool> seen(cparams.n_seq_max, false);
+    std::vector<ced_flush_req> reqs;
+    int64_t li_base = 0;
+
+    auto add_seq = [&](llama_seq_id s) {
+        if (s < 0 || (uint32_t) s >= cparams.n_seq_max || seen[s]) {
+            return;
+        }
+        seen[s] = true;
+        if (!kv_dsv4->ced_has_deferred(s)) {
+            return;
+        }
+        reqs.push_back({ s, -1, -1, -1, li_base });
+        if (want_li) {
+            const llama_pos p_enc   = kv_dsv4->seq_pos_max(s);
+            const llama_pos p_dec   = kv_dsv4->seq_dec_pos_max(s);
+            const llama_pos p_floor = std::max<llama_pos>(0, p_dec + 1);
+            const llama_pos li_beg  = std::max<llama_pos>(p_floor, p_enc - (llama_pos) tail + 1);
+            li_base += li_beg <= p_enc ? (p_enc - li_beg + 1) : 0;
+        }
+    };
+
+    if (seqs && n_seqs > 0) {
+        for (int32_t i = 0; i < n_seqs; ++i) {
+            add_seq(seqs[i]);
+        }
+    } else {
+        for (uint32_t s = 0; s < cparams.n_seq_max; ++s) {
+            add_seq((llama_seq_id) s);
+        }
+    }
+    if (reqs.empty()) {
+        return 0;
+    }
+
+    const int rc = ced_flush_decoder(reqs, false, LLAMA_MONITOR_TRIG_STATE);
+    if (rc != 0) {
+        return rc;
+    }
+    if (!want_li) {
+        for (const auto & r : reqs) {
+            if ((size_t) r.seq_id < ced_li_status.size()) {
+                ced_li_status[r.seq_id] = {};
+            }
+        }
+    }
     return 0;
 }
 
@@ -5177,7 +5356,7 @@ int llama_context::decode(const llama_batch_ext & batch_inp, bool startup_probe)
 
     // Branch 1: CED ENC_ONLY deferred prefill (no outputs requested in this batch)
     if (ced_eligible && n_outputs_all == 0) {
-        if (!sched_reserve_for_batch(n_tokens_all, batch_inp.n_embd > 0, startup_probe, false, n_seqs_all)) {
+        if (!sched_reserve_for_batch(n_tokens_all, batch_inp.n_embd > 0, startup_probe, true, n_seqs_all)) {
             return -2;
         }
         if (t_compute_start_us == 0) {
@@ -8468,6 +8647,10 @@ int32_t llama_ced_layer_inp_status(
 
 void llama_ced_clear_layer_inp_status(llama_context * ctx, llama_seq_id seq_id) {
     ctx->ced_clear_layer_inp_status(seq_id);
+}
+
+int32_t llama_ced_flush_deferred(struct llama_context * ctx, const llama_seq_id * seqs, int32_t n_seqs) {
+    return ctx ? ctx->ced_flush_deferred(seqs, n_seqs) : -1;
 }
 
 uint32_t llama_dsv4_swa_rollback_window(const struct llama_context * ctx) {

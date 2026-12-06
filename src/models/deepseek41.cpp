@@ -427,11 +427,18 @@ void llm_graph_input_dsv41::set_input(const llama_ubatch * ubatch) {
     }
 
     if (ced_out_ids && ced_out_ids->buffer) {
+        const uint32_t ns = ubatch->n_seqs;
+        const uint32_t L  = ns > 1 ? ubatch->n_seq_tokens : ubatch->n_tokens;
+        GGML_ASSERT(ns == 1 || ubatch->equal_seqs());
+        GGML_ASSERT((int32_t) L > ced_in_start);
+        const uint32_t L_cur = L - ced_in_start;
         std::vector<int32_t> oids;
         for (uint32_t i = 0; i < ubatch->n_tokens; ++i) {
             if (ubatch->output[i]) {
-                GGML_ASSERT((int32_t) i >= ced_in_start);
-                oids.push_back((int32_t) i - ced_in_start);
+                const uint32_t s = ns > 1 ? i / L : 0;
+                const uint32_t j = ns > 1 ? i % L : i;
+                GGML_ASSERT((int32_t) j >= ced_in_start);
+                oids.push_back((int32_t) (s * L_cur + (j - ced_in_start)));
             }
         }
         GGML_ASSERT((int64_t) oids.size() == ced_out_ids->ne[0]);
@@ -725,7 +732,7 @@ ggml_tensor * llama_model_deepseek41::graph::build_attention41(
         }
         ggml_build_forward_expand(gf, kv);
         ggml_tensor * k_idxs = k_idxs_dec ? k_idxs_dec : inp_attn->get_k_idxs();
-        ggml_tensor * k_idxs_k = ks > 0 ? ggml_view_1d(ctx0, k_idxs, nk, (size_t) ks * ggml_element_size(k_idxs)) : k_idxs;
+        ggml_tensor * k_idxs_k = (ks > 0 && k_idxs->ne[0] > nk) ? ggml_view_1d(ctx0, k_idxs, nk, (size_t) ks * ggml_element_size(k_idxs)) : k_idxs;
         ggml_build_forward_expand(gf, inp_attn->mctx->cpy_k(ctx0, kv, k_idxs_k, il));
         return nullptr;
     }
@@ -752,7 +759,7 @@ ggml_tensor * llama_model_deepseek41::graph::build_attention41(
             ggml_build_forward_expand(gf, q);
             ggml_build_forward_expand(gf, kv);
             ggml_tensor * k_idxs   = k_idxs_dec ? k_idxs_dec : inp_attn->get_k_idxs();
-            ggml_tensor * k_idxs_k = ks > 0 ? ggml_view_1d(ctx0, k_idxs, nk, (size_t) ks * ggml_element_size(k_idxs)) : k_idxs;
+            ggml_tensor * k_idxs_k = (ks > 0 && k_idxs->ne[0] > nk) ? ggml_view_1d(ctx0, k_idxs, nk, (size_t) ks * ggml_element_size(k_idxs)) : k_idxs;
             ggml_build_forward_expand(gf, inp_attn->mctx->cpy_k(ctx0, kv, k_idxs_k, il));
             ggml_tensor * raw_mask = raw_mask_o ? raw_mask_o : inp_attn->self_attn_mask.raw;
             ggml_tensor * k        = llama_dsv4_kv_f16(ctx0, inp_attn->mctx->get_k(ctx0, il));
@@ -773,7 +780,10 @@ ggml_tensor * llama_model_deepseek41::graph::build_attention41(
         ggml_tensor * top_k = topk_of[topk_src];
         if (top_k && os > topk_o_start[topk_src]) {
             const int32_t diff = os - topk_o_start[topk_src];
-            top_k = ggml_cont(ctx0, ggml_view_2d(ctx0, top_k, top_k->ne[0], nt, top_k->nb[1], (size_t) diff * top_k->nb[1]));
+            const int64_t n_stream_k = top_k->ne[3];
+            const int64_t n_tok_k    = nt / n_stream_k;
+            top_k = ggml_cont(ctx0, ggml_view_4d(ctx0, top_k, top_k->ne[0], n_tok_k, 1, n_stream_k,
+                        top_k->nb[1], top_k->nb[2], top_k->nb[3], (size_t) diff * top_k->nb[1]));
         }
         if (topk_src == il) {
             ggml_tensor * ik = ggml_view_4d(ctx0, comp_all, n_idx_embd, 1, n_comp, n_stream,
@@ -896,7 +906,7 @@ ggml_tensor * llama_model_deepseek41::graph::build_attention41(
         ggml_build_forward_expand(gf, q);
         ggml_build_forward_expand(gf, kv);
         ggml_tensor * k_idxs = k_idxs_dec ? k_idxs_dec : inp_attn->get_k_idxs();
-        ggml_tensor * k_idxs_k = ks > 0 ? ggml_view_1d(ctx0, k_idxs, nk, (size_t) ks * ggml_element_size(k_idxs)) : k_idxs;
+        ggml_tensor * k_idxs_k = (ks > 0 && k_idxs->ne[0] > nk) ? ggml_view_1d(ctx0, k_idxs, nk, (size_t) ks * ggml_element_size(k_idxs)) : k_idxs;
         ggml_build_forward_expand(gf, inp_attn->mctx->cpy_k(ctx0, kv, k_idxs_k, il));
 
         ggml_tensor * raw_k    = llama_dsv4_kv_f16(ctx0, inp_attn->mctx->get_k(ctx0, il));
@@ -1299,6 +1309,29 @@ llama_model_deepseek41::graph::graph(const llm_graph_params & params) :
     }
 
     // 3) Decoder pyramid loop (DEC_ONLY; FULL already ran all layers above)
+    // With ns > 1, k_start and o_start are per-stream right-aligned offsets in [0..L].
+    const uint32_t dec_ns = ubatch.n_seqs;
+    const uint32_t dec_L  = dec_ns > 1 ? ubatch.n_seq_tokens : n_tokens;
+    GGML_ASSERT(!has_bounds || dec_ns == 1 || ubatch.equal_seqs());
+    const auto slice_1d_per_seq = [&](ggml_tensor * t, int32_t off) -> ggml_tensor * {
+        if (!t || off <= 0) {
+            return t;
+        }
+        const int64_t L_s = (int64_t) dec_L - off;
+        if (dec_ns == 1) {
+            return ggml_view_1d(ctx0, t, L_s, (size_t) off * ggml_element_size(t));
+        }
+        ggml_tensor * v = ggml_view_2d(ctx0, t, L_s, dec_ns, (size_t) dec_L * ggml_element_size(t), (size_t) off * ggml_element_size(t));
+        return ggml_reshape_1d(ctx0, ggml_cont(ctx0, v), L_s * dec_ns);
+    };
+    const auto slice_4d_mask = [&](ggml_tensor * t, int32_t off, int64_t L_s) -> ggml_tensor * {
+        if (!t || off <= 0) {
+            return t;
+        }
+        return ggml_cont(ctx0, ggml_view_4d(ctx0, t, t->ne[0], L_s, 1, t->ne[3],
+                    t->nb[1], t->nb[2], t->nb[3], (size_t) off * t->nb[1]));
+    };
+
     int32_t in_start = 0;
     const int dec_beg = ced_mode == LLAMA_DSV4_CED_DEC_ONLY ? L_dec : enc_end;
     for (int il = dec_beg; il < n_layer; ++il) {
@@ -1306,20 +1339,27 @@ llama_model_deepseek41::graph::graph(const llm_graph_params & params) :
 
         const int32_t ks = has_bounds ? ced.k_start[il] : 0;
         const int32_t os = has_bounds ? ced.o_start[il] : 0;
-        if (ks >= (int32_t) n_tokens) {
+        if (ks >= (int32_t) dec_L) {
             break;
         }
 
         GGML_ASSERT(ks >= in_start && os >= ks);
+        const int64_t L_in = (int64_t) dec_L - in_start;
+        const int64_t L_k  = (int64_t) dec_L - ks;
+        const int64_t nk   = L_k * dec_ns;
         if (ks > in_start) {
-            const int64_t nk = n_tokens - ks;
             const int32_t diff = ks - in_start;
-            inpL     = ggml_cont(ctx0, ggml_view_3d(ctx0, inpL,     n_embd, hc, nk, inpL->nb[1],     inpL->nb[2],     (size_t) diff * inpL->nb[2]));
-            pre_prev = ggml_cont(ctx0, ggml_view_2d(ctx0, pre_prev, hc,     nk,     pre_prev->nb[1], (size_t) diff * pre_prev->nb[1]));
+            if (dec_ns == 1) {
+                inpL     = ggml_cont(ctx0, ggml_view_3d(ctx0, inpL,     n_embd, hc, nk, inpL->nb[1],     inpL->nb[2],     (size_t) diff * inpL->nb[2]));
+                pre_prev = ggml_cont(ctx0, ggml_view_2d(ctx0, pre_prev, hc,     nk,     pre_prev->nb[1], (size_t) diff * pre_prev->nb[1]));
+            } else {
+                inpL     = ggml_reshape_3d(ctx0, ggml_cont(ctx0, ggml_view_4d(ctx0, inpL, n_embd, hc, L_k, dec_ns,
+                                inpL->nb[1], inpL->nb[2], (size_t) L_in * inpL->nb[2], (size_t) diff * inpL->nb[2])), n_embd, hc, nk);
+                pre_prev = ggml_reshape_2d(ctx0, ggml_cont(ctx0, ggml_view_3d(ctx0, pre_prev, hc, L_k, dec_ns,
+                                pre_prev->nb[1], (size_t) L_in * pre_prev->nb[1], (size_t) diff * pre_prev->nb[1])), hc, nk);
+            }
             in_start = ks;
         }
-
-        const int64_t nk = n_tokens - ks;
 
         // DSpark target features: mean over the hc copies of the layer input
         if ((size_t) il < cparams.embeddings_layer_inp.size() && cparams.embeddings_layer_inp[il]) {
@@ -1328,22 +1368,22 @@ llama_model_deepseek41::graph::graph(const llm_graph_params & params) :
                 res->t_layer_inp[il] = build_hc_mean(inpL);
                 cb(res->t_layer_inp[il], "layer_inp", il);
                 ggml_build_forward_expand(gf, res->t_layer_inp[il]);
-            } else if (ubatch.n_seqs > 1 && ced.li_start < (int32_t) ubatch.n_seq_tokens) {
-                // a merged decoder flush (unpruned): the rows from li_start of each sequence
-                GGML_ASSERT(ks == 0 && ubatch.equal_seqs());
-                const int64_t L  = ubatch.n_seq_tokens;
-                const int64_t nl = L - ced.li_start;
-                ggml_tensor * li_inp = ggml_view_4d(ctx0, inpL, n_embd, hc, nl, ubatch.n_seqs,
-                        inpL->nb[1], inpL->nb[2], (size_t) L * inpL->nb[2], (size_t) ced.li_start * inpL->nb[2]);
-                li_inp = ggml_reshape_3d(ctx0, ggml_cont(ctx0, li_inp), n_embd, hc, nl*ubatch.n_seqs);
+            } else if (ubatch.n_seqs > 1 && ced.li_start < (int32_t) dec_L) {
+                // a merged decoder flush: the rows from li_start of each sequence (still present as long as ks <= li_start)
+                GGML_ASSERT(ks <= ced.li_start && ubatch.equal_seqs());
+                const int64_t nl     = (int64_t) dec_L - ced.li_start;
+                const int64_t li_rel = ced.li_start - ks;
+                ggml_tensor * li_inp = ggml_view_4d(ctx0, inpL, n_embd, hc, nl, dec_ns,
+                        inpL->nb[1], inpL->nb[2], (size_t) L_k * inpL->nb[2], (size_t) li_rel * inpL->nb[2]);
+                li_inp = ggml_reshape_3d(ctx0, ggml_cont(ctx0, li_inp), n_embd, hc, nl * dec_ns);
                 res->t_layer_inp[il] = build_hc_mean(li_inp);
                 cb(res->t_layer_inp[il], "layer_inp", il);
                 ggml_build_forward_expand(gf, res->t_layer_inp[il]);
-            } else if (ubatch.n_seqs == 1 && ced.li_start < (int32_t) n_tokens) {
+            } else if (ubatch.n_seqs == 1 && ced.li_start < (int32_t) dec_L) {
                 GGML_ASSERT(ced.li_start >= ks);
                 const int32_t li_diff = ced.li_start - ks;
                 ggml_tensor * li_inp = li_diff > 0
-                    ? ggml_cont(ctx0, ggml_view_3d(ctx0, inpL, n_embd, hc, n_tokens - ced.li_start, inpL->nb[1], inpL->nb[2], (size_t) li_diff * inpL->nb[2]))
+                    ? ggml_cont(ctx0, ggml_view_3d(ctx0, inpL, n_embd, hc, (int64_t) dec_L - ced.li_start, inpL->nb[1], inpL->nb[2], (size_t) li_diff * inpL->nb[2]))
                     : inpL;
                 res->t_layer_inp[il] = build_hc_mean(li_inp);
                 cb(res->t_layer_inp[il], "layer_inp", il);
@@ -1356,48 +1396,43 @@ llama_model_deepseek41::graph::graph(const llm_graph_params & params) :
         cur_k = build_norm(cur_k, layer.attn_norm, nullptr, LLM_NORM_RMS, il);
         cb(cur_k, "attn_norm", il);
 
-        ggml_tensor * pos_k = ks > 0 ? ggml_view_1d(ctx0, inp_pos, nk, (size_t) ks * ggml_element_size(inp_pos)) : inp_pos;
-        ggml_tensor * k_idxs_dec = inp_dsv4->get_raw()->get_k_idxs_dec();
+        ggml_tensor * pos_k      = slice_1d_per_seq(inp_pos, ks);
+        ggml_tensor * k_idxs_dec = slice_1d_per_seq(inp_dsv4->get_raw()->get_k_idxs_dec(), ks);
 
-        const bool kv_only = os >= (int32_t) n_tokens;
+        const bool kv_only = os >= (int32_t) dec_L;
         if (kv_only) {
             build_attention41(model, inp_dsv4, cur_k, nullptr, pos_k, nullptr,
                     k_idxs_dec, nullptr, nullptr, nullptr, ks, os, true, true, il);
             break;
         }
 
-        const int64_t no = n_tokens - os;
+        const int64_t L_o = (int64_t) dec_L - os;
+        const int64_t no  = L_o * dec_ns;
         ggml_tensor * cur_o = cur_k;
         if (os > ks) {
             const int32_t diff = os - ks;
-            inpL  = ggml_cont(ctx0, ggml_view_3d(ctx0, inpL,  n_embd, hc, no, inpL->nb[1],  inpL->nb[2],  (size_t) diff * inpL->nb[2]));
-            cur_o = ggml_cont(ctx0, ggml_view_2d(ctx0, cur_k, n_embd,     no, cur_k->nb[1],               (size_t) diff * cur_k->nb[1]));
+            if (dec_ns == 1) {
+                inpL  = ggml_cont(ctx0, ggml_view_3d(ctx0, inpL,  n_embd, hc, no, inpL->nb[1],  inpL->nb[2],  (size_t) diff * inpL->nb[2]));
+                cur_o = ggml_cont(ctx0, ggml_view_2d(ctx0, cur_k, n_embd,     no, cur_k->nb[1],               (size_t) diff * cur_k->nb[1]));
+            } else {
+                inpL  = ggml_reshape_3d(ctx0, ggml_cont(ctx0, ggml_view_4d(ctx0, inpL, n_embd, hc, L_o, dec_ns,
+                                inpL->nb[1], inpL->nb[2], (size_t) L_k * inpL->nb[2], (size_t) diff * inpL->nb[2])), n_embd, hc, no);
+                cur_o = ggml_reshape_2d(ctx0, ggml_cont(ctx0, ggml_view_3d(ctx0, cur_k, n_embd, L_o, dec_ns,
+                                cur_k->nb[1], (size_t) L_k * cur_k->nb[1], (size_t) diff * cur_k->nb[1])), n_embd, no);
+            }
             in_start = os;
         }
 
-        ggml_tensor * pos_o = os > 0 ? ggml_view_1d(ctx0, inp_pos, no, (size_t) os * ggml_element_size(inp_pos)) : inp_pos;
+        ggml_tensor * pos_o = slice_1d_per_seq(inp_pos, os);
         ggml_tensor * raw_mask_all = inp_dsv4->get_raw()->self_attn_mask_dec.raw
             ? inp_dsv4->get_raw()->self_attn_mask_dec.raw
             : inp_dsv4->get_raw()->self_attn_mask.raw;
-        ggml_tensor * raw_mask_o = (os > 0 && raw_mask_all)
-            ? ggml_cont(ctx0, ggml_view_4d(ctx0, raw_mask_all, raw_mask_all->ne[0], no, 1, raw_mask_all->ne[3],
-                        raw_mask_all->nb[1], raw_mask_all->nb[2], raw_mask_all->nb[3], (size_t) os * raw_mask_all->nb[1]))
-            : raw_mask_all;
+        ggml_tensor * raw_mask_o = slice_4d_mask(raw_mask_all, os, L_o);
 
         const auto & hca_ci = inp_dsv4->get_hca();
-        ggml_tensor * hca_mask_o = (os > 0 && hca_ci.kq_mask)
-            ? ggml_cont(ctx0, ggml_view_4d(ctx0, hca_ci.kq_mask, hca_ci.kq_mask->ne[0], no, 1, hca_ci.kq_mask->ne[3],
-                        hca_ci.kq_mask->nb[1], hca_ci.kq_mask->nb[2], hca_ci.kq_mask->nb[3], (size_t) os * hca_ci.kq_mask->nb[1]))
-            : hca_ci.kq_mask;
-
-        ggml_tensor * cand_pin_o = (os > 0 && cand_pin)
-            ? ggml_cont(ctx0, ggml_view_4d(ctx0, cand_pin, cand_pin->ne[0], no, 1, cand_pin->ne[3],
-                        cand_pin->nb[1], cand_pin->nb[2], cand_pin->nb[3], (size_t) os * cand_pin->nb[1]))
-            : cand_pin;
-
-        ggml_tensor * rbi_o = (os > 0 && router_bias_ids)
-            ? ggml_view_1d(ctx0, router_bias_ids, no, (size_t) os * ggml_element_size(router_bias_ids))
-            : router_bias_ids;
+        ggml_tensor * hca_mask_o = slice_4d_mask(hca_ci.kq_mask, os, L_o);
+        ggml_tensor * cand_pin_o = slice_4d_mask(cand_pin, os, L_o);
+        ggml_tensor * rbi_o      = slice_1d_per_seq(router_bias_ids, os);
 
         ggml_tensor * residual = inpL;
         const hc_mixes attn_mix = build_hc_mixes(inpL, layer.hc_attn_fn, layer.hc_attn_scale, layer.hc_attn_base, il);
@@ -1435,7 +1470,7 @@ llama_model_deepseek41::graph::graph(const llm_graph_params & params) :
         if (il + 1 >= n_layer) {
             moe_stream_next_n_tokens = 0;
         } else if (has_bounds) {
-            moe_stream_next_n_tokens = std::max<int32_t>(0, (int32_t) n_tokens - ced.o_start[il + 1]);
+            moe_stream_next_n_tokens = std::max<int32_t>(0, (int32_t) dec_L - ced.o_start[il + 1]) * (int32_t) dec_ns;
         } else {
             moe_stream_next_n_tokens = -1;
         }
@@ -1488,7 +1523,7 @@ llama_model_deepseek41::graph::graph(const llm_graph_params & params) :
         return;
     }
 
-    const int64_t n_cur = n_tokens - in_start;
+    const int64_t n_cur = ((int64_t) dec_L - in_start) * dec_ns;
     if (in_start == 0) {
         inp_out_ids = build_inp_out_ids();
         if (inp_out_ids) {

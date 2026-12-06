@@ -139,6 +139,7 @@ struct llama_context {
     void set_embeddings_layer_inp_tail(uint32_t tail_len);
     int32_t ced_layer_inp_status(llama_seq_id seq_id, llama_pos * pos_beg_out, int32_t * row_beg_out, int32_t * n_rows_out) const;
     void ced_clear_layer_inp_status(llama_seq_id seq_id);
+    int32_t ced_flush_deferred(const llama_seq_id * seqs, int32_t n_seqs);
     uint32_t dsv4_swa_rollback_window() const;
     int      dsv4_swa_rollback_replay(llama_seq_id seq_id, llama_pos target_pos, const llama_batch_ext & batch_inp);
 
