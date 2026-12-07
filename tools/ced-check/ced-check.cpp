@@ -684,6 +684,8 @@ int main(int argc, char ** argv) {
     const int aa      = env_int("CED_AA", 0);
     const int ced_only = env_int("CED_ONLY", 0); // only the CED runs (with CED_DUMP: compare runs of two processes)
     const int rollback = env_int("CED_ROLLBACK", 0);
+    const int rb_fused = env_int("CED_ROLLBACK_FUSED", 0);
+    const int multi_flush = env_int("CED_MULTI_FLUSH", 0);
     const std::vector<int> rb_pos = env_ints("CED_ROLLBACK_POS", "256,257");
     const std::vector<int> rb_app = env_ints("CED_ROLLBACK_APPEND", "0,1,32");
     const int rb_start = env_int("CED_ROLLBACK_START", -1);
@@ -720,7 +722,11 @@ int main(int argc, char ** argv) {
         n_need = std::max(n_need, max_p + max_m);
     }
     params.n_batch    = std::max(params.n_batch, n_need);
-    params.n_parallel = 1;
+    if (!multi_flush) {
+        params.n_parallel = 1;
+    } else if (params.n_parallel < 2) {
+        params.n_parallel = 2;
+    }
     params.warmup     = false;
 
     llama_backend_init();
@@ -792,6 +798,111 @@ int main(int argc, char ** argv) {
     }
 
     printf("llama-ced-check: n_batch %d, n_ubatch %d, steps %d, split %d, reps %d\n", h.n_batch, h.n_ubatch, n_steps, split, reps);
+
+    if (multi_flush) {
+        setenv("LLAMA_DSV41_CED", "1", 1);
+        h.set_mode(true);
+        if (!feats.empty()) {
+            llama_set_embeddings_layer_inp_tail(h.ctx, 128);
+        }
+        if (llama_n_seq_max(h.ctx) < 2) {
+            LOG_ERR("CED_MULTI_FLUSH=1 requires -np >= 2\n");
+            return 1;
+        }
+        const int L0 = lens.size() >= 1 ? lens[0] : 1024;
+        const int L1 = lens.size() >= 2 ? lens[1] : 512;
+        printf("CED_MULTI_FLUSH=1: L0=%d (seq 0), L1=%d (seq 1), steps=%d\n", L0, L1, n_steps);
+
+        auto run_solo_deferred = [&](int len, run_result & out) -> bool {
+            llama_memory_clear(llama_get_memory(h.ctx), true);
+            common_batch b(h.ctx, len);
+            for (int i = 0; i < len; ++i) {
+                b.add(toks[i], (llama_pos) i, 0, false);
+            }
+            if (llama_process(h.ctx, LLAMA_PROCESS_TYPE_DECODE, b.get()) != 0) {
+                return false;
+            }
+            const llama_seq_id s0 = 0;
+            if (llama_ced_flush_deferred(h.ctx, &s0, 1) != 0) {
+                return false;
+            }
+            llama_synchronize(h.ctx);
+            int n_last = 0;
+            for (int k = 0; k < n_steps; ++k) {
+                if (!h.decode(toks, (size_t) (len + k), (size_t) (len + k + 1), (llama_pos) (len + k), {}, n_last)) {
+                    return false;
+                }
+                const float * l = llama_get_logits_ith(h.ctx, -1);
+                out.logits_steps.emplace_back(l, l + h.n_vocab);
+            }
+            if (!out.logits_steps.empty()) {
+                out.logits_last = out.logits_steps.back();
+            }
+            out.state.resize(llama_state_seq_get_size(h.ctx, 0));
+            out.state.resize(llama_state_seq_get_data(h.ctx, out.state.data(), out.state.size(), 0));
+            return true;
+        };
+
+        run_result ref0, ref1, test0, test1;
+        ref0.name  = "seq0.solo";
+        ref1.name  = "seq1.solo";
+        test0.name = "seq0.merged";
+        test1.name = "seq1.merged";
+        if (!run_solo_deferred(L0, ref0) || !run_solo_deferred(L1, ref1)) {
+            return 1;
+        }
+
+        llama_memory_clear(llama_get_memory(h.ctx), true);
+        auto feed_deferred_seq = [&](llama_seq_id s, int len, size_t tok_off) -> bool {
+            common_batch b(h.ctx, len);
+            for (int i = 0; i < len; ++i) {
+                b.add(toks[tok_off + (size_t) i], (llama_pos) i, s, false);
+            }
+            return llama_process(h.ctx, LLAMA_PROCESS_TYPE_DECODE, b.get()) == 0;
+        };
+        if (!feed_deferred_seq(0, L0, 0) || !feed_deferred_seq(1, L1, 0)) {
+            return 1;
+        }
+        const llama_seq_id seqs[2] = { 0, 1 };
+        const double t0 = now_s();
+        if (llama_ced_flush_deferred(h.ctx, seqs, 2) != 0) {
+            return 1;
+        }
+        llama_synchronize(h.ctx);
+        printf("  merged multi-stream llama_ced_flush_deferred (%d, %d): %.2f ms\n",
+                L0, L1, (now_s() - t0) * 1000.0);
+
+        for (int k = 0; k < n_steps; ++k) {
+            common_batch step(h.ctx, 2);
+            step.add(toks[(size_t) (L0 + k)], (llama_pos) (L0 + k), 0, true);
+            step.add(toks[(size_t) (L1 + k)], (llama_pos) (L1 + k), 1, true);
+            if (llama_process(h.ctx, LLAMA_PROCESS_TYPE_DECODE, step.get()) != 0) {
+                return 1;
+            }
+            llama_synchronize(h.ctx);
+            const float * l0 = llama_get_logits_ith(h.ctx, 0);
+            const float * l1 = llama_get_logits_ith(h.ctx, 1);
+            test0.logits_steps.emplace_back(l0, l0 + h.n_vocab);
+            test1.logits_steps.emplace_back(l1, l1 + h.n_vocab);
+        }
+        if (!test0.logits_steps.empty()) { test0.logits_last = test0.logits_steps.back(); }
+        if (!test1.logits_steps.empty()) { test1.logits_last = test1.logits_steps.back(); }
+        test0.state.resize(llama_state_seq_get_size(h.ctx, 0));
+        test0.state.resize(llama_state_seq_get_data(h.ctx, test0.state.data(), test0.state.size(), 0));
+        test1.state.resize(llama_state_seq_get_size(h.ctx, 1));
+        test1.state.resize(llama_state_seq_get_data(h.ctx, test1.state.data(), test1.state.size(), 1));
+
+        compare(ref0, test0, dec0, rep);
+        compare(ref1, test1, dec0, rep);
+        if (rep.json) {
+            fprintf(rep.json, "}\n");
+            fclose(rep.json);
+        }
+        llama_free(h.ctx);
+        init.release();
+        llama_backend_free();
+        return 0;
+    }
 
     if (rollback) {
         setenv("LLAMA_DSV41_CED", "1", 1);
@@ -869,7 +980,7 @@ int main(int argc, char ** argv) {
                         }
                     }
 
-                    // Test: prefill [0..L) -> SWA rollback to P - 1 -> alt[0..M) + steps
+                    // Test: prefill [0..L) -> SWA rollback to P - 1 -> alt[0..M) (fused or separate) + steps
                     double t_rb_ms = 0.0;
                     {
                         llama_memory_clear(llama_get_memory(h.ctx), true);
@@ -878,30 +989,70 @@ int main(int argc, char ** argv) {
                             return 1;
                         }
 
-                        common_batch rb(h.ctx, P - idx0);
-                        for (int k = idx0; k < P; ++k) {
-                            rb.add(toks[k], (llama_pos) k, 0, false);
-                        }
-
-                        const double t0 = now_s();
-                        const int32_t rc = llama_dsv4_swa_rollback_replay(h.ctx, 0, (llama_pos) (P - 1), rb.get());
-                        t_rb_ms = (now_s() - t0) * 1000.0;
-                        printf("  rollback replay [%d..%d) (%d tok): rc=%d, %.2f ms\n", idx0, P, P - idx0, rc, t_rb_ms);
-                        rep.kv(test.name + ".t_replay_ms", t_rb_ms);
-                        if (rc != 0) {
-                            any_fail = true;
-                            continue;
-                        }
-
-                        if (M > 0) {
-                            if (!h.decode(alt, 0, (size_t) M, (llama_pos) P, {}, n_last)) {
-                                return 1;
+                        if (rb_fused) {
+                            llama_pos rp_start = -1;
+                            const double t0 = now_s();
+                            const int32_t rc_prep = llama_dsv4_swa_rollback_prepare(h.ctx, 0, (llama_pos) (P - 1), &rp_start);
+                            if (rc_prep != 0) {
+                                printf("  fused rollback prepare rc=%d\n", rc_prep);
+                                any_fail = true;
+                                continue;
                             }
-                            test.logits_last.assign(llama_get_logits_ith(h.ctx, -1), llama_get_logits_ith(h.ctx, -1) + h.n_vocab);
-                            test.n_feat_rows = std::min(n_last, 128);
-                            for (int l : feats) {
-                                const float * f = llama_get_embeddings_layer_inp(h.ctx, (uint32_t) l);
-                                test.feats.emplace_back(f + (size_t) (n_last - test.n_feat_rows) * h.n_embd, f + (size_t) n_last * h.n_embd);
+                            const int n_rp = P - idx0;
+                            common_batch fused(h.ctx, n_rp + M);
+                            for (int k = idx0; k < P; ++k) {
+                                fused.add(toks[k], (llama_pos) k, 0, M == 0 && k + 1 == P);
+                            }
+                            for (int k = 0; k < M; ++k) {
+                                fused.add(alt[k], (llama_pos) (P + k), 0, k + 1 == M);
+                            }
+                            const int rc_dec = llama_process(h.ctx, LLAMA_PROCESS_TYPE_DECODE, fused.get());
+                            llama_synchronize(h.ctx);
+                            t_rb_ms = (now_s() - t0) * 1000.0;
+                            printf("  fused rollback [%d..%d) (%d rp + %d new): rc=%d, %.2f ms\n",
+                                    idx0, P, n_rp, M, rc_dec, t_rb_ms);
+                            rep.kv(test.name + ".t_replay_ms", t_rb_ms);
+                            if (rc_dec != 0) {
+                                any_fail = true;
+                                continue;
+                            }
+                            if (M > 0) {
+                                test.logits_last.assign(llama_get_logits_ith(h.ctx, -1), llama_get_logits_ith(h.ctx, -1) + h.n_vocab);
+                                const int li_rows = std::min(n_rp + M, 128);
+                                test.n_feat_rows = std::min(M, 128);
+                                const int off_rows = std::max(0, li_rows - test.n_feat_rows);
+                                for (int l : feats) {
+                                    const float * f = llama_get_embeddings_layer_inp(h.ctx, (uint32_t) l);
+                                    test.feats.emplace_back(f + (size_t) off_rows * h.n_embd,
+                                            f + (size_t) li_rows * h.n_embd);
+                                }
+                            }
+                        } else {
+                            common_batch rb(h.ctx, P - idx0);
+                            for (int k = idx0; k < P; ++k) {
+                                rb.add(toks[k], (llama_pos) k, 0, false);
+                            }
+
+                            const double t0 = now_s();
+                            const int32_t rc = llama_dsv4_swa_rollback_replay(h.ctx, 0, (llama_pos) (P - 1), rb.get());
+                            t_rb_ms = (now_s() - t0) * 1000.0;
+                            printf("  rollback replay [%d..%d) (%d tok): rc=%d, %.2f ms\n", idx0, P, P - idx0, rc, t_rb_ms);
+                            rep.kv(test.name + ".t_replay_ms", t_rb_ms);
+                            if (rc != 0) {
+                                any_fail = true;
+                                continue;
+                            }
+
+                            if (M > 0) {
+                                if (!h.decode(alt, 0, (size_t) M, (llama_pos) P, {}, n_last)) {
+                                    return 1;
+                                }
+                                test.logits_last.assign(llama_get_logits_ith(h.ctx, -1), llama_get_logits_ith(h.ctx, -1) + h.n_vocab);
+                                test.n_feat_rows = std::min(n_last, 128);
+                                for (int l : feats) {
+                                    const float * f = llama_get_embeddings_layer_inp(h.ctx, (uint32_t) l);
+                                    test.feats.emplace_back(f + (size_t) (n_last - test.n_feat_rows) * h.n_embd, f + (size_t) n_last * h.n_embd);
+                                }
                             }
                         }
                         test.state.resize(llama_state_seq_get_size(h.ctx, 0));
