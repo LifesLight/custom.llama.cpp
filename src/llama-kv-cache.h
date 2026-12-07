@@ -27,6 +27,7 @@ public:
 
         std::vector<uint32_t> ssrc;
         std::vector<uint32_t> sdst;
+        std::vector<uint32_t> n_rows;
     };
 
     // for each ubatch, create a slot_info that contains information about where the ubatch should be inserted in the
@@ -153,6 +154,7 @@ public:
 
     bool seq_rm  (llama_seq_id seq_id,                              llama_pos p0, llama_pos p1) override;
     void seq_cp  (llama_seq_id seq_id_src, llama_seq_id seq_id_dst, llama_pos p0, llama_pos p1) override;
+    void seq_cp  (llama_seq_id seq_id_src, llama_seq_id seq_id_dst, llama_pos p0, llama_pos p1, uint32_t n_rows_hint);
     void seq_keep(llama_seq_id seq_id)                                                          override;
     void seq_add (llama_seq_id seq_id,                              llama_pos p0, llama_pos p1, llama_pos shift) override;
     void seq_div (llama_seq_id seq_id,                              llama_pos p0, llama_pos p1, int d) override;

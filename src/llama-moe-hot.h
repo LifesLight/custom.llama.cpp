@@ -74,6 +74,7 @@ public:
     // totals since the start: experts promoted into the GPU tier, failed transfers, bytes RAM to GPU, GPU to RAM,
     // file to RAM, experts seeded, the part of the RAM to GPU bytes that the seeding moved
     void totals(uint64_t (&v)[7]) const;
+    size_t device_bytes(ggml_backend_dev_t dev) const;
 
 private:
     struct impl;

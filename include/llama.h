@@ -623,6 +623,16 @@ extern "C" {
     // the context (the CPU included) and returns how many, or -1 without memory
     LLAMA_API int32_t llama_ubatch_measure(struct llama_context * ctx, uint32_t n_cells, uint32_t n_ubatch,
                                            ggml_backend_dev_t * devs, size_t * sizes, int32_t n_max);
+    // Query cached maximum n_seqs-aligned encoder and decoder ubatch sizes for n_cells_end
+    // (0: full context) without reallocating the live compute workspace.
+    // Returns 0 on success, < 0 on error.
+    LLAMA_API int32_t llama_ubatch_query(
+            struct llama_context * ctx,
+            uint32_t n_seqs,
+            uint32_t n_cells_end,
+            bool media,
+            uint32_t * enc_ub_out,
+            uint32_t * dec_ub_out);
     LLAMA_API uint32_t llama_n_seq_max  (const struct llama_context * ctx);
     LLAMA_API uint32_t llama_n_rs_seq   (const struct llama_context * ctx);
 

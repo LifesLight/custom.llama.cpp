@@ -356,12 +356,12 @@ private:
     uint32_t ubatch_select(const llama_memory_context_i * mctx, uint32_t n_seqs, uint32_t n_min, uint32_t n_max);
     // ubatch_auto: the memory the compute buffers may take per backend (INT64_MAX for the host), for graphs attending
     // to n_cells: a sparse KV cache maps these cells as the prompt reaches them, their memory stays free
-    std::vector<int64_t> ubatch_budget(uint32_t n_cells);
+    std::vector<int64_t> ubatch_budget(uint32_t n_cells, uint32_t n_seqs_override = 0, bool include_moe_hot = false);
     // ubatch_auto: the largest cell count from `from` up to `end` (0 = the full context) for which the graphs of
     // n_ubatch tokens still fit, so that one reservation covers the next batches of the prompt
     uint32_t ubatch_extend(uint32_t n_seqs, uint32_t n_ubatch, uint32_t from, uint32_t end);
     // ubatch_auto: the largest ubatch up to n_max (multiples of 256) whose graphs attending to n_cells fit, 0 if none
-    uint32_t ubatch_fit(uint32_t n_seqs, uint32_t n_cells, uint32_t n_max, int & n_tries);
+    uint32_t ubatch_fit(uint32_t n_seqs, uint32_t n_cells, uint32_t n_max, int & n_tries, uint32_t n_seqs_budget = 0, bool include_moe_hot = false);
     // ubatch_auto: compute buffer sizes per backend of the prompt graph of n_ubatch tokens, without allocating them
     void ubatch_sizes(const llama_memory_context_i * mctx, uint32_t n_seqs, uint32_t n_ubatch, std::vector<size_t> & sizes);
     void ubatch_add_cuda_scratch(ggml_cgraph * gf, std::vector<size_t> & out_sizes) const;
@@ -519,6 +519,8 @@ private:
     bool     ubatch_res_short  = false; // its ubatch is the tokens that were left, a longer batch reserves again
     bool     ubatch_startup    = false; // the provisional reservation at load
     std::map<ggml_backend_dev_t, size_t> ubatch_dev_reserve; // llama_set_device_reserve
+    uint32_t ubatch_cache_epoch = 0;
+    std::map<uint64_t, std::pair<uint32_t, uint32_t>> ubatch_query_cache;
 
     // LLAMA_KV_GROW: the sparse KV cache maps the cells in use and those of the batch (with kv_grow_ahead more) in
     // steps of kv_grow_step cells, a new prompt gives back the others. 0 = off
@@ -574,11 +576,23 @@ public:
         }
         ubatch_hint = n_tokens;
     }
-    void set_device_reserve(ggml_backend_dev_t dev, size_t size) { ubatch_dev_reserve[dev] = size; }
-    void set_n_ubatch_min_embd(uint32_t n) { ubatch_min_embd = n; }
+    void set_device_reserve(ggml_backend_dev_t dev, size_t size) {
+        if (ubatch_dev_reserve[dev] != size) {
+            ubatch_dev_reserve[dev] = size;
+            ubatch_cache_epoch++;
+        }
+    }
+    void set_n_ubatch_min_embd(uint32_t n) {
+        if (ubatch_min_embd != n) {
+            ubatch_min_embd = n;
+            ubatch_cache_epoch++;
+        }
+    }
     uint32_t n_ubatch_max() const { return ubatch_auto ? ubatch_max : cparams.n_ubatch; }
     uint32_t ubatch_prepare(uint32_t n_tokens, bool media);
     int32_t  ubatch_measure(uint32_t n_cells, uint32_t n_ubatch, ggml_backend_dev_t * devs, size_t * sizes, int32_t n_max);
+    int32_t  ubatch_query(uint32_t n_seqs, uint32_t n_cells_end, bool media, uint32_t * enc_ub_out, uint32_t * dec_ub_out);
+    void     release_workspace_for_kv();
 
 private:
 

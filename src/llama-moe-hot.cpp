@@ -1066,6 +1066,16 @@ void llama_moe_hot::totals(uint64_t (&v)[7]) const {
     v[6] = pimpl->seed_upload_bytes;
 }
 
+size_t llama_moe_hot::device_bytes(ggml_backend_dev_t dev) const {
+    size_t total = 0;
+    for (const auto & d : pimpl->devices) {
+        if (d.dev == dev && d.buffer) {
+            total += ggml_backend_buffer_get_size(d.buffer.get());
+        }
+    }
+    return total;
+}
+
 void llama_moe_hot::update(llama_moe_stream & stream) {
     GGML_ASSERT(&stream == &pimpl->stream);
     pimpl->update();

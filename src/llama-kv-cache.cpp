@@ -664,6 +664,10 @@ bool llama_kv_cache::seq_rm(llama_seq_id seq_id, llama_pos p0, llama_pos p1) {
 }
 
 void llama_kv_cache::seq_cp(llama_seq_id seq_id_src, llama_seq_id seq_id_dst, llama_pos p0, llama_pos p1) {
+    seq_cp(seq_id_src, seq_id_dst, p0, p1, UINT32_MAX);
+}
+
+void llama_kv_cache::seq_cp(llama_seq_id seq_id_src, llama_seq_id seq_id_dst, llama_pos p0, llama_pos p1, uint32_t n_rows_hint) {
     // TODO: refactor [TAG_KV_CACHE_SHARE_CELLS]
     if (other) {
         return;
@@ -723,6 +727,7 @@ void llama_kv_cache::seq_cp(llama_seq_id seq_id_src, llama_seq_id seq_id_dst, ll
     // enqueue the copy operation - the buffer copy will be performed during the next update
     sc_info.ssrc.push_back(s0);
     sc_info.sdst.push_back(s1);
+    sc_info.n_rows.push_back(n_rows_hint);
 
     v_cells[s1].reset();
     for (uint32_t i = 0; i < v_cells[s0].size(); ++i) {
@@ -1135,14 +1140,26 @@ bool llama_kv_cache::update(llama_context * lctx, bool do_shift, const stream_co
             assert(ssrc != sdst);
 
             if (sparse) {
-                if (v_cap[ssrc] > v_cap[sdst]) {
+                const uint32_t hint     = i < sc_info.n_rows.size() ? sc_info.n_rows[i] : UINT32_MAX;
+                const uint32_t used_src = hint == UINT32_MAX
+                    ? std::min(v_cap[ssrc], v_cells[ssrc].used_max_p1())
+                    : std::min(v_cap[ssrc], hint);
+                const uint32_t target_dst = used_src > 0
+                    ? std::min(v_cap[ssrc], GGML_PAD(used_src + 1u, 256u))
+                    : 0;
+                if (target_dst > v_cap[sdst]) {
                     auto caps = v_cap;
-                    caps[sdst] = v_cap[ssrc];
+                    caps[sdst] = target_dst;
                     if (!set_stream_caps(caps)) {
-                        throw std::runtime_error("failed to map sparse KV cache for stream copy");
+                        if (lctx) {
+                            lctx->release_workspace_for_kv();
+                        }
+                        if (!set_stream_caps(caps)) {
+                            throw std::runtime_error("failed to map sparse KV cache for stream copy");
+                        }
                     }
                 }
-                const uint32_t n_rows = v_cap[ssrc];
+                const uint32_t n_rows = used_src;
                 if (n_rows == 0) {
                     continue;
                 }

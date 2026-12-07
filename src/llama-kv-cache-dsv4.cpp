@@ -2411,9 +2411,10 @@ void llama_kv_cache_dsv4::seq_cp(llama_seq_id seq_id_src, llama_seq_id seq_id_ds
             ced_tails[seq_id_dst] = ced_tails[seq_id_src];
         }
     }
-    kv_csa->seq_cp(seq_id_src, seq_id_dst, -1, -1);
-    kv_hca->seq_cp(seq_id_src, seq_id_dst, -1, -1);
-    kv_lid->seq_cp(seq_id_src, seq_id_dst, -1, -1);
+    const llama_pos p_src = std::max(seq_pos_max(seq_id_src), kv_raw->get_base()->seq_pos_max(seq_id_src));
+    kv_csa->seq_cp(seq_id_src, seq_id_dst, -1, -1, dsv4_state_n_used_k_rows(p_src, csa_state->get_ratio(), kv_csa->get_size()));
+    kv_hca->seq_cp(seq_id_src, seq_id_dst, -1, -1, dsv4_state_n_used_k_rows(p_src, hca_state->get_ratio(), kv_hca->get_size()));
+    kv_lid->seq_cp(seq_id_src, seq_id_dst, -1, -1, dsv4_state_n_used_k_rows(p_src, lid_state->get_ratio(), kv_lid->get_size()));
 
     csa_state->seq_cp(seq_id_src, seq_id_dst);
     hca_state->seq_cp(seq_id_src, seq_id_dst);
