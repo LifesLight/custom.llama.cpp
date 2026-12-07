@@ -29,6 +29,8 @@ add_library(${TARGET} STATIC
     server-mcp.h
     server-schema.cpp
     server-schema.h
+    server-prefill-plan.cpp
+    server-prefill-plan.h
     server-slot-sched.cpp
     server-slot-sched.h
 )
