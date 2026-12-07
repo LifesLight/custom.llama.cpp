@@ -1476,6 +1476,7 @@ bool llama_context::sched_reserve_for_batch(uint32_t n_tokens, bool media, bool 
 
         // the transfers of the tier run in the background, between batches only their results are published
         if (moe_hot && moe_stream->cpu_batch(n_tokens)) {
+            synchronize();
             try {
                 if (moe_hot->update_due()) {
                     moe_hot->update(*moe_stream);
@@ -3774,7 +3775,10 @@ int llama_context::ced_flush_decoder_run(const std::vector<ced_flush_req> & reqs
                         const uint32_t n_i  = (uint32_t) t.pos.size();
                         const uint32_t off  = L_tot - n_i;
                         const uint32_t beg  = std::max(cb, off);
-                        const uint32_t real = ce - beg;
+                        const uint32_t real = ce > beg ? ce - beg : 0;
+                        if (real == 0) {
+                            continue;
+                        }
                         const uint32_t pad_r = nc - real;
                         const uint32_t j_beg = beg - off;
                         const auto it_k = std::lower_bound(t.pos.begin() + j_beg, t.pos.begin() + j_beg + real, t.K_min[il]);

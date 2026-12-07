@@ -635,8 +635,10 @@ void llama_model_deepseek41::graph::build_comp_kv_write(
         ggml_build_forward_expand(gf, comp_state->cpy_kv   (ctx0, ggml_get_rows(ctx0, snap_kv,    ci.state_snapshot_src_idxs), ci.state_snapshot_dst_idxs, il));
         ggml_build_forward_expand(gf, comp_state->cpy_score(ctx0, ggml_get_rows(ctx0, snap_score, ci.state_snapshot_src_idxs), ci.state_snapshot_dst_idxs, il));
     }
-    ggml_build_forward_expand(gf, comp_state->cpy_kv   (ctx0, ggml_get_rows(ctx0, state_kv,    ci.state_persist_src_idxs), ci.state_persist_dst_idxs, il));
-    ggml_build_forward_expand(gf, comp_state->cpy_score(ctx0, ggml_get_rows(ctx0, state_score, ci.state_persist_src_idxs), ci.state_persist_dst_idxs, il));
+    if (ci.state_persist_src_idxs && ci.state_persist_dst_idxs) {
+        ggml_build_forward_expand(gf, comp_state->cpy_kv   (ctx0, ggml_get_rows(ctx0, state_kv,    ci.state_persist_src_idxs), ci.state_persist_dst_idxs, il));
+        ggml_build_forward_expand(gf, comp_state->cpy_score(ctx0, ggml_get_rows(ctx0, state_score, ci.state_persist_src_idxs), ci.state_persist_dst_idxs, il));
+    }
 }
 
 void llama_model_deepseek41::graph::build_comp_kv_mirrors(
@@ -1016,7 +1018,7 @@ ggml_tensor * llama_model_deepseek41::graph::build_attention41(
             cb(kq_mask, "comp_kq_mask", il);
 
             // at most window + top-k visible columns per query: lets CUDA FA gather only those
-            const int64_t n_kv_max = sparse ? std::min<int64_t>(raw_mask->ne[0], hparams.n_swa) + k_sel : 0;
+            const int64_t n_kv_max = sparse && cparams.causal_attn ? std::min<int64_t>(raw_mask->ne[0], hparams.n_swa) + k_sel : 0;
             out = build_attn_mha(q, k_all, k_all, nullptr, kq_mask, nullptr, layer.attn_sinks, nullptr, n_kv_max, kq_scale, il);
         }
         if (k_rot) {

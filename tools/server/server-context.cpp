@@ -7020,6 +7020,9 @@ private:
 
             // batch indices of the draft tokens, used to get the token probabilities below
             auto spec_i_batch = std::move(slot.spec_i_batch);
+            for (auto & idx : spec_i_batch) {
+                idx -= off;
+            }
 
             // verify and try to accept the draft
             {

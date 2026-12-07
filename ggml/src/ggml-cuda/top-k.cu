@@ -26,15 +26,7 @@
 
 #ifdef GGML_CUDA_USE_CUB
 #    include <cub/cub.cuh>
-// DeviceTopK has a race condition before CCCL 3.4.3.
-// https://github.com/NVIDIA/cccl/pull/10627
-#    if (CCCL_MAJOR_VERSION > 3 || \
-         (CCCL_MAJOR_VERSION == 3 && CCCL_MINOR_VERSION > 4) || \
-         (CCCL_MAJOR_VERSION == 3 && CCCL_MINOR_VERSION == 4 && CCCL_PATCH_VERSION >= 3))
-#        define CUB_TOP_K_AVAILABLE
-#        include <cuda/iterator>
-using namespace cub;
-#    endif  // CCCL >= 3.4.3
+// DeviceTopK uses determinism::not_guaranteed; keep deterministic bitonic/radix/CUB argsort paths instead.
 #endif      // GGML_CUDA_USE_CUB
 
 // max rows for the per-row DeviceTopK / CUB argsort path before switching to radix / bitonic

@@ -22,8 +22,8 @@ static __global__ void pool1d_nchw_kernel(
 
     float res;
     switch (op) {
-        case GGML_OP_POOL_AVG: res = 0.0f;     break;
-        case GGML_OP_POOL_MAX: res = -FLT_MAX; break;
+        case GGML_OP_POOL_AVG: res = 0.0f;      break;
+        case GGML_OP_POOL_MAX: res = -INFINITY; break;
         default: return;
     }
 
@@ -56,7 +56,7 @@ static __global__ void pool1d_row_kernel(const int iw, const float * src, float 
 
     const float * row = src + (int64_t) blockIdx.x*iw;
 
-    float res = op == GGML_OP_POOL_MAX ? -FLT_MAX : 0.0f;
+    float res = op == GGML_OP_POOL_MAX ? -INFINITY : 0.0f;
     for (int i = threadIdx.x; i < iw; i += blockDim.x) {
         res = op == GGML_OP_POOL_MAX ? max(res, row[i]) : res + row[i];
     }

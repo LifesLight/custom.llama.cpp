@@ -257,6 +257,7 @@ public:
     const llama_hparams hparams;
 
     const llama_kv_cache_context * mctx;
+    const uint64_t stream_swap_gen = 0;
 };
 
 class llm_graph_input_out_ids : public llm_graph_input_i {
@@ -391,11 +392,7 @@ public:
     llm_graph_input_attn_kv(
             const llama_hparams & hparams,
             const llama_cparams & cparams,
-            const llama_kv_cache_context * mctx) :
-        hparams(hparams),
-        cparams(cparams),
-        mctx(mctx) {
-    }
+            const llama_kv_cache_context * mctx);
     ~llm_graph_input_attn_kv() = default;
 
     void set_input(const llama_ubatch * ubatch) override;
@@ -421,6 +418,7 @@ public:
     const llama_cparams cparams;
 
     const llama_kv_cache_context * mctx;
+    const uint64_t stream_swap_gen = 0;
 };
 
 // V-less input for the KV cache
@@ -430,11 +428,7 @@ public:
     llm_graph_input_attn_k(
             const llama_hparams & hparams,
             const llama_cparams & cparams,
-            const llama_kv_cache_context * mctx) :
-        hparams(hparams),
-        cparams(cparams),
-        mctx(mctx) {
-    }
+            const llama_kv_cache_context * mctx);
     ~llm_graph_input_attn_k() = default;
 
     void set_input(const llama_ubatch * ubatch) override;
@@ -454,6 +448,7 @@ public:
     const llama_cparams cparams;
 
     const llama_kv_cache_context * mctx;
+    const uint64_t stream_swap_gen = 0;
 };
 
 class llm_graph_input_attn_k_dsa : public llm_graph_input_i {
@@ -543,11 +538,7 @@ public:
     llm_graph_input_attn_kv_iswa(
             const llama_hparams & hparams,
             const llama_cparams & cparams,
-            const llama_kv_cache_iswa_context * mctx) :
-        hparams(hparams),
-        cparams(cparams),
-        mctx(mctx) {
-    }
+            const llama_kv_cache_iswa_context * mctx);
     ~llm_graph_input_attn_kv_iswa() = default;
 
     void set_input(const llama_ubatch * ubatch) override;
@@ -577,6 +568,8 @@ public:
     const llama_cparams cparams;
 
     const llama_kv_cache_iswa_context * mctx;
+    const uint64_t stream_swap_gen_base = 0;
+    const uint64_t stream_swap_gen_swa  = 0;
 };
 
 class llm_graph_input_attn_k_iswa : public llm_graph_input_i {
@@ -584,11 +577,7 @@ public:
     llm_graph_input_attn_k_iswa(
             const llama_hparams & hparams,
             const llama_cparams & cparams,
-            const llama_kv_cache_iswa_context * mctx) :
-        hparams(hparams),
-        cparams(cparams),
-        mctx(mctx) {
-    }
+            const llama_kv_cache_iswa_context * mctx);
     ~llm_graph_input_attn_k_iswa() = default;
 
     void set_input(const llama_ubatch * ubatch) override;
@@ -611,6 +600,8 @@ public:
     const llama_cparams cparams;
 
     const llama_kv_cache_iswa_context * mctx;
+    const uint64_t stream_swap_gen_base = 0;
+    const uint64_t stream_swap_gen_swa  = 0;
 };
 
 // DSV4 raw graph inputs are SWA-only, but their mask may be stream-shaped
@@ -664,11 +655,7 @@ public:
     llm_graph_input_dsv4(
             const llama_cparams & cparams,
             std::unique_ptr<llm_graph_input_dsv4_raw> inp_raw,
-            const llama_kv_cache_dsv4_context * mctx) :
-        inp_raw(std::move(inp_raw)),
-        cparams(cparams),
-        mctx(mctx) {
-    }
+            const llama_kv_cache_dsv4_context * mctx);
     ~llm_graph_input_dsv4() = default;
 
     void set_input(const llama_ubatch * ubatch) override;
@@ -689,6 +676,7 @@ public:
     const llama_cparams cparams;
 
     const llama_kv_cache_dsv4_context * mctx;
+    const uint64_t stream_swap_gen = 0;
     int32_t ced_mode = 0; // llama_dsv4_ced_mode
 };
 

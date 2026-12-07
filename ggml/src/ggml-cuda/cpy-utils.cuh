@@ -175,7 +175,7 @@ static __device__ void quantize_f32_mxfp8_block(const float * __restrict__ x, bl
 
     y->e = (uint8_t) (e + 127);
     for (int j = 0; j < QK_MXFP8; ++j) {
-        y->qs[j] = ggml_cuda_fp32_to_f8_e4m3(fminf(fmaxf(x[j]*inv, -448.0f), 448.0f));
+        y->qs[j] = isnan(x[j]) ? 0x7F : ggml_cuda_fp32_to_f8_e4m3(fminf(fmaxf(x[j]*inv, -448.0f), 448.0f));
     }
 }
 
@@ -185,8 +185,20 @@ static __device__ void quantize_f32_nvfp4_block(const float * __restrict__ x, bl
         const float * xs = x + s*QK_NVFP4_SUB;
 
         float amax = 6.0f/512.0f;
+        bool has_nan = false;
         for (int j = 0; j < QK_NVFP4_SUB; ++j) {
-            amax = fmaxf(amax, fabsf(xs[j]));
+            if (isnan(xs[j])) {
+                has_nan = true;
+            } else {
+                amax = fmaxf(amax, fabsf(xs[j]));
+            }
+        }
+        if (has_nan) {
+            y->d[s] = 0x7F;
+            for (int j = 0; j < QK_NVFP4_SUB/2; ++j) {
+                y->qs[s*(QK_NVFP4_SUB/2) + j] = 0;
+            }
+            continue;
         }
 
         const uint8_t sc = ggml_cuda_fp32_to_f8_e4m3(__fdiv_rn(amax, 6.0f));

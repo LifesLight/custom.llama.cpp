@@ -378,6 +378,12 @@ void quantize_row_mxfp4_ref(const float * GGML_RESTRICT x, block_mxfp4 * GGML_RE
     }
 }
 
+static inline uint8_t ggml_fp32_to_e2m1_rne(const float x) {
+    const float a = fabsf(x);
+    const uint8_t q = (a > 0.25f) + (a >= 0.75f) + (a > 1.25f) + (a >= 1.75f) + (a > 2.5f) + (a >= 3.5f) + (a > 5.0f);
+    return (uint8_t) (q | (x < 0.0f ? 0x8 : 0x0));
+}
+
 void quantize_row_nvfp4_ref(const float * GGML_RESTRICT x, block_nvfp4 * GGML_RESTRICT y, int64_t k) {
     static const int qk = QK_NVFP4;
     static const int qk_sub = QK_NVFP4_SUB;
@@ -391,21 +397,31 @@ void quantize_row_nvfp4_ref(const float * GGML_RESTRICT x, block_nvfp4 * GGML_RE
         for (int s = 0; s < n_sub; s++) {
             const float * xb = x + i*qk + s*qk_sub;
 
-            float amax = 0.0f;
+            float amax = 6.0f / 512.0f;
+            int has_nan = 0;
             for (int j = 0; j < qk_sub; j++) {
-                if (amax < fabsf(xb[j])) {
+                if (isnan(xb[j])) {
+                    has_nan = 1;
+                } else if (amax < fabsf(xb[j])) {
                     amax = fabsf(xb[j]);
                 }
+            }
+            if (has_nan) {
+                y[i].d[s] = 0x7F;
+                for (int j = 0; j < qk_sub/2; ++j) {
+                    y[i].qs[s*(qk_sub/2) + j] = 0;
+                }
+                continue;
             }
 
             // UE4M3 scale: amax / 6.0 maps the max E2M1 value (6.0) to amax
             const uint8_t ue = ggml_fp32_to_ue4m3(amax / 6.0f);
             y[i].d[s] = ue;
-            const float d = ggml_ue4m3_to_fp32(ue);
+            const float d = ggml_f8_e4m3_to_fp32(ue);
 
             for (int j = 0; j < qk_sub/2; ++j) {
-                const uint8_t x0 = best_index_mxfp4(xb[0        + j], d);
-                const uint8_t x1 = best_index_mxfp4(xb[qk_sub/2 + j], d);
+                const uint8_t x0 = ggml_fp32_to_e2m1_rne(fminf(fmaxf(xb[0        + j] / d, -6.0f), 6.0f));
+                const uint8_t x1 = ggml_fp32_to_e2m1_rne(fminf(fmaxf(xb[qk_sub/2 + j] / d, -6.0f), 6.0f));
 
                 y[i].qs[s*(qk_sub/2) + j] = x0 | (x1 << 4);
             }

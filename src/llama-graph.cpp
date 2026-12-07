@@ -672,6 +672,16 @@ void llm_graph_input_attn_no_cache::set_input(const llama_ubatch * ubatch) {
     }
 }
 
+llm_graph_input_attn_kv::llm_graph_input_attn_kv(
+        const llama_hparams & hparams,
+        const llama_cparams & cparams,
+        const llama_kv_cache_context * mctx) :
+    hparams(hparams),
+    cparams(cparams),
+    mctx(mctx),
+    stream_swap_gen(mctx ? mctx->get_stream_swap_gen() : 0) {
+}
+
 void llm_graph_input_attn_kv::set_input(const llama_ubatch * ubatch) {
     // the idxs are left unallocated when the KV cache is bypassed during training
     if (self_k_idxs && self_k_idxs->buffer) {
@@ -695,12 +705,23 @@ bool llm_graph_input_attn_kv::can_reuse(const llm_graph_params & params) {
 
     bool res = true;
 
+    res &= mctx && mctx->get_stream_swap_gen() == stream_swap_gen;
     res &= self_k_idxs->ne[0] == params.ubatch.n_tokens;
   //res &= self_v_idxs->ne[0] == params.ubatch.n_tokens; // TODO: need to move this to the unified cache and check there
 
     res &= can_reuse_attn_mask(self_attn_mask, mctx, params.ubatch, params.cparams);
 
     return res;
+}
+
+llm_graph_input_attn_k::llm_graph_input_attn_k(
+        const llama_hparams & hparams,
+        const llama_cparams & cparams,
+        const llama_kv_cache_context * mctx) :
+    hparams(hparams),
+    cparams(cparams),
+    mctx(mctx),
+    stream_swap_gen(mctx ? mctx->get_stream_swap_gen() : 0) {
 }
 
 void llm_graph_input_attn_k::set_input(const llama_ubatch * ubatch) {
@@ -718,6 +739,7 @@ bool llm_graph_input_attn_k::can_reuse(const llm_graph_params & params) {
 bool llm_graph_input_attn_k::can_reuse_impl(const llm_graph_params & params) {
     bool res = true;
 
+    res &= mctx && mctx->get_stream_swap_gen() == stream_swap_gen;
     res &= self_k_idxs->ne[0] == params.ubatch.n_tokens;
 
     res &= can_reuse_attn_mask(self_attn_mask, mctx, params.ubatch, params.cparams);
@@ -749,6 +771,7 @@ bool llm_graph_input_attn_kv_msa::can_reuse(const llm_graph_params & params) {
 
     bool res = true;
 
+    res &= this->mctx && this->mctx->get_stream_swap_gen() == stream_swap_gen;
     res &= self_k_idxs->ne[0] == params.ubatch.n_tokens;
     if (self_k_idxs_idx) {
         res &= self_k_idxs_idx->ne[0] == params.ubatch.n_tokens;
@@ -809,6 +832,17 @@ bool llm_graph_input_attn_k_dsa_iswa::can_reuse(const llm_graph_params & params)
     return res;
 }
 
+llm_graph_input_attn_kv_iswa::llm_graph_input_attn_kv_iswa(
+        const llama_hparams & hparams,
+        const llama_cparams & cparams,
+        const llama_kv_cache_iswa_context * mctx) :
+    hparams(hparams),
+    cparams(cparams),
+    mctx(mctx),
+    stream_swap_gen_base(mctx ? mctx->get_base()->get_stream_swap_gen() : 0),
+    stream_swap_gen_swa(mctx ? mctx->get_swa()->get_stream_swap_gen() : 0) {
+}
+
 void llm_graph_input_attn_kv_iswa::set_input(const llama_ubatch * ubatch) {
     // base tensors may not be allocated if there are no non-SWA attention layers
     if (self_k_idxs && self_k_idxs->buffer) {
@@ -839,6 +873,9 @@ bool llm_graph_input_attn_kv_iswa::can_reuse(const llm_graph_params & params) {
 
     bool res = true;
 
+    res &= mctx && mctx->get_base()->get_stream_swap_gen() == stream_swap_gen_base;
+    res &= mctx && mctx->get_swa()->get_stream_swap_gen()  == stream_swap_gen_swa;
+
     // base tensors may not be allocated if there are no non-SWA attention layers
     if (self_k_idxs && self_k_idxs->buffer) {
         res &= self_k_idxs->ne[0] == params.ubatch.n_tokens;
@@ -860,6 +897,17 @@ bool llm_graph_input_attn_kv_iswa::can_reuse(const llm_graph_params & params) {
     }
 
     return res;
+}
+
+llm_graph_input_attn_k_iswa::llm_graph_input_attn_k_iswa(
+        const llama_hparams & hparams,
+        const llama_cparams & cparams,
+        const llama_kv_cache_iswa_context * mctx) :
+    hparams(hparams),
+    cparams(cparams),
+    mctx(mctx),
+    stream_swap_gen_base(mctx ? mctx->get_base()->get_stream_swap_gen() : 0),
+    stream_swap_gen_swa(mctx ? mctx->get_swa()->get_stream_swap_gen() : 0) {
 }
 
 void llm_graph_input_attn_k_iswa::set_input(const llama_ubatch * ubatch) {
@@ -885,6 +933,9 @@ bool llm_graph_input_attn_k_iswa::can_reuse(const llm_graph_params & params) {
     this->mctx = mctx;
 
     bool res = true;
+
+    res &= mctx && mctx->get_base()->get_stream_swap_gen() == stream_swap_gen_base;
+    res &= mctx && mctx->get_swa()->get_stream_swap_gen()  == stream_swap_gen_swa;
 
     // base tensors may not be allocated if there are no non-SWA attention layers
     if (self_k_idxs && self_k_idxs->buffer) {
@@ -1165,6 +1216,16 @@ void llm_graph_input_dsv4_raw::set_input(const llama_ubatch * ubatch) {
     }
 }
 
+llm_graph_input_dsv4::llm_graph_input_dsv4(
+        const llama_cparams & cparams,
+        std::unique_ptr<llm_graph_input_dsv4_raw> inp_raw,
+        const llama_kv_cache_dsv4_context * mctx) :
+    inp_raw(std::move(inp_raw)),
+    cparams(cparams),
+    mctx(mctx),
+    stream_swap_gen(mctx ? mctx->get_stream_swap_gen() : 0) {
+}
+
 void llm_graph_input_dsv4::set_input(const llama_ubatch * ubatch) {
     const auto mode = (llama_dsv4_ced_mode) ced_mode;
 
@@ -1198,7 +1259,7 @@ bool llm_graph_input_dsv4::can_reuse(const llm_graph_params & params) {
     inp_raw->mctx = raw_ctx;
 
     const auto new_mode = mctx->get_ced_plan().mode;
-    if ((int32_t) new_mode != ced_mode) {
+    if ((int32_t) new_mode != ced_mode || mctx->get_stream_swap_gen() != stream_swap_gen) {
         return false;
     }
 

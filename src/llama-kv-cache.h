@@ -167,6 +167,7 @@ public:
     // with the rows [0, n_rows) of the two streams, for a cache whose rows are written outside of its cells (DSV4)
     void    seq_stream_swap(llama_seq_id seq_id_a, llama_seq_id seq_id_b, uint32_t n_rows);
     const std::vector<uint32_t> & get_seq_to_stream() const { return seq_to_stream; }
+    uint64_t get_stream_swap_gen() const { return stream_swap_gen; }
 
     std::map<ggml_backend_buffer_type_t, size_t> memory_breakdown() const override;
 
@@ -385,6 +386,7 @@ private:
 
     // maps from a sequence id to a stream id
     std::vector<uint32_t> seq_to_stream;
+    uint64_t stream_swap_gen = 0;
 
     // pending stream copies that will be applied during the next update
     stream_copy_info sc_info;
@@ -471,6 +473,7 @@ public:
 
     uint32_t get_n_kv() const;
     uint32_t get_n_kv_rows() const;
+    uint64_t get_stream_swap_gen() const;
 
     // see llama_kv_cache::get_n_kv_pos_contiguous() and get_n_kv_pos_gather(), the reservation takes the worst case
     uint32_t get_n_kv_pos_contiguous() const;

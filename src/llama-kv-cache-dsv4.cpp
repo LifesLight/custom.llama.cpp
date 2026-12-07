@@ -2515,8 +2515,8 @@ void llama_kv_cache_dsv4::seq_stream_swap(llama_seq_id seq_id_a, llama_seq_id se
         kv_raw_dec->seq_stream_swap(seq_id_a, seq_id_b);
     }
     // the compressed rows are written by index, the cells of their caches do not count them
-    const llama_pos p_a = seq_pos_max(seq_id_a);
-    const llama_pos p_b = seq_pos_max(seq_id_b);
+    const llama_pos p_a = std::max(seq_pos_max(seq_id_a), replay_cutoff[seq_id_a]);
+    const llama_pos p_b = std::max(seq_pos_max(seq_id_b), replay_cutoff[seq_id_b]);
     const auto n_rows = [&](const llama_kv_cache * kv, uint32_t ratio) {
         return std::max(dsv4_state_n_used_k_rows(p_a, ratio, kv->get_size()), dsv4_state_n_used_k_rows(p_b, ratio, kv->get_size()));
     };
@@ -2532,6 +2532,7 @@ void llama_kv_cache_dsv4::seq_stream_swap(llama_seq_id seq_id_a, llama_seq_id se
     lid_state->swap_streams(seq_map[seq_id_a], seq_map[seq_id_b]);
 
     std::swap(seq_map[seq_id_a], seq_map[seq_id_b]);
+    ++stream_swap_gen;
 }
 
 std::map<ggml_backend_buffer_type_t, size_t> llama_kv_cache_dsv4::memory_breakdown() const {
@@ -2702,35 +2703,31 @@ const std::vector<uint32_t> & llama_kv_cache_dsv4::get_rs_idx() const {
     return rs_idx;
 }
 
-void llama_kv_cache_dsv4::update_rs_for_ubatches(const std::vector<llama_ubatch> & ubatches) {
-    std::vector<uint32_t> n_seq_tokens(n_seq_max);
+void llama_kv_cache_dsv4::update_rs_for_ubatch(const llama_ubatch & ubatch) {
+    std::vector<uint32_t> n_seq_tokens(n_seq_max, 0);
     std::vector<llama_pos> max_pos_seen(n_seq_max, -1);
 
-    for (const llama_ubatch & ubatch : ubatches) {
-        std::fill(n_seq_tokens.begin(), n_seq_tokens.end(), 0);
-
-        for (uint32_t i = 0; i < ubatch.n_tokens; ++i) {
-            if (ubatch.is_pad(i)) {
-                continue;
-            }
-            for (int32_t s = 0; s < ubatch.n_seq_id[i]; ++s) {
-                const llama_seq_id seq_id = ubatch.seq_id[i][s];
-                if (seq_id >= 0 && (uint32_t) seq_id < n_seq_max) {
-                    max_pos_seen[seq_id] = std::max(max_pos_seen[seq_id], ubatch.pos[i]);
-                    if (replay_cutoff[seq_id] < 0 || ubatch.pos[i] > replay_cutoff[seq_id]) {
-                        n_seq_tokens[seq_id]++;
-                    }
+    for (uint32_t i = 0; i < ubatch.n_tokens; ++i) {
+        if (ubatch.is_pad(i)) {
+            continue;
+        }
+        for (int32_t s = 0; s < ubatch.n_seq_id[i]; ++s) {
+            const llama_seq_id seq_id = ubatch.seq_id[i][s];
+            if (seq_id >= 0 && (uint32_t) seq_id < n_seq_max) {
+                max_pos_seen[seq_id] = std::max(max_pos_seen[seq_id], ubatch.pos[i]);
+                if (replay_cutoff[seq_id] < 0 || ubatch.pos[i] > replay_cutoff[seq_id]) {
+                    n_seq_tokens[seq_id]++;
                 }
             }
         }
+    }
 
-        // the ubatch consumes any pending rollback (on new tokens) and leaves snapshots for its new tokens only
-        if (n_rs_seq > 0) {
-            for (uint32_t seq_id = 0; seq_id < n_seq_max; ++seq_id) {
-                if (n_seq_tokens[seq_id] > 0) {
-                    rs_idx[seq_id] = 0;
-                    rs_max[seq_id] = std::min(n_seq_tokens[seq_id], n_rs_seq);
-                }
+    // the ubatch consumes any pending rollback (on new tokens) and leaves snapshots for its new tokens only
+    if (n_rs_seq > 0) {
+        for (uint32_t seq_id = 0; seq_id < n_seq_max; ++seq_id) {
+            if (n_seq_tokens[seq_id] > 0) {
+                rs_idx[seq_id] = 0;
+                rs_max[seq_id] = std::min(n_seq_tokens[seq_id], n_rs_seq);
             }
         }
     }
@@ -2740,6 +2737,12 @@ void llama_kv_cache_dsv4::update_rs_for_ubatches(const std::vector<llama_ubatch>
         if (replay_cutoff[seq_id] >= 0 && max_pos_seen[seq_id] >= replay_cutoff[seq_id]) {
             replay_cutoff[seq_id] = -1;
         }
+    }
+}
+
+void llama_kv_cache_dsv4::update_rs_for_ubatches(const std::vector<llama_ubatch> & ubatches) {
+    for (const llama_ubatch & ubatch : ubatches) {
+        update_rs_for_ubatch(ubatch);
     }
 }
 
@@ -3555,7 +3558,7 @@ llama_kv_cache_dsv4_context::llama_kv_cache_dsv4_context(
             p.n_kv = 0;
         }
     }
-    kv->update_rs_for_ubatches(this->ubatches);
+    update_rs_on_apply = true;
 }
 
 llama_kv_cache_dsv4_context::llama_kv_cache_dsv4_context(
@@ -3691,6 +3694,10 @@ bool llama_kv_cache_dsv4_context::apply() {
         lid_state->apply_copies(sc_info_lid);
     }
 
+    if (update_rs_on_apply && i_next < ubatches.size()) {
+        kv->update_rs_for_ubatch(ubatches[i_next]);
+    }
+
     kv->refill_comp_mirrors();
 
     return res;
@@ -3750,6 +3757,10 @@ const llama_dsv4_comp_state * llama_kv_cache_dsv4_context::get_lid_state() const
 
 int32_t llama_kv_cache_dsv4_context::get_comp_read_layer(int32_t il) const {
     return kv->get_comp_read_layer(il);
+}
+
+uint64_t llama_kv_cache_dsv4_context::get_stream_swap_gen() const {
+    return kv ? kv->get_stream_swap_gen() : 0;
 }
 
 const llama_kv_cache_dsv4_context::comp_plan & llama_kv_cache_dsv4_context::get_csa_plan() const {

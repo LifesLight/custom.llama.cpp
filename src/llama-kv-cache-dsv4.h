@@ -230,6 +230,7 @@ public:
 
     // the stream of each sequence in the compressed caches and states (the token caches keep their own copy)
     const std::vector<uint32_t> & get_seq_map() const { return seq_map; }
+    uint64_t get_stream_swap_gen() const { return stream_swap_gen; }
 
     llama_kv_cache_iswa * get_raw() const;
     llama_kv_cache      * get_csa() const;
@@ -244,6 +245,7 @@ public:
 
     uint32_t get_n_rs_seq() const;
     const std::vector<uint32_t> & get_rs_idx() const;
+    void update_rs_for_ubatch (const llama_ubatch & ubatch);
     void update_rs_for_ubatches(const std::vector<llama_ubatch> & ubatches);
 
     // copy the sources into their mirrors after a state read
@@ -333,6 +335,7 @@ private:
     std::vector<uint32_t> rs_max;
 
     std::vector<uint32_t> seq_map;
+    uint64_t stream_swap_gen = 0;
 
     // temporary seq_pos_max override during SWA rollback reservation (after kv_swa is cleared)
     std::vector<llama_pos> replay_pos_max;
@@ -613,6 +616,7 @@ public:
     const llama_dsv4_ced_plan & get_ced_plan() const;
 
     int32_t get_comp_read_layer(int32_t il) const;
+    uint64_t get_stream_swap_gen() const;
 
 private:
     size_t i_next = 0;
@@ -642,6 +646,7 @@ private:
     stream_copy_info sc_info_lid;
 
     bool reserve_plans = false;
+    bool update_rs_on_apply = false;
     llama_dsv4_ced_mode reserve_mode = LLAMA_DSV4_CED_FULL;
     mutable comp_plan reserve_plan_csa;
     mutable comp_plan reserve_plan_hca;

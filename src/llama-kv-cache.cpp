@@ -929,6 +929,7 @@ void llama_kv_cache::seq_stream_swap(llama_seq_id seq_id_a, llama_seq_id seq_id_
     const uint32_t sa = seq_to_stream[seq_id_a];
     const uint32_t sb = seq_to_stream[seq_id_b];
     std::swap(seq_to_stream[seq_id_a], seq_to_stream[seq_id_b]);
+    ++stream_swap_gen;
 
     // TODO: refactor [TAG_KV_CACHE_SHARE_CELLS]
     // the cache that owns the cells and the tensors moves them
@@ -977,6 +978,13 @@ void llama_kv_cache::seq_stream_swap(llama_seq_id seq_id_a, llama_seq_id seq_id_
             }
             if (bytes_a > 0) {
                 ggml_backend_tensor_set(t, buf_a.data(), sb*t->nb[2], bytes_a);
+            }
+            if (!(t == layer.v && v_trans)) {
+                if (bytes_a > bytes_b) {
+                    ggml_backend_tensor_memset(t, 0, sa*t->nb[2] + bytes_b, bytes_a - bytes_b);
+                } else if (bytes_b > bytes_a) {
+                    ggml_backend_tensor_memset(t, 0, sb*t->nb[2] + bytes_a, bytes_b - bytes_a);
+                }
             }
         }
     }
@@ -3592,6 +3600,10 @@ uint32_t llama_kv_cache_context::get_n_kv_pos_gather() const {
 
 uint32_t llama_kv_cache_context::get_n_kv_rows() const {
     return n_kv_rows;
+}
+
+uint64_t llama_kv_cache_context::get_stream_swap_gen() const {
+    return kv ? kv->get_stream_swap_gen() : 0;
 }
 
 ggml_type llama_kv_cache_context::type_k() const {
