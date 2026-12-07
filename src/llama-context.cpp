@@ -1967,7 +1967,7 @@ void llama_context::sched_reserve() {
             graph_has_logits   = get_gf_res_reserve()->get_logits() != nullptr;
 
             std::vector<size_t> dec_sizes(backend_ptrs.size(), 0);
-            if (!graph_reserve(dec_max, n_seqs, 1, mctx_dec.get(), true, dec_sizes.data())) {
+            if (!graph_reserve(dec_max, n_seqs, n_seqs, mctx_dec.get(), true, dec_sizes.data())) {
                 throw std::runtime_error("failed to reserve CED decoder graph");
             }
             for (size_t i = 0; i < backend_ptrs.size(); ++i) {
@@ -1987,7 +1987,7 @@ void llama_context::sched_reserve() {
             std::vector<size_t> dec_sizes(backend_ptrs.size(), 0);
             auto dec_fits = [&](uint32_t u, std::vector<size_t> & raw_sz) -> bool {
                 raw_sz.assign(backend_ptrs.size(), 0);
-                ggml_cgraph * gf_d = graph_reserve(u, n_seqs, 1, mctx_dec.get(), true, raw_sz.data());
+                ggml_cgraph * gf_d = graph_reserve(u, n_seqs, n_seqs, mctx_dec.get(), true, raw_sz.data());
                 if (!gf_d) {
                     return false;
                 }
@@ -2027,7 +2027,7 @@ void llama_context::sched_reserve() {
                 } else {
                     dec_ub = n_seqs;
                     dec_sizes.assign(backend_ptrs.size(), 0);
-                    graph_reserve(dec_ub, n_seqs, 1, mctx_dec.get(), true, dec_sizes.data());
+                    graph_reserve(dec_ub, n_seqs, n_seqs, mctx_dec.get(), true, dec_sizes.data());
                 }
             }
 
@@ -2133,10 +2133,10 @@ void llama_context::sched_reserve() {
             {
                 const uint32_t step_d = GGML_PAD(256u, n_seqs);
                 dec_ub = std::max<uint32_t>(n_seqs, (std::min(dec_ub, dec_max) / n_seqs) * n_seqs);
-                ggml_cgraph * gf_dec = graph_reserve(dec_ub, n_seqs, 1, mctx_dec.get(), false);
+                ggml_cgraph * gf_dec = graph_reserve(dec_ub, n_seqs, n_seqs, mctx_dec.get(), false);
                 while (!gf_dec && dec_ub > n_seqs) {
                     dec_ub = dec_ub > step_d ? (dec_ub - 1)/step_d*step_d : std::max<uint32_t>(n_seqs, (dec_ub/2/n_seqs)*n_seqs);
-                    gf_dec = graph_reserve(dec_ub, n_seqs, 1, mctx_dec.get(), false);
+                    gf_dec = graph_reserve(dec_ub, n_seqs, n_seqs, mctx_dec.get(), false);
                 }
                 if (!gf_dec) {
                     throw std::runtime_error("failed to allocate compute dec_only buffers");
