@@ -142,9 +142,15 @@ void ggml_cuda_mul_mat_fp8_block(ggml_backend_cuda_context & ctx, ggml_tensor * 
             dequantize_fp8_block_rows<<<(k*rows + threads - 1)/threads, threads, 0, ctx.stream()>>>(
                     w, s, scratch.ptr, k, rows, row, bs);
             CUDA_CHECK(cudaGetLastError());
+#if !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA)
+            CUBLAS_CHECK(cublasGemmEx(handle, CUBLAS_OP_T, CUBLAS_OP_N, rows, tokens, k, &alpha,
+                    scratch.ptr, CUDA_R_32F, k, x, CUDA_R_32F, k,
+                    &beta, y + row, CUDA_R_32F, n, CUBLAS_COMPUTE_32F_PEDANTIC, CUBLAS_GEMM_DEFAULT));
+#else
             CUBLAS_CHECK(cublasGemmEx(handle, CUBLAS_OP_T, CUBLAS_OP_N, rows, tokens, k, &alpha,
                     scratch.ptr, CUDA_R_32F, k, x, CUDA_R_32F, k,
                     &beta, y + row, CUDA_R_32F, n, CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT));
+#endif
         }
     }
 }

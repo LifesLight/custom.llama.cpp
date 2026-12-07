@@ -580,19 +580,26 @@ void llama_model_deepseek41::graph::build_comp_kv_write(
         return;
     }
 
+    const auto set_f32 = [](ggml_tensor * t) {
+        if (t && t->op == GGML_OP_MUL_MAT) {
+            ggml_prec_set_acc(t, GGML_PREC_F32);
+        }
+        return t;
+    };
+
     if (!ci.state_write_idxs && !ci.state_restore_src_idxs && !ci.state_snapshot_src_idxs) {
         if (ci.state_persist_src_idxs && ci.state_persist_dst_idxs) {
             ggml_tensor * cur_p   = ggml_get_rows(ctx0, cur, ci.state_persist_src_idxs);
-            ggml_tensor * p_kv    = build_lora_mm(layer.attn_comp_wkv, cur_p);
-            ggml_tensor * p_score = ratio > 1 ? build_lora_mm(layer.attn_comp_wgate, cur_p) : ggml_fill(ctx0, p_kv, 0.0f);
+            ggml_tensor * p_kv    = set_f32(build_lora_mm(layer.attn_comp_wkv, cur_p));
+            ggml_tensor * p_score = ratio > 1 ? set_f32(build_lora_mm(layer.attn_comp_wgate, cur_p)) : ggml_fill(ctx0, p_kv, 0.0f);
             ggml_build_forward_expand(gf, comp_state->cpy_kv   (ctx0, p_kv,    ci.state_persist_dst_idxs, il));
             ggml_build_forward_expand(gf, comp_state->cpy_score(ctx0, p_score, ci.state_persist_dst_idxs, il));
         }
         return;
     }
 
-    ggml_tensor * state_kv    = build_lora_mm(layer.attn_comp_wkv, cur);
-    ggml_tensor * state_score = ratio > 1 ? build_lora_mm(layer.attn_comp_wgate, cur) : ggml_fill(ctx0, state_kv, 0.0f);
+    ggml_tensor * state_kv    = set_f32(build_lora_mm(layer.attn_comp_wkv, cur));
+    ggml_tensor * state_score = ratio > 1 ? set_f32(build_lora_mm(layer.attn_comp_wgate, cur)) : ggml_fill(ctx0, state_kv, 0.0f);
 
     ggml_tensor * restored_kv    = comp_state->get_kv_all(ctx0, il);
     ggml_tensor * restored_score = comp_state->get_score_all(ctx0, il);
@@ -620,7 +627,11 @@ void llama_model_deepseek41::graph::build_comp_kv_write(
         cb(comp, "comp_latent", il);
 
         // index K from the RoPE-free latent; a latent stands for the first token of its group
-        ggml_tensor * ik = build_norm(build_lora_mm(layer.indexer_attn_k, comp), layer.indexer_k_norm, nullptr, LLM_NORM_RMS, il);
+        ggml_tensor * ik_mm = build_lora_mm(layer.indexer_attn_k, comp);
+        if (ik_mm && ik_mm->op == GGML_OP_MUL_MAT) {
+            ggml_prec_set_acc(ik_mm, GGML_PREC_F32);
+        }
+        ggml_tensor * ik = build_norm(ik_mm, layer.indexer_k_norm, nullptr, LLM_NORM_RMS, il);
         ik = rope(ik, ci.state_write_pos, n_idx_embd - n_embd_head_rope);
         comp = rope(comp, ci.state_write_pos, n_embd_head_nope);
 
@@ -804,7 +815,11 @@ ggml_tensor * llama_model_deepseek41::graph::build_attention41(
             iq = rope(iq, pos_o, n_idx_embd - n_embd_head_rope);
             iq = ggml_view_4d(ctx0, iq, iq->ne[0], iq->ne[1], nt/n_stream, n_stream, iq->nb[1], iq->nb[2], iq->nb[2]*(nt/n_stream), 0);
 
-            ggml_tensor * iw = ggml_scale(ctx0, build_lora_mm(layer.indexer_proj, cur_o), 1.0f/sqrtf(float(n_idx_embd*n_idx_head)));
+            ggml_tensor * iw = build_lora_mm(layer.indexer_proj, cur_o);
+            if (iw && iw->op == GGML_OP_MUL_MAT) {
+                ggml_prec_set_acc(iw, GGML_PREC_F32);
+            }
+            iw = ggml_scale(ctx0, iw, 1.0f/sqrtf(float(n_idx_embd*n_idx_head)));
             iw = ggml_view_4d(ctx0, iw, iw->ne[0], nt/n_stream, 1, n_stream, iw->nb[1], iw->nb[1]*(nt/n_stream), iw->nb[1]*(nt/n_stream), 0);
 
             // chunk queries so the [n_ih, tokens, n_comp] scores stay near 2^26 elements (at most 64 chunks); the fused indexer runs as one chunk
@@ -844,6 +859,7 @@ ggml_tensor * llama_model_deepseek41::graph::build_attention41(
                     ggml_tensor * iqc = ggml_view_4d(ctx0, iq, iq->ne[0], iq->ne[1], nc, n_stream, iq->nb[1], iq->nb[2], iq->nb[3], t0*iq->nb[2]);
 
                     ggml_tensor * kq = ggml_mul_mat(ctx0, ik_p, ggml_permute(ctx0, iqc, 0, 2, 1, 3));
+                    ggml_prec_set_acc(kq, GGML_PREC_F32);
                     kq = ggml_cont(ctx0, ggml_permute(ctx0, kq, 2, 1, 0, 3));
                     score = ggml_sum_rows(ctx0, ggml_mul(ctx0, ggml_relu(ctx0, kq), rows(iw)));
                     ggml_tensor * mask  = rows(comp_mask);
@@ -1555,6 +1571,7 @@ llama_model_deepseek41::graph::graph(const llm_graph_params & params) :
     res->t_embd = cur;
 
     cur = ggml_mul_mat(ctx0, model.output, cur);
+    ggml_prec_set_acc(cur, GGML_PREC_F32);
     cb(cur, "result_output", -1);
     res->t_logits = cur;
 }
