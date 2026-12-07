@@ -2101,6 +2101,13 @@ void llama_kv_cache_dsv4::set_replay_pos_max(llama_seq_id seq_id, llama_pos pos)
     }
 }
 
+llama_pos llama_kv_cache_dsv4::get_replay_pos_max(llama_seq_id seq_id) const {
+    if (seq_id < 0 || (uint32_t) seq_id >= n_seq_max) {
+        return -1;
+    }
+    return replay_pos_max[seq_id];
+}
+
 llama_pos llama_kv_cache_dsv4::get_replay_cutoff(llama_seq_id seq_id) const {
     if (seq_id < 0 || (uint32_t) seq_id >= n_seq_max) {
         return -1;

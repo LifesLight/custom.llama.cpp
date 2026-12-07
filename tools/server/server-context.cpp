@@ -4870,14 +4870,18 @@ private:
         }
     }
 
-    // the monitor: the part of each slot in the sub-batch [off, off + n_tokens)
+    // the monitor: a part of each slot in the sub-batch [off, off + n_tokens)
     void monitor_slots(int64_t t_start, int32_t off, int32_t n_tokens) {
         std::vector<int32_t> n_slot(slots.size(), 0);
+        std::vector<int32_t> n_replay(slots.size(), 0);
         std::vector<bool>    prompt(slots.size(), false);
         for (int32_t i = off; i < off + n_tokens; ++i) {
             const auto & tok = batch.tokens[i];
             if (tok.id_slot >= 0 && (size_t) tok.id_slot < slots.size()) {
                 n_slot[tok.id_slot]++;
+                if (tok.is_swa_replay) {
+                    n_replay[tok.id_slot]++;
+                }
                 prompt[tok.id_slot] = prompt[tok.id_slot] || tok.is_prompt;
             }
         }
@@ -4898,6 +4902,7 @@ private:
             ev.n[1]   = prompt[slot.id] ? (int32_t) slot.prompt.n_tokens() : (int32_t) st.n_gen;
             ev.n[2]   = prompt[slot.id] && task ? (int32_t) task->n_tokens() : 0;
             ev.n[3]   = prompt[slot.id] ? (int32_t) st.n_prompt_cached : 0;
+            ev.x[0]   = prompt[slot.id] ? (int64_t) n_replay[slot.id] : 0;
             llama_monitor_emit(ctx_tgt, &ev);
         }
     }

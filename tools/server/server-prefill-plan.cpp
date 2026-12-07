@@ -636,7 +636,7 @@ static server_prefill_plan solve_phase_range(
     server_prefill_cost best_end_cost;
     server_prefill_cost fallback_base_cost;
 
-    const int max_expansions = (K <= 4) ? 6000 : 1500;
+    const int max_expansions = (K <= 4) ? 6000 : 350;
     int expansions = 0;
 
     auto generate_subsets = [&](const std::vector<int32_t> & d) {
@@ -776,7 +776,9 @@ static server_prefill_plan solve_phase_range(
             }
         }
 
-        if (all_ced) {
+        // Wait: in A* do_sync == false, decoder flushes are already accounted for on reaching work_len.
+        // Only charge end decoder flush in do_sync mode or greedy fallback (!found_by_astar).
+        if (all_ced && do_sync) {
             bool any_prompt_end = false;
             for (int i = 0; i < K; ++i) {
                 if (goal_w[i] > start_w[i] && goal_w[i] == views[i].work_len()) {
@@ -883,33 +885,42 @@ static server_prefill_plan solve_phase_range(
 
             const int32_t enc_max = std::min(n_batch_max, oracle.query(ks, max_cells_now, any_media_all).enc_ub);
             const int32_t share_full = enc_max / ks;
-            if (share_full <= 0) {
-                continue;
-            }
-
-            // Candidate per-slot limit choices: full share, and zero-padding equalized share.
-            std::vector<int32_t> limits;
-            limits.push_back(share_full);
-            if (min_non_zero < share_full) {
-                limits.push_back(min_non_zero);
-            }
-            // Also check lower cell-bucket oracle in case clamping avoids capacity cliff.
             int32_t min_cells_now = 0;
             for (int j = 0; j < ks; ++j) {
                 min_cells_now = std::max(min_cells_now, views[sub[j]].cells_at(st.done[sub[j]]));
             }
             const int32_t enc_now = std::min(n_batch_max, oracle.query(ks, min_cells_now, any_media_all).enc_ub);
+            const int32_t share_now = enc_now / ks;
+            if (share_now <= 0 && share_full <= 0) {
+                continue;
+            }
+
+            // Candidate per-slot limit choices: full share, zero-padding equalized share, and pre-cliff bounds.
+            std::vector<int32_t> limits;
+            if (share_full > 0) {
+                limits.push_back(share_full);
+                if (min_non_zero < share_full) {
+                    limits.push_back(min_non_zero);
+                }
+            }
+            if (share_now > 0 && share_now != share_full) {
+                limits.push_back(share_now);
+                if (min_non_zero < share_now) {
+                    limits.push_back(min_non_zero);
+                }
+            }
             if (enc_now > enc_max) {
                 for (int32_t mult = (min_cells_now / 4096 + 1) * 4096; mult <= max_cells_now; mult += 4096) {
-                    int32_t max_step_before_cliff = share_full;
+                    int32_t max_step_before_cliff = share_now;
                     for (int j = 0; j < ks; ++j) {
                         const int idx = sub[j];
                         const int32_t c0 = views[idx].cells_at(st.done[idx]);
+                        const int32_t rem_rp = std::max<int32_t>(0, views[idx].swa_replay_len - st.done[idx]);
                         if (mult > c0) {
-                            max_step_before_cliff = std::min(max_step_before_cliff, mult - c0);
+                            max_step_before_cliff = std::min(max_step_before_cliff, rem_rp + (mult - c0));
                         }
                     }
-                    if (max_step_before_cliff > 0 && max_step_before_cliff < share_full) {
+                    if (max_step_before_cliff > 0) {
                         limits.push_back(max_step_before_cliff);
                     }
                 }
@@ -1094,6 +1105,21 @@ static server_prefill_plan solve_phase_range(
         best_end_st = st;
         fallback_base_cost = cur_c;
         best_end_cost = finish_cost_for_state(st.done, cur_c, nullptr);
+        if (all_ced && !do_sync) {
+            bool any_prompt_end = false;
+            std::vector<int32_t> dl(K, 0);
+            std::vector<int32_t> ce(K, 0);
+            for (int i = 0; i < K; ++i) {
+                if (goal_w[i] > start_w[i] && goal_w[i] == views[i].work_len()) {
+                    any_prompt_end = true;
+                    dl[i] = std::max<int32_t>(0, goal_w[i] - flushed_base_w[i]);
+                    ce[i] = views[i].cells_at(goal_w[i]);
+                }
+            }
+            if (any_prompt_end) {
+                best_end_cost += eval_decoder_flush_cost(dl, ce, oracle, true);
+            }
+        }
         found_phase = true;
     }
 
@@ -1107,8 +1133,12 @@ static server_prefill_plan solve_phase_range(
             cur = rec.prev;
         }
         std::reverse(prefix_steps.begin(), prefix_steps.end());
-        const server_prefill_cost base_c = g_cost.count(best_end_st) ? g_cost[best_end_st] : fallback_base_cost;
-        res.cost = finish_cost_for_state(best_end_st.done, base_c, &prefix_steps);
+        if (g_cost.count(best_end_st)) {
+            res.cost = finish_cost_for_state(best_end_st.done, g_cost[best_end_st], &prefix_steps);
+        } else {
+            finish_cost_for_state(best_end_st.done, fallback_base_cost, &prefix_steps);
+            res.cost = best_end_cost;
+        }
         res.steps = std::move(prefix_steps);
     }
     return res;
@@ -1435,9 +1465,9 @@ server_prefill_plan server_prefill_plan_solve(
             const auto & origin = input.slots[clusters[c][0]];
             if (origin.has_sys_ckpt && origin.first_user_pos > 16 && origin.first_user_pos <= L_cut) {
                 cluster_ckpted[c] = true;
-                cluster_deferred[c] = L_cut - origin.first_user_pos;
+                cluster_deferred[c] = std::max<int32_t>(0, L_cut - std::max(origin.first_user_pos, origin.cached_tokens));
             } else if (origin.dsv4_ced) {
-                cluster_deferred[c] = L_cut;
+                cluster_deferred[c] = std::max<int32_t>(0, L_cut - origin.cached_tokens);
             }
         }
 

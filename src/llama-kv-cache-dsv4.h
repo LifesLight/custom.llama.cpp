@@ -181,6 +181,7 @@ public:
 
     void swa_rollback_prepare(llama_seq_id seq_id, llama_pos target_pos);
     void set_replay_pos_max(llama_seq_id seq_id, llama_pos pos);
+    llama_pos get_replay_pos_max(llama_seq_id seq_id) const;
     llama_pos get_replay_cutoff(llama_seq_id seq_id) const;
     void clear_replay_cutoff(llama_seq_id seq_id);
     llama_pos seq_swa_pos_max(llama_seq_id seq_id) const;

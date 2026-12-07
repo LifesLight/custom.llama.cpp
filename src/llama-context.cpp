@@ -4826,7 +4826,10 @@ llm_graph_result * llama_context::process_ubatch(const llama_ubatch & ubatch, ll
             int32_t n_tok;
             int32_t n_pad;
             int32_t n_out;
+            int32_t n_replay;
         };
+        const auto * kv_dsv4_mon = (monitor_ub_kind == LLAMA_MONITOR_UB_SWA_REPLAY || monitor_ub_kind == LLAMA_MONITOR_UB_SWA_FUSED)
+            ? get_kv_dsv4() : nullptr;
         uint16_t seq_mask = 0;
         std::vector<mon_seq_stat> seq_stats;
         if (ubatch.seq_id && ubatch.n_seq_id) {
@@ -4840,14 +4843,21 @@ llm_graph_result * llama_context::process_ubatch(const llama_ubatch & ubatch, ll
                 }
                 const bool is_pad = ubatch.pad && ubatch.pad[i];
                 const bool is_out = ubatch.output && ubatch.output[i];
+                bool is_rp = false;
+                if (!is_pad && kv_dsv4_mon) {
+                    const llama_pos rp_max = kv_dsv4_mon->get_replay_pos_max(s);
+                    is_rp = (monitor_ub_kind == LLAMA_MONITOR_UB_SWA_REPLAY) ||
+                            (rp_max >= 0 && ubatch.pos && ubatch.pos[i] <= rp_max);
+                }
                 auto it = std::find_if(seq_stats.begin(), seq_stats.end(),
                         [s](const mon_seq_stat & st) { return st.seq_id == s; });
                 if (it == seq_stats.end()) {
-                    seq_stats.push_back({ s, 1, is_pad ? 1 : 0, is_out ? 1 : 0 });
+                    seq_stats.push_back({ s, 1, is_pad ? 1 : 0, is_out ? 1 : 0, is_rp ? 1 : 0 });
                 } else {
                     it->n_tok++;
                     if (is_pad) { it->n_pad++; }
                     if (is_out) { it->n_out++; }
+                    if (is_rp)  { it->n_replay++; }
                 }
             }
         }
@@ -4866,7 +4876,9 @@ llm_graph_result * llama_context::process_ubatch(const llama_ubatch & ubatch, ll
         ev.x[2]   = (int64_t) n_pad;
         monitor->emit(ev);
 
-        if (seq_stats.size() > 1 || n_pad > 0) {
+        if (seq_stats.size() > 1 || n_pad > 0 ||
+                monitor_ub_kind == LLAMA_MONITOR_UB_SWA_REPLAY ||
+                monitor_ub_kind == LLAMA_MONITOR_UB_SWA_FUSED) {
             std::sort(seq_stats.begin(), seq_stats.end(),
                     [](const mon_seq_stat & a, const mon_seq_stat & b) { return a.seq_id < b.seq_id; });
             for (const auto & st : seq_stats) {
@@ -4880,6 +4892,7 @@ llm_graph_result * llama_context::process_ubatch(const llama_ubatch & ubatch, ll
                 sev.n[1]   = st.n_pad;
                 sev.n[2]   = st.n_out;
                 sev.n[3]   = monitor_ub_kind;
+                sev.x[0]   = st.n_replay;
                 monitor->emit(sev);
             }
         }
@@ -5469,7 +5482,26 @@ int llama_context::decode(const llama_batch_ext & batch_inp, bool startup_probe)
 
             ggml_status status;
             const auto & ced_p = static_cast<const llama_kv_cache_dsv4_context *>(mc)->get_ced_plan();
-            monitor_ub_kind = ced_p.comp_read_only ? LLAMA_MONITOR_UB_SWA_REPLAY : LLAMA_MONITOR_UB_ENCODER;
+            bool any_rp = ced_p.comp_read_only;
+            bool all_rp = any_rp;
+            if (!any_rp) {
+                bool saw_real = false;
+                all_rp = true;
+                for (uint32_t i = 0; i < ubatch.n_tokens; ++i) {
+                    if (ubatch.pad && ubatch.pad[i]) {
+                        continue;
+                    }
+                    saw_real = true;
+                    const llama_seq_id s0 = (ubatch.n_seq_id && ubatch.n_seq_id[i] > 0 && ubatch.seq_id && ubatch.seq_id[i]) ? ubatch.seq_id[i][0] : -1;
+                    const llama_pos rp_max = s0 >= 0 ? kv_dsv4->get_replay_pos_max(s0) : -1;
+                    const bool is_rp = rp_max >= 0 && ubatch.pos && ubatch.pos[i] <= rp_max;
+                    any_rp = any_rp || is_rp;
+                    all_rp = all_rp && is_rp;
+                }
+                all_rp = saw_real && all_rp;
+            }
+            monitor_ub_kind = all_rp ? LLAMA_MONITOR_UB_SWA_REPLAY
+                : (any_rp ? LLAMA_MONITOR_UB_SWA_FUSED : LLAMA_MONITOR_UB_ENCODER);
             const auto * res = process_ubatch(ubatch, ctx_type_to_graph_type(cparams.ctx_type), mc, status);
             monitor_ub_kind = LLAMA_MONITOR_UB_FULL;
             if (!res) {
