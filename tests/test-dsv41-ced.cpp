@@ -2089,6 +2089,279 @@ static void run_suite_for_device(ggml_backend_dev_t dev, const char * dev_name, 
         printf("[PASS] Scenario 23: chat moved by state to another seq + media, short prompt after SWA rollback, together\n");
     }
 
+    // 24. Fused SWA replay + new prompt tokens in a single llama_decode (even/odd, 1-ubatch & multi-ubatch, Branch 1 & Branch 2)
+    {
+        set_env_str("LLAMA_DSV41_SWA_ROLLBACK", "1");
+        auto toks = make_tokens(220, n_vocab, 2401);
+        auto alt  = make_tokens(64,  n_vocab, 2402);
+
+        for (uint32_t n_ub : { 32u, 256u }) {
+            auto ctx_ref = make_ctx(model.get(), false, n_ub, 256);
+            auto ctx_unf = make_ctx(model.get(), true,  n_ub, 256);
+            auto ctx_fus = make_ctx(model.get(), true,  n_ub, 256);
+            const uint32_t win = llama_dsv4_swa_rollback_window(ctx_fus.get());
+            GGML_ASSERT(win > 0 && win < 140);
+
+            for (int32_t P : { 140, 141 }) {
+                for (int32_t M : { 1, 24 }) {
+                    for (int mode = 0; mode < 2; ++mode) {
+                        llama_memory_clear(llama_get_memory(ctx_ref.get()), true);
+                        llama_memory_clear(llama_get_memory(ctx_unf.get()), true);
+                        llama_memory_clear(llama_get_memory(ctx_fus.get()), true);
+
+                        std::vector<float> l_ref, l_unf, l_fus;
+                        std::vector<llama_token> ref_toks(toks.begin(), toks.begin() + P);
+                        ref_toks.insert(ref_toks.end(), alt.begin(), alt.begin() + M);
+                        feed_tokens_split(ctx_ref.get(), ref_toks, 0, 0, { (uint32_t) P, (uint32_t) (P + M) }, true, l_ref, n_vocab);
+
+                        // Pre-populate full 220 tokens on both unfused and fused contexts
+                        feed_tokens_split(ctx_unf.get(), toks, 0, 0, { 220 }, false, l_unf, n_vocab);
+                        feed_tokens_split(ctx_fus.get(), toks, 0, 0, { 220 }, false, l_fus, n_vocab);
+
+                        // Unfused reference
+                        const int32_t idx0_u = P - (int32_t) win;
+                        common_batch rb_u(ctx_unf.get(), P - idx0_u);
+                        for (int32_t k = idx0_u; k < P; ++k) {
+                            rb_u.add(toks[k], (llama_pos) k, 0, false);
+                        }
+                        GGML_ASSERT(llama_dsv4_swa_rollback_replay(ctx_unf.get(), 0, (llama_pos) (P - 1), rb_u.get()) == 0);
+                        feed_tokens_split(ctx_unf.get(), std::vector<llama_token>(alt.begin(), alt.begin() + M), (llama_pos) P, 0, { (uint32_t) M }, true, l_unf, n_vocab);
+
+                        // Fused: [replay_start..P-1 | P..P+M-1] in a single batch
+                        llama_pos r_start = -1;
+                        GGML_ASSERT(llama_dsv4_swa_rollback_prepare(ctx_fus.get(), 0, (llama_pos) (P - 1), &r_start) == 0);
+                        GGML_ASSERT(r_start == (llama_pos) (P - (int32_t) win));
+                        const int32_t n_rep = P - (int32_t) r_start;
+                        common_batch b_f(ctx_fus.get(), n_rep + M);
+                        for (int32_t k = (int32_t) r_start; k < P; ++k) {
+                            b_f.add(toks[k], (llama_pos) k, 0, false);
+                        }
+                        for (int32_t j = 0; j < M; ++j) {
+                            const bool out = (mode == 0) && (j + 1 == M);
+                            b_f.add(alt[j], (llama_pos) (P + j), 0, out);
+                        }
+                        GGML_ASSERT(llama_process(ctx_fus.get(), LLAMA_PROCESS_TYPE_DECODE, b_f.get()) == 0);
+                        if (mode == 0) {
+                            assert_vec_close(l_ref.data(), llama_get_logits_ith(ctx_fus.get(), n_rep + M - 1), n_vocab, tol, "24 fused Branch2 vs fresh");
+                            assert_vec_close(l_unf.data(), llama_get_logits_ith(ctx_fus.get(), n_rep + M - 1), n_vocab, tol, "24 fused Branch2 vs unfused");
+                        } else {
+                            // Branch 1 (no outputs) + explicit flush, then verify next decode step
+                            GGML_ASSERT(llama_ced_flush_deferred(ctx_fus.get(), nullptr, 0) == 0);
+                        }
+                        for (int step = 0; step < 6; ++step) {
+                            const llama_token tok_s = (llama_token) ((step * 17 + P + M + 3) % n_vocab);
+                            const llama_pos   pos_s = (llama_pos) (P + M + step);
+                            for (llama_context * c : { ctx_ref.get(), ctx_unf.get(), ctx_fus.get() }) {
+                                common_batch bs(c);
+                                bs.add(tok_s, pos_s, 0, true);
+                                GGML_ASSERT(llama_process(c, LLAMA_PROCESS_TYPE_DECODE, bs.get()) == 0);
+                            }
+                            assert_vec_close(llama_get_logits_ith(ctx_ref.get(), 0), llama_get_logits_ith(ctx_fus.get(), 0), n_vocab, tol, "24 fused decode vs fresh");
+                            assert_vec_close(llama_get_logits_ith(ctx_unf.get(), 0), llama_get_logits_ith(ctx_fus.get(), 0), n_vocab, tol, "24 fused decode vs unfused");
+                        }
+                    }
+                }
+            }
+        }
+        printf("[PASS] Scenario 24: Fused SWA replay + new prompt tokens (even/odd, 1-ub & multi-ub, Branch 1/2)\n");
+    }
+
+    // 25. Fused SWA replay across Engram PLE + mixed MTMD (is_embd) boundary
+    {
+        set_env_str("LLAMA_DSV41_SWA_ROLLBACK", "1");
+        auto toks = make_tokens(200, n_vocab, 2501);
+        auto alt  = make_tokens(30,  n_vocab, 2502);
+        auto embd = make_embd(200, n_embd, 2503);
+        auto embd_new = make_embd(10, n_embd, 2504);
+
+        auto ctx_ref = make_ctx(model.get(), false, 128, 256);
+        auto ctx_fus = make_ctx(model.get(), true,  64,  256);
+        const int32_t P = 130; // boundary at pos 129; embd inside replay [115..129] and right at new [130..136)
+
+        auto add_orig = [&](llama_batch_ext * batch, int32_t beg, int32_t end) {
+            for (int32_t i = beg; i < end; ++i) {
+                const bool is_emb = (i >= 115 && i < 130);
+                const int32_t idx = is_emb
+                    ? llama_batch_ext_add_embd(batch, 0, { embd.data() + (size_t) i * n_embd, 1, n_embd })
+                    : llama_batch_ext_add_token(batch, 0, toks[i]);
+                GGML_ASSERT(idx >= 0);
+                const llama_pos p[4] = { (llama_pos) i, (llama_pos) i, (llama_pos) i, 0 };
+                llama_batch_ext_set_pos(batch, idx, p);
+                llama_batch_ext_set_output_logits(batch, idx, false);
+            }
+        };
+        auto add_suf = [&](llama_batch_ext * batch, int32_t beg, int32_t end, int32_t out_i) {
+            for (int32_t j = beg; j < end; ++j) {
+                const bool is_emb = (j < 6);
+                const int32_t idx = is_emb
+                    ? llama_batch_ext_add_embd(batch, 0, { embd_new.data() + (size_t) j * n_embd, 1, n_embd })
+                    : llama_batch_ext_add_token(batch, 0, alt[j]);
+                GGML_ASSERT(idx >= 0);
+                const llama_pos p[4] = { (llama_pos) (P + j), (llama_pos) (P + j), (llama_pos) (P + j), 0 };
+                llama_batch_ext_set_pos(batch, idx, p);
+                llama_batch_ext_set_output_logits(batch, idx, j == out_i);
+            }
+        };
+
+        {
+            llama_batch_ext_ptr b(llama_batch_ext_init(ctx_ref.get()));
+            add_orig(b.get(), 0, P);
+            GGML_ASSERT(llama_process(ctx_ref.get(), LLAMA_PROCESS_TYPE_DECODE, b.get()) == 0);
+            llama_batch_ext_ptr b2(llama_batch_ext_init(ctx_ref.get()));
+            add_suf(b2.get(), 0, 20, 19);
+            GGML_ASSERT(llama_process(ctx_ref.get(), LLAMA_PROCESS_TYPE_DECODE, b2.get()) == 0);
+        }
+        std::vector<float> l_ref(llama_get_logits_ith(ctx_ref.get(), 19), llama_get_logits_ith(ctx_ref.get(), 19) + n_vocab);
+
+        int32_t out_idx = -1;
+        {
+            llama_batch_ext_ptr b(llama_batch_ext_init(ctx_fus.get()));
+            add_orig(b.get(), 0, 190);
+            GGML_ASSERT(llama_process(ctx_fus.get(), LLAMA_PROCESS_TYPE_DECODE, b.get()) == 0);
+
+            llama_pos r_start = -1;
+            GGML_ASSERT(llama_dsv4_swa_rollback_prepare(ctx_fus.get(), 0, (llama_pos) (P - 1), &r_start) == 0);
+            const int32_t n_tot = (P - (int32_t) r_start) + 20;
+            llama_batch_ext_ptr bf(llama_batch_ext_init_max(ctx_fus.get(), (size_t) n_tot));
+            add_orig(bf.get(), (int32_t) r_start, P);
+            add_suf(bf.get(), 0, 20, 19);
+            out_idx = n_tot - 1;
+            GGML_ASSERT(llama_process(ctx_fus.get(), LLAMA_PROCESS_TYPE_DECODE, bf.get()) == 0);
+        }
+        assert_vec_close(l_ref.data(), llama_get_logits_ith(ctx_fus.get(), out_idx), n_vocab, tol, "25 fused mixed MTMD boundary");
+        check_decode_steps(ctx_ref.get(), ctx_fus.get(), (llama_pos) (P + 20), 6, 0, n_vocab, tol, "25 fused mixed MTMD decode");
+        printf("[PASS] Scenario 25: Fused SWA replay across Engram PLE + mixed MTMD boundary\n");
+    }
+
+    // 26. Multi-stream fused SWA replay + right-aligned pruned merged decoder flush + llama_ced_flush_deferred + DSpark
+    {
+        set_env_str("LLAMA_DSV41_SWA_ROLLBACK", "1");
+        set_env_str("LLAMA_DECODE_WORKSPACE", "6");
+        const uint32_t n_seq = 3;
+        const int32_t P0 = 89;  // odd boundary
+        const int32_t P1 = 74;  // even boundary
+        const int32_t M0 = 31;
+        const int32_t M1 = 19;
+        const int32_t M2 = 42;  // seq 2: fresh (no rollback)
+
+        auto base0 = make_tokens(150, n_vocab, 2601);
+        auto base1 = make_tokens(150, n_vocab, 2602);
+        auto suf0  = make_tokens(M0 + 1, n_vocab, 2603);
+        auto suf1  = make_tokens(M1 + 1, n_vocab, 2604);
+        auto fresh2 = make_tokens(M2 + 1, n_vocab, 2605);
+
+        auto ctx_grp = make_ctx(model.get(), true, 96, 256, n_seq, 4, true);
+        llama_set_embeddings_layer_inp(ctx_grp.get(), 9, true);
+        llama_set_embeddings_layer_inp_tail(ctx_grp.get(), 6);
+
+        std::vector<llama_context_ptr> refs;
+        for (uint32_t s = 0; s < n_seq; ++s) {
+            refs.push_back(make_ctx(model.get(), false, 128, 256, 1, 4, true));
+            llama_set_embeddings_layer_inp(refs[s].get(), 9, true);
+        }
+
+        // Populate prefixes on ctx_grp seq 0 and seq 1, and full reference sequences
+        {
+            std::vector<float> dummy;
+            feed_tokens_split(ctx_grp.get(), base0, 0, 0, { 150 }, false, dummy, n_vocab);
+            feed_tokens_split(ctx_grp.get(), base1, 0, 1, { 150 }, false, dummy, n_vocab);
+            GGML_ASSERT(llama_ced_flush_deferred(ctx_grp.get(), nullptr, 0) == 0);
+
+            std::vector<llama_token> r0(base0.begin(), base0.begin() + P0);
+            r0.insert(r0.end(), suf0.begin(), suf0.begin() + M0);
+            feed_tokens_split(refs[0].get(), r0, 0, 0, { (uint32_t) (P0 + M0) }, false, dummy, n_vocab);
+
+            std::vector<llama_token> r1(base1.begin(), base1.begin() + P1);
+            r1.insert(r1.end(), suf1.begin(), suf1.begin() + M1);
+            feed_tokens_split(refs[1].get(), r1, 0, 0, { (uint32_t) (P1 + M1) }, false, dummy, n_vocab);
+
+            feed_tokens_split(refs[2].get(), std::vector<llama_token>(fresh2.begin(), fresh2.begin() + M2), 0, 0, { (uint32_t) M2 }, false, dummy, n_vocab);
+        }
+
+        // Prepare fused rollback on seq 0 and seq 1 (leaving seq 2 fresh)
+        llama_pos rs0 = -1, rs1 = -1;
+        GGML_ASSERT(llama_dsv4_swa_rollback_prepare(ctx_grp.get(), 0, (llama_pos) (P0 - 1), &rs0) == 0);
+        GGML_ASSERT(llama_dsv4_swa_rollback_prepare(ctx_grp.get(), 1, (llama_pos) (P1 - 1), &rs1) == 0);
+
+        // Feed all 3 sequences together (seq0: replay+new, seq1: replay+new, seq2: fresh) with n_outputs=0
+        {
+            common_batch b(ctx_grp.get());
+            for (int32_t k = (int32_t) rs0; k < P0; ++k) {
+                b.add(base0[k], (llama_pos) k, 0, false);
+            }
+            for (int32_t j = 0; j < M0; ++j) {
+                b.add(suf0[j], (llama_pos) (P0 + j), 0, false);
+            }
+            for (int32_t k = (int32_t) rs1; k < P1; ++k) {
+                b.add(base1[k], (llama_pos) k, 1, false);
+            }
+            for (int32_t j = 0; j < M1; ++j) {
+                b.add(suf1[j], (llama_pos) (P1 + j), 1, false);
+            }
+            for (int32_t j = 0; j < M2; ++j) {
+                b.add(fresh2[j], (llama_pos) j, 2, false);
+            }
+            GGML_ASSERT(llama_process(ctx_grp.get(), LLAMA_PROCESS_TYPE_DECODE, b.get()) == 0);
+        }
+
+        // Explicit merged flush (tests dynamic active-stream chunking + right-aligned pruned merged decoder + DSpark layer_inp)
+        GGML_ASSERT(llama_ced_flush_deferred(ctx_grp.get(), nullptr, 0) == 0);
+        for (uint32_t s = 0; s < n_seq; ++s) {
+            llama_pos pb = -1;
+            int32_t rb = -1, nr = -1;
+            GGML_ASSERT(llama_ced_layer_inp_status(ctx_grp.get(), (llama_seq_id) s, &pb, &rb, &nr) == 1);
+            GGML_ASSERT(nr == 6 && rb >= 0);
+            const int32_t len_s = s == 0 ? P0 + M0 : (s == 1 ? P1 + M1 : M2);
+            GGML_ASSERT(pb == len_s - 6);
+            const float * li_ref = llama_get_embeddings_layer_inp(refs[s].get(), 9);
+            const float * li_grp = llama_get_embeddings_layer_inp(ctx_grp.get(), 9);
+            char lbl[96];
+            snprintf(lbl, sizeof(lbl), "26 multi-stream dspark layer_inp seq %u", s);
+            assert_vec_close(li_ref + (size_t) pb * n_embd, li_grp + (size_t) rb * n_embd, (size_t) nr * n_embd, tol, lbl);
+            llama_ced_clear_layer_inp_status(ctx_grp.get(), (llama_seq_id) s);
+        }
+
+        // Decode 1 output token per stream, then verify post-fused rollback snapshot (seq 0) + 4 steps
+        {
+            const int32_t lens[3] = { P0 + M0, P1 + M1, M2 };
+            const llama_token t_next[3] = { suf0[M0], suf1[M1], fresh2[M2] };
+            common_batch bg(ctx_grp.get());
+            for (uint32_t s = 0; s < n_seq; ++s) {
+                bg.add(t_next[s], (llama_pos) lens[s], (llama_seq_id) s, true);
+                common_batch br(refs[s].get());
+                br.add(t_next[s], (llama_pos) lens[s], 0, true);
+                GGML_ASSERT(llama_process(refs[s].get(), LLAMA_PROCESS_TYPE_DECODE, br.get()) == 0);
+            }
+            GGML_ASSERT(llama_process(ctx_grp.get(), LLAMA_PROCESS_TYPE_DECODE, bg.get()) == 0);
+            for (uint32_t s = 0; s < n_seq; ++s) {
+                char lbl[96];
+                snprintf(lbl, sizeof(lbl), "26 multi-stream fused logit seq %u", s);
+                assert_vec_close(llama_get_logits_ith(refs[s].get(), 0), llama_get_logits_ith(ctx_grp.get(), (int32_t) s), n_vocab, tol, lbl);
+            }
+            // Also verify snapshot rollback after fused replay on seq 0
+            GGML_ASSERT(llama_memory_seq_rm(llama_get_memory(ctx_grp.get()), 0, lens[0], -1));
+            GGML_ASSERT(llama_memory_seq_rm(llama_get_memory(refs[0].get()), 0, lens[0], -1));
+            for (uint32_t step = 0; step < 4; ++step) {
+                common_batch bg2(ctx_grp.get());
+                for (uint32_t s = 0; s < n_seq; ++s) {
+                    const llama_token tok = (llama_token) ((step * 13 + 7 + s) % n_vocab);
+                    const llama_pos   pos = (llama_pos) (lens[s] + (s == 0 ? 0 : 1) + step);
+                    bg2.add(tok, pos, (llama_seq_id) s, true);
+                    common_batch br2(refs[s].get());
+                    br2.add(tok, pos, 0, true);
+                    GGML_ASSERT(llama_process(refs[s].get(), LLAMA_PROCESS_TYPE_DECODE, br2.get()) == 0);
+                }
+                GGML_ASSERT(llama_process(ctx_grp.get(), LLAMA_PROCESS_TYPE_DECODE, bg2.get()) == 0);
+                for (uint32_t s = 0; s < n_seq; ++s) {
+                    char lbl[96];
+                    snprintf(lbl, sizeof(lbl), "26 decode step %u seq %u", step, s);
+                    assert_vec_close(llama_get_logits_ith(refs[s].get(), 0), llama_get_logits_ith(ctx_grp.get(), (int32_t) s), n_vocab, tol, lbl);
+                }
+            }
+        }
+        printf("[PASS] Scenario 26: Multi-stream fused SWA replay + pruned merged decoder + DSpark\n");
+    }
+
     set_env_str("LLAMA_DSV4_PAD", nullptr);
     set_env_str("LLAMA_DSV4_CED_MERGE", nullptr);
     set_env_str("LLAMA_DECODE_WORKSPACE", nullptr);

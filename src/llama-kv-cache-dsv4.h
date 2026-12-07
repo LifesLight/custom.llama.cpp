@@ -181,6 +181,9 @@ public:
 
     void swa_rollback_prepare(llama_seq_id seq_id, llama_pos target_pos);
     void set_replay_pos_max(llama_seq_id seq_id, llama_pos pos);
+    llama_pos get_replay_cutoff(llama_seq_id seq_id) const;
+    void clear_replay_cutoff(llama_seq_id seq_id);
+    llama_pos seq_swa_pos_max(llama_seq_id seq_id) const;
 
     llama_memory_context_ptr init_full_enc_only();
     llama_memory_context_ptr init_full_dec_only();
@@ -333,6 +336,9 @@ private:
     // temporary seq_pos_max override during SWA rollback reservation (after kv_swa is cleared)
     std::vector<llama_pos> replay_pos_max;
 
+    // per-sequence fused SWA replay boundary (-1 = none; tokens with pos <= replay_cutoff[s] replay SWA/state without writing global KV or compressed caches)
+    std::vector<llama_pos> replay_cutoff;
+
     // [n_layer] storage layer -> layer whose rows it holds (itself, or the source of a mirror)
     std::vector<int32_t> comp_il_src;
 
@@ -379,7 +385,9 @@ public:
             slot_info_vec_t sinfos_dec_read,
             std::vector<llama_ubatch> ubatches,
             std::vector<llama_ubatch> ubatches_write,
-            std::vector<llama_ubatch> ubatches_dec_write);
+            std::vector<llama_ubatch> ubatches_dec_write,
+            std::vector<llama_ubatch> ubatches_base_write = {},
+            std::vector<int32_t> base_idx_for_u = {});
 
     bool next() override;
     bool apply() override;
@@ -423,6 +431,8 @@ private:
     std::vector<llama_ubatch> ubatches;
     std::vector<llama_ubatch> ubatches_write;
     std::vector<llama_ubatch> ubatches_dec_write;
+    std::vector<llama_ubatch> ubatches_base_write;
+    std::vector<int32_t>      base_idx_for_u;
 
     const llama_memory_context_ptr ctx_base_mem;
     const llama_memory_context_ptr ctx_swa_mem;
@@ -543,7 +553,9 @@ public:
             std::vector<llama_ubatch> ubatches,
             std::vector<llama_ubatch> ubatches_raw,
             std::vector<llama_ubatch> ubatches_dec,
-            std::vector<llama_dsv4_ced_plan> ced_plans);
+            std::vector<llama_dsv4_ced_plan> ced_plans,
+            std::vector<llama_ubatch> ubatches_base = {},
+            std::vector<int32_t> base_idx_for_u = {});
 
     // DEC_ONLY constructor
     llama_kv_cache_dsv4_context(

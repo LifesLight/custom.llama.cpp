@@ -1325,6 +1325,18 @@ extern "C" {
             llama_pos target_pos,
             struct llama_batch_ext * batch);
 
+    // Prepare seq_id for fused/multi-stream SWA rollback replay ending at target_pos.
+    // Keeps global KV [0..target_pos] intact, invalidates SWA/tail state past target_pos,
+    // and records replay_cutoff = target_pos so subsequent llama_process/decode batches can
+    // fuse [replay_start..target_pos | new_prompt_tokens] (single or multi-stream).
+    // Sets *replay_start_out to the required replay start position (target_pos + 1 if no replay is needed).
+    // Returns 0 on success, < 0 on error.
+    LLAMA_API int32_t llama_dsv4_swa_rollback_prepare(
+            struct llama_context * ctx,
+            llama_seq_id seq_id,
+            llama_pos target_pos,
+            llama_pos * replay_start_out);
+
     // Whether decode accepts entries added with llama_batch_ext_add_embd_row()
     // (needs a DFlash/DSpark decoder context whose ctx_other has a layer input device buffer).
     LLAMA_API bool llama_supports_embd_row(const struct llama_context * ctx);

@@ -141,6 +141,7 @@ struct llama_context {
     void ced_clear_layer_inp_status(llama_seq_id seq_id);
     int32_t ced_flush_deferred(const llama_seq_id * seqs, int32_t n_seqs);
     uint32_t dsv4_swa_rollback_window() const;
+    int      dsv4_swa_rollback_prepare(llama_seq_id seq_id, llama_pos target_pos, llama_pos * replay_start_out);
     int      dsv4_swa_rollback_replay(llama_seq_id seq_id, llama_pos target_pos, const llama_batch_ext & batch_inp);
 
     // whether decode accepts entries whose embd is a row of ctx_other's layer input device buffer
@@ -334,7 +335,7 @@ private:
 
     // switch the workspace for a batch of n_tokens (small or large), and manage the GPU expert tier, false on failure
     // n_seqs: the sequences of the batch, the small workspace takes up to LLAMA_DECODE_WORKSPACE tokens of each
-    bool sched_reserve_for_batch(uint32_t n_tokens, bool media, bool startup_probe, bool force_large = false, uint32_t n_seqs = 1);
+    bool sched_reserve_for_batch(uint32_t n_tokens, bool media, bool startup_probe, bool force_large = false, uint32_t n_seqs = 1, uint32_t n_tokens_grow = UINT32_MAX);
     // the sequences of the graphs of the current workspace: with workspace switching a large batch is the prompts of the
     // prompt hint (the server does not batch prompts with decode steps)
     uint32_t n_seqs_reserve() const {

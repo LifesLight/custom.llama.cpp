@@ -1304,11 +1304,12 @@ uint64_t llama_context::rows_left(uint64_t used) const {
     return n > 1 ? std::max(left, n*longest) : left;
 }
 
-bool llama_context::sched_reserve_for_batch(uint32_t n_tokens, bool media, bool startup_probe, bool force_large, uint32_t n_seqs) {
+bool llama_context::sched_reserve_for_batch(uint32_t n_tokens, bool media, bool startup_probe, bool force_large, uint32_t n_seqs, uint32_t n_tokens_grow) {
+    const uint32_t n_grow = n_tokens_grow == UINT32_MAX ? n_tokens : n_tokens_grow;
     const bool small = !force_large && !startup_probe && sched_decode_workspace > 0 && !cparams.training &&
         n_tokens <= sched_decode_workspace*std::max(1u, n_seqs);
     if (!startup_probe) {
-        kv_grow(n_tokens, small);
+        kv_grow(n_grow, small);
     }
     if (!small) {
         moe_hot_attempted = false;
@@ -1370,7 +1371,7 @@ bool llama_context::sched_reserve_for_batch(uint32_t n_tokens, bool media, bool 
             // with several positions per embedding (M-RoPE), the positions can count fewer cells than the tokens: only
             // the hint of the whole prompt bounds them
             const bool pos_cells = model.hparams.n_pos_per_embd() == 1;
-            const uint64_t now   = used + n_tokens;
+            const uint64_t now   = used + n_grow;
             const uint64_t end   = std::max<uint64_t>(ubatch_hint, now);
             ubatch_need_tok = end;
             if (pos_cells) {
@@ -3979,6 +3980,43 @@ uint32_t llama_context::dsv4_swa_rollback_window() const {
     return tail_need + (uint32_t) L_dec * (n_swa - 1) + engram_pad;
 }
 
+int llama_context::dsv4_swa_rollback_prepare(
+        llama_seq_id seq_id,
+        llama_pos target_pos,
+        llama_pos * replay_start_out) {
+    const uint32_t win = dsv4_swa_rollback_window();
+    if (win == 0) {
+        return -1;
+    }
+    auto * kv_dsv4 = get_kv_dsv4();
+    if (!kv_dsv4 || seq_id < 0 || (uint32_t) seq_id >= cparams.n_seq_max || target_pos < 0) {
+        return -1;
+    }
+    const llama_pos cur_max = std::max(kv_dsv4->seq_pos_max(seq_id), kv_dsv4->get_raw()->get_base()->seq_pos_max(seq_id));
+    if (cur_max < target_pos) {
+        LLAMA_LOG_ERROR("%s: seq %d target_pos %d exceeds cached pos_max %d\n", __func__, seq_id, target_pos, cur_max);
+        return -1;
+    }
+    if (target_pos == cur_max && kv_dsv4->seq_swa_pos_max(seq_id) == target_pos &&
+            kv_dsv4->get_rs_idx()[seq_id] == 0 && kv_dsv4->get_replay_cutoff(seq_id) < 0) {
+        if (replay_start_out) {
+            *replay_start_out = target_pos + 1;
+        }
+        return 0;
+    }
+
+    synchronize();
+    if (!embd_seq.empty()) {
+        embd_seq.clear();
+    }
+    kv_dsv4->swa_rollback_prepare(seq_id, target_pos);
+    ced_clear_layer_inp_status(seq_id);
+    if (replay_start_out) {
+        *replay_start_out = std::max<llama_pos>(0, target_pos - (llama_pos) win + 1);
+    }
+    return 0;
+}
+
 int llama_context::dsv4_swa_rollback_replay(
         llama_seq_id seq_id,
         llama_pos target_pos,
@@ -3993,7 +4031,7 @@ int llama_context::dsv4_swa_rollback_replay(
         return -1;
     }
 
-    const llama_pos cur_max = kv_dsv4->seq_pos_max(seq_id);
+    const llama_pos cur_max = std::max(kv_dsv4->seq_pos_max(seq_id), kv_dsv4->get_raw()->get_base()->seq_pos_max(seq_id));
     if (cur_max < target_pos) {
         LLAMA_LOG_ERROR("%s: seq %d target_pos %d exceeds cached pos_max %d\n", __func__, seq_id, target_pos, cur_max);
         return -1;
@@ -4049,19 +4087,25 @@ int llama_context::dsv4_swa_rollback_replay(
             llama_kv_cache_dsv4 * kv;
             llama_seq_id seq_id;
             std::vector<llama_seq_id> prev_seqs;
+            std::vector<uint32_t> prev_seq_ends;
             std::vector<llama_seq_id> & ubatch_seqs_ref;
-            replay_pos_guard(llama_kv_cache_dsv4 * kv, llama_seq_id seq_id, llama_pos pos, std::vector<llama_seq_id> & seqs)
-                    : kv(kv), seq_id(seq_id), prev_seqs(seqs), ubatch_seqs_ref(seqs) {
+            std::vector<uint32_t> & ubatch_seq_ends_ref;
+            replay_pos_guard(llama_kv_cache_dsv4 * kv, llama_seq_id seq_id, llama_pos pos,
+                    std::vector<llama_seq_id> & seqs, std::vector<uint32_t> & seq_ends)
+                    : kv(kv), seq_id(seq_id), prev_seqs(seqs), prev_seq_ends(seq_ends),
+                      ubatch_seqs_ref(seqs), ubatch_seq_ends_ref(seq_ends) {
                 kv->set_replay_pos_max(seq_id, pos);
-                ubatch_seqs_ref = { seq_id };
+                ubatch_seqs_ref     = { seq_id };
+                ubatch_seq_ends_ref.clear();
             }
             ~replay_pos_guard() {
                 kv->set_replay_pos_max(seq_id, -1);
-                ubatch_seqs_ref = std::move(prev_seqs);
+                ubatch_seqs_ref     = std::move(prev_seqs);
+                ubatch_seq_ends_ref = std::move(prev_seq_ends);
             }
-        } guard(kv_dsv4, seq_id, target_pos, ubatch_seqs);
+        } guard(kv_dsv4, seq_id, target_pos, ubatch_seqs, ubatch_seq_ends);
 
-        if (!sched_reserve_for_batch(std::min(n_total, cparams.n_batch), batch_inp.n_embd > 0, false, true, 1)) {
+        if (!sched_reserve_for_batch(std::min(n_total, cparams.n_batch), batch_inp.n_embd > 0, false, true, 1, 0)) {
             kv_dsv4->seq_rm(seq_id, -1, -1);
             return -2;
         }
@@ -4197,6 +4241,7 @@ int llama_context::dsv4_swa_rollback_replay(
     if (want_li_ced && (size_t) seq_id < ced_li_status.size()) {
         ced_li_status[seq_id] = { 0, -1, 0, 0 };
     }
+    kv_dsv4->clear_replay_cutoff(seq_id);
 
     n_outputs = 0;
     output_swaps.clear();
@@ -5115,19 +5160,37 @@ int llama_context::decode(const llama_batch_ext & batch_inp, bool startup_probe)
     }
     embd_seq.clear();
 
+    auto * kv_dsv4 = get_kv_dsv4();
+    uint32_t n_new_tokens_all = n_tokens_all;
     std::vector<uint32_t> batch_seq_tok;
-    if (kv_grow_step > 0 && cparams.n_seq_max > 1) {
+    if (kv_dsv4 || (kv_grow_step > 0 && cparams.n_seq_max > 1)) {
         const auto & b = balloc->get_batch();
         if (b.seq_id && b.n_seq_id) {
-            batch_seq_tok.assign(cparams.n_seq_max, 0);
+            uint32_t n_replay_tok = 0;
+            if (kv_grow_step > 0 && cparams.n_seq_max > 1) {
+                batch_seq_tok.assign(cparams.n_seq_max, 0);
+            }
             for (int32_t i = 0; i < b.n_tokens; ++i) {
-                for (int32_t j = 0; j < b.n_seq_id[i]; ++j) {
-                    const llama_seq_id s = b.seq_id[i][j];
-                    if (s >= 0 && (uint32_t) s < cparams.n_seq_max) {
-                        batch_seq_tok[s]++;
+                bool is_rp = kv_dsv4 && b.n_seq_id[i] > 0;
+                if (is_rp) {
+                    const llama_seq_id s0 = b.seq_id[i][0];
+                    const llama_pos rc = kv_dsv4->get_replay_cutoff(s0);
+                    is_rp = rc >= 0 && b.pos[i] <= rc;
+                }
+                if (is_rp) {
+                    ++n_replay_tok;
+                    continue;
+                }
+                if (!batch_seq_tok.empty()) {
+                    for (int32_t j = 0; j < b.n_seq_id[i]; ++j) {
+                        const llama_seq_id s = b.seq_id[i][j];
+                        if (s >= 0 && (uint32_t) s < cparams.n_seq_max) {
+                            batch_seq_tok[s]++;
+                        }
                     }
                 }
             }
+            n_new_tokens_all = n_tokens_all > n_replay_tok ? n_tokens_all - n_replay_tok : 0;
         }
     }
     struct kv_seq_tok_guard {
@@ -5137,7 +5200,6 @@ int llama_context::decode(const llama_batch_ext & batch_inp, bool startup_probe)
         ~kv_seq_tok_guard() { ptr = prev; }
     } seq_tok_guard(kv_seq_tok, batch_seq_tok.empty() ? nullptr : &batch_seq_tok);
 
-    auto * kv_dsv4 = get_kv_dsv4();
     const bool ced_active = !startup_probe && kv_dsv4 && kv_dsv4->ced_enabled();
 
     bool has_any_li = false;
@@ -5160,6 +5222,7 @@ int llama_context::decode(const llama_batch_ext & batch_inp, bool startup_probe)
     bool ced_eligible         = false;
     bool outputs_at_tail_only = true;
     bool any_seq_deferred     = false;
+    bool any_seq_replay       = false;
     std::vector<llama_seq_id> seq_list;
     std::vector<llama_pos>    seq_last_pos;
     std::vector<llama_pos>    seq_out_pos;
@@ -5190,12 +5253,26 @@ int llama_context::decode(const llama_batch_ext & batch_inp, bool startup_probe)
             }
             const llama_pos p = batch.pos[i];
             if (seq_tok_count[s] == 0) {
-                if (p != kv_dsv4->seq_pos_max(s) + 1) {
+                const llama_pos rc_pos  = kv_dsv4->get_replay_cutoff(s);
+                const llama_pos swa_max = kv_dsv4->seq_swa_pos_max(s);
+                if (rc_pos >= 0 && swa_max < 0) {
+                    if (p < 0 || p > rc_pos) {
+                        ced_eligible = false;
+                        break;
+                    }
+                    any_seq_replay = true;
+                } else if (rc_pos >= 0) {
+                    if (p != swa_max + 1) {
+                        ced_eligible = false;
+                        break;
+                    }
+                    any_seq_replay = true;
+                } else if (p != kv_dsv4->seq_pos_max(s) + 1) {
                     ced_eligible = false;
                     break;
                 }
                 seq_list.push_back(s);
-                if (kv_dsv4->ced_has_deferred(s)) {
+                if (kv_dsv4->ced_has_deferred(s) || (rc_pos >= 0 && swa_max < rc_pos)) {
                     any_seq_deferred = true;
                 }
             } else if (p != seq_last_pos[s] + 1) {
@@ -5229,6 +5306,35 @@ int llama_context::decode(const llama_batch_ext & batch_inp, bool startup_probe)
                 ced_eligible = false;
             }
         }
+    }
+
+    struct multi_replay_pos_guard {
+        llama_kv_cache_dsv4 * kv = nullptr;
+        std::vector<std::pair<llama_seq_id, llama_pos>> active;
+        void engage(llama_kv_cache_dsv4 * k, const std::vector<llama_seq_id> & seqs) {
+            kv = k;
+            if (!kv) {
+                return;
+            }
+            for (llama_seq_id s : seqs) {
+                const llama_pos rc = kv->get_replay_cutoff(s);
+                if (rc >= 0) {
+                    active.emplace_back(s, rc);
+                    kv->set_replay_pos_max(s, rc);
+                }
+            }
+        }
+        ~multi_replay_pos_guard() {
+            if (kv) {
+                for (const auto & [s, rc] : active) {
+                    GGML_UNUSED(rc);
+                    kv->set_replay_pos_max(s, -1);
+                }
+            }
+        }
+    } ced_replay_guard;
+    if (ced_eligible && any_seq_replay) {
+        ced_replay_guard.engage(kv_dsv4, seq_list);
     }
 
     auto init_enc_only_mctx = [&]() -> llama_memory_context_ptr {
@@ -5280,7 +5386,8 @@ int llama_context::decode(const llama_batch_ext & batch_inp, bool startup_probe)
             n_outputs = 0;
 
             ggml_status status;
-            monitor_ub_kind = LLAMA_MONITOR_UB_ENCODER;
+            const auto & ced_p = static_cast<const llama_kv_cache_dsv4_context *>(mc)->get_ced_plan();
+            monitor_ub_kind = ced_p.comp_read_only ? LLAMA_MONITOR_UB_SWA_REPLAY : LLAMA_MONITOR_UB_ENCODER;
             const auto * res = process_ubatch(ubatch, ctx_type_to_graph_type(cparams.ctx_type), mc, status);
             monitor_ub_kind = LLAMA_MONITOR_UB_FULL;
             if (!res) {
@@ -5356,7 +5463,7 @@ int llama_context::decode(const llama_batch_ext & batch_inp, bool startup_probe)
 
     // Branch 1: CED ENC_ONLY deferred prefill (no outputs requested in this batch)
     if (ced_eligible && n_outputs_all == 0) {
-        if (!sched_reserve_for_batch(n_tokens_all, batch_inp.n_embd > 0, startup_probe, true, n_seqs_all)) {
+        if (!sched_reserve_for_batch(n_tokens_all, batch_inp.n_embd > 0, startup_probe, true, n_seqs_all, n_new_tokens_all)) {
             return -2;
         }
         if (t_compute_start_us == 0) {
@@ -5395,7 +5502,7 @@ int llama_context::decode(const llama_batch_ext & batch_inp, bool startup_probe)
     if (ced_eligible && n_outputs_all > 0 && outputs_at_tail_only &&
             // a batch of the decode workspace runs there, which holds it whole: only split when there are
             // non-output tokens to skip in the decoder, or deferred encoder rows already waiting
-            (any_seq_deferred ||
+            (any_seq_deferred || any_seq_replay ||
              (n_tokens_all > n_outputs_all && (seq_list.size() > 1 || n_tokens_all > sched_decode_workspace * std::max(1u, n_seqs_all))) ||
              (want_li_ced && n_tokens_all > cparams.embeddings_layer_inp_tail && n_tokens_all > n_outputs_all))) {
         uint32_t n_flush_max = 0;
@@ -5410,8 +5517,8 @@ int llama_context::decode(const llama_batch_ext & batch_inp, bool startup_probe)
                 }
             }
         }
-        const bool force_large = sched_decode_workspace > 0 && n_flush_max > sched_decode_workspace;
-        if (!sched_reserve_for_batch(n_tokens_all, batch_inp.n_embd > 0, startup_probe, force_large, n_seqs_all)) {
+        const bool force_large = any_seq_replay || (sched_decode_workspace > 0 && n_flush_max > sched_decode_workspace);
+        if (!sched_reserve_for_batch(n_tokens_all, batch_inp.n_embd > 0, startup_probe, force_large, n_seqs_all, n_new_tokens_all)) {
             return -2;
         }
         if (t_compute_start_us == 0) {
@@ -8655,6 +8762,17 @@ int32_t llama_ced_flush_deferred(struct llama_context * ctx, const llama_seq_id 
 
 uint32_t llama_dsv4_swa_rollback_window(const struct llama_context * ctx) {
     return ctx ? ctx->dsv4_swa_rollback_window() : 0;
+}
+
+int32_t llama_dsv4_swa_rollback_prepare(
+        struct llama_context * ctx,
+        llama_seq_id seq_id,
+        llama_pos target_pos,
+        llama_pos * replay_start_out) {
+    if (!ctx) {
+        return -1;
+    }
+    return ctx->dsv4_swa_rollback_prepare(seq_id, target_pos, replay_start_out);
 }
 
 int32_t llama_dsv4_swa_rollback_replay(
