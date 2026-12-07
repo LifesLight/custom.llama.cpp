@@ -2193,6 +2193,7 @@ private:
 
         // Necessary similarity of prompt for slot selection
         slot_sched.slot_prompt_similarity = params_base.slot_prompt_similarity;
+        slot_sched.n_swa_reuse            = n_swa_reuse;
 
         const int n_ctx_train = llama_model_n_ctx_train(model_tgt);
 
@@ -2268,6 +2269,7 @@ private:
         }
 
         if (const uint32_t swa_win = llama_dsv4_swa_rollback_window(ctx_tgt); swa_win > 0) {
+            slot_sched.swa_rollback_win = swa_win;
             SRV_INF("DeepSeek-V4.1 exact SWA rollback enabled (replay window = %u tokens; mid-prefill checkpoints disabled)\n", swa_win);
         }
 
@@ -2612,8 +2614,10 @@ private:
 
     std::vector<server_slot_info> get_slot_infos() const {
         std::vector<server_slot_info> res;
+        llama_memory_t mem = ctx_tgt ? llama_get_memory(ctx_tgt) : nullptr;
         for (const server_slot & slot : slots) {
-            res.push_back({ slot.id, slot.task.get(), slot.is_processing(), slot.t_last_used, &slot.prompt });
+            const llama_pos pmin = mem ? llama_memory_seq_pos_min(mem, slot.id) : 0;
+            res.push_back({ slot.id, slot.task.get(), slot.is_processing(), slot.t_last_used, pmin, &slot.prompt });
         }
         return res;
     }
@@ -4107,16 +4111,19 @@ private:
             (task.type == SERVER_TASK_TYPE_COMPLETION || task.type == SERVER_TASK_TYPE_INFILL);
         const auto key = eligible ? server_cache_adapter_key(disk_model_key, adapters) : "";
         size_t n_reusable = 0;
+        size_t n_live_eff = 0;
         // A snapshot has no resume point between n_reusable and the divergence: n_reusable already is the
         // slot's highest one below it. Only cached input past the divergence is lost by not saving.
         size_t n_common = 0;
+        const uint32_t swa_win = llama_dsv4_swa_rollback_window(ctx_tgt);
         if (eligible && key == slot.disk_cache_key) {
-            n_reusable = server_cache_reusable(slot.prompt, task.tokens,
-                llama_memory_seq_pos_min(llama_get_memory(ctx_tgt), slot.id), n_swa_reuse,
-                llama_dsv4_swa_rollback_window(ctx_tgt));
+            const llama_pos pos_min = llama_memory_seq_pos_min(llama_get_memory(ctx_tgt), slot.id);
+            n_reusable = server_cache_reusable(slot.prompt, task.tokens, pos_min, n_swa_reuse, swa_win);
+            n_live_eff = server_cache_effective_reuse(slot.prompt, task.tokens, pos_min, n_swa_reuse, swa_win);
             n_common = slot.prompt.tokens.get_common_prefix(task.tokens);
             if (task.n_tokens_shared > 0) {
                 n_reusable = std::min(n_reusable, (size_t) task.n_tokens_shared);
+                n_live_eff = std::min(n_live_eff, (size_t) task.n_tokens_shared);
                 n_common   = std::min(n_common,   (size_t) task.n_tokens_shared);
             }
         }
@@ -4130,11 +4137,12 @@ private:
         }
         if (key != slot.disk_cache_key) {
             slot.prompt_clear();
+            n_live_eff = 0;
         }
         slot.disk_cache_key = key;
         slot.lora = adapters;
         disk_cache->load(key, task.tokens, slot.n_ctx, mctx != nullptr, n_swa_reuse, params_base.n_ctx_checkpoints,
-            params_base.cache_disk_min_reuse, n_reusable, [&](const std::string & filepath) {
+            params_base.cache_disk_min_reuse, n_live_eff, [&](const std::string & filepath) {
                 try {
                     restore_slot_file(slot, filepath);
                     // the restored state was processed with the adapters of its key
@@ -4145,7 +4153,7 @@ private:
                     slot.prompt_clear();
                     return false;
                 }
-            }, llama_dsv4_swa_rollback_window(ctx_tgt));
+            }, swa_win);
     }
 
     // returns false to decline the task, it is offered again after the decode is done
@@ -5237,7 +5245,9 @@ private:
                                     }
                                 }
 
-                                bool can_swa_replay = (idx_start < (size_t) n_target && input_tokens.pos_next(idx_start) <= p_start);
+                                bool can_swa_replay = (idx_start > (size_t) reuse.n_past &&
+                                        idx_start < (size_t) n_target &&
+                                        input_tokens.pos_next(idx_start) <= p_start);
                                 if (can_swa_replay && input_tokens.has_mtmd) {
                                     if (mctx == nullptr || mtmd_decode_use_mrope(mctx)) {
                                         can_swa_replay = false;
@@ -5495,7 +5505,8 @@ private:
             }
 
             server_prefill_plan_input pin;
-            pin.n_batch_max = n_batch_max;
+            pin.n_batch_max  = n_batch_max;
+            pin.ced_tail_cap = (int32_t) llama_dsv4_ced_tail_cap(ctx_tgt);
             const int K = (int) active.size();
             pin.slots.reserve(K);
 
@@ -6082,10 +6093,14 @@ private:
             slot.handle_last_sampled_token(batch);
         });
 
-        update_ubatch_hints();
+        const bool dsv4_planned_mode = !use_mixed_batch() && llama_dsv4_swa_rollback_window(ctx_tgt) > 0;
+        const bool skip_pre_reserve  = dsv4_planned_mode && !prompting.empty();
+        if (!skip_pre_reserve) {
+            update_ubatch_hints();
+        }
 
         // process in chunks of params.n_batch (with ubatch_auto, of the multiple of the prompt ubatch)
-        int32_t n_batch  = n_batch_prompt(false);
+        int32_t n_batch  = skip_pre_reserve ? llama_n_batch(ctx_tgt) : n_batch_prompt(false);
         int32_t n_ubatch = params_base.ubatch_auto ? llama_n_ubatch_cur(ctx_tgt) : llama_n_ubatch(ctx_tgt);
 
         auto & alora_scale       = batch.alora_scale;
@@ -6118,13 +6133,20 @@ private:
                         compact_streams(llama_get_memory(ctx_dft), prompting);
                     }
                 }
-                update_ubatch_hints();
-                n_batch  = n_batch_prompt(true);
-                n_ubatch = params_base.ubatch_auto ? llama_n_ubatch_cur(ctx_tgt) : llama_n_ubatch(ctx_tgt);
+                if (!(dsv4_planned_mode && !prompting.empty())) {
+                    update_ubatch_hints();
+                    n_batch  = n_batch_prompt(true);
+                    n_ubatch = params_base.ubatch_auto ? llama_n_ubatch_cur(ctx_tgt) : llama_n_ubatch(ctx_tgt);
+                }
             }
 
             if (add_dsv4_planned_step(prompting)) {
                 return;
+            }
+            if (skip_pre_reserve || (dsv4_planned_mode && !prompting.empty())) {
+                update_ubatch_hints();
+                n_batch  = n_batch_prompt(had_started);
+                n_ubatch = params_base.ubatch_auto ? llama_n_ubatch_cur(ctx_tgt) : llama_n_ubatch(ctx_tgt);
             }
 
             bool add_ok = true; // false means the batch is full, skip remaining slots

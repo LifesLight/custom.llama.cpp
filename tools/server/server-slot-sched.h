@@ -110,6 +110,7 @@ struct server_slot_info {
 
     bool is_processing = false;
     int64_t t_last_used = -1;
+    llama_pos pos_min = 0;
 
     const server_prompt * prompt = nullptr;
 };
@@ -125,6 +126,8 @@ struct server_slot_plan {
 // decides only, the caller applies the plan
 struct server_slot_sched {
     float slot_prompt_similarity = 0.0f;
+    int32_t n_swa_reuse = 0;
+    uint32_t swa_rollback_win = 0;
 
     // idle slots that lose the least by being reused: empty slots first, then the least recently used ones
     std::vector<int> get_free_slots(const std::vector<server_slot_info> & slots, size_t n_slots_needed, int exclude_id_slot) const;

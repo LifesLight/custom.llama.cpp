@@ -46,6 +46,10 @@ static void verify_plan_invariants(
     };
 
     int64_t real_tokens_exec = 0;
+    std::vector<int32_t> dec_pending(K, 0);
+    auto clamp_dec = [&](int32_t n) -> int32_t {
+        return input.ced_tail_cap > 0 ? std::min(n, input.ced_tail_cap) : n;
+    };
     for (const auto & st : plan.steps) {
         if (st.type == SERVER_PREFILL_STEP_DEDUP_COPY) {
             CHECK_COND(st.src_slot_idx >= 0 && st.src_slot_idx < K);
@@ -62,6 +66,7 @@ static void verify_plan_invariants(
                 CHECK_COND(dst_pos <= st.copy_tokens);
                 const int32_t delta = st.copy_tokens - dst_pos;
                 work_done[dst] += delta;
+                dec_pending[dst] = dec_pending[src];
                 if (has_ckpt[src] && input.slots[dst].first_user_pos > 16 && input.slots[dst].first_user_pos <= st.copy_tokens) {
                     has_ckpt[dst] = true;
                 }
@@ -74,6 +79,10 @@ static void verify_plan_invariants(
             for (int32_t idx : st.slot_idxs) {
                 CHECK_COND(idx >= 0 && idx < K);
                 has_ckpt[idx] = true;
+                if (input.slots[idx].dsv4_ced) {
+                    real_tokens_exec += clamp_dec(dec_pending[idx]);
+                }
+                dec_pending[idx] = 0;
             }
             continue;
         }
@@ -105,6 +114,7 @@ static void verify_plan_invariants(
                 }
             }
             work_done[idx] = w1;
+            dec_pending[idx] += t;
             real_tokens_exec += t;
             max_t = std::max(max_t, t);
             const int32_t after_rp = std::max<int32_t>(0, w1 - swa_rem[idx]);
@@ -118,6 +128,9 @@ static void verify_plan_invariants(
         CHECK_COND(work_done[i] == input.slots[i].work_len());
         if (input.slots[i].needs_sys_ckpt()) {
             CHECK_COND(has_ckpt[i]);
+        }
+        if (input.slots[i].dsv4_ced && dec_pending[i] > 0) {
+            real_tokens_exec += clamp_dec(dec_pending[i]);
         }
     }
     CHECK_COND(real_tokens_exec == plan.cost.total_real_tokens);
@@ -388,10 +401,10 @@ static void test_dsv41_planner_features() {
         const auto plan = server_prefill_plan_solve(in, oracle_ds41);
         verify_plan_invariants(in, plan, oracle_ds41);
         CHECK_COND(plan.used_dedup);
-        CHECK_COND(plan.cost.total_real_tokens < 4 * 24500);
         auto in_nd = in;
         in_nd.shared_prefix.clear();
         const auto plan_nd = server_prefill_plan_solve(in_nd, oracle_ds41);
+        CHECK_COND(plan.cost.total_real_tokens < plan_nd.cost.total_real_tokens);
         CHECK_COND(plan.cost.total_passes < plan_nd.cost.total_passes);
         // 3 enc (leader 24000) + 1 enc (4*500) + ceil(24500 / 1024)=24 dec = 28 passes vs 12+24=36 without dedup.
         CHECK_COND(plan.cost.total_passes == 28);
@@ -427,7 +440,7 @@ static void test_dsv41_planner_features() {
         verify_plan_invariants(in, plan, oracle_ds41);
         CHECK_COND(plan.used_dedup);
         CHECK_COND(plan.steps[0].type == SERVER_PREFILL_STEP_DEDUP_COPY);
-        CHECK_COND(plan.cost.total_real_tokens == 1000);
+        CHECK_COND(plan.cost.total_real_tokens == 2000);
     }
 
     // D. System prompt checkpoint: <= 16 skips interrupting ckpt; > 16 creates ONE merged STEP_CED_FLUSH_CKPT.
@@ -460,6 +473,46 @@ static void test_dsv41_planner_features() {
             }
         }
         CHECK_COND(ckpt_steps == 1);
+    }
+
+    // F. ced_tail_cap clamping & exact decoder real token counting.
+    {
+        server_prefill_plan_input in;
+        in.n_batch_max  = 8192;
+        in.ced_tail_cap = 2546;
+        in.slots = { make_slot(0, 10000, 0, 0, -1, false, true) };
+        const auto p = server_prefill_plan_solve(in, oracle_ds41);
+        verify_plan_invariants(in, p, oracle_ds41);
+        // 2 encoder passes (8192 + 1808) + 1 clamped decoder pass (2546 <= 4096) = 3 passes, 12546 real tokens.
+        CHECK_COND(p.cost.total_passes == 3);
+        CHECK_COND(p.cost.total_real_tokens == 12546);
+    }
+
+    // G. Production task 503/504 scenario: two 3228/3226 prompts sharing 3199-token system prompt deduplicate cleanly.
+    {
+        auto oracle_prod = [](int32_t k, int32_t /*cells_end*/, bool /*media*/) -> server_prefill_cap {
+            return { (8192 / k) * k, (5104 / k) * k };
+        };
+        server_prefill_plan_input in;
+        in.n_batch_max  = 8192;
+        in.ced_tail_cap = 2546;
+        in.slots = {
+            make_slot(0, 3228, 0, 0, 3199, false, true),
+            make_slot(1, 3226, 0, 0, 3199, false, true),
+        };
+        in.shared_prefix = { { 3227, 3199 }, { 3199, 3227 } };
+        const auto p = server_prefill_plan_solve(in, oracle_prod);
+        verify_plan_invariants(in, p, oracle_prod);
+        CHECK_COND(p.used_dedup);
+        CHECK_COND(p.cost.total_passes == 4);
+        CHECK_COND(p.cost.total_real_tokens == 5857);
+
+        auto in_nd = in;
+        in_nd.shared_prefix.clear();
+        const auto p_nd = server_prefill_plan_solve(in_nd, oracle_prod);
+        verify_plan_invariants(in_nd, p_nd, oracle_prod);
+        CHECK_COND(p_nd.cost.total_passes == 4);
+        CHECK_COND(p_nd.cost.total_real_tokens == 11602);
     }
 
     // E. K = 8 scaling & asymmetric SWA replay + causal media + sys ckpt performance test (< 50 ms).

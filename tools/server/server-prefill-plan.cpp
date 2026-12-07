@@ -14,7 +14,8 @@ namespace {
 // Memoized normalized capacity wrapper around the caller's oracle callback.
 struct cached_oracle {
     server_prefill_oracle_fn fn;
-    int32_t n_batch_max = 1;
+    int32_t n_batch_max  = 1;
+    int32_t ced_tail_cap = 0;
     std::map<uint64_t, server_prefill_cap> cache;
 
     server_prefill_cap query(int32_t n_seqs, int32_t n_cells_end, bool media) {
@@ -189,7 +190,10 @@ static server_prefill_cost eval_decoder_flush_cost(
     std::vector<dec_stream> streams;
     for (size_t i = 0; i < deferred_lens.size(); ++i) {
         if (deferred_lens[i] > 0) {
-            streams.push_back({ deferred_lens[i], cells_end[i] });
+            const int32_t len = oracle.ced_tail_cap > 0
+                ? std::min(deferred_lens[i], oracle.ced_tail_cap)
+                : deferred_lens[i];
+            streams.push_back({ len, cells_end[i] });
         }
     }
     if (streams.empty()) {
@@ -249,7 +253,8 @@ static server_prefill_cost eval_decoder_flush_cost(
         const int32_t dec_ub = oracle.query(k_c, mc, false).dec_ub;
         const int32_t per_s  = std::max<int32_t>(1, dec_ub / k_c);
         const int64_t chunks = (L_tot + per_s - 1) / per_s;
-        cost.total_passes = chunks;
+        cost.total_passes      = chunks;
+        cost.total_real_tokens = real_sum;
         // All streams share the same length L_tot here, so padded rows = 0.
         cost.total_padded_rows = 0;
         return cost;
@@ -320,6 +325,7 @@ static server_prefill_cost eval_decoder_flush_cost(
     }
 
     cost.total_passes      = dp.back().chunks;
+    cost.total_real_tokens = real_sum;
     cost.total_padded_rows = std::max<int64_t>(0, dp.back().work - real_sum);
     return cost;
 }
@@ -1323,8 +1329,9 @@ server_prefill_plan server_prefill_plan_solve(
     }
 
     cached_oracle oracle;
-    oracle.fn = oracle_fn;
-    oracle.n_batch_max = n_batch_max;
+    oracle.fn           = oracle_fn;
+    oracle.n_batch_max  = n_batch_max;
+    oracle.ced_tail_cap = input.ced_tail_cap;
 
     const int K = (int) input.slots.size();
     std::vector<int32_t> zero_deferred(K, 0);

@@ -141,6 +141,7 @@ struct llama_context {
     void ced_clear_layer_inp_status(llama_seq_id seq_id);
     int32_t ced_flush_deferred(const llama_seq_id * seqs, int32_t n_seqs);
     uint32_t dsv4_swa_rollback_window() const;
+    uint32_t dsv4_ced_tail_cap() const;
     int      dsv4_swa_rollback_prepare(llama_seq_id seq_id, llama_pos target_pos, llama_pos * replay_start_out);
     int      dsv4_swa_rollback_replay(llama_seq_id seq_id, llama_pos target_pos, const llama_batch_ext & batch_inp);
 

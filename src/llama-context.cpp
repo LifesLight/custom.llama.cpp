@@ -998,8 +998,9 @@ int32_t llama_context::ubatch_measure(uint32_t n_cells, uint32_t n_ubatch, ggml_
 }
 
 uint32_t llama_context::ubatch_prepare(uint32_t n_tokens, bool media) {
+    const uint32_t ns = n_seqs_reserve();
     // a batch of the decode workspace has no prompt ubatch, and must not count as a small batch of the GPU tier
-    if (!ubatch_auto || cparams.training || n_tokens == 0 || (sched_decode_workspace > 0 && n_tokens <= sched_decode_workspace)) {
+    if (!ubatch_auto || cparams.training || n_tokens == 0 || (sched_decode_workspace > 0 && n_tokens <= sched_decode_workspace * ns)) {
         return 0;
     }
     n_tokens = std::min(n_tokens, cparams.n_batch);
@@ -1008,7 +1009,7 @@ uint32_t llama_context::ubatch_prepare(uint32_t n_tokens, bool media) {
         probe_scope(bool & probe) : probe(probe) { probe = true; }
         ~probe_scope() { probe = false; }
     } scope(ubatch_probe);
-    if (!sched_reserve_for_batch(n_tokens, media, false)) {
+    if (!sched_reserve_for_batch(n_tokens, media, false, false, ns)) {
         return 0;
     }
     return cparams.n_ubatch;
@@ -1375,11 +1376,13 @@ bool llama_context::sched_reserve_for_batch(uint32_t n_tokens, bool media, bool 
             // with several positions per embedding (M-RoPE), the positions can count fewer cells than the tokens: only
             // the hint of the whole prompt bounds them
             const bool pos_cells = model.hparams.n_pos_per_embd() == 1;
-            const uint32_t ns_b  = std::max<uint32_t>(1, n_seqs);
+            const uint32_t ns_b  = std::max<uint32_t>(1, std::max(n_seqs, n_seqs_reserve()));
             const uint32_t n_step = (cparams.n_seq_max > 1 && memory->seq_stream(0) >= 0)
                 ? (n_grow + ns_b - 1) / ns_b
                 : n_grow;
-            const uint64_t now   = used + n_step;
+            const uint64_t now   = (ubatch_hint > 0 && used <= ubatch_hint)
+                ? std::min<uint64_t>(used + n_step, ubatch_hint)
+                : (used + n_step);
             const uint64_t end   = std::max<uint64_t>(ubatch_hint, now);
             ubatch_need_tok = end;
             if (pos_cells) {
@@ -1930,13 +1933,17 @@ void llama_context::sched_reserve() {
             throw std::runtime_error("failed to initialize CED split memory contexts");
         }
 
-        const uint32_t dec_kv_cap = kv_dsv4->get_ced_dec_ubatch_cap();
-        const uint32_t dec_want = n_tokens + kv_dsv4->get_ced_pending_tail_tokens();
+        const uint32_t dec_kv_cap   = kv_dsv4->get_ced_dec_ubatch_cap();
+        const uint32_t dec_pending  = kv_dsv4->get_ced_pending_tail_tokens();
+        const uint32_t dec_want     = n_tokens + dec_pending;
         const uint64_t dec_tail_tot = (uint64_t) kv_dsv4->get_ced_tail_cap() * n_seqs;
         const uint64_t dec_kv_tot   = dec_kv_cap > 0 ? (uint64_t) dec_kv_cap * n_seqs : UINT64_MAX;
-        const uint64_t dec_cap      = ub_sel
+        uint64_t dec_cap            = ub_sel
             ? std::min<uint64_t>({ dec_tail_tot, dec_kv_tot, (uint64_t) cparams.n_ctx })
             : std::min<uint64_t>({ dec_want, dec_tail_tot, dec_kv_tot, std::max(n_tokens, ubatch_max) });
+        if (ub_sel && ub_short && dec_pending == 0) {
+            dec_cap = std::min<uint64_t>(dec_cap, std::max<uint64_t>(n_seqs, GGML_PAD((uint64_t) n_tokens, (uint64_t) n_seqs)));
+        }
         const uint32_t dec_max      = std::max<uint32_t>(n_seqs, (uint32_t) (std::min<uint64_t>(dec_cap, UINT32_MAX) / n_seqs) * n_seqs);
         const uint32_t dec_min      = std::max<uint32_t>(n_seqs, (std::min(dec_max, std::max(n_seqs, 256u)) / n_seqs) * n_seqs);
 
@@ -4060,6 +4067,11 @@ uint32_t llama_context::dsv4_swa_rollback_window() const {
     const uint32_t engram_pad = (hparams.ple_n_heads > 0 && hparams.is_ple(0) && hparams.ple_ngram_size > 1)
         ? (hparams.ple_ngram_size - 1) : 0;
     return tail_need + (uint32_t) L_dec * (n_swa - 1) + engram_pad;
+}
+
+uint32_t llama_context::dsv4_ced_tail_cap() const {
+    const auto * kv_dsv4 = get_kv_dsv4();
+    return (kv_dsv4 && kv_dsv4->ced_enabled()) ? kv_dsv4->get_ced_tail_cap() : 0;
 }
 
 int llama_context::dsv4_swa_rollback_prepare(
@@ -9015,6 +9027,10 @@ int32_t llama_ced_flush_deferred(struct llama_context * ctx, const llama_seq_id 
 
 uint32_t llama_dsv4_swa_rollback_window(const struct llama_context * ctx) {
     return ctx ? ctx->dsv4_swa_rollback_window() : 0;
+}
+
+uint32_t llama_dsv4_ced_tail_cap(const struct llama_context * ctx) {
+    return ctx ? ctx->dsv4_ced_tail_cap() : 0;
 }
 
 int32_t llama_dsv4_swa_rollback_prepare(

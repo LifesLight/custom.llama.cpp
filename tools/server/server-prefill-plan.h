@@ -136,6 +136,7 @@ struct server_prefill_plan_input {
     // Symmetric matrix indexed by position in slots: common prompt tokens (< min length of pair).
     std::vector<std::vector<int32_t>> shared_prefix;
     int32_t n_batch_max = 0;
+    int32_t ced_tail_cap = 0;
 };
 
 // Solve lexicographically for minimal (total_passes, total_real_tokens, n_reservations, total_padded_rows).
