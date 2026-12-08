@@ -142,6 +142,7 @@ struct llama_context {
     int32_t ced_flush_deferred(const llama_seq_id * seqs, int32_t n_seqs);
     uint32_t dsv4_swa_rollback_window() const;
     uint32_t dsv4_ced_tail_cap() const;
+    uint32_t dsv4_ced_deferred_tokens(llama_seq_id seq_id) const;
     int      dsv4_swa_rollback_prepare(llama_seq_id seq_id, llama_pos target_pos, llama_pos * replay_start_out);
     int      dsv4_swa_rollback_replay(llama_seq_id seq_id, llama_pos target_pos, const llama_batch_ext & batch_inp);
 
@@ -581,6 +582,7 @@ public:
         if (ubatch_dev_reserve[dev] != size) {
             ubatch_dev_reserve[dev] = size;
             ubatch_cache_epoch++;
+            ubatch_query_cache.clear();
         }
     }
     void set_n_ubatch_min_embd(uint32_t n) {

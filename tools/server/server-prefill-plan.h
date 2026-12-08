@@ -14,9 +14,10 @@ struct server_prefill_media_span {
 struct server_prefill_slot_desc {
     int32_t slot_idx       = -1;
     int32_t slot_id        = -1;
-    int32_t cached_tokens  = 0;
-    int32_t swa_replay_len = 0;
-    int32_t total_tokens   = 0;
+    int32_t cached_tokens   = 0;
+    int32_t swa_replay_len  = 0;
+    int32_t deferred_tokens = 0;
+    int32_t total_tokens    = 0;
     int32_t first_user_pos = -1;
     bool    has_sys_ckpt   = false;
     bool    can_split      = true;

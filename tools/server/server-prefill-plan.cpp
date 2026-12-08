@@ -172,7 +172,7 @@ static int32_t slot_hold_tokens(const slot_work_view & v, int32_t goal) {
 }
 
 // Compute exact CED decoder flush cost over right-aligned deferred token lengths,
-// matching dynamic active-stream chunking and pruning in ced_flush_decoder_run().
+// matching dynamic active-stream chunking and contiguous span pruning in ced_flush_decoder_run().
 static server_prefill_cost eval_decoder_flush_cost(
         const std::vector<int32_t> & deferred_lens,
         const std::vector<int32_t> & cells_end,
@@ -200,17 +200,23 @@ static server_prefill_cost eval_decoder_flush_cost(
         return cost;
     }
 
+    const int32_t k_tot = (int32_t) streams.size();
     int32_t L_tot = 0;
+    int32_t max_cells = 0;
     int64_t real_sum = 0;
     for (const auto & st : streams) {
         L_tot = std::max(L_tot, st.len);
+        max_cells = std::max(max_cells, st.cells);
         real_sum += st.len;
     }
     if (L_tot <= 0) {
         return cost;
     }
 
-    // Breakpoints where the active stream count k_c changes in right-aligned layout.
+    // Query dec_ub once for the merged flush (matching flush_run's single ced_dec_n_ubatch).
+    const int32_t dec_ub = std::max<int32_t>(k_tot, oracle.query(k_tot, max_cells, false).dec_ub);
+
+    // Breakpoints where the contiguous active span [i_lo .. i_hi] can change.
     std::vector<int32_t> bp;
     bp.push_back(0);
     bp.push_back(L_tot);
@@ -223,68 +229,75 @@ static server_prefill_cost eval_decoder_flush_cost(
     std::sort(bp.begin(), bp.end());
     bp.erase(std::unique(bp.begin(), bp.end()), bp.end());
 
-    // Simulate active-stream chunking across each homogeneous segment or greedily across L_tot.
-    // A chunk covering [cb, ce) pays k_c(ce) active streams (right-aligned pruning).
-    struct dp_node {
-        int64_t chunks = std::numeric_limits<int64_t>::max() / 4;
-        int64_t work   = std::numeric_limits<int64_t>::max() / 4;
-    };
-
-    auto active_for_col = [&](int32_t col, int32_t & k_out, int32_t & max_c_out) {
-        int32_t k = 0;
-        int32_t mc = 0;
-        for (const auto & st : streams) {
-            if (col > L_tot - st.len) {
-                ++k;
-                mc = std::max(mc, st.cells);
+    // Contiguous active stream span [i_lo .. i_hi] matching flush_run::active_span().
+    auto active_span_k = [&](int32_t col) -> int32_t {
+        int32_t i_lo = k_tot;
+        int32_t i_hi = -1;
+        for (int32_t i = 0; i < k_tot; ++i) {
+            const int32_t off = L_tot - streams[i].len;
+            if (off < col) {
+                i_lo = std::min(i_lo, i);
+                i_hi = std::max(i_hi, i);
             }
         }
-        k_out = std::max<int32_t>(1, k);
-        max_c_out = mc;
+        return i_hi >= i_lo ? (i_hi - i_lo + 1) : 1;
     };
 
-    // Candidate coordinates are exact offsets reachable by chunks within/across segments.
-    // Since optimal multi-stream flush uses exact DP on L_tot columns for <= 8 streams,
-    // use compressed segment DP + boundary offsets whenever L_tot is large.
     if (bp.size() == 2) {
-        int32_t k_c = 1;
-        int32_t mc = 0;
-        active_for_col(L_tot, k_c, mc);
-        const int32_t dec_ub = oracle.query(k_c, mc, false).dec_ub;
-        const int32_t per_s  = std::max<int32_t>(1, dec_ub / k_c);
+        const int32_t per_s  = std::max<int32_t>(1, dec_ub / k_tot);
         const int64_t chunks = (L_tot + per_s - 1) / per_s;
         cost.total_passes      = chunks;
         cost.total_real_tokens = real_sum;
-        // All streams share the same length L_tot here, so padded rows = 0.
         cost.total_padded_rows = 0;
         return cost;
     }
 
-    // Build exact segment-based state coordinates (0, offsets L_tot - len_i, plus per-segment multiples).
-    std::vector<int32_t> pts;
-    pts.push_back(0);
-    for (size_t b = 1; b < bp.size(); ++b) {
+    // Build exact state coordinates backward from L_tot across breakpoints.
+    std::vector<int32_t> pts = bp;
+    for (size_t b = bp.size() - 1; b >= 1; --b) {
         const int32_t seg_l = bp[b - 1];
         const int32_t seg_r = bp[b];
-        int32_t k_c = 1;
-        int32_t mc = 0;
-        active_for_col(seg_r, k_c, mc);
-        const int32_t dec_ub = oracle.query(k_c, mc, false).dec_ub;
-        const int32_t per_s  = std::max<int32_t>(1, dec_ub / k_c);
-        pts.push_back(seg_l);
-        pts.push_back(seg_r);
-        if (seg_r - seg_l > per_s) {
-            // Only the remainder modulo per_s near segment boundary is needed to capture transitions cleanly.
-            const int32_t n_full = (seg_r - seg_l) / per_s;
-            pts.push_back(seg_l + per_s);
-            pts.push_back(seg_r - per_s);
-            if (n_full >= 2) {
-                pts.push_back(seg_l + n_full * per_s);
+        const int32_t k_c   = active_span_k(seg_r);
+        const int32_t S_b   = std::max<int32_t>(1, dec_ub / k_c);
+        std::vector<int32_t> in_seg;
+        for (int32_t p : pts) {
+            if (p > seg_l && p <= seg_r) {
+                in_seg.push_back(p);
+            }
+        }
+        for (int32_t p : in_seg) {
+            const int32_t m = (p - seg_l) / S_b;
+            if (m >= 1) {
+                if (p - S_b > 0) {
+                    pts.push_back(p - S_b);
+                }
+                const int32_t q_in = p - m * S_b;
+                if (q_in > 0) {
+                    pts.push_back(q_in);
+                }
+                const int32_t q_cross = q_in - S_b;
+                if (q_cross > 0) {
+                    pts.push_back(q_cross);
+                }
+            } else if (p - S_b > 0) {
+                pts.push_back(p - S_b);
+            }
+        }
+        if (seg_r - seg_l > S_b) {
+            pts.push_back(seg_l + S_b);
+            const int32_t n_full = (seg_r - seg_l) / S_b;
+            if (n_full >= 1) {
+                pts.push_back(seg_l + n_full * S_b);
             }
         }
     }
     std::sort(pts.begin(), pts.end());
     pts.erase(std::unique(pts.begin(), pts.end()), pts.end());
+
+    struct dp_node {
+        int64_t chunks = std::numeric_limits<int64_t>::max() / 4;
+        int64_t work   = std::numeric_limits<int64_t>::max() / 4;
+    };
 
     const size_t M = pts.size();
     std::vector<dp_node> dp(M);
@@ -295,16 +308,11 @@ static server_prefill_cost eval_decoder_flush_cost(
             continue;
         }
         const int32_t cb = pts[i];
-        // Can jump up to L_tot in chunks governed by endpoint column ce's active_for_col.
         for (size_t j = i + 1; j < M; ++j) {
-            const int32_t ce = pts[j];
-            int32_t k_c = 1;
-            int32_t mc = 0;
-            active_for_col(ce, k_c, mc);
-            const int32_t dec_ub = oracle.query(k_c, mc, false).dec_ub;
-            const int32_t per_s  = std::max<int32_t>(1, dec_ub / k_c);
-            const int32_t dist   = ce - cb;
-            // Multi-chunk jumps only stay valid within a homogeneous k_c segment; cross-breakpoint transitions use a single chunk.
+            const int32_t ce    = pts[j];
+            const int32_t k_c   = active_span_k(ce);
+            const int32_t per_s = std::max<int32_t>(1, dec_ub / k_c);
+            const int32_t dist  = ce - cb;
             bool crosses_bp = false;
             for (size_t b = 1; b + 1 < bp.size(); ++b) {
                 if (bp[b] > cb && bp[b] < ce) {
@@ -330,72 +338,28 @@ static server_prefill_cost eval_decoder_flush_cost(
     return cost;
 }
 
-// Compute a single phase plan moving active slots from start_w[i] to goal_w[i],
-// optionally synchronizing all slots finishing at work_len with hold-backs into
-// one final need_output=true batch and one merged decoder flush.
-static server_prefill_plan solve_phase_range(
+// Compute a single optimal phase plan moving active slots from start_w[i] to goal_w[i],
+// choosing freely via exact A* when to finish slots together vs hold back CED tails.
+static server_prefill_plan solve_phase_optimal(
         const std::vector<slot_work_view> & views,
         const std::vector<int32_t>        & start_w,
         const std::vector<int32_t>        & goal_w,
         const std::vector<int32_t>        & flushed_base_w,
         int32_t                             n_batch_max,
-        cached_oracle                     & oracle,
-        bool                                sync_final_pass) {
+        cached_oracle                     & oracle) {
     const int K = (int) views.size();
     bool any_work = false;
-    bool all_ced  = !views.empty();
+    bool any_ced  = false;
     for (int i = 0; i < K; ++i) {
         if (goal_w[i] > start_w[i]) {
             any_work = true;
         }
-        all_ced = all_ced && views[i].dsv4_ced;
+        any_ced = any_ced || views[i].dsv4_ced;
     }
 
     server_prefill_plan empty_plan;
     if (!any_work) {
         return empty_plan;
-    }
-
-    std::vector<int32_t> cap_w = goal_w;
-    std::vector<int32_t> hold_w(K, 0);
-    bool do_sync = sync_final_pass && all_ced;
-    if (do_sync) {
-        int active_goal_cnt = 0;
-        for (int i = 0; i < K; ++i) {
-            if (goal_w[i] > start_w[i] && goal_w[i] == views[i].work_len()) {
-                const int32_t h = slot_hold_tokens(views[i], goal_w[i]);
-                if (goal_w[i] - start_w[i] >= h) {
-                    hold_w[i] = h;
-                    cap_w[i]  = goal_w[i] - h;
-                    ++active_goal_cnt;
-                }
-            }
-        }
-        if (active_goal_cnt <= 1) {
-            do_sync = false;
-            cap_w = goal_w;
-            std::fill(hold_w.begin(), hold_w.end(), 0);
-        } else {
-            // Ensure the synchronized final hold tokens can actually all fit in one final batch.
-            int32_t max_h = 0;
-            int32_t max_cells = 0;
-            bool any_m = false;
-            int active_h = 0;
-            for (int i = 0; i < K; ++i) {
-                if (hold_w[i] > 0) {
-                    ++active_h;
-                    max_h = std::max(max_h, hold_w[i]);
-                    max_cells = std::max(max_cells, views[i].cells_at(goal_w[i]));
-                    any_m = any_m || views[i].interval_has_media(cap_w[i], goal_w[i]);
-                }
-            }
-            const int32_t enc_tail = oracle.query(active_h, max_cells, any_m).enc_ub;
-            if (active_h * max_h > std::min(n_batch_max, enc_tail)) {
-                do_sync = false;
-                cap_w = goal_w;
-                std::fill(hold_w.begin(), hold_w.end(), 0);
-            }
-        }
     }
 
     // Exact 1D DP fast-path for K == 1 active slot.
@@ -413,20 +377,11 @@ static server_prefill_plan solve_phase_range(
         const int32_t beg = start_w[solo_idx];
         const int32_t end = goal_w[solo_idx];
 
-        // Collect all reachable breakpoints (greedy max steps, media boundaries, cell cliffs).
-        struct state_1d {
-            int32_t pos = 0;
-            server_prefill_cost cost;
-            int32_t last_k  = 0;
-            int32_t last_cb = -1;
-            int32_t last_u  = 0;
-        };
-
         std::map<std::tuple<int32_t, int32_t, int32_t>, server_prefill_cost> best_cost;
         struct edge_rec {
             int32_t prev_pos = 0;
             int32_t prev_k   = 0;
-            int32_t prev_cb  = -1;
+            int32_t prev_ub  = 0;
             int32_t prev_u   = 0;
             server_prefill_step step;
         };
@@ -439,7 +394,7 @@ static server_prefill_plan solve_phase_range(
         using pq_item = std::pair<server_prefill_cost, std::tuple<int32_t, int32_t, int32_t>>;
         std::priority_queue<pq_item, std::vector<pq_item>, decltype(cmp)> pq(cmp);
 
-        const std::tuple<int32_t, int32_t, int32_t> st0 = { beg, 0, -1 };
+        const std::tuple<int32_t, int32_t, int32_t> st0 = { beg, 0, 0 };
         best_cost[st0] = {};
         pq.push({ {}, st0 });
 
@@ -456,12 +411,11 @@ static server_prefill_plan solve_phase_range(
             }
             const int32_t pos     = std::get<0>(key);
             const int32_t prev_k  = std::get<1>(key);
-            const int32_t prev_cb = std::get<2>(key);
+            const int32_t prev_ub = std::get<2>(key);
             if (found_goal && !(cur_c < goal_best)) {
                 break;
             }
             if (pos == end) {
-                // Add final CED flush cost once at prompt end if this phase finishes work_len.
                 server_prefill_cost fin = cur_c;
                 if (vw.dsv4_ced && end == vw.work_len()) {
                     const int32_t def_len = std::max<int32_t>(0, end - flushed_base_w[solo_idx]);
@@ -496,7 +450,6 @@ static server_prefill_plan solve_phase_range(
                 if (step_lo > 0 && step_lo != step_hi) {
                     cands.push_back(step_lo);
                 }
-                // Check pre-drop plateau boundaries (multiples of 4096 or capacity cliff).
                 for (int32_t mult = (cells_cur / 4096 + 1) * 4096; mult <= cells_hi; mult += 4096) {
                     const int32_t w_cliff = mult - vw.cached_tokens + vw.swa_replay_len;
                     const int32_t d_cliff = vw.clamp_advance(pos, std::min(end - pos, w_cliff - pos));
@@ -504,7 +457,6 @@ static server_prefill_plan solve_phase_range(
                         cands.push_back(d_cliff);
                     }
                 }
-                // Also stop cleanly right before a media chunk or right at the last token if helpful.
                 for (const auto & sp : vw.media_spans) {
                     if (sp.start > pos && sp.start - pos <= ub_low && sp.start <= end) {
                         const int32_t d_m = vw.clamp_advance(pos, sp.start - pos);
@@ -529,14 +481,13 @@ static server_prefill_plan solve_phase_range(
                 if (step_tok > enc_ub) {
                     continue;
                 }
-                const int32_t cb = (c_end + 4095) / 4096;
                 server_prefill_cost nc = cur_c;
                 nc.total_passes += 1;
                 nc.total_real_tokens += step_tok;
-                if (prev_k != 1 || prev_cb != cb) {
+                if (prev_k != 1 || prev_ub != enc_ub) {
                     nc.n_reservations += 1;
                 }
-                const std::tuple<int32_t, int32_t, int32_t> nkey = { npos, 1, cb };
+                const std::tuple<int32_t, int32_t, int32_t> nkey = { npos, 1, enc_ub };
                 auto it_n = best_cost.find(nkey);
                 if (it_n == best_cost.end() || nc < it_n->second) {
                     best_cost[nkey] = nc;
@@ -544,10 +495,10 @@ static server_prefill_plan solve_phase_range(
                     st.type = SERVER_PREFILL_STEP_BATCH;
                     st.slot_idxs = { vw.slot_idx };
                     st.n_tokens_per = { step_tok };
-                    st.target_ubatch = std::min(enc_ub, step_tok <= enc_ub ? enc_ub : step_tok);
-                    st.n_batch_cap = std::min(n_batch_max, st.target_ubatch);
+                    st.target_ubatch = enc_ub;
+                    st.n_batch_cap = std::min(n_batch_max, enc_ub);
                     st.need_output = (npos == end && end == vw.work_len());
-                    parent[nkey] = { pos, prev_k, prev_cb, step_tok, st };
+                    parent[nkey] = { pos, prev_k, prev_ub, step_tok, st };
                     pq.push({ nc, nkey });
                 }
             }
@@ -560,27 +511,27 @@ static server_prefill_plan solve_phase_range(
             while (std::get<0>(cur) != beg) {
                 const auto & rec = parent.at(cur);
                 res.steps.push_back(rec.step);
-                cur = { rec.prev_pos, rec.prev_k, rec.prev_cb };
+                cur = { rec.prev_pos, rec.prev_k, rec.prev_ub };
             }
             std::reverse(res.steps.begin(), res.steps.end());
         }
         return res;
     }
 
-    // Multi-slot solver (K >= 2): phase 1 moves start_w -> cap_w, then if do_sync, phase 2 finishes cap_w -> goal_w.
+    // Multi-slot unified A* solver (K >= 2).
     struct search_state {
         std::vector<int32_t> done;
         int32_t prev_k  = 0;
-        int32_t prev_cb = -1;
+        int32_t prev_ub = 0;
 
         bool operator<(const search_state & o) const {
             if (done != o.done) { return done < o.done; }
             if (prev_k != o.prev_k) { return prev_k < o.prev_k; }
-            return prev_cb < o.prev_cb;
+            return prev_ub < o.prev_ub;
         }
     };
 
-    const std::vector<int32_t> & phase_end = cap_w;
+    const std::vector<int32_t> & phase_end = goal_w;
 
     auto is_phase_done = [&](const std::vector<int32_t> & d) {
         for (int i = 0; i < K; ++i) {
@@ -591,30 +542,113 @@ static server_prefill_plan solve_phase_range(
         return true;
     };
 
-    // Admissible lower bound on remaining encoder passes + tokens.
-    const int32_t max_single_ub = std::min(n_batch_max, oracle.query(1, 0, false).enc_ub);
+    // Precompute capacity upper bounds for the admissible A* heuristic.
+    int32_t min_start_cells = views[0].cells_at(start_w[0]);
+    for (int i = 1; i < K; ++i) {
+        min_start_cells = std::min(min_start_cells, views[i].cells_at(start_w[i]));
+    }
+    const int32_t max_enc_ub_1 = std::max<int32_t>(1, std::min(n_batch_max, oracle.query(1, min_start_cells, false).enc_ub));
+    int32_t max_enc_ub_any = max_enc_ub_1;
+    for (int k = 2; k <= K; ++k) {
+        max_enc_ub_any = std::max(max_enc_ub_any, std::min(n_batch_max, oracle.query(k, min_start_cells, false).enc_ub));
+    }
+
+    // Precompute per-slot decoder lower bounds (zero allocation inside lower_bound).
+    std::vector<int32_t> slot_dec_dl(K, 0);
+    std::vector<int64_t> slot_dec_lb_max(K, 0);
+    if (any_ced) {
+        for (int i = 0; i < K; ++i) {
+            if (views[i].dsv4_ced && phase_end[i] == views[i].work_len()) {
+                int32_t dl = std::max<int32_t>(0, phase_end[i] - flushed_base_w[i]);
+                if (oracle.ced_tail_cap > 0) {
+                    dl = std::min(dl, oracle.ced_tail_cap);
+                }
+                if (dl > 0) {
+                    slot_dec_dl[i] = dl;
+                    int32_t du_per_s = 1;
+                    const int32_t c_end = views[i].cells_at(phase_end[i]);
+                    for (int k = 1; k <= K; ++k) {
+                        du_per_s = std::max(du_per_s, oracle.query(k, c_end, false).dec_ub / k);
+                    }
+                    slot_dec_lb_max[i] = (dl + du_per_s - 1) / du_per_s;
+                }
+            }
+        }
+    }
+
+    // Admissible lower bound on remaining encoder + decoder passes and real tokens (allocation-free).
     auto lower_bound = [&](const std::vector<int32_t> & d) -> server_prefill_cost {
+        int32_t rs = 0;
+        int32_t solo_idx_rem = -1;
         int64_t rem_sum = 0;
         int32_t rem_max = 0;
-        int32_t rem_slots = 0;
+        int32_t c_goal_max = 0;
+        bool any_media_rem = false;
+        int64_t dec_lb = 0;
+        int64_t dec_real_lb = 0;
+
         for (int i = 0; i < K; ++i) {
             const int32_t r = phase_end[i] - d[i];
             if (r > 0) {
+                ++rs;
+                solo_idx_rem = i;
                 rem_sum += r;
                 rem_max = std::max(rem_max, r);
-                ++rem_slots;
+                c_goal_max = std::max(c_goal_max, views[i].cells_at(phase_end[i]));
+                if (!any_media_rem && views[i].interval_has_media(d[i], phase_end[i])) {
+                    any_media_rem = true;
+                }
+                if (slot_dec_dl[i] > 0) {
+                    dec_real_lb += slot_dec_dl[i];
+                    dec_lb = std::max(dec_lb, slot_dec_lb_max[i]);
+                }
             }
         }
         server_prefill_cost lb;
-        if (rem_sum == 0) {
+        if (rs == 0) {
             return lb;
         }
-        int64_t passes_lb = (rem_sum + n_batch_max - 1) / std::max<int32_t>(1, n_batch_max);
-        if (rem_slots == 1) {
-            passes_lb = std::max<int64_t>(passes_lb, (rem_max + std::max<int32_t>(1, max_single_ub) - 1) / std::max<int32_t>(1, max_single_ub));
+
+        int64_t enc_lb = std::max<int64_t>(
+            (rem_sum + max_enc_ub_any - 1) / max_enc_ub_any,
+            (rem_max + max_enc_ub_1 - 1) / max_enc_ub_1);
+
+        if (enc_lb < 2) {
+            bool blocked_by_non_mix = false;
+            if (rs > 1) {
+                for (int i = 0; i < K; ++i) {
+                    if (d[i] < phase_end[i]) {
+                        for (const auto & sp : views[i].media_spans) {
+                            if (!sp.mixable && sp.start < phase_end[i] && sp.start + sp.len > d[i]) {
+                                blocked_by_non_mix = true;
+                                break;
+                            }
+                        }
+                        if (blocked_by_non_mix) {
+                            break;
+                        }
+                    }
+                }
+            } else {
+                const int idx = solo_idx_rem;
+                for (const auto & sp : views[idx].media_spans) {
+                    if (!sp.mixable && sp.start < phase_end[idx] && sp.start + sp.len > d[idx]) {
+                        if (sp.start != d[idx] || sp.len != phase_end[idx] - d[idx]) {
+                            blocked_by_non_mix = true;
+                            break;
+                        }
+                    }
+                }
+            }
+            const int32_t enc_1pass = std::min(n_batch_max, oracle.query(rs, c_goal_max, any_media_rem).enc_ub);
+            const bool one_pass_ok = !blocked_by_non_mix && ((int64_t) rs * (int64_t) rem_max <= (int64_t) enc_1pass);
+            if (!one_pass_ok) {
+                enc_lb = 2;
+            }
         }
-        lb.total_passes = passes_lb;
-        lb.total_real_tokens = rem_sum;
+
+        lb.total_passes = enc_lb + dec_lb;
+        lb.total_real_tokens = rem_sum + dec_real_lb;
         return lb;
     };
 
@@ -622,6 +656,175 @@ static server_prefill_plan solve_phase_range(
         search_state prev;
         server_prefill_step step;
     };
+
+    search_state init_st{ start_w, 0, 0 };
+
+    // Safe greedy completion with CED hold-back: provides an immediate valid plan & tight upper bound for A*.
+    auto build_greedy_plan = [&]() -> server_prefill_plan {
+        server_prefill_plan gp;
+        search_state st = init_st;
+        server_prefill_cost cur_c;
+        while (!is_phase_done(st.done)) {
+            std::vector<int> act;
+            for (int i = 0; i < K; ++i) {
+                if (st.done[i] < phase_end[i]) {
+                    act.push_back(i);
+                }
+            }
+            int solo_nm = -1;
+            for (int idx : act) {
+                const auto * sp = views[idx].span_at(st.done[idx]);
+                if (sp && !sp->mixable) {
+                    solo_nm = idx;
+                    break;
+                }
+            }
+            if (solo_nm >= 0) {
+                const int32_t len = views[solo_nm].span_at(st.done[solo_nm])->len;
+                search_state nst = st;
+                nst.done[solo_nm] += len;
+                const int32_t enc_ub = std::min(n_batch_max, oracle.query(1, views[solo_nm].cells_at(nst.done[solo_nm]), true).enc_ub);
+                nst.prev_k = 1;
+                nst.prev_ub = enc_ub;
+                if (st.prev_k != 1 || st.prev_ub != enc_ub) {
+                    cur_c.n_reservations += 1;
+                }
+                cur_c.total_passes += 1;
+                cur_c.total_real_tokens += len;
+                const bool reach_end = (nst.done[solo_nm] == views[solo_nm].work_len());
+                if (reach_end && views[solo_nm].dsv4_ced) {
+                    std::vector<int32_t> fl(K, 0);
+                    std::vector<int32_t> ce(K, 0);
+                    fl[solo_nm] = std::max<int32_t>(0, nst.done[solo_nm] - flushed_base_w[solo_nm]);
+                    ce[solo_nm] = views[solo_nm].cells_at(nst.done[solo_nm]);
+                    cur_c += eval_decoder_flush_cost(fl, ce, oracle, true);
+                }
+                server_prefill_step step;
+                step.type = SERVER_PREFILL_STEP_BATCH;
+                step.slot_idxs = { views[solo_nm].slot_idx };
+                step.n_tokens_per = { len };
+                step.target_ubatch = enc_ub;
+                step.n_batch_cap = std::min(n_batch_max, enc_ub);
+                step.need_output = reach_end;
+                gp.steps.push_back(std::move(step));
+                st = nst;
+                continue;
+            }
+
+            const int ks = (int) act.size();
+            int32_t max_c = 0;
+            int32_t max_rem = 0;
+            bool any_m = false;
+            for (int idx : act) {
+                max_c = std::max(max_c, views[idx].cells_at(phase_end[idx]));
+                max_rem = std::max(max_rem, phase_end[idx] - st.done[idx]);
+                any_m = any_m || views[idx].interval_has_media(st.done[idx], phase_end[idx]);
+            }
+            const int32_t enc_ub_all = std::min(n_batch_max, oracle.query(ks, max_c, any_m).enc_ub);
+            const int32_t share_all  = std::max<int32_t>(1, enc_ub_all / ks);
+            const bool final_batch = (max_rem <= share_all);
+
+            std::vector<int> b_idxs;
+            std::vector<int32_t> b_adv;
+            for (int idx : act) {
+                const int32_t rem = phase_end[idx] - st.done[idx];
+                int32_t cap = std::min(rem, share_all);
+                if (!final_batch && views[idx].dsv4_ced && views[idx].can_split && phase_end[idx] == views[idx].work_len()) {
+                    const int32_t hold = slot_hold_tokens(views[idx], phase_end[idx]);
+                    if (rem > hold) {
+                        cap = std::min(cap, rem - hold);
+                    }
+                }
+                const int32_t t = views[idx].clamp_advance(st.done[idx], cap);
+                if (t > 0) {
+                    b_idxs.push_back(idx);
+                    b_adv.push_back(t);
+                }
+            }
+
+            if (b_idxs.empty()) {
+                const int idx = act[0];
+                const int32_t rem = phase_end[idx] - st.done[idx];
+                const int32_t enc_ub_1 = std::min(n_batch_max, oracle.query(1, views[idx].cells_at(phase_end[idx]), any_m).enc_ub);
+                const int32_t t = std::max<int32_t>(1, views[idx].clamp_advance(st.done[idx], std::min(rem, enc_ub_1)));
+                b_idxs.push_back(idx);
+                b_adv.push_back(t);
+            }
+
+            const int32_t ks_b = (int32_t) b_idxs.size();
+            int32_t max_c_b = 0;
+            bool any_m_b = false;
+            for (size_t j = 0; j < b_idxs.size(); ++j) {
+                const int idx = b_idxs[j];
+                max_c_b = std::max(max_c_b, views[idx].cells_at(st.done[idx] + b_adv[j]));
+                any_m_b = any_m_b || views[idx].interval_has_media(st.done[idx], st.done[idx] + b_adv[j]);
+            }
+            const int32_t enc_ub = std::min(n_batch_max, oracle.query(ks_b, max_c_b, any_m_b).enc_ub);
+            const int32_t share_b = std::max<int32_t>(1, enc_ub / ks_b);
+
+            int32_t max_tok = 0;
+            int64_t sum_tok = 0;
+            search_state nst = st;
+            bool any_reach_end = false;
+            bool any_ced_finish = false;
+            for (size_t j = 0; j < b_idxs.size(); ++j) {
+                const int idx = b_idxs[j];
+                if (b_adv[j] > share_b) {
+                    const int32_t clamped = views[idx].clamp_advance(st.done[idx], share_b);
+                    if (clamped > 0) {
+                        b_adv[j] = clamped;
+                    }
+                }
+                max_tok = std::max(max_tok, b_adv[j]);
+                sum_tok += b_adv[j];
+                nst.done[idx] += b_adv[j];
+                if (nst.done[idx] == views[idx].work_len()) {
+                    any_reach_end = true;
+                    if (views[idx].dsv4_ced) {
+                        any_ced_finish = true;
+                    }
+                }
+            }
+            nst.prev_k = ks_b;
+            nst.prev_ub = enc_ub;
+            if (st.prev_k != ks_b || st.prev_ub != enc_ub) {
+                cur_c.n_reservations += 1;
+            }
+            cur_c.total_passes += 1;
+            cur_c.total_real_tokens += sum_tok;
+            cur_c.total_padded_rows += ((int64_t) ks_b * max_tok - sum_tok);
+            if (any_ced_finish) {
+                std::vector<int32_t> fl(K, 0);
+                std::vector<int32_t> ce(K, 0);
+                for (int idx : b_idxs) {
+                    if (views[idx].dsv4_ced && nst.done[idx] == views[idx].work_len()) {
+                        fl[idx] = std::max<int32_t>(0, nst.done[idx] - flushed_base_w[idx]);
+                        ce[idx] = views[idx].cells_at(nst.done[idx]);
+                    }
+                }
+                cur_c += eval_decoder_flush_cost(fl, ce, oracle, true);
+            }
+            server_prefill_step step;
+            step.type = SERVER_PREFILL_STEP_BATCH;
+            for (int idx : b_idxs) {
+                step.slot_idxs.push_back(views[idx].slot_idx);
+            }
+            step.n_tokens_per = std::move(b_adv);
+            step.target_ubatch = enc_ub;
+            step.n_batch_cap = std::min(n_batch_max, enc_ub);
+            step.need_output = any_reach_end;
+            gp.steps.push_back(std::move(step));
+            st = nst;
+        }
+        gp.cost = cur_c;
+        return gp;
+    };
+
+    server_prefill_plan greedy_plan = build_greedy_plan();
+    bool have_ub = !greedy_plan.steps.empty();
+    bool found_astar = false;
+    search_state best_end_st;
+    server_prefill_cost best_end_cost = greedy_plan.cost;
 
     std::map<search_state, server_prefill_cost> g_cost;
     std::map<search_state, multi_parent_rec> parent_map;
@@ -633,19 +836,18 @@ static server_prefill_plan solve_phase_range(
     using multi_pq_item = std::pair<server_prefill_cost, search_state>;
     std::priority_queue<multi_pq_item, std::vector<multi_pq_item>, decltype(pq_cmp)> pq(pq_cmp);
 
-    search_state init_st{ start_w, 0, -1 };
     g_cost[init_st] = {};
-    pq.push({ lower_bound(start_w), init_st });
+    {
+        const server_prefill_cost f0 = lower_bound(start_w);
+        if (!have_ub || f0 < best_end_cost) {
+            pq.push({ f0, init_st });
+        }
+    }
 
-    bool found_phase = false;
-    search_state best_end_st;
-    server_prefill_cost best_end_cost;
-    server_prefill_cost fallback_base_cost;
-
-    const int max_expansions = (K <= 4) ? 6000 : 350;
+    const int max_expansions = (K <= 4) ? 6000 : 500;
     int expansions = 0;
 
-    auto generate_subsets = [&](const std::vector<int32_t> & d) {
+    auto generate_subsets = [&](const std::vector<int32_t> & d, int32_t S_all) {
         std::vector<int> rem_ids;
         std::vector<int> mix_ids;
         for (int i = 0; i < K; ++i) {
@@ -662,7 +864,7 @@ static server_prefill_plan solve_phase_range(
             return subs;
         }
 
-        if (K <= 4) {
+        if ((int) rem_ids.size() <= 5) {
             const int M = (int) rem_ids.size();
             for (int mask = 1; mask < (1 << M); ++mask) {
                 std::vector<int> sub;
@@ -685,15 +887,15 @@ static server_prefill_plan solve_phase_range(
             return subs;
         }
 
-        // Structured candidate subsets for 5 <= K <= 8:
-        // Solo !mixable if any exists, plus top-k by remaining, bottom-k by remaining, and cell watermarks.
+        // Structured candidate subsets for |R| >= 6:
+        // Solo !mixable if any exists, overflow subset, plus top-k by remaining and cell watermarks.
         for (int idx : rem_ids) {
             const auto * sp = views[idx].span_at(d[idx]);
             if (sp && !sp->mixable) {
                 subs.push_back({ idx });
             }
         }
-        auto add_k_from_sorted = [&](std::vector<int> order) {
+        auto add_k_from_sorted = [&](const std::vector<int> & order) {
             for (int k = 1; k <= (int) order.size(); ++k) {
                 std::vector<int> sub(order.begin(), order.begin() + k);
                 std::sort(sub.begin(), sub.end());
@@ -729,78 +931,24 @@ static server_prefill_plan solve_phase_range(
                 });
                 add_k_from_sorted(ord);
             }
+            if (S_all > 0) {
+                std::vector<int> overflow;
+                for (int idx : mix_ids) {
+                    if (phase_end[idx] - d[idx] > S_all) {
+                        overflow.push_back(idx);
+                    }
+                }
+                if (!overflow.empty()) {
+                    std::sort(overflow.begin(), overflow.end(), [&](int a, int b) {
+                        return (phase_end[a] - d[a]) > (phase_end[b] - d[b]);
+                    });
+                    add_k_from_sorted(overflow);
+                }
+            }
         }
         std::sort(subs.begin(), subs.end());
         subs.erase(std::unique(subs.begin(), subs.end()), subs.end());
         return subs;
-    };
-
-    auto finish_cost_for_state = [&](const std::vector<int32_t> & d, const server_prefill_cost & cur_c,
-                                     std::vector<server_prefill_step> * extra_steps) -> server_prefill_cost {
-        server_prefill_cost fin = cur_c;
-        std::vector<int32_t> def_lens(K, 0);
-        std::vector<int32_t> c_ends(K, 0);
-
-        if (do_sync) {
-            std::vector<int32_t> tail_idxs;
-            std::vector<int32_t> tail_toks;
-            int32_t max_cells = 0;
-            int32_t max_tok   = 0;
-            int64_t sum_tok   = 0;
-            bool    any_m     = false;
-            for (int i = 0; i < K; ++i) {
-                const int32_t h = goal_w[i] - phase_end[i];
-                if (h > 0) {
-                    tail_idxs.push_back(i);
-                    tail_toks.push_back(h);
-                    max_tok = std::max(max_tok, h);
-                    sum_tok += h;
-                    max_cells = std::max(max_cells, views[i].cells_at(goal_w[i]));
-                    any_m = any_m || views[i].interval_has_media(phase_end[i], goal_w[i]);
-                }
-            }
-            if (!tail_idxs.empty()) {
-                const int32_t ks = (int32_t) tail_idxs.size();
-                const int32_t enc_ub = std::min(n_batch_max, oracle.query(ks, max_cells, any_m).enc_ub);
-                const int32_t row_tot = ks * max_tok;
-                fin.total_passes      += 1;
-                fin.total_real_tokens += sum_tok;
-                fin.total_padded_rows += (row_tot - sum_tok);
-                fin.n_reservations    += 1;
-                if (extra_steps) {
-                    server_prefill_step st;
-                    st.type = SERVER_PREFILL_STEP_BATCH;
-                    for (size_t j = 0; j < tail_idxs.size(); ++j) {
-                        st.slot_idxs.push_back(views[tail_idxs[j]].slot_idx);
-                    }
-                    st.n_tokens_per  = tail_toks;
-                    st.target_ubatch = enc_ub;
-                    st.n_batch_cap   = std::min(n_batch_max, enc_ub);
-                    st.need_output   = true;
-                    extra_steps->push_back(std::move(st));
-                }
-            }
-        }
-
-        // Wait: in A* do_sync == false, decoder flushes are already accounted for on reaching work_len.
-        // Only charge end decoder flush in do_sync mode or greedy fallback (!found_by_astar).
-        if (all_ced && do_sync) {
-            bool any_prompt_end = false;
-            for (int i = 0; i < K; ++i) {
-                if (goal_w[i] > start_w[i] && goal_w[i] == views[i].work_len()) {
-                    any_prompt_end = true;
-                }
-            }
-            if (any_prompt_end) {
-                for (int i = 0; i < K; ++i) {
-                    def_lens[i] = std::max<int32_t>(0, goal_w[i] - flushed_base_w[i]);
-                    c_ends[i]   = views[i].cells_at(goal_w[i]);
-                }
-                fin += eval_decoder_flush_cost(def_lens, c_ends, oracle, true);
-            }
-        }
-        (void) d;
-        return fin;
     };
 
     while (!pq.empty() && expansions < max_expansions) {
@@ -811,21 +959,39 @@ static server_prefill_plan solve_phase_range(
             continue;
         }
         const server_prefill_cost cur_g = it_g->second;
-        if (found_phase && !(f_val < best_end_cost)) {
+        if (have_ub && !(f_val < best_end_cost)) {
             break;
         }
         if (is_phase_done(st.done)) {
-            const server_prefill_cost fin = finish_cost_for_state(st.done, cur_g, nullptr);
-            if (!found_phase || fin < best_end_cost) {
-                found_phase = true;
-                best_end_cost = fin;
+            if (!have_ub || cur_g < best_end_cost) {
+                found_astar = true;
+                have_ub = true;
+                best_end_cost = cur_g;
                 best_end_st = st;
             }
             continue;
         }
 
         ++expansions;
-        const auto subs = generate_subsets(st.done);
+        std::vector<int> rem_ids;
+        int32_t c_goal_all = 0;
+        bool any_media_all_rem = false;
+        for (int i = 0; i < K; ++i) {
+            if (st.done[i] < phase_end[i]) {
+                rem_ids.push_back(i);
+                c_goal_all = std::max(c_goal_all, views[i].cells_at(phase_end[i]));
+                if (views[i].interval_has_media(st.done[i], phase_end[i])) {
+                    any_media_all_rem = true;
+                }
+            }
+        }
+        const int32_t rs = (int32_t) rem_ids.size();
+        const int32_t enc_all_rem = rs > 0
+            ? std::min(n_batch_max, oracle.query(rs, c_goal_all, any_media_all_rem).enc_ub)
+            : 0;
+        const int32_t S_all = rs > 0 ? (enc_all_rem / rs) : 0;
+
+        const auto subs = generate_subsets(st.done, S_all);
         for (const auto & sub : subs) {
             const int ks = (int) sub.size();
             if (ks == 1) {
@@ -839,15 +1005,27 @@ static server_prefill_plan solve_phase_range(
                     search_state nst = st;
                     nst.done[idx] += len;
                     const int32_t enc_ub = std::min(n_batch_max, oracle.query(1, views[idx].cells_at(nst.done[idx]), true).enc_ub);
-                    const int32_t cb = (views[idx].cells_at(nst.done[idx]) + 4095) / 4096;
                     nst.prev_k  = 1;
-                    nst.prev_cb = cb;
+                    nst.prev_ub = enc_ub;
 
+                    const bool reach_end = (nst.done[idx] == views[idx].work_len());
                     server_prefill_cost ng = cur_g;
                     ng.total_passes += 1;
                     ng.total_real_tokens += len;
-                    if (st.prev_k != 1 || st.prev_cb != cb) {
+                    if (st.prev_k != 1 || st.prev_ub != enc_ub) {
                         ng.n_reservations += 1;
+                    }
+                    if (reach_end && views[idx].dsv4_ced) {
+                        std::vector<int32_t> fl(K, 0);
+                        std::vector<int32_t> ce(K, 0);
+                        fl[idx] = std::max<int32_t>(0, nst.done[idx] - flushed_base_w[idx]);
+                        ce[idx] = views[idx].cells_at(nst.done[idx]);
+                        ng += eval_decoder_flush_cost(fl, ce, oracle, true);
+                    }
+                    server_prefill_cost nf = ng;
+                    nf += lower_bound(nst.done);
+                    if (have_ub && !(nf < best_end_cost)) {
+                        continue;
                     }
                     auto it_n = g_cost.find(nst);
                     if (it_n == g_cost.end() || ng < it_n->second) {
@@ -858,11 +1036,9 @@ static server_prefill_plan solve_phase_range(
                         step.n_tokens_per = { len };
                         step.target_ubatch = enc_ub;
                         step.n_batch_cap = std::min(n_batch_max, enc_ub);
-                        step.need_output = false;
-                        parent_map[nst] = { st, step };
-                        server_prefill_cost nf = ng;
-                        nf += lower_bound(nst.done);
-                        pq.push({ nf, nst });
+                        step.need_output = reach_end;
+                        parent_map[nst] = { st, std::move(step) };
+                        pq.push({ nf, std::move(nst) });
                     }
                     continue;
                 }
@@ -873,6 +1049,7 @@ static server_prefill_plan solve_phase_range(
             int32_t max_cells_now = 0;
             bool    any_media_all = false;
             int32_t min_non_zero  = std::numeric_limits<int32_t>::max();
+            int32_t min_hold_non_zero = std::numeric_limits<int32_t>::max();
             for (int j = 0; j < ks; ++j) {
                 const int idx = sub[j];
                 const int32_t rem = phase_end[idx] - st.done[idx];
@@ -884,6 +1061,14 @@ static server_prefill_plan solve_phase_range(
                 min_non_zero = std::min(min_non_zero, max_adv[j]);
                 max_cells_now = std::max(max_cells_now, views[idx].cells_at(st.done[idx] + max_adv[j]));
                 any_media_all = any_media_all || views[idx].interval_has_media(st.done[idx], st.done[idx] + max_adv[j]);
+                if (views[idx].dsv4_ced && phase_end[idx] == views[idx].work_len()) {
+                    const int32_t h = slot_hold_tokens(views[idx], phase_end[idx]);
+                    const int32_t h_rem = rem > h ? rem - h : 0;
+                    const int32_t h_adv = h_rem > 0 ? views[idx].clamp_advance(st.done[idx], h_rem) : 0;
+                    min_hold_non_zero = std::min(min_hold_non_zero, h_adv);
+                } else {
+                    min_hold_non_zero = std::min(min_hold_non_zero, max_adv[j]);
+                }
             }
             if (min_non_zero <= 0) {
                 continue;
@@ -901,7 +1086,7 @@ static server_prefill_plan solve_phase_range(
                 continue;
             }
 
-            // Candidate per-slot limit choices: full share, zero-padding equalized share, and pre-cliff bounds.
+            // Candidate per-slot limit choices: full share, finish/hold equalized shares, pre-cliff, and leveling.
             std::vector<int32_t> limits;
             if (share_full > 0) {
                 limits.push_back(share_full);
@@ -914,6 +1099,9 @@ static server_prefill_plan solve_phase_range(
                 if (min_non_zero < share_now) {
                     limits.push_back(min_non_zero);
                 }
+            }
+            if (any_ced && min_hold_non_zero > 0 && min_hold_non_zero <= std::max(share_now, share_full)) {
+                limits.push_back(min_hold_non_zero);
             }
             if (enc_now > enc_max) {
                 for (int32_t mult = (min_cells_now / 4096 + 1) * 4096; mult <= max_cells_now; mult += 4096) {
@@ -931,73 +1119,92 @@ static server_prefill_plan solve_phase_range(
                     }
                 }
             }
+            if (ks < rs && S_all > 0) {
+                int32_t max_other_rem = 0;
+                for (int idx : rem_ids) {
+                    if (!std::binary_search(sub.begin(), sub.end(), idx)) {
+                        max_other_rem = std::max(max_other_rem, phase_end[idx] - st.done[idx]);
+                    }
+                }
+                const int32_t targets[2] = { max_other_rem > 0 ? std::min(S_all, max_other_rem) : 0, S_all };
+                for (int32_t tgt : targets) {
+                    if (tgt <= 0) {
+                        continue;
+                    }
+                    int32_t lev_lim = 0;
+                    for (int idx : sub) {
+                        lev_lim = std::max(lev_lim, (phase_end[idx] - st.done[idx]) - tgt);
+                    }
+                    if (lev_lim > 0 && lev_lim <= std::max(share_now, share_full)) {
+                        limits.push_back(lev_lim);
+                    }
+                }
+            }
 
             std::sort(limits.begin(), limits.end());
             limits.erase(std::unique(limits.begin(), limits.end()), limits.end());
 
-            for (int32_t lim : limits) {
-                std::vector<int32_t> adv(ks, 0);
-                int32_t max_tok = 0;
-                int64_t sum_tok = 0;
-                int32_t max_cells_step = 0;
-                bool    step_has_media = false;
-                bool    ok_step = true;
-
-                for (int j = 0; j < ks; ++j) {
-                    const int idx = sub[j];
-                    const int32_t rem = phase_end[idx] - st.done[idx];
-                    if (!views[idx].can_split && rem > lim) {
-                        ok_step = false;
-                        break;
-                    }
-                    const int32_t t = views[idx].clamp_advance(st.done[idx], std::min(rem, lim));
-                    if (t <= 0) {
-                        ok_step = false;
-                        break;
-                    }
-                    adv[j] = t;
-                    max_tok = std::max(max_tok, t);
-                    sum_tok += t;
-                    max_cells_step = std::max(max_cells_step, views[idx].cells_at(st.done[idx] + t));
-                    step_has_media = step_has_media || views[idx].interval_has_media(st.done[idx], st.done[idx] + t);
-                }
-                if (!ok_step || (int64_t) ks * (int64_t) max_tok > (int64_t) std::min(n_batch_max, oracle.query(ks, max_cells_step, step_has_media).enc_ub)) {
-                    continue;
-                }
-
+            std::vector<std::vector<int32_t>> seen_adv;
+            auto push_transition = [&](std::vector<int32_t> adv, int32_t max_tok, int64_t sum_tok,
+                                       int32_t max_cells_step, bool step_has_media) -> std::pair<bool, search_state> {
                 const int32_t enc_step = std::min(n_batch_max, oracle.query(ks, max_cells_step, step_has_media).enc_ub);
-                const int32_t cb = (max_cells_step + 4095) / 4096;
+                if ((int64_t) ks * (int64_t) max_tok > (int64_t) enc_step) {
+                    return { false, st };
+                }
+                for (const auto & prev_a : seen_adv) {
+                    if (prev_a == adv) {
+                        bool any_end = false;
+                        search_state tmp = st;
+                        for (int j = 0; j < ks; ++j) {
+                            tmp.done[sub[j]] += adv[j];
+                            if (tmp.done[sub[j]] == views[sub[j]].work_len()) {
+                                any_end = true;
+                            }
+                        }
+                        return { any_end, tmp };
+                    }
+                }
+                seen_adv.push_back(adv);
 
                 search_state nst = st;
                 bool any_reach_work_end = false;
+                bool any_ced_finish     = false;
                 for (int j = 0; j < ks; ++j) {
                     nst.done[sub[j]] += adv[j];
-                    if (!do_sync && nst.done[sub[j]] == views[sub[j]].work_len()) {
+                    if (nst.done[sub[j]] == views[sub[j]].work_len()) {
                         any_reach_work_end = true;
+                        if (views[sub[j]].dsv4_ced) {
+                            any_ced_finish = true;
+                        }
                     }
                 }
                 nst.prev_k  = ks;
-                nst.prev_cb = cb;
+                nst.prev_ub = enc_step;
 
                 server_prefill_cost ng = cur_g;
                 ng.total_passes      += 1;
                 ng.total_real_tokens += sum_tok;
                 ng.total_padded_rows += ((int64_t) ks * max_tok - sum_tok);
-                if (st.prev_k != ks || st.prev_cb != cb) {
+                if (st.prev_k != ks || st.prev_ub != enc_step) {
                     ng.n_reservations += 1;
                 }
-                // In non-sync mode, an intermediate slot completing its prompt triggers its decoder flush.
-                if (!do_sync && any_reach_work_end && all_ced) {
+                if (any_ced_finish) {
                     std::vector<int32_t> fl(K, 0);
                     std::vector<int32_t> ce(K, 0);
                     for (int j = 0; j < ks; ++j) {
                         const int idx = sub[j];
-                        if (nst.done[idx] == views[idx].work_len()) {
+                        if (views[idx].dsv4_ced && nst.done[idx] == views[idx].work_len()) {
                             fl[idx] = std::max<int32_t>(0, nst.done[idx] - flushed_base_w[idx]);
                             ce[idx] = views[idx].cells_at(nst.done[idx]);
                         }
                     }
                     ng += eval_decoder_flush_cost(fl, ce, oracle, true);
+                }
+
+                server_prefill_cost nf = ng;
+                nf += lower_bound(nst.done);
+                if (have_ub && !(nf < best_end_cost)) {
+                    return { any_reach_work_end, nst };
                 }
 
                 auto it_n = g_cost.find(nst);
@@ -1014,158 +1221,97 @@ static server_prefill_plan solve_phase_range(
                     step.need_output   = any_reach_work_end;
                     parent_map[nst] = { st, std::move(step) };
 
-                    server_prefill_cost nf = ng;
-                    nf += lower_bound(nst.done);
-                    pq.push({ nf, std::move(nst) });
+                    pq.push({ nf, nst });
+                }
+                return { any_reach_work_end, nst };
+            };
+
+            for (int32_t lim : limits) {
+                // Mode F: allow slots in subset to finish up to phase_end.
+                std::vector<int32_t> adv_f(ks, 0);
+                int32_t max_tok_f = 0;
+                int64_t sum_tok_f = 0;
+                int32_t max_cells_f = 0;
+                bool    media_f = false;
+                bool    ok_f = true;
+                for (int j = 0; j < ks; ++j) {
+                    const int idx = sub[j];
+                    const int32_t rem = phase_end[idx] - st.done[idx];
+                    if (!views[idx].can_split && rem > lim) {
+                        ok_f = false;
+                        break;
+                    }
+                    const int32_t t = views[idx].clamp_advance(st.done[idx], std::min(rem, lim));
+                    if (t <= 0) {
+                        ok_f = false;
+                        break;
+                    }
+                    adv_f[j] = t;
+                    max_tok_f = std::max(max_tok_f, t);
+                    sum_tok_f += t;
+                    max_cells_f = std::max(max_cells_f, views[idx].cells_at(st.done[idx] + t));
+                    media_f = media_f || views[idx].interval_has_media(st.done[idx], st.done[idx] + t);
+                }
+                if (!ok_f) {
+                    continue;
+                }
+                const auto [any_finish_f, nst_f] = push_transition(std::move(adv_f), max_tok_f, sum_tok_f, max_cells_f, media_f);
+
+                // Mode H: if Mode F finished a CED slot without finishing all remaining slots, also explore
+                // holding back >= hold_tokens so its decoder flush stays deferred for a merged end pass.
+                if (any_ced && any_finish_f && !is_phase_done(nst_f.done)) {
+                    std::vector<int32_t> adv_h(ks, 0);
+                    int32_t max_tok_h = 0;
+                    int64_t sum_tok_h = 0;
+                    int32_t max_cells_h = 0;
+                    bool    media_h = false;
+                    bool    ok_h = true;
+                    for (int j = 0; j < ks; ++j) {
+                        const int idx = sub[j];
+                        if (!views[idx].can_split) {
+                            ok_h = false;
+                            break;
+                        }
+                        const int32_t rem = phase_end[idx] - st.done[idx];
+                        const int32_t hold = (views[idx].dsv4_ced && phase_end[idx] == views[idx].work_len())
+                            ? slot_hold_tokens(views[idx], phase_end[idx])
+                            : 0;
+                        const int32_t cap_rem = rem > hold ? rem - hold : 0;
+                        const int32_t t = cap_rem > 0 ? views[idx].clamp_advance(st.done[idx], std::min(cap_rem, lim)) : 0;
+                        if (t <= 0) {
+                            ok_h = false;
+                            break;
+                        }
+                        adv_h[j] = t;
+                        max_tok_h = std::max(max_tok_h, t);
+                        sum_tok_h += t;
+                        max_cells_h = std::max(max_cells_h, views[idx].cells_at(st.done[idx] + t));
+                        media_h = media_h || views[idx].interval_has_media(st.done[idx], st.done[idx] + t);
+                    }
+                    if (ok_h) {
+                        push_transition(std::move(adv_h), max_tok_h, sum_tok_h, max_cells_h, media_h);
+                    }
                 }
             }
         }
     }
 
-    // Fallback greedy completion if expansion cap reached before finding exact end.
-    if (!found_phase) {
-        search_state st = init_st;
-        server_prefill_cost cur_c;
-        while (!is_phase_done(st.done)) {
-            std::vector<int> act;
-            for (int i = 0; i < K; ++i) {
-                if (st.done[i] < phase_end[i]) {
-                    act.push_back(i);
-                }
-            }
-            // Run non-mixable solo if at start of one.
-            int solo_nm = -1;
-            for (int idx : act) {
-                const auto * sp = views[idx].span_at(st.done[idx]);
-                if (sp && !sp->mixable) {
-                    solo_nm = idx;
-                    break;
-                }
-            }
-            if (solo_nm >= 0) {
-                const int32_t len = views[solo_nm].span_at(st.done[solo_nm])->len;
-                search_state nst = st;
-                nst.done[solo_nm] += len;
-                const int32_t enc_ub = std::min(n_batch_max, oracle.query(1, views[solo_nm].cells_at(nst.done[solo_nm]), true).enc_ub);
-                const int32_t cb = (views[solo_nm].cells_at(nst.done[solo_nm]) + 4095) / 4096;
-                nst.prev_k = 1;
-                nst.prev_cb = cb;
-                if (st.prev_k != 1 || st.prev_cb != cb) {
-                    cur_c.n_reservations += 1;
-                }
-                cur_c.total_passes += 1;
-                cur_c.total_real_tokens += len;
-                server_prefill_step step;
-                step.type = SERVER_PREFILL_STEP_BATCH;
-                step.slot_idxs = { views[solo_nm].slot_idx };
-                step.n_tokens_per = { len };
-                step.target_ubatch = enc_ub;
-                step.n_batch_cap = std::min(n_batch_max, enc_ub);
-                parent_map[nst] = { st, std::move(step) };
-                st = nst;
-                continue;
-            }
-
-            const int ks = (int) act.size();
-            int32_t max_c = 0;
-            bool any_m = false;
-            for (int idx : act) {
-                max_c = std::max(max_c, views[idx].cells_at(phase_end[idx]));
-                any_m = any_m || views[idx].interval_has_media(st.done[idx], phase_end[idx]);
-            }
-            const int32_t enc_ub = std::min(n_batch_max, oracle.query(ks, max_c, any_m).enc_ub);
-            const int32_t share  = std::max<int32_t>(1, enc_ub / ks);
-            std::vector<int32_t> adv;
-            int32_t max_tok = 0;
-            int64_t sum_tok = 0;
-            int32_t max_c_step = 0;
-            search_state nst = st;
-            for (int idx : act) {
-                const int32_t t = std::max<int32_t>(1, views[idx].clamp_advance(st.done[idx], std::min(phase_end[idx] - st.done[idx], share)));
-                adv.push_back(t);
-                max_tok = std::max(max_tok, t);
-                sum_tok += t;
-                nst.done[idx] += t;
-                max_c_step = std::max(max_c_step, views[idx].cells_at(nst.done[idx]));
-            }
-            const int32_t cb = (max_c_step + 4095) / 4096;
-            nst.prev_k = ks;
-            nst.prev_cb = cb;
-            if (st.prev_k != ks || st.prev_cb != cb) {
-                cur_c.n_reservations += 1;
-            }
-            cur_c.total_passes += 1;
-            cur_c.total_real_tokens += sum_tok;
-            cur_c.total_padded_rows += ((int64_t) ks * max_tok - sum_tok);
-            server_prefill_step step;
-            step.type = SERVER_PREFILL_STEP_BATCH;
-            for (int idx : act) {
-                step.slot_idxs.push_back(views[idx].slot_idx);
-            }
-            step.n_tokens_per = std::move(adv);
-            step.target_ubatch = enc_ub;
-            step.n_batch_cap = std::min(n_batch_max, enc_ub);
-            parent_map[nst] = { st, std::move(step) };
-            st = nst;
-        }
-        best_end_st = st;
-        fallback_base_cost = cur_c;
-        best_end_cost = finish_cost_for_state(st.done, cur_c, nullptr);
-        if (all_ced && !do_sync) {
-            bool any_prompt_end = false;
-            std::vector<int32_t> dl(K, 0);
-            std::vector<int32_t> ce(K, 0);
-            for (int i = 0; i < K; ++i) {
-                if (goal_w[i] > start_w[i] && goal_w[i] == views[i].work_len()) {
-                    any_prompt_end = true;
-                    dl[i] = std::max<int32_t>(0, goal_w[i] - flushed_base_w[i]);
-                    ce[i] = views[i].cells_at(goal_w[i]);
-                }
-            }
-            if (any_prompt_end) {
-                best_end_cost += eval_decoder_flush_cost(dl, ce, oracle, true);
-            }
-        }
-        found_phase = true;
+    if (!found_astar) {
+        return greedy_plan;
     }
 
     server_prefill_plan res;
-    if (found_phase) {
-        std::vector<server_prefill_step> prefix_steps;
-        search_state cur = best_end_st;
-        while (cur.done != init_st.done || cur.prev_k != init_st.prev_k || cur.prev_cb != init_st.prev_cb) {
-            const auto & rec = parent_map.at(cur);
-            prefix_steps.push_back(rec.step);
-            cur = rec.prev;
-        }
-        std::reverse(prefix_steps.begin(), prefix_steps.end());
-        if (g_cost.count(best_end_st)) {
-            res.cost = finish_cost_for_state(best_end_st.done, g_cost[best_end_st], &prefix_steps);
-        } else {
-            finish_cost_for_state(best_end_st.done, fallback_base_cost, &prefix_steps);
-            res.cost = best_end_cost;
-        }
-        res.steps = std::move(prefix_steps);
+    std::vector<server_prefill_step> prefix_steps;
+    search_state cur = best_end_st;
+    while (cur.done != init_st.done || cur.prev_k != init_st.prev_k || cur.prev_ub != init_st.prev_ub) {
+        const auto & rec = parent_map.at(cur);
+        prefix_steps.push_back(rec.step);
+        cur = rec.prev;
     }
+    std::reverse(prefix_steps.begin(), prefix_steps.end());
+    res.cost = best_end_cost;
+    res.steps = std::move(prefix_steps);
     return res;
-}
-
-static server_prefill_plan solve_phase_best(
-        const std::vector<slot_work_view> & views,
-        const std::vector<int32_t>        & start_w,
-        const std::vector<int32_t>        & goal_w,
-        const std::vector<int32_t>        & flushed_base_w,
-        int32_t                             n_batch_max,
-        cached_oracle                     & oracle) {
-    auto p_sync = solve_phase_range(views, start_w, goal_w, flushed_base_w, n_batch_max, oracle, true);
-    auto p_free = solve_phase_range(views, start_w, goal_w, flushed_base_w, n_batch_max, oracle, false);
-    if (p_free.steps.empty()) {
-        return p_sync;
-    }
-    if (p_sync.steps.empty()) {
-        return p_free;
-    }
-    return (p_sync.cost < p_free.cost || p_sync.cost == p_free.cost) ? p_sync : p_free;
 }
 
 // Append plan b after plan a (merging costs).
@@ -1202,7 +1348,7 @@ static server_prefill_plan solve_with_sys_ckpts(
     }
 
     if (need_ckpt.empty()) {
-        return solve_phase_best(views, zero_w, full_w, flushed_init_w, n_batch_max, oracle);
+        return solve_phase_optimal(views, zero_w, full_w, flushed_init_w, n_batch_max, oracle);
     }
 
     auto make_ckpt_step = [&](const std::vector<int> & ck_ids, const std::vector<int32_t> & flushed_at,
@@ -1234,9 +1380,6 @@ static server_prefill_plan solve_with_sys_ckpts(
         if (!ready_now.empty() && ready_now.size() < need_ckpt.size()) {
             server_prefill_plan plan_c;
             std::vector<int32_t> approx_end(K, 0);
-            for (int idx : ready_now) {
-                approx_end[idx] = flushed_init_w[idx] < 0 ? 0 : slots[idx].first_user_pos;
-            }
             auto [ck0, c0] = make_ckpt_step(ready_now, flushed_init_w, approx_end);
             plan_c.steps.push_back(std::move(ck0));
             plan_c.cost += c0;
@@ -1258,7 +1401,7 @@ static server_prefill_plan solve_with_sys_ckpts(
 
     // Strategy A (SysCkpt-first): advance subset C together up to ckpt_w, run ONE merged
     // STEP_CED_FLUSH_CKPT, then solve full suffixes of all K slots.
-    server_prefill_plan plan_a = solve_phase_best(views, zero_w, ckpt_w, flushed_init_w, n_batch_max, oracle);
+    server_prefill_plan plan_a = solve_phase_optimal(views, zero_w, ckpt_w, flushed_init_w, n_batch_max, oracle);
     {
         auto [ck_st, ck_c] = make_ckpt_step(need_ckpt, flushed_init_w, ckpt_w);
         plan_a.steps.push_back(std::move(ck_st));
@@ -1269,7 +1412,7 @@ static server_prefill_plan solve_with_sys_ckpts(
         for (int idx : need_ckpt) {
             flushed_a[idx] = ckpt_w[idx];
         }
-        auto tail_a = solve_phase_best(views, ckpt_w, full_w, flushed_a, n_batch_max, oracle);
+        auto tail_a = solve_phase_optimal(views, ckpt_w, full_w, flushed_a, n_batch_max, oracle);
         append_plan(plan_a, tail_a);
     }
     if (!have_best_ck || plan_a.cost < best_ck.cost) {
@@ -1292,7 +1435,7 @@ static server_prefill_plan solve_with_sys_ckpts(
             joint_w[i] = std::max<int32_t>(0, full_w[i] - h);
         }
     }
-    server_prefill_plan plan_b = solve_phase_best(views, zero_w, joint_w, flushed_init_w, n_batch_max, oracle);
+    server_prefill_plan plan_b = solve_phase_optimal(views, zero_w, joint_w, flushed_init_w, n_batch_max, oracle);
     std::vector<int32_t> flushed_b = flushed_init_w;
     for (int idx : need_ckpt) {
         flushed_b[idx] = ckpt_w[idx];
@@ -1303,7 +1446,7 @@ static server_prefill_plan solve_with_sys_ckpts(
         plan_b.cost += ck_c;
     }
     {
-        auto tail_b = solve_phase_best(views, joint_w, full_w, flushed_b, n_batch_max, oracle);
+        auto tail_b = solve_phase_optimal(views, joint_w, full_w, flushed_b, n_batch_max, oracle);
         append_plan(plan_b, tail_b);
     }
 
@@ -1334,10 +1477,13 @@ server_prefill_plan server_prefill_plan_solve(
     oracle.ced_tail_cap = input.ced_tail_cap;
 
     const int K = (int) input.slots.size();
-    std::vector<int32_t> zero_deferred(K, 0);
+    std::vector<int32_t> init_deferred(K, 0);
+    for (int i = 0; i < K; ++i) {
+        init_deferred[i] = std::max<int32_t>(0, input.slots[i].deferred_tokens);
+    }
 
     // 1. Exact solve without uncached prefix dedup.
-    best_plan = solve_with_sys_ckpts(input.slots, zero_deferred, n_batch_max, oracle);
+    best_plan = solve_with_sys_ckpts(input.slots, init_deferred, n_batch_max, oracle);
 
     // 2. Evaluate candidate shared-prefix deduplications via STEP_DEDUP_COPY (both initial
     // uncached pairs and multi-turn continuation from an already-advanced leader).
@@ -1472,9 +1618,11 @@ server_prefill_plan server_prefill_plan_solve(
             const auto & origin = input.slots[clusters[c][0]];
             if (origin.has_sys_ckpt && origin.first_user_pos > 16 && origin.first_user_pos <= L_cut) {
                 cluster_ckpted[c] = true;
-                cluster_deferred[c] = std::max<int32_t>(0, L_cut - std::max(origin.first_user_pos, origin.cached_tokens));
+                cluster_deferred[c] = (origin.cached_tokens >= origin.first_user_pos)
+                    ? (std::max<int32_t>(0, origin.deferred_tokens) + std::max<int32_t>(0, L_cut - origin.cached_tokens))
+                    : std::max<int32_t>(0, L_cut - origin.first_user_pos);
             } else if (origin.dsv4_ced) {
-                cluster_deferred[c] = std::max<int32_t>(0, L_cut - origin.cached_tokens);
+                cluster_deferred[c] = std::max<int32_t>(0, origin.deferred_tokens) + std::max<int32_t>(0, L_cut - origin.cached_tokens);
             }
         }
 
@@ -1486,6 +1634,11 @@ server_prefill_plan server_prefill_plan_solve(
             const int L = (int) leader_descs.size();
             std::vector<int32_t> ld_zero(L, 0);
             std::vector<int32_t> ld_flushed_init(L, 0);
+            for (int li = 0; li < L; ++li) {
+                if (leader_descs[li].deferred_tokens > 0) {
+                    ld_flushed_init[li] = -leader_descs[li].deferred_tokens;
+                }
+            }
 
             std::vector<int> ld_need_ckpt;
             std::vector<int32_t> ld_ck_w = ld_goal_all;
@@ -1497,14 +1650,11 @@ server_prefill_plan server_prefill_plan_solve(
                         !ld_views[li].pos_inside_media(ck_rel)) {
                     ld_need_ckpt.push_back(li);
                     ld_ck_w[li] = ck_rel;
-                    if (origin.cached_tokens > 0) {
-                        ld_flushed_init[li] = -origin.cached_tokens;
-                    }
                 }
             }
 
             if (!ld_need_ckpt.empty()) {
-                auto p1 = solve_phase_best(ld_views, ld_zero, ld_ck_w, ld_flushed_init, n_batch_max, oracle);
+                auto p1 = solve_phase_optimal(ld_views, ld_zero, ld_ck_w, ld_flushed_init, n_batch_max, oracle);
                 append_plan(plan_d, p1);
                 server_prefill_step ck;
                 ck.type = SERVER_PREFILL_STEP_CED_FLUSH_CKPT;
@@ -1521,17 +1671,17 @@ server_prefill_plan server_prefill_plan_solve(
                 }
                 plan_d.steps.push_back(std::move(ck));
                 plan_d.cost += eval_decoder_flush_cost(defs, cends, oracle, true);
-                auto p2 = solve_phase_best(ld_views, ld_ck_w, ld_goal_all, ld_flushed, n_batch_max, oracle);
+                auto p2 = solve_phase_optimal(ld_views, ld_ck_w, ld_goal_all, ld_flushed, n_batch_max, oracle);
                 append_plan(plan_d, p2);
             } else {
-                auto p1 = solve_phase_best(ld_views, ld_zero, ld_goal_all, ld_zero, n_batch_max, oracle);
+                auto p1 = solve_phase_optimal(ld_views, ld_zero, ld_goal_all, ld_flushed_init, n_batch_max, oracle);
                 append_plan(plan_d, p1);
             }
         }
 
         // Emit STEP_DEDUP_COPY from each leader to its cluster followers whose cached_tokens < L_cut.
         std::vector<server_prefill_slot_desc> post_slots = input.slots;
-        std::vector<int32_t> post_deferred(K, 0);
+        std::vector<int32_t> post_deferred = init_deferred;
         for (size_t c = 0; c < clusters.size(); ++c) {
             const auto & cl = clusters[c];
             const int lead_pos = cl[0];

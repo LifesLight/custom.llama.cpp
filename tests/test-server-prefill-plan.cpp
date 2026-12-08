@@ -47,6 +47,9 @@ static void verify_plan_invariants(
 
     int64_t real_tokens_exec = 0;
     std::vector<int32_t> dec_pending(K, 0);
+    for (int i = 0; i < K; ++i) {
+        dec_pending[i] = std::max<int32_t>(0, input.slots[i].deferred_tokens);
+    }
     auto clamp_dec = [&](int32_t n) -> int32_t {
         return input.ced_tail_cap > 0 ? std::min(n, input.ced_tail_cap) : n;
     };
@@ -119,6 +122,10 @@ static void verify_plan_invariants(
             max_t = std::max(max_t, t);
             const int32_t after_rp = std::max<int32_t>(0, w1 - swa_rem[idx]);
             max_c = std::max(max_c, cached[idx] + after_rp);
+            if (sd.dsv4_ced && w1 == sd.work_len()) {
+                real_tokens_exec += clamp_dec(dec_pending[idx]);
+                dec_pending[idx] = 0;
+            }
         }
         const int32_t cap_enc = std::min(input.n_batch_max, oracle(ks, max_c, any_media).enc_ub);
         CHECK_COND((int64_t) ks * (int64_t) max_t <= (int64_t) cap_enc);
@@ -537,11 +544,400 @@ static void test_dsv41_planner_features() {
     }
 }
 
+// Exact O(L_tot) reference DP matching llama_context::ced_flush_decoder_run() (flush_run).
+static server_prefill_cost ref_decoder_flush_cost(
+        const std::vector<int32_t> & deferred_lens,
+        const std::vector<int32_t> & cells_end,
+        int32_t                      ced_tail_cap,
+        const server_prefill_oracle_fn & oracle) {
+    struct stream_t {
+        int32_t len;
+        int32_t cells;
+    };
+    std::vector<stream_t> st;
+    for (size_t i = 0; i < deferred_lens.size(); ++i) {
+        if (deferred_lens[i] > 0) {
+            const int32_t len = ced_tail_cap > 0 ? std::min(deferred_lens[i], ced_tail_cap) : deferred_lens[i];
+            st.push_back({ len, cells_end[i] });
+        }
+    }
+    server_prefill_cost out;
+    if (st.empty()) {
+        return out;
+    }
+    const int32_t k = (int32_t) st.size();
+    int32_t L_tot = 0;
+    int32_t max_c = 0;
+    int64_t real_sum = 0;
+    for (const auto & s : st) {
+        L_tot = std::max(L_tot, s.len);
+        max_c = std::max(max_c, s.cells);
+        real_sum += s.len;
+    }
+    const int32_t dec_ub = std::max<int32_t>(k, oracle(k, max_c, false).dec_ub);
+
+    auto active_span_k = [&](int32_t ce) -> int32_t {
+        int32_t i_lo = k;
+        int32_t i_hi = -1;
+        for (int32_t i = 0; i < k; ++i) {
+            const int32_t off = L_tot - st[i].len;
+            if (off < ce) {
+                i_lo = std::min(i_lo, i);
+                i_hi = std::max(i_hi, i);
+            }
+        }
+        return i_hi >= i_lo ? (i_hi - i_lo + 1) : 1;
+    };
+
+    struct node_t {
+        int64_t chunks = std::numeric_limits<int64_t>::max() / 4;
+        int64_t work   = std::numeric_limits<int64_t>::max() / 4;
+    };
+    std::vector<node_t> dp(L_tot + 1);
+    dp[0] = { 0, 0 };
+    for (int32_t ce = 1; ce <= L_tot; ++ce) {
+        const int32_t k_c = active_span_k(ce);
+        const int32_t C_c = std::max<int32_t>(1, dec_ub / k_c);
+        const int32_t lo_cb = ce > C_c ? ce - C_c : 0;
+        for (int32_t cb = lo_cb; cb < ce; ++cb) {
+            const node_t cand = { dp[cb].chunks + 1, dp[cb].work + (int64_t) (ce - cb) * (int64_t) k_c };
+            if (cand.chunks < dp[ce].chunks || (cand.chunks == dp[ce].chunks && cand.work <= dp[ce].work)) {
+                dp[ce] = cand;
+            }
+        }
+    }
+    out.total_passes      = dp[L_tot].chunks;
+    out.total_real_tokens = real_sum;
+    out.total_padded_rows = std::max<int64_t>(0, dp[L_tot].work - real_sum);
+    return out;
+}
+
+// Brute-force minimal cost enumerator including CED right-aligned decoder flushes.
+static int64_t brute_force_min_ced_passes(
+        const server_prefill_plan_input & input,
+        const server_prefill_oracle_fn  & oracle) {
+    const int K = (int) input.slots.size();
+    std::vector<int32_t> goal(K);
+    for (int i = 0; i < K; ++i) {
+        goal[i] = input.slots[i].work_len();
+    }
+
+    std::map<std::vector<int32_t>, std::pair<int64_t, int64_t>> memo;
+
+    auto valid_adv = [&](int i, int32_t w0, int32_t t, bool solo) {
+        const auto & s = input.slots[i];
+        const int32_t w1 = w0 + t;
+        if (t <= 0 || w1 > goal[i]) {
+            return false;
+        }
+        for (const auto & sp : s.media_spans) {
+            if (sp.start < w1 && sp.start + sp.len > w0) {
+                if (sp.start < w0 || sp.start + sp.len > w1) {
+                    return false;
+                }
+                if (!sp.mixable && (!solo || t != sp.len)) {
+                    return false;
+                }
+            }
+        }
+        return true;
+    };
+
+    std::function<std::pair<int64_t, int64_t>(const std::vector<int32_t> &)> dfs =
+        [&](const std::vector<int32_t> & cur) -> std::pair<int64_t, int64_t> {
+            bool done = true;
+            for (int i = 0; i < K; ++i) {
+                if (cur[i] < goal[i]) {
+                    done = false;
+                    break;
+                }
+            }
+            if (done) {
+                return { 0, 0 };
+            }
+            auto it = memo.find(cur);
+            if (it != memo.end()) {
+                return it->second;
+            }
+            std::pair<int64_t, int64_t> best = { std::numeric_limits<int64_t>::max() / 4, 0 };
+
+            std::vector<int> rem;
+            for (int i = 0; i < K; ++i) {
+                if (cur[i] < goal[i]) {
+                    rem.push_back(i);
+                }
+            }
+            const int M = (int) rem.size();
+            for (int mask = 1; mask < (1 << M); ++mask) {
+                std::vector<int> sub;
+                for (int b = 0; b < M; ++b) {
+                    if (mask & (1 << b)) {
+                        sub.push_back(rem[b]);
+                    }
+                }
+                const int ks = (int) sub.size();
+                std::vector<int32_t> adv(ks, 0);
+                std::function<void(int, int32_t)> enum_adv = [&](int pos, int32_t cur_max_c) {
+                    if (pos == ks) {
+                        int32_t max_t = 0;
+                        int64_t sum_t = 0;
+                        bool any_m = false;
+                        std::vector<int32_t> nxt = cur;
+                        std::vector<int32_t> fl(K, 0);
+                        std::vector<int32_t> ce(K, 0);
+                        bool any_ced_finish = false;
+                        for (int j = 0; j < ks; ++j) {
+                            const int idx = sub[j];
+                            max_t = std::max(max_t, adv[j]);
+                            sum_t += adv[j];
+                            nxt[idx] += adv[j];
+                            for (const auto & sp : input.slots[idx].media_spans) {
+                                if (sp.start < nxt[idx] && sp.start + sp.len > cur[idx]) {
+                                    any_m = true;
+                                }
+                            }
+                            if (input.slots[idx].dsv4_ced && nxt[idx] == goal[idx]) {
+                                any_ced_finish = true;
+                                fl[idx] = input.slots[idx].deferred_tokens + nxt[idx];
+                                const int32_t aft = std::max<int32_t>(0, nxt[idx] - input.slots[idx].swa_replay_len);
+                                ce[idx] = input.slots[idx].cached_tokens + aft;
+                            }
+                        }
+                        const int32_t cap = std::min(input.n_batch_max, oracle(ks, cur_max_c, any_m).enc_ub);
+                        if ((int64_t) ks * max_t > (int64_t) cap) {
+                            return;
+                        }
+                        server_prefill_cost dec_c;
+                        if (any_ced_finish) {
+                            dec_c = ref_decoder_flush_cost(fl, ce, input.ced_tail_cap, oracle);
+                        }
+                        auto sub_res = dfs(nxt);
+                        const std::pair<int64_t, int64_t> cand = {
+                            1 + dec_c.total_passes + sub_res.first,
+                            sum_t + dec_c.total_real_tokens + sub_res.second
+                        };
+                        if (cand < best) {
+                            best = cand;
+                        }
+                        return;
+                    }
+                    const int idx = sub[pos];
+                    const int32_t lim = goal[idx] - cur[idx];
+                    for (int32_t t = 1; t <= lim; ++t) {
+                        if (!valid_adv(idx, cur[idx], t, ks == 1)) {
+                            continue;
+                        }
+                        adv[pos] = t;
+                        const int32_t aft = std::max<int32_t>(0, (cur[idx] + t) - input.slots[idx].swa_replay_len);
+                        const int32_t nc = input.slots[idx].cached_tokens + aft;
+                        enum_adv(pos + 1, std::max(cur_max_c, nc));
+                    }
+                };
+                enum_adv(0, 0);
+            }
+            memo[cur] = best;
+            return best;
+        };
+
+    return dfs(std::vector<int32_t>(K, 0)).first;
+}
+
+static void test_ced_sync_and_regressions() {
+    std::printf("Running CED synchronized end-pass & regression tests (H, I, J)...\n");
+
+    // H. Exact 7-slot production regression from user log:
+    // Must defer all 7 decoders until a single merged end flush (2 enc + 1 dec = 3 passes),
+    // and maintain Bellman consistency across step 0 -> step 1 re-solve.
+    {
+        auto oracle_log7 = [](int32_t k, int32_t /*cells_end*/, bool /*media*/) -> server_prefill_cap {
+            return { (6800 / k) * k, (10240 / k) * k };
+        };
+        struct log_slot_cfg {
+            int32_t id;
+            int32_t cached;
+            int32_t total;
+            int32_t img_start;
+            int32_t img_len;
+        };
+        const log_slot_cfg cfgs[7] = {
+            { 0, 3425, 4097, 44,  622 },
+            { 1, 5886, 6945, 43, 1010 },
+            { 2, 3445, 4126, 43,  632 },
+            { 4, 3299, 3980, 43,  632 },
+            { 5, 3350, 4016, 42,  618 },
+            { 6, 3339, 4006, 43,  618 },
+            { 7, 3544, 4224, 42,  632 },
+        };
+        server_prefill_plan_input in;
+        in.n_batch_max  = 8192;
+        in.ced_tail_cap = 5081;
+        for (int i = 0; i < 7; ++i) {
+            auto s = make_slot(i, cfgs[i].total, cfgs[i].cached, 0, -1, true, true);
+            s.slot_id     = cfgs[i].id;
+            s.has_media   = true;
+            s.media_spans = { { cfgs[i].img_start, cfgs[i].img_len, true } };
+            in.slots.push_back(std::move(s));
+        }
+
+        const auto plan = server_prefill_plan_solve(in, oracle_log7);
+        verify_plan_invariants(in, plan, oracle_log7);
+        CHECK_COND(plan.cost.total_passes == 3);
+        CHECK_COND(plan.steps.size() == 2);
+        CHECK_COND(!plan.steps[0].need_output);
+        CHECK_COND(plan.steps[1].slot_idxs.size() == 7);
+
+        // Bellman consistency: apply step 0, re-solve, and verify step 1 takes 1 enc + 1 dec = 2 passes.
+        server_prefill_plan_input in2 = in;
+        const auto & st0 = plan.steps[0];
+        for (size_t j = 0; j < st0.slot_idxs.size(); ++j) {
+            const int idx = st0.slot_idxs[j];
+            const int32_t adv = st0.n_tokens_per[j];
+            auto & sl = in2.slots[idx];
+            sl.cached_tokens   += adv;
+            sl.deferred_tokens += adv;
+            CHECK_COND(sl.cached_tokens < sl.total_tokens);
+            std::vector<server_prefill_media_span> rem;
+            for (const auto & sp : sl.media_spans) {
+                if (sp.start >= adv) {
+                    auto ns = sp;
+                    ns.start -= adv;
+                    rem.push_back(ns);
+                }
+            }
+            sl.media_spans = std::move(rem);
+            sl.has_media   = !sl.media_spans.empty();
+        }
+        const auto plan2 = server_prefill_plan_solve(in2, oracle_log7);
+        verify_plan_invariants(in2, plan2, oracle_log7);
+        CHECK_COND(plan2.cost.total_passes == 2);
+        CHECK_COND(plan2.steps.size() == 1);
+        CHECK_COND(plan2.steps[0].slot_idxs.size() == 7);
+    }
+
+    // I. Brute-force CED optimality tests including decoder flushes (K=2..4).
+    {
+        auto oracle_ced_bigdec = [](int32_t k, int32_t /*c*/, bool /*m*/) -> server_prefill_cap {
+            return { (12 / k) * k, (36 / k) * k };
+        };
+        server_prefill_plan_input in1;
+        in1.n_batch_max = 16;
+        in1.slots = {
+            make_slot(0, 10, 0, 0, -1, false, true),
+            make_slot(1,  4, 0, 0, -1, false, true),
+            make_slot(2,  4, 0, 0, -1, false, true),
+        };
+        const int64_t bf1 = brute_force_min_ced_passes(in1, oracle_ced_bigdec);
+        const auto p1 = server_prefill_plan_solve(in1, oracle_ced_bigdec);
+        verify_plan_invariants(in1, p1, oracle_ced_bigdec);
+        CHECK_COND(p1.cost.total_passes == bf1);
+        CHECK_COND(p1.cost.total_passes == 3); // 2 enc + 1 merged dec
+
+        auto oracle_ced_smalldec = [](int32_t k, int32_t /*c*/, bool /*m*/) -> server_prefill_cap {
+            return { (12 / k) * k, (6 / k) * k };
+        };
+        server_prefill_plan_input in2;
+        in2.n_batch_max = 16;
+        in2.slots = {
+            make_slot(0, 10, 0, 0, -1, false, true),
+            make_slot(1,  6, 0, 0, -1, false, true),
+            make_slot(2,  4, 0, 0, -1, false, true),
+        };
+        const int64_t bf2 = brute_force_min_ced_passes(in2, oracle_ced_smalldec);
+        const auto p2 = server_prefill_plan_solve(in2, oracle_ced_smalldec);
+        verify_plan_invariants(in2, p2, oracle_ced_smalldec);
+        CHECK_COND(p2.cost.total_passes == bf2);
+
+        // CED with causal + non-causal media and cell-bucket cliff.
+        auto oracle_ced_cliff = [](int32_t k, int32_t cells_end, bool /*m*/) -> server_prefill_cap {
+            if (cells_end <= 4096) {
+                return { k * 6, k * 12 };
+            }
+            return { k * 3, k * 6 };
+        };
+        server_prefill_plan_input in3;
+        in3.n_batch_max = 24;
+        auto s0 = make_slot(0, 4100, 4090, 0, -1, false, true);
+        s0.has_media = true;
+        s0.media_spans = { { 2, 3, true } };
+        auto s1 = make_slot(1, 4098, 4090, 0, -1, false, true);
+        s1.has_media = true;
+        s1.media_spans = { { 4, 3, false } };
+        auto s2 = make_slot(2, 4096, 4090, 0, -1, false, true);
+        in3.slots = { s0, s1, s2 };
+        const int64_t bf3 = brute_force_min_ced_passes(in3, oracle_ced_cliff);
+        const auto p3 = server_prefill_plan_solve(in3, oracle_ced_cliff);
+        verify_plan_invariants(in3, p3, oracle_ced_cliff);
+        CHECK_COND(p3.cost.total_passes == bf3);
+
+        // Asymmetric K=4 CED optimality.
+        auto oracle_ced_k4 = [](int32_t k, int32_t /*c*/, bool /*m*/) -> server_prefill_cap {
+            int32_t eu = 8;
+            if (k == 1 || k == 2) { eu = 10; }
+            else if (k == 3) { eu = 9; }
+            return { eu, (24 / k) * k };
+        };
+        server_prefill_plan_input in4;
+        in4.n_batch_max = 16;
+        in4.slots = {
+            make_slot(0, 7, 0, 0, -1, false, true),
+            make_slot(1, 5, 0, 0, -1, false, true),
+            make_slot(2, 3, 0, 0, -1, false, true),
+            make_slot(3, 2, 0, 0, -1, false, true),
+        };
+        const int64_t bf4 = brute_force_min_ced_passes(in4, oracle_ced_k4);
+        const auto p4 = server_prefill_plan_solve(in4, oracle_ced_k4);
+        verify_plan_invariants(in4, p4, oracle_ced_k4);
+        CHECK_COND(p4.cost.total_passes == bf4);
+    }
+
+    // J. Exact eval_decoder_flush_cost vs O(L_tot) reference DP (cross-breakpoint & non-contiguous span).
+    {
+        // Cross-breakpoint chunking: L_tot = 1059, stream 1 = 681 -> bp = 378, dec_ub = 1200 -> S_2 = 600.
+        // Optimal 2 chunks [0, 459) (crosses bp=378 with dist=459 <= S_2=600) + [459, 1059) (k=2).
+        auto oracle_j1 = [](int32_t k, int32_t /*c*/, bool /*m*/) -> server_prefill_cap {
+            return { 8192, (1200 / k) * k };
+        };
+        server_prefill_plan_input inj1;
+        inj1.n_batch_max = 8192;
+        inj1.slots = {
+            make_slot(0, 1059, 0, 0, -1, false, true),
+            make_slot(1,  681, 0, 0, -1, false, true),
+        };
+        const auto pj1 = server_prefill_plan_solve(inj1, oracle_j1);
+        verify_plan_invariants(inj1, pj1, oracle_j1);
+        const auto ref1 = ref_decoder_flush_cost({ 1059, 681 }, { 1059, 681 }, 0, oracle_j1);
+        CHECK_COND(pj1.steps.size() == 1);
+        CHECK_COND(pj1.cost.total_passes == 1 + ref1.total_passes);
+        CHECK_COND(pj1.cost.total_padded_rows == (2 * 1059 - (1059 + 681)) + ref1.total_padded_rows);
+
+        // Non-contiguous active span [1000, 100, 1000]: stream 1 is padded even though middle stream has len 100.
+        auto oracle_j2 = [](int32_t k, int32_t /*c*/, bool /*m*/) -> server_prefill_cap {
+            return { 8192, (900 / k) * k };
+        };
+        server_prefill_plan_input inj2;
+        inj2.n_batch_max = 8192;
+        inj2.slots = {
+            make_slot(0, 1000, 0, 0, -1, false, true),
+            make_slot(1,  100, 0, 0, -1, false, true),
+            make_slot(2, 1000, 0, 0, -1, false, true),
+        };
+        const auto pj2 = server_prefill_plan_solve(inj2, oracle_j2);
+        verify_plan_invariants(inj2, pj2, oracle_j2);
+        const auto ref2 = ref_decoder_flush_cost({ 1000, 100, 1000 }, { 1000, 100, 1000 }, 0, oracle_j2);
+        CHECK_COND(pj2.steps.size() == 1);
+        CHECK_COND(pj2.cost.total_passes == 1 + ref2.total_passes);
+        CHECK_COND(pj2.cost.total_padded_rows == (3 * 1000 - 2100) + ref2.total_padded_rows);
+    }
+
+    std::printf("  [PASS] CED sync & regression tests\n");
+}
+
 } // namespace
 
 int main() {
     test_brute_force_small_cases();
     test_dsv41_planner_features();
+    test_ced_sync_and_regressions();
     std::printf("ALL server-prefill-plan tests passed.\n");
     return 0;
 }

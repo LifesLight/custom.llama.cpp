@@ -5492,7 +5492,7 @@ private:
         const int32_t n_batch_max = llama_n_batch(ctx_tgt);
         const int32_t n_ubatch_fixed = llama_n_ubatch(ctx_tgt);
 
-        for (int iter = 0; iter < 4; ++iter) {
+        for (int iter = 0; iter < 16; ++iter) {
             std::vector<server_slot *> active;
             for (auto * s : prompting_in) {
                 if (s->is_processing() && s->state == SLOT_STATE_PROCESSING_PROMPT && s->task &&
@@ -5526,9 +5526,10 @@ private:
                 server_prefill_slot_desc d;
                 d.slot_idx       = i;
                 d.slot_id        = slot.id;
-                d.cached_tokens  = cached;
-                d.swa_replay_len = rp_len;
-                d.total_tokens   = slot.task->n_tokens();
+                d.cached_tokens   = cached;
+                d.swa_replay_len  = rp_len;
+                d.deferred_tokens = (int32_t) llama_dsv4_ced_deferred_tokens(ctx_tgt, slot.id);
+                d.total_tokens    = slot.task->n_tokens();
                 d.first_user_pos = first_user_pos;
                 d.has_sys_ckpt   = has_sys_ckpt;
                 d.can_split      = slot.can_split();
@@ -5806,8 +5807,6 @@ private:
                     slot.stats.n_gen = 0;
                     slot.i_batch     = batch.size() - 1;
                     slot.init_sampler();
-                } else if (step.need_output && batch.size() > prev_sz) {
-                    batch.set_output(batch.size() - 1, true);
                 }
             }
             return true;

@@ -1327,6 +1327,9 @@ extern "C" {
     // Returns the max per-sequence tail rows held by CED between encoder and decoder (0 if CED is disabled).
     LLAMA_API uint32_t llama_dsv4_ced_tail_cap(const struct llama_context * ctx);
 
+    // Number of deferred CED encoder tokens pending decoder flush for seq_id (0 if none or CED disabled).
+    LLAMA_API uint32_t llama_dsv4_ced_deferred_tokens(const struct llama_context * ctx, llama_seq_id seq_id);
+
     // Roll back seq_id in-place to target_pos (keeping global KV [0..target_pos]) by replaying batch
     // through the encoder layers with read-only global KV to regenerate exact SWA KV, csa_state, and CED tail.
     // batch must contain seq_id's consecutive tokens/embeddings ending at target_pos with first pos <= max(0, target_pos - window + 1).

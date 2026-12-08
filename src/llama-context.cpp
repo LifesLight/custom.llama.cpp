@@ -1356,6 +1356,7 @@ bool llama_context::sched_reserve_for_batch(uint32_t n_tokens, bool media, bool 
         sched_workspace_small = small;
         sched_workspace_recreate = true;
         sched_need_reserve = true;
+        ubatch_query_cache.clear();
         if (small) {
             sched_small_seqs = std::min(cparams.n_seq_max, std::max(1u, n_seqs));
         }
@@ -1943,7 +1944,7 @@ void llama_context::sched_reserve() {
             ? std::min<uint64_t>({ dec_tail_tot, dec_kv_tot, (uint64_t) cparams.n_ctx })
             : std::min<uint64_t>({ dec_want, dec_tail_tot, dec_kv_tot, std::max(n_tokens, ubatch_max) });
         if (ub_sel && ub_short && dec_pending == 0) {
-            dec_cap = std::min<uint64_t>(dec_cap, std::max<uint64_t>(n_seqs, GGML_PAD((uint64_t) n_tokens, (uint64_t) n_seqs)));
+            dec_cap = std::min<uint64_t>(dec_cap, std::max<uint64_t>(n_seqs, GGML_PAD((uint64_t) ub_max, (uint64_t) n_seqs)));
         }
         const uint32_t dec_max      = std::max<uint32_t>(n_seqs, (uint32_t) (std::min<uint64_t>(dec_cap, UINT32_MAX) / n_seqs) * n_seqs);
         const uint32_t dec_min      = std::max<uint32_t>(n_seqs, (std::min(dec_max, std::max(n_seqs, 256u)) / n_seqs) * n_seqs);
@@ -4076,6 +4077,21 @@ uint32_t llama_context::dsv4_swa_rollback_window() const {
 uint32_t llama_context::dsv4_ced_tail_cap() const {
     const auto * kv_dsv4 = get_kv_dsv4();
     return (kv_dsv4 && kv_dsv4->ced_enabled()) ? kv_dsv4->get_ced_tail_cap() : 0;
+}
+
+uint32_t llama_context::dsv4_ced_deferred_tokens(llama_seq_id seq_id) const {
+    const auto * kv_dsv4 = get_kv_dsv4();
+    if (!kv_dsv4 || !kv_dsv4->ced_enabled()) {
+        return 0;
+    }
+    const llama_pos p_enc = kv_dsv4->seq_pos_max(seq_id);
+    const llama_pos p_dec = kv_dsv4->seq_dec_pos_max(seq_id);
+    if (p_enc <= p_dec) {
+        return 0;
+    }
+    const uint32_t diff = (uint32_t) (p_enc - p_dec);
+    const uint32_t cap  = kv_dsv4->get_ced_tail_cap();
+    return cap > 0 ? std::min(diff, cap) : diff;
 }
 
 int llama_context::dsv4_swa_rollback_prepare(
@@ -6764,7 +6780,7 @@ int32_t llama_context::ubatch_query(uint32_t n_seqs, uint32_t n_cells_end, bool 
     }
 
     auto * kv_dsv4 = get_kv_dsv4();
-    if (kv_dsv4 && kv_dsv4->ced_enabled() && !sched_workspace_small && !cparams.training && cparams.causal_attn) {
+    if (kv_dsv4 && kv_dsv4->ced_enabled() && !cparams.training && cparams.causal_attn) {
         const uint32_t dec_kv_cap   = kv_dsv4->get_ced_dec_ubatch_cap();
         const uint64_t dec_tail_tot = (uint64_t) kv_dsv4->get_ced_tail_cap() * ns;
         const uint64_t dec_kv_tot   = dec_kv_cap > 0 ? (uint64_t) dec_kv_cap * ns : UINT64_MAX;
@@ -6778,7 +6794,7 @@ int32_t llama_context::ubatch_query(uint32_t n_seqs, uint32_t n_cells_end, bool 
             const std::vector<int64_t> budget_dec = ubatch_budget(cb, ns, /*include_moe_hot=*/true);
             auto dec_fits = [&](uint32_t u) -> bool {
                 std::vector<size_t> chk(backend_ptrs.size(), 0);
-                ggml_cgraph * gf_d = graph_reserve(u, ns, 1, mctx_dec.get(), true, chk.data());
+                ggml_cgraph * gf_d = graph_reserve(u, ns, ns, mctx_dec.get(), true, chk.data());
                 if (!gf_d) {
                     return false;
                 }
@@ -9035,6 +9051,10 @@ uint32_t llama_dsv4_swa_rollback_window(const struct llama_context * ctx) {
 
 uint32_t llama_dsv4_ced_tail_cap(const struct llama_context * ctx) {
     return ctx ? ctx->dsv4_ced_tail_cap() : 0;
+}
+
+uint32_t llama_dsv4_ced_deferred_tokens(const struct llama_context * ctx, llama_seq_id seq_id) {
+    return ctx ? ctx->dsv4_ced_deferred_tokens(seq_id) : 0;
 }
 
 int32_t llama_dsv4_swa_rollback_prepare(
