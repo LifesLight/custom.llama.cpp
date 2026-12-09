@@ -2394,6 +2394,7 @@ private:
                 disk_cache = std::make_unique<server_disk_cache>(params_base.cache_disk_path, params_base.cache_disk_bytes);
                 ckpt_writer_start();
                 disk_model_key = server_cache_model_key(params_base, ctx_tgt);
+                disk_cache->prepare(server_cache_adapter_key(disk_model_key, params_base.lora_adapters), mctx != nullptr);
                 SRV_INF("disk cache pool: '%s', limit %.3f GiB\n", params_base.cache_disk_path.c_str(), disk_cache->limit() / (1024.0 * 1024.0 * 1024.0));
             } catch (const std::exception & error) {
                 SRV_ERR("failed to initialize disk cache: %s\n", error.what());
@@ -3681,6 +3682,15 @@ private:
     void create_checkpoint(server_slot & slot, const int64_t n_tokens_cur, llama_pos pos_min, llama_pos pos_max) {
         const int id_task = slot.task->id;
 
+        // a checkpoint at the same n_tokens holds the same state (e.g. the one the prompt resumed from): keep it
+        {
+            const int64_t n_tokens_new = slot.prompt.n_tokens() - n_tokens_cur;
+            if (std::any_of(slot.prompt.checkpoints.begin(), slot.prompt.checkpoints.end(),
+                    [&](const auto & ckpt) { return ckpt->n_tokens == n_tokens_new; })) {
+                return;
+            }
+        }
+
         // evict checkpoints within min-step of a previous checkpoint, unless they were
         // created by the current task
         // only when the list is full, otherwise short prompts keep just the oldest checkpoint
@@ -3709,19 +3719,6 @@ private:
                     cur.pos_min, cur.pos_max, cur.n_tokens, (float) cur.size() / 1024 / 1024);
 
             slot.prompt.checkpoints.erase(slot.prompt.checkpoints.begin());
-        }
-
-        // replace an existing checkpoint at the same n_tokens instead of appending a duplicate
-        {
-            const int64_t n_tokens_new = slot.prompt.n_tokens() - n_tokens_cur;
-            for (auto it = slot.prompt.checkpoints.begin(); it != slot.prompt.checkpoints.end(); ) {
-                if ((*it)->n_tokens == n_tokens_new) {
-                    SLT_TRC(slot, "superseding context checkpoint at n_tokens = %" PRId64 "\n", (*it)->n_tokens);
-                    it = slot.prompt.checkpoints.erase(it);
-                } else {
-                    ++it;
-                }
-            }
         }
 
         auto ckpt = std::make_shared<common_prompt_checkpoint>();
@@ -4338,18 +4335,17 @@ private:
         }
         slot.disk_cache_key = key;
         slot.lora = adapters;
-        disk_cache->load(key, task.tokens, slot.n_ctx, mctx != nullptr, n_swa_reuse, params_base.n_ctx_checkpoints,
+        disk_cache->load(key, task.tokens, slot.n_ctx, mctx != nullptr, n_swa_reuse,
             params_base.cache_disk_min_reuse, n_live_eff, [&](const std::string & filepath, const server_prompt & meta) {
                 try {
                     restore_slot_file(slot, filepath);
-                    // a snapshot without the appendix: its checkpoints are entries of the disk cache
-                    if (slot.prompt.checkpoints.empty()) {
-                        for (const auto & ckpt : meta.checkpoints) {
-                            if (!ckpt->file.empty()) {
-                                auto ck = std::make_shared<common_prompt_checkpoint>(*ckpt);
-                                ck->id_task = -1;
-                                slot.prompt.checkpoints.push_back(std::move(ck));
-                            }
+                    // the checkpoints of the snapshot are entries of the disk cache, the newest n_ctx_checkpoints
+                    for (const auto & ckpt : meta.checkpoints) {
+                        auto ck = std::make_shared<common_prompt_checkpoint>(*ckpt);
+                        ck->id_task = -1;
+                        slot.prompt.checkpoints.push_back(std::move(ck));
+                        if (slot.prompt.checkpoints.size() > (size_t) params_base.n_ctx_checkpoints) {
+                            slot.prompt.checkpoints.pop_front();
                         }
                     }
                     // the restored state was processed with the adapters of its key
@@ -5426,19 +5422,23 @@ private:
                     }
 
                     if (n_target > 0 && (reuse.ckpt || reuse.n_past < n_target)) {
-                        if (reuse.ckpt && (int64_t) n_target - reuse.n_past <= (int64_t) swa_win) {
+                        const llama_pos target_pos_next = slot.prompt.tokens.pos_next(n_target);
+                        if (reuse.ckpt && reuse.n_past >= n_target) {
+                            // keep checkpoint reuse: nothing to replay
+                        } else if (target_pos_next > 0 && llama_memory_seq_rm(llama_get_memory(ctx_tgt), slot.id, target_pos_next, -1)) {
+                            // the live state rolls back in O(1) (a regenerate: the reply and the last prompt token), before
+                            // a checkpoint that replays the tokens after it
+                            if (ctx_dft != nullptr && !llama_memory_seq_rm(llama_get_memory(ctx_dft), slot.id, target_pos_next, -1)) {
+                                llama_memory_seq_rm(llama_get_memory(ctx_dft), slot.id, -1, -1);
+                            }
+                            reuse.ckpt     = nullptr;
+                            reuse.n_past   = n_target;
+                            reuse.pos_next = target_pos_next;
+                            SLT_TRC(slot, "O(1) rs_max rollback to n_past = %d (pos_next = %d)\n", n_target, target_pos_next);
+                        } else if (reuse.ckpt && (int64_t) n_target - reuse.n_past <= (int64_t) swa_win) {
                             // keep checkpoint reuse
                         } else {
-                            const llama_pos target_pos_next = slot.prompt.tokens.pos_next(n_target);
-                            if (target_pos_next > 0 && llama_memory_seq_rm(llama_get_memory(ctx_tgt), slot.id, target_pos_next, -1)) {
-                                if (ctx_dft != nullptr && !llama_memory_seq_rm(llama_get_memory(ctx_dft), slot.id, target_pos_next, -1)) {
-                                    llama_memory_seq_rm(llama_get_memory(ctx_dft), slot.id, -1, -1);
-                                }
-                                reuse.ckpt     = nullptr;
-                                reuse.n_past   = n_target;
-                                reuse.pos_next = target_pos_next;
-                                SLT_TRC(slot, "O(1) rs_max rollback to n_past = %d (pos_next = %d)\n", n_target, target_pos_next);
-                            } else if (target_pos_next > 0) {
+                            if (target_pos_next > 0) {
                                 const llama_pos target_pos = target_pos_next - 1;
                                 const llama_pos p_start    = std::max<llama_pos>(0, target_pos - (llama_pos) swa_win + 1);
                                 size_t idx_start = p_start > 0 ? input_tokens.size_up_to_pos(p_start) : 0;
@@ -5738,6 +5738,16 @@ private:
                 d.total_tokens    = slot.task->n_tokens();
                 d.first_user_pos = first_user_pos;
                 d.has_sys_ckpt   = has_sys_ckpt;
+                // once the system prompt has its checkpoint, the cut for a checkpoint goes to the last token of the prompt:
+                // its decoder is flushed and checkpointed there, the last token runs as a decode step, and a regenerate
+                // resumes there (the reply is too long to roll back)
+                const int32_t n_total = slot.task->n_tokens();
+                if (params_base.n_ctx_checkpoints > 0 && (has_sys_ckpt || first_user_pos <= 16 || n_total <= first_user_pos) &&
+                        n_total - 1 > 16 && cached < n_total) {
+                    d.first_user_pos = n_total - 1;
+                    d.has_sys_ckpt   = std::any_of(slot.prompt.checkpoints.begin(), slot.prompt.checkpoints.end(),
+                        [&](const auto & ckpt) { return ckpt->n_tokens == n_total - 1; });
+                }
                 d.can_split      = slot.can_split();
                 d.has_media      = input_tokens.has_mtmd;
                 d.dsv4_ced       = true;
@@ -6561,6 +6571,7 @@ private:
                     const auto last_user_pos = spans.last_user_message_pos();
                     const auto first_user_pos = spans.first_user_message_pos();
                     const bool dsv4_sys_ckpt  = dsv4_swa && do_checkpoint && first_user_pos > 16;
+                    const int32_t n_tail_start   = slot.task->n_tokens() - 4;
 
                     // recurrent models checkpoint at the start of the prompt batches, where it is free, and break a batch
                     // for it only at the end of the system prompt (as DS4.1), once: the next chat resumes there
@@ -6656,7 +6667,8 @@ private:
                                 break;
                             }
                         } else if (rs_ckpt) {
-                            if (slot.prompt.n_tokens() == rs_sys_break) {
+                            // and 4 tokens before the end: a regenerate resumes there (the 4 tokens run as a decode step)
+                            if (slot.prompt.n_tokens() == rs_sys_break || slot.prompt.n_tokens() == n_tail_start) {
                                 break;
                             }
                         } else {

@@ -1062,14 +1062,14 @@ static void test_disk_cache(testing & t) {
         t.assert_equal("adopt pool quota", (uint64_t) 65536, cache.limit());
         server_tokens input(llama_tokens{1, 2, 3, 4}, false);
         size_t reads = 0;
-        auto reader = [&](const std::string & path) {
+        auto reader = [&](const std::string & path, const server_prompt &) {
             ++reads;
             return std::filesystem::file_size(std::filesystem::u8path(path)) == 2048;
         };
-        t.assert_true("restore after restart", cache.load("model-a", input, 64, false, 0, 32, 1, 0, reader));
-        t.assert_true("different model misses", !cache.load("model-b", input, 64, false, 0, 32, 1, 0, reader));
-        t.assert_true("short prefix misses", !cache.load("model-a", input, 64, false, 0, 32, 4, 0, reader));
-        t.assert_true("live slot wins a tie", !cache.load("model-a", input, 64, false, 0, 32, 1, 3, reader));
+        t.assert_true("restore after restart", cache.load("model-a", input, 64, false, 0, 1, 0, reader));
+        t.assert_true("different model misses", !cache.load("model-b", input, 64, false, 0, 1, 0, reader));
+        t.assert_true("short prefix misses", !cache.load("model-a", input, 64, false, 0, 4, 0, reader));
+        t.assert_true("live slot wins a tie", !cache.load("model-a", input, 64, false, 0, 1, 3, reader));
         t.assert_equal("one payload read", (size_t) 1, reads);
         bool rejected = false;
         try {
@@ -1097,7 +1097,7 @@ static void test_disk_cache(testing & t) {
         }
         server_tokens input(llama_tokens{1, 2, 3, 10}, false);
         t.assert_true("reader stays pinned while another pool instance saves",
-            first.load("a", input, 64, false, 0, 32, 1, 0, [&](const std::string & path) {
+            first.load("a", input, 64, false, 0, 1, 0, [&](const std::string & path, const server_prompt &) {
                 std::filesystem::last_write_time(std::filesystem::u8path(path).parent_path() / "meta.json",
                     std::filesystem::file_time_type::clock::now() - std::chrono::hours(2));
                 t.assert_true("save third model", second.save("c", c, 0, 0, 2300, cache_test_write));
@@ -1105,7 +1105,7 @@ static void test_disk_cache(testing & t) {
             }));
         t.assert_equal("two snapshots fit", (size_t) 2, cache_test_count(dir.path));
         server_tokens old(llama_tokens{4, 5, 6, 10}, false);
-        t.assert_true("other model evicted", !second.load("b", old, 64, false, 0, 32, 1, 0, [](const std::string &) { return true; }));
+        t.assert_true("other model evicted", !second.load("b", old, 64, false, 0, 1, 0, [](const std::string &, const server_prompt &) { return true; }));
         t.assert_true("oversize skipped", !first.save("large", a, 0, 0, 6001, [](const std::string &) { return true; }));
     });
 
@@ -1169,8 +1169,8 @@ static void test_disk_cache(testing & t) {
         }
         server_tokens input(llama_tokens{1, 2, 3, 4}, false);
         bool read = false;
-        t.assert_true("truncated payload skipped", !restarted.load("model", input, 64, false, 0, 32, 1, 0,
-            [&](const std::string &) { read = true; return true; }));
+        t.assert_true("truncated payload skipped", !restarted.load("model", input, 64, false, 0, 1, 0,
+            [&](const std::string &, const server_prompt &) { read = true; return true; }));
         t.assert_true("invalid payload not loaded", !read);
     });
 
@@ -1200,19 +1200,86 @@ static void test_disk_cache(testing & t) {
             server_disk_cache cache(dir.path.u8string(), 65536);
             t.assert_true("save", cache.save("model", prompt, 0, 0, 2300, writer));
             size_t reads = 0;
-            auto failing = [&](const std::string &) { ++reads; return false; };
-            t.assert_true("restore fails", !cache.load("model", input, 64, false, 0, 32, 1, 0, failing));
+            auto failing = [&](const std::string &, const server_prompt &) { ++reads; return false; };
+            t.assert_true("restore fails", !cache.load("model", input, 64, false, 0, 1, 0, failing));
             t.assert_equal("snapshot kept", (size_t) 1, cache_test_count(dir.path));
-            t.assert_true("not retried in this process", !cache.load("model", input, 64, false, 0, 32, 1, 0, failing));
+            t.assert_true("not retried in this process", !cache.load("model", input, 64, false, 0, 1, 0, failing));
             t.assert_equal("one failed read", (size_t) 1, reads);
             t.assert_true("identical save rewrites it", cache.save("model", prompt, 0, 0, 2300, writer));
             t.assert_equal("rewritten", (size_t) 2, writes);
-            t.assert_true("usable after rewrite", cache.load("model", input, 64, false, 0, 32, 1, 0,
-                [](const std::string &) { return true; }));
+            t.assert_true("usable after rewrite", cache.load("model", input, 64, false, 0, 1, 0,
+                [](const std::string &, const server_prompt &) { return true; }));
         }
         server_disk_cache restarted(dir.path.u8string());
-        t.assert_true("retried after restart", restarted.load("model", input, 64, false, 0, 32, 1, 0,
-            [](const std::string &) { return true; }));
+        t.assert_true("retried after restart", restarted.load("model", input, 64, false, 0, 1, 0,
+            [](const std::string &, const server_prompt &) { return true; }));
+    });
+
+    t.test("checkpoint entries are written once and outlive their snapshots", [](testing & t) {
+        cache_test_directory dir;
+        server_disk_cache cache(dir.path.u8string(), 1 << 20);
+        size_t writes = 0;
+        auto ckpt_writer = [&](const std::string & path) { ++writes; return cache_test_write(path); };
+        const std::vector<char> prefix_a(12, 'a');
+        const std::vector<char> prefix_b(24, 'b');
+        const auto file_a = cache.save_checkpoint("model", prefix_a, 2048, ckpt_writer);
+        t.assert_true("written", !file_a.empty() && std::filesystem::exists(std::filesystem::u8path(file_a)));
+        t.assert_true("equal checkpoint found", cache.save_checkpoint("model", prefix_a, 2048, ckpt_writer) == file_a);
+        t.assert_equal("one checkpoint write", (size_t) 1, writes);
+        t.assert_true("other key, other entry", cache.save_checkpoint("other", prefix_a, 2048, ckpt_writer) != file_a);
+        const auto file_b = cache.save_checkpoint("model", prefix_b, 2048, ckpt_writer);
+        t.assert_true("other prefix, other entry", !file_b.empty() && file_b != file_a);
+
+        auto ckpt = [](int64_t n, llama_pos pos, const std::string & file) {
+            auto c = std::make_shared<common_prompt_checkpoint>();
+            c->n_tokens = n;
+            c->pos_min  = pos;
+            c->pos_max  = pos;
+            c->file     = file;
+            return c;
+        };
+        // a recurrent state (n_swa 0, pos_min = its last position): only the checkpoints resume a shorter prefix
+        auto prompt = cache_test_prompt({1, 2, 3, 4, 5, 6, 7, 8});
+        prompt.checkpoints.push_back(ckpt(3, 2, file_a));
+        prompt.checkpoints.push_back(ckpt(6, 5, file_b));
+        prompt.checkpoints.push_back(ckpt(7, 6, ""));  // not on the disk: not listed
+        t.assert_true("snapshot", cache.save("model", prompt, 7, 0, 2300, cache_test_write));
+
+        server_tokens input(llama_tokens{1, 2, 3, 4, 5, 9}, false);
+        size_t n_ckpt = 0;
+        std::string first_file;
+        t.assert_true("resumes from a checkpoint entry", cache.load("model", input, 64, false, 0, 1, 0,
+            [&](const std::string &, const server_prompt & meta) {
+                n_ckpt = meta.checkpoints.size();
+                first_file = meta.checkpoints.front()->file;
+                return true;
+            }));
+        t.assert_equal("listed checkpoints", (size_t) 2, n_ckpt);
+        t.assert_true("by their files", first_file == file_a);
+        {
+            server_disk_cache restarted(dir.path.u8string());
+            n_ckpt = 0;
+            t.assert_true("after a restart", restarted.load("model", input, 64, false, 0, 1, 0,
+                [&](const std::string &, const server_prompt & meta) { n_ckpt = meta.checkpoints.size(); return true; }));
+            t.assert_equal("listed checkpoints after a restart", (size_t) 2, n_ckpt);
+        }
+
+        auto extended = cache_test_prompt({1, 2, 3, 4, 5, 6, 7, 8, 10});
+        extended.checkpoints = prompt.checkpoints;
+        extended.checkpoints.push_back(ckpt(8, 7, file_b));
+        t.assert_true("continuation", cache.save("model", extended, 8, 0, 2300, cache_test_write));
+        t.assert_true("its checkpoints stay", std::filesystem::exists(std::filesystem::u8path(file_a)) &&
+                                              std::filesystem::exists(std::filesystem::u8path(file_b)));
+
+        // the LRU removed the checkpoint at 3: a prompt sharing 5 tokens has nothing to resume, one sharing 7 the one at 6
+        std::filesystem::remove_all(std::filesystem::u8path(file_a).parent_path());
+        t.assert_true("lost checkpoint not used", !cache.load("model", input, 64, false, 0, 1, 0,
+            [](const std::string &, const server_prompt &) { return true; }));
+        server_tokens longer(llama_tokens{1, 2, 3, 4, 5, 6, 7, 11}, false);
+        n_ckpt = 0;
+        t.assert_true("other checkpoint used", longer.size() > 0 && cache.load("model", longer, 64, false, 0, 1, 0,
+            [&](const std::string &, const server_prompt & meta) { n_ckpt = meta.checkpoints.size(); return true; }));
+        t.assert_equal("without the lost one", (size_t) 2, n_ckpt);
     });
 
     t.test("invalid state header is removed", [](testing & t) {
@@ -1228,8 +1295,8 @@ static void test_disk_cache(testing & t) {
         }
         server_tokens input(llama_tokens{1, 2, 3, 4}, false);
         bool read = false;
-        t.assert_true("not loaded", !cache.load("model", input, 64, false, 0, 32, 1, 0,
-            [&](const std::string &) { read = true; return true; }));
+        t.assert_true("not loaded", !cache.load("model", input, 64, false, 0, 1, 0,
+            [&](const std::string &, const server_prompt &) { read = true; return true; }));
         t.assert_true("reader not called", !read);
         t.assert_equal("removed", (size_t) 0, cache_test_count(dir.path));
     });

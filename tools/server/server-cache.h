@@ -4,8 +4,11 @@
 
 #include <cstdint>
 #include <functional>
+#include <memory>
 #include <string>
+#include <unordered_map>
 #include <unordered_set>
+#include <vector>
 
 // Same rollback rules as prompt processing (server_prompt::get_reuse), without changing the context.
 // n_swa: as for get_reuse, 0 with a recurrent or hybrid memory, whose state holds one position only
@@ -26,7 +29,7 @@ public:
 
     // read_state gets the state file and the prompt of the entry, whose checkpoints name their files on the pool
     bool load(const std::string & cache_key, const server_tokens & input, size_t n_ctx, bool has_mtmd,
-              int32_t n_swa, size_t n_checkpoints, size_t min_reuse, size_t n_reusable,
+              int32_t n_swa, size_t min_reuse, size_t n_reusable,
               const std::function<bool(const std::string &, const server_prompt &)> & read_state, uint32_t swa_rollback_win = 0);
 
     // A context checkpoint is an entry of its own, named by its key and the tokens before it, so an equal checkpoint
@@ -36,6 +39,9 @@ public:
     std::string save_checkpoint(const std::string & cache_key, const std::vector<char> & prefix, uint64_t bytes,
               const std::function<bool(const std::string &)> & write);
 
+    // reads the snapshots of a cache key into the index now, not on the first request
+    void prepare(const std::string & cache_key, bool has_mtmd) { index_of(cache_key, has_mtmd); }
+
     uint64_t limit() const { return limit_bytes; }
 
 private:
@@ -43,6 +49,19 @@ private:
     uint64_t limit_bytes;
     // Entries whose restore failed in this process. They stay on disk but are not re-read.
     std::unordered_set<std::string> failed;
+
+    // The snapshots of a cache key, read once (on its first save or load): a load compares the prompt with the tokens
+    // in RAM (4 bytes a token, next to the state of the snapshot on disk) instead of reading every snapshot of the pool.
+    // An entry another pool instance removed is dropped when it is picked; one it added later is not seen.
+    struct index_entry {
+        std::string   name;
+        server_prompt prompt;
+        llama_pos     pos_min     = -1;
+        uint64_t      state_bytes = 0;
+    };
+    std::unordered_map<std::string, std::vector<std::shared_ptr<index_entry>>> index;
+
+    std::vector<std::shared_ptr<index_entry>> & index_of(const std::string & cache_key, bool has_mtmd);
 
     // Called under the pool lock. Busy readers/writers cannot be evicted.
     bool make_room(uint64_t needed, const std::string & keep = "");
