@@ -979,6 +979,30 @@ void llama_context::sched_new(const sched_params & params) {
     sched_params_cur = params;
 }
 
+// a size-only measurement (graph_reserve with sizes) frees the compute buffers that it outgrows, but keeps the old
+// assignments: a later batch that fits them would run on the freed buffers. reserve again if a buffer went away
+struct llama_measure_guard {
+    const ggml_backend_sched_ptr & sched;
+    const std::vector<ggml_backend_t> & backends;
+    bool & need_reserve;
+    std::vector<size_t> sizes;
+
+    llama_measure_guard(const ggml_backend_sched_ptr & sched, const std::vector<ggml_backend_t> & backends, bool & need_reserve)
+        : sched(sched), backends(backends), need_reserve(need_reserve) {
+        for (auto * b : backends) {
+            sizes.push_back(sched ? ggml_backend_sched_get_buffer_size(sched.get(), b) : 0);
+        }
+    }
+
+    ~llama_measure_guard() {
+        for (size_t i = 0; sched && i < backends.size(); ++i) {
+            if (sizes[i] > 0 && ggml_backend_sched_get_buffer_size(sched.get(), backends[i]) == 0) {
+                need_reserve = true;
+            }
+        }
+    }
+};
+
 int32_t llama_context::ubatch_measure(uint32_t n_cells, uint32_t n_ubatch, ggml_backend_dev_t * devs, size_t * sizes, int32_t n_max) {
     if (!memory || !sched) {
         return -1;
@@ -986,6 +1010,7 @@ int32_t llama_context::ubatch_measure(uint32_t n_cells, uint32_t n_ubatch, ggml_
     const uint32_t n_ub = std::max<uint32_t>(1, std::min(n_ubatch, cparams.n_ctx));
     std::vector<size_t> sz;
     {
+        llama_measure_guard guard(sched, backend_ptrs, sched_need_reserve);
         llama_memory_reserve_scope scope(n_cells >= cparams.n_ctx ? 0 : n_cells);
         llama_memory_reserve_streams_scope streams_scope(sched_decode_workspace > 0 && cparams.n_seq_max > 1 ? 1 : 0);
         const auto mctx = memory->init_full();
@@ -6900,6 +6925,7 @@ int32_t llama_context::ubatch_query(uint32_t n_seqs, uint32_t n_cells_end, bool 
 
     uint32_t enc_ub = 0;
     uint32_t dec_ub = 0;
+    llama_measure_guard guard(sched, backend_ptrs, sched_need_reserve);
     llama_memory_reserve_streams_scope streams_scope(ns < cparams.n_seq_max ? ns : 0);
 
     if (ubatch_auto && !cparams.training) {
