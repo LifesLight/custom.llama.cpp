@@ -932,12 +932,103 @@ static void test_ced_sync_and_regressions() {
     std::printf("  [PASS] CED sync & regression tests\n");
 }
 
+static void test_glm5_planner_features() {
+    std::printf("Running GLM-5.3 planner feature tests (free_ckpt, uneven packing, dedup)...\n");
+
+    auto oracle_glm5 = [](int32_t k, int32_t cells_end, bool /*media*/) -> server_prefill_cap {
+        const int32_t base_enc = (cells_end <= 16384) ? 2048 : 1024;
+        const int32_t eu = std::max(k, (base_enc / k) * k);
+        return { eu, eu };
+    };
+
+    // 1. free_ckpt without dsv4_ced: emits SERVER_PREFILL_STEP_CED_FLUSH_CKPT at 0 extra pass cost.
+    {
+        server_prefill_plan_input in;
+        in.n_batch_max = 2048;
+        auto s0 = make_slot(0, 2500, 0, 0, 1200, false, false);
+        s0.free_ckpt = true;
+        in.slots = { s0 };
+        const auto plan = server_prefill_plan_solve(in, oracle_glm5);
+        verify_plan_invariants(in, plan, oracle_glm5);
+        bool saw_ckpt = false;
+        int64_t batch_passes = 0;
+        for (const auto & st : plan.steps) {
+            if (st.type == SERVER_PREFILL_STEP_CED_FLUSH_CKPT) {
+                saw_ckpt = true;
+            } else if (st.type == SERVER_PREFILL_STEP_BATCH) {
+                batch_passes++;
+            }
+        }
+        CHECK_COND(saw_ckpt);
+        // Zero CED flush pass cost: total_passes equals pure encoder batch passes (1200 + 1300 = 2 passes at <=16384).
+        CHECK_COND(plan.cost.total_passes == batch_passes);
+        CHECK_COND(plan.cost.total_passes == 2);
+        CHECK_COND(plan.cost.total_real_tokens == 2500);
+    }
+
+    // 2. Uneven GLM-5.3 packing minimizes passes using subset selection and trailing-pad ubatches.
+    {
+        // (a) s0=2500, s1=600 at n_batch_max=2048 -> 2 passes (vs 3 sequential: [2048,1024] + [452,600] or [1476,0] + [1024,600]).
+        server_prefill_plan_input in;
+        in.n_batch_max = 2048;
+        in.slots = {
+            make_slot(0, 2500, 0, 0, -1, false, false),
+            make_slot(1,  600, 0, 0, -1, false, false),
+        };
+        const auto plan = server_prefill_plan_solve(in, oracle_glm5);
+        verify_plan_invariants(in, plan, oracle_glm5);
+        CHECK_COND(plan.cost.total_passes == 2);
+        const auto & last = plan.steps.back();
+        CHECK_COND(last.type == SERVER_PREFILL_STEP_BATCH);
+        CHECK_COND(last.slot_idxs.size() == 2);
+        CHECK_COND(last.need_output);
+    }
+    {
+        // (b) s0=800, s1=600 at n_batch_max=2048 -> 1 padded pass (k=2 cap=1024 covers both).
+        server_prefill_plan_input in;
+        in.n_batch_max = 2048;
+        in.slots = {
+            make_slot(0, 800, 0, 0, -1, false, false),
+            make_slot(1, 600, 0, 0, -1, false, false),
+        };
+        const auto plan = server_prefill_plan_solve(in, oracle_glm5);
+        verify_plan_invariants(in, plan, oracle_glm5);
+        CHECK_COND(plan.cost.total_passes == 1);
+        CHECK_COND(plan.steps.size() == 1);
+        CHECK_COND(plan.steps[0].slot_idxs.size() == 2);
+        CHECK_COND(plan.steps[0].need_output);
+    }
+
+    // 3. Shared-prefix DEDUP_COPY with free_ckpt across K=4 slots.
+    {
+        server_prefill_plan_input in;
+        in.n_batch_max = 2048;
+        for (int i = 0; i < 4; ++i) {
+            auto s = make_slot(i, 4200 + 50 * i, 0, 0, 1500, false, false);
+            s.free_ckpt = true;
+            in.slots.push_back(s);
+        }
+        in.shared_prefix.assign(4, std::vector<int32_t>(4, 4000));
+        for (int i = 0; i < 4; ++i) {
+            in.shared_prefix[i][i] = 4200 + 50 * i - 1;
+        }
+        const auto plan = server_prefill_plan_solve(in, oracle_glm5);
+        verify_plan_invariants(in, plan, oracle_glm5);
+        CHECK_COND(plan.used_dedup);
+        // Leader processes 4000 tokens in 2 passes (1500 + ckpt + 2500/2048 -> 3 passes) + DEDUP_COPY + 1 synced tail pass.
+        CHECK_COND(plan.cost.total_real_tokens < 4200 * 4);
+    }
+
+    std::printf("  [PASS] GLM-5.3 planner feature tests\n");
+}
+
 } // namespace
 
 int main() {
     test_brute_force_small_cases();
     test_dsv41_planner_features();
     test_ced_sync_and_regressions();
+    test_glm5_planner_features();
     std::printf("ALL server-prefill-plan tests passed.\n");
     return 0;
 }
