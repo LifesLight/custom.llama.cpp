@@ -636,6 +636,66 @@ struct common_spec_adaptive {
         return NEXT_STOP;
     }
 
+    // joint sequential decision for K > 1 autoregressive drafters (MTP) sharing one batch
+    next_t next_joint(std::vector<draft_run> & runs, const std::vector<float> & confs) {
+        const int K = (int) runs.size();
+        GGML_ASSERT((int) confs.size() == K);
+        if (K <= 0) {
+            return NEXT_STOP;
+        }
+        if (K == 1) {
+            return next(runs[0], confs[0]);
+        }
+
+        int min_cap = n_max;
+        for (int i = 0; i < K; ++i) {
+            min_cap = std::min(min_cap, runs[i].cap);
+        }
+        const int n_keep = runs[0].n_keep;
+        if (n_keep >= min_cap || n_keep >= n_max) {
+            return NEXT_STOP;
+        }
+
+        std::vector<double> p_next(K);
+        double sum_p = 0.0;
+
+        auto it = lat_batch.find(K);
+        if (it == lat_batch.end() || !it->second.warm(n_warmup)) {
+            for (int i = 0; i < K; ++i) {
+                const double a = acc_mean(confs[i], runs[i].n_keep, runs[i].temp);
+                p_next[i] = runs[i].p_all * a;
+                sum_p += p_next[i];
+            }
+            if (sum_p / K < p_warm) {
+                return NEXT_STOP;
+            }
+        } else {
+            const auto & lm = it->second;
+            double avg_ctxk = 0.0;
+            for (int i = 0; i < K; ++i) {
+                avg_ctxk += runs[i].ctx_k;
+            }
+            avg_ctxk /= K;
+            const double rate = lm.current_rate(avg_ctxk, n_max, K);
+            const double dt = std::max(0.0, lm.cost_lcb_beta(n_keep + 1, avg_ctxk, beta_lat) - lm.cost_lcb_beta(n_keep, avg_ctxk, beta_lat));
+            for (int i = 0; i < K; ++i) {
+                const double a = acc_ucb(confs[i], runs[i].n_keep, runs[i].temp);
+                p_next[i] = runs[i].p_all * a;
+                sum_p += p_next[i];
+            }
+            if (sum_p <= rate * dt) {
+                return NEXT_STOP;
+            }
+        }
+
+        for (int i = 0; i < K; ++i) {
+            runs[i].p_all = p_next[i];
+            runs[i].sum  += p_next[i];
+            runs[i].n_keep++;
+        }
+        return NEXT_KEEP;
+    }
+
     // global block selection for parallel drafters (DSpark)
     int choose_block(draft_run & r, const std::vector<float> & confs) {
         const int n = std::min((int) confs.size(), n_max);
