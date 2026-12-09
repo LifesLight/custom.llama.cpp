@@ -528,6 +528,8 @@ private:
     // steps of kv_grow_step cells, a new prompt gives back the others. 0 = off
     uint32_t kv_grow_step    = 0;
     uint32_t kv_grow_ahead   = 64;
+    // the mapped cells the current reservation planned for (outside the prompt workspace of ubatch_auto), 0 = all
+    uint32_t sched_res_cap   = 0;
     uint32_t kv_cap_pending  = 0; // mapped once the workspace (and the GPU tier) made room
     uint32_t kv_used_last    = 0; // cells in use at the previous batch: fewer starts a new prompt
     std::vector<uint32_t> kv_cap_pending_seqs;

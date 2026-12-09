@@ -1315,6 +1315,10 @@ bool llama_context::sched_reserve_for_batch(uint32_t n_tokens, bool media, bool 
         n_tokens <= sched_decode_workspace*std::max(1u, n_seqs);
     if (!startup_probe) {
         kv_grow(n_grow, small);
+        // the graphs were reserved for fewer mapped cells than the batch can attend to now
+        if (sched_res_cap > 0 && memory->get_cap() > sched_res_cap) {
+            sched_need_reserve = true;
+        }
     }
     if (!small) {
         moe_hot_attempted = false;
@@ -1685,6 +1689,12 @@ void llama_context::sched_reserve() {
 
     // ubatch_auto: the graphs of the prompt workspace attend to the cells the prompt needs, not to the full context
     uint32_t n_cells_res = ub_sel ? ubatch_need : 0;
+    // the other workspaces (decode, a draft context) attend to the cells a sparse KV cache maps (LLAMA_KV_GROW), and
+    // are reserved again when it maps more: -c costs them nothing until the context is used
+    sched_res_cap = 0;
+    if (!ub_sel && memory && memory->is_sparse() && memory->get_cap() < cparams.n_ctx) {
+        n_cells_res = sched_res_cap = memory->get_cap();
+    }
     std::optional<llama_memory_reserve_scope> reserve_scope;
     reserve_scope.emplace(n_cells_res);
 
