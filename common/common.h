@@ -1377,6 +1377,9 @@ struct common_prompt_checkpoint {
     // (e.g. eagle3's deferred-boundary g_embd row)
     std::vector<uint8_t> data_spec;
 
+    // (optional) the file of the checkpoint on the server's disk cache: without data, the state is read from it
+    std::string file;
+
     size_t size() const;
 
     bool empty() const;

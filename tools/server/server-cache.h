@@ -24,9 +24,17 @@ public:
     bool save(const std::string & cache_key, const server_prompt & prompt, llama_pos pos_min, int32_t n_swa, uint64_t reserve_bytes,
               const std::function<bool(const std::string &)> & write_state, uint32_t swa_rollback_win = 0);
 
+    // read_state gets the state file and the prompt of the entry, whose checkpoints name their files on the pool
     bool load(const std::string & cache_key, const server_tokens & input, size_t n_ctx, bool has_mtmd,
               int32_t n_swa, size_t n_checkpoints, size_t min_reuse, size_t n_reusable,
-              const std::function<bool(const std::string &)> & read_state, uint32_t swa_rollback_win = 0);
+              const std::function<bool(const std::string &, const server_prompt &)> & read_state, uint32_t swa_rollback_win = 0);
+
+    // A context checkpoint is an entry of its own, named by its key and the tokens before it, so an equal checkpoint
+    // (the same system prompt in another chat) is written once. The slot snapshots list the checkpoint entries they
+    // resume from instead of holding their data, and keep them in use (LRU). Returns the checkpoint file, empty if it
+    // could not be written. Safe to call from another thread than save() and load().
+    std::string save_checkpoint(const std::string & cache_key, const std::vector<char> & prefix, uint64_t bytes,
+              const std::function<bool(const std::string &)> & write);
 
     uint64_t limit() const { return limit_bytes; }
 

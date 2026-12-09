@@ -226,6 +226,18 @@ void cache_touch(const fs::path & entry) {
     fs::last_write_time(entry / "meta.json", fs::file_time_type::clock::now());
 }
 
+constexpr const char * CACHE_CKPT_FILE = "ckpt.bin";
+
+// the checkpoint entries a snapshot resumes from stay in use with it
+void cache_touch_checkpoints(const server_prompt & prompt) {
+    for (const auto & checkpoint : prompt.checkpoints) {
+        if (!checkpoint->file.empty()) {
+            std::error_code ec;
+            fs::last_write_time(fs::u8path(checkpoint->file).parent_path() / "meta.json", fs::file_time_type::clock::now(), ec);
+        }
+    }
+}
+
 // A single-sequence state save leaves out the SWA-masked cells (llama_kv_cache::state_write), so a restored
 // state starts n_swa positions before its last one, not at the pos_min the live slot had when it was saved.
 llama_pos cache_restored_pos_min(const server_prompt & prompt, llama_pos pos_min, int32_t n_swa) {
@@ -264,6 +276,15 @@ server_prompt cache_read_prompt(const fs::path & entry, const json & meta, size_
         checkpoint->n_tokens = item.at(0).get<int64_t>();
         checkpoint->pos_min  = item.at(1).get<llama_pos>();
         checkpoint->pos_max  = item.at(2).get<llama_pos>();
+        if (item.size() > 3) {
+            // a checkpoint entry of the pool: a snapshot that lost it resumes from its other checkpoints
+            const auto name = item.at(3).get<std::string>();
+            const auto file = entry.parent_path() / name / CACHE_CKPT_FILE;
+            if (!cache_entry_name(name) || !cache_regular(file) || !cache_regular(entry.parent_path() / name / "meta.json")) {
+                continue;
+            }
+            checkpoint->file = file.u8string();
+        }
         if (checkpoint->n_tokens < 0 || (uint64_t) checkpoint->n_tokens > n_tokens ||
                 checkpoint->pos_min < 0 || checkpoint->pos_max < checkpoint->pos_min ||
                 checkpoint->pos_max == std::numeric_limits<llama_pos>::max()) {
@@ -546,8 +567,14 @@ bool server_disk_cache::save(const std::string & cache_key, const server_prompt 
         }
         json checkpoints = json::array();
         for (const auto & checkpoint : prompt.checkpoints) {
-            checkpoints.push_back(json::array({checkpoint->n_tokens, checkpoint->pos_min, checkpoint->pos_max}));
+            if (checkpoint->file.empty()) {
+                checkpoints.push_back(json::array({checkpoint->n_tokens, checkpoint->pos_min, checkpoint->pos_max}));
+            } else {
+                checkpoints.push_back(json::array({checkpoint->n_tokens, checkpoint->pos_min, checkpoint->pos_max,
+                    fs::u8path(checkpoint->file).parent_path().filename().u8string()}));
+            }
         }
+        cache_touch_checkpoints(prompt);
         cache_write_json(entry / "meta.json.tmp", {
             {"version", CACHE_VERSION}, {"cache_key", cache_key},
             {"n_tokens", prompt.tokens.size()}, {"pos_min", pos_min}, {"checkpoints", checkpoints},
@@ -566,8 +593,10 @@ bool server_disk_cache::save(const std::string & cache_key, const server_prompt 
             // A continuation replaces older snapshots only when it can still resume them.
             for (const auto & item : fs::directory_iterator(root)) {
                 const auto older = item.path();
+                // (the checkpoint entries it used stay, the new snapshot or the LRU decides on them)
                 if (older == entry || !cache_entry_name(older.filename().u8string()) ||
-                        !fs::is_directory(item.symlink_status()) || !cache_regular(older / "meta.json")) {
+                        !fs::is_directory(item.symlink_status()) || !cache_regular(older / "meta.json") ||
+                        !cache_regular(older / "state.bin")) {
                     continue;
                 }
                 try {
@@ -613,9 +642,10 @@ bool server_disk_cache::save(const std::string & cache_key, const server_prompt 
 
 bool server_disk_cache::load(const std::string & cache_key, const server_tokens & input, size_t n_ctx, bool has_mtmd,
                              int32_t n_swa, size_t n_checkpoints, size_t min_reuse, size_t n_reusable,
-                             const std::function<bool(const std::string &)> & read_state, uint32_t swa_rollback_win) {
+                             const std::function<bool(const std::string &, const server_prompt &)> & read_state, uint32_t swa_rollback_win) {
     const fs::path root = fs::u8path(path);
     fs::path best;
+    server_prompt best_prompt;
     const size_t n_live_eff = n_reusable;
     size_t best_eff = 0;
     size_t best_reuse = 0;
@@ -648,15 +678,16 @@ bool server_disk_cache::load(const std::string & cache_key, const server_tokens 
                         }
                         continue;
                     }
-                    const auto prompt = cache_read_prompt(entry, meta, n_ctx, has_mtmd, n_checkpoints);
+                    auto prompt = cache_read_prompt(entry, meta, n_ctx, has_mtmd, n_checkpoints);
                     const llama_pos pos_min = cache_restored_pos_min(prompt, meta.at("pos_min").get<llama_pos>(), n_swa);
                     const size_t reuse = server_cache_reusable(prompt, input, pos_min, n_swa, swa_rollback_win);
                     const size_t eff   = server_cache_effective_reuse(prompt, input, pos_min, n_swa, swa_rollback_win);
                     if (eff > n_live_eff && eff >= min_reuse &&
                             (best.empty() || eff > best_eff || (eff == best_eff && reuse > best_reuse))) {
-                        best       = entry;
-                        best_reuse = reuse;
-                        best_eff   = eff;
+                        best        = entry;
+                        best_reuse  = reuse;
+                        best_eff    = eff;
+                        best_prompt = std::move(prompt);
                     }
                 } catch (const std::exception & error) {
                     SRV_WRN("ignoring disk cache entry '%s': %s\n", entry.filename().u8string().c_str(), error.what());
@@ -670,8 +701,9 @@ bool server_disk_cache::load(const std::string & cache_key, const server_tokens 
                 return false;
             }
             cache_touch(best);
+            cache_touch_checkpoints(best_prompt);
         }
-        if (!read_state((best / "state.bin").u8string())) {
+        if (!read_state((best / "state.bin").u8string(), best_prompt)) {
             // The header and size were valid, so this may be a transient or configuration-specific
             // failure (KV space, allocation, a changed cache layout). Keep the snapshot for a later
             // run, but do not re-read it for every request in this process. LRU eviction removes
@@ -686,5 +718,65 @@ bool server_disk_cache::load(const std::string & cache_key, const server_tokens 
     } catch (const std::exception & error) {
         SRV_WRN("disk cache restore failed: %s\n", error.what());
         return false;
+    }
+}
+
+std::string server_disk_cache::save_checkpoint(const std::string & cache_key, const std::vector<char> & prefix, uint64_t bytes,
+                                               const std::function<bool(const std::string &)> & write) {
+    const fs::path root = fs::u8path(path);
+    fs::path entry;
+    std::unique_ptr<cache_lock> entry_lock;
+    try {
+        const auto identity = cache_key + ":ckpt:" + hash_sha256_hex(prefix.data(), prefix.size());
+        entry = root / hash_sha256_hex(identity.data(), identity.size());
+        const fs::path file = entry / CACHE_CKPT_FILE;
+        bytes += 4096;
+        {
+            cache_lock lock(root / ".lock");
+            if (fs::exists(entry)) {
+                if (cache_regular(entry / "meta.json") && cache_regular(file)) {
+                    cache_touch(entry);
+                    return file.u8string();
+                }
+                // being written (this checkpoint of another slot), or abandoned
+                cache_lock abandoned(entry / ".lock", false);
+                if (!abandoned) {
+                    return "";
+                }
+                fs::remove_all(entry);
+            }
+            if (!make_room(bytes)) {
+                SRV_WRN("%s", "disk cache pool has no room for a context checkpoint, skipping\n");
+                return "";
+            }
+            fs::create_directory(entry);
+            entry_lock = std::make_unique<cache_lock>(entry / ".lock");
+            cache_write_json(entry / "reservation.json", {{"bytes", bytes}});
+        }
+        if (!write(file.u8string())) {
+            throw std::runtime_error("cannot write the context checkpoint");
+        }
+        cache_sync_file(file);
+        cache_write_json(entry / "meta.json.tmp", {{"version", CACHE_VERSION}, {"cache_key", cache_key}, {"checkpoint", true}});
+        cache_sync_dir(entry);
+        cache_sync_dir(root);
+        {
+            cache_lock lock(root / ".lock");
+            fs::remove(entry / "reservation.json");
+            fs::rename(entry / "meta.json.tmp", entry / "meta.json");
+            cache_sync_dir(entry);
+        }
+        return file.u8string();
+    } catch (const std::exception & error) {
+        SRV_WRN("disk cache checkpoint save failed: %s\n", error.what());
+        if (entry_lock) {
+            try {
+                cache_lock lock(root / ".lock");
+                fs::remove_all(entry);
+            } catch (const std::exception & cleanup_error) {
+                SRV_WRN("disk cache cleanup failed: %s\n", cleanup_error.what());
+            }
+        }
+        return "";
     }
 }

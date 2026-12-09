@@ -1,7 +1,10 @@
 #include "server-context.h"
 #include "../../src/llama-ext.h" // staging API: llama_kv_grow_due
 #include <atomic>
+#include <condition_variable>
+#include <mutex>
 #include <thread>
+#include <unordered_set>
 #include "base64.hpp"
 #include "server-chat.h"
 #include "server-cache.h"
@@ -1240,6 +1243,7 @@ public:
     }
 
     ~server_context_impl() {
+        ckpt_writer_stop();
         if (!sleeping) {
             // destroy() is already called when entering sleeping state
             // we don't call it again here to avoid double free
@@ -1337,6 +1341,22 @@ private:
     std::unique_ptr<server_prompt_cache> prompt_cache;
     std::unique_ptr<server_disk_cache> disk_cache;
     std::string disk_model_key;
+
+    // the context checkpoints go to the disk cache on a thread of their own, the prompt does not wait for them. A
+    // checkpoint stays in RAM until it is written, then the slot keeps it as its file (ckpt_drain())
+    struct ckpt_job {
+        std::shared_ptr<const common_prompt_checkpoint> ckpt;
+        std::string       key;
+        std::vector<char> prefix; // the tokens before the checkpoint, its name on the disk cache
+    };
+    std::thread             ckpt_thread;
+    std::mutex              ckpt_mtx;
+    std::condition_variable ckpt_cv;
+    std::deque<ckpt_job>    ckpt_jobs;  // guarded by ckpt_mtx
+    std::vector<std::pair<std::shared_ptr<const common_prompt_checkpoint>, std::string>> ckpt_done; // guarded by ckpt_mtx
+    int32_t                 ckpt_busy = 0;     // guarded by ckpt_mtx
+    bool                    ckpt_stop = false; // guarded by ckpt_mtx
+    std::unordered_set<const common_prompt_checkpoint *> ckpt_pending; // main thread
 
     // kv_append handles whose slot state was moved to the disk cache: the packed tokens of the state, see
     // keep_kv_handle_on_disk(). The newest 64 are kept; a kv_append on one runs as a prompt that the disk cache resumes
@@ -2370,7 +2390,9 @@ private:
             params_base.cache_idle_slots = false;
             prompt_cache.reset();
             try {
+                ckpt_writer_stop();
                 disk_cache = std::make_unique<server_disk_cache>(params_base.cache_disk_path, params_base.cache_disk_bytes);
+                ckpt_writer_start();
                 disk_model_key = server_cache_model_key(params_base, ctx_tgt);
                 SRV_INF("disk cache pool: '%s', limit %.3f GiB\n", params_base.cache_disk_path.c_str(), disk_cache->limit() / (1024.0 * 1024.0 * 1024.0));
             } catch (const std::exception & error) {
@@ -3531,6 +3553,131 @@ private:
         llama_monitor_emit(ctx_tgt, &ev);
     }
 
+    void ckpt_writer_start() {
+        ckpt_stop = false;
+        ckpt_thread = std::thread([this]() {
+            while (true) {
+                ckpt_job job;
+                {
+                    std::unique_lock<std::mutex> lock(ckpt_mtx);
+                    ckpt_cv.wait(lock, [&]() { return ckpt_stop || !ckpt_jobs.empty(); });
+                    if (ckpt_jobs.empty()) {
+                        return;
+                    }
+                    job = std::move(ckpt_jobs.front());
+                    ckpt_jobs.pop_front();
+                    ++ckpt_busy;
+                }
+                const auto & cur = *job.ckpt;
+                const std::string file = disk_cache->save_checkpoint(job.key, job.prefix, cur.size(), [&](const std::string & path) {
+                    std::ofstream ofs(path, std::ios::binary | std::ios::trunc);
+                    size_t n = 0;
+                    ckpt_write_file(ofs, cur, n);
+                    ofs.close();
+                    return (bool) ofs;
+                });
+                {
+                    std::lock_guard<std::mutex> lock(ckpt_mtx);
+                    ckpt_done.emplace_back(std::move(job.ckpt), file);
+                    --ckpt_busy;
+                }
+                ckpt_cv.notify_all();
+            }
+        });
+    }
+
+    void ckpt_writer_stop() {
+        if (!ckpt_thread.joinable()) {
+            return;
+        }
+        {
+            std::lock_guard<std::mutex> lock(ckpt_mtx);
+            ckpt_stop = true;
+        }
+        ckpt_cv.notify_all();
+        ckpt_thread.join();
+        ckpt_drain(false);
+    }
+
+    // a checkpoint of the slot without a file goes to the disk cache
+    void ckpt_queue_write(const server_slot & slot, const std::shared_ptr<const common_prompt_checkpoint> & ckpt) {
+        if (!ckpt_thread.joinable() || slot.disk_cache_key.empty() || !ckpt->file.empty() || ckpt->data_tgt.empty() ||
+                ckpt_pending.count(ckpt.get())) {
+            return;
+        }
+        ckpt_job job;
+        try {
+            server_tokens prefix = slot.prompt.tokens.clone();
+            prefix.keep_first(ckpt->n_tokens);
+            job.prefix = prefix.serialize();
+        } catch (const std::exception & error) {
+            SLT_WRN(slot, "context checkpoint not saved to the disk cache: %s\n", error.what());
+            return;
+        }
+        job.ckpt = ckpt;
+        job.key  = slot.disk_cache_key;
+        ckpt_pending.insert(ckpt.get());
+        {
+            std::lock_guard<std::mutex> lock(ckpt_mtx);
+            ckpt_jobs.push_back(std::move(job));
+        }
+        ckpt_cv.notify_all();
+    }
+
+    // the written checkpoints leave RAM: the slots keep them as their file. wait: until no write is left
+    void ckpt_drain(bool wait) {
+        decltype(ckpt_done) done;
+        {
+            std::unique_lock<std::mutex> lock(ckpt_mtx);
+            if (wait) {
+                ckpt_cv.wait(lock, [&]() { return ckpt_jobs.empty() && ckpt_busy == 0; });
+            }
+            done.swap(ckpt_done);
+        }
+        for (auto & [old, file] : done) {
+            ckpt_pending.erase(old.get());
+            if (file.empty()) {
+                continue;
+            }
+            auto ck = std::make_shared<common_prompt_checkpoint>();
+            ck->n_tokens = old->n_tokens;
+            ck->id_task  = old->id_task;
+            ck->pos_min  = old->pos_min;
+            ck->pos_max  = old->pos_max;
+            ck->file     = file;
+            for (auto & slot : slots) {
+                for (auto & cur : slot.prompt.checkpoints) {
+                    if (cur == old) {
+                        cur = ck;
+                    }
+                }
+            }
+        }
+    }
+
+    // restores a context checkpoint of the slot, from RAM or from its file on the disk cache
+    bool ckpt_restore(server_slot & slot, const common_prompt_checkpoint & ckpt) {
+        common_prompt_checkpoint tmp;
+        const common_prompt_checkpoint * cur = &ckpt;
+        if (ckpt.data_tgt.empty()) {
+            std::ifstream ifs(ckpt.file, std::ios::binary | std::ios::ate);
+            const size_t n_avail = ifs ? (size_t) ifs.tellg() : 0;
+            size_t n_read = 0;
+            if (ckpt.file.empty() || !ifs || !ifs.seekg(0) || !ckpt_read_file(ifs, tmp, n_avail, n_read) ||
+                    tmp.n_tokens != ckpt.n_tokens || tmp.pos_max != ckpt.pos_max || tmp.data_tgt.empty()) {
+                SLT_WRN(slot, "cannot read the context checkpoint '%s'\n", ckpt.file.c_str());
+                return false;
+            }
+            cur = &tmp;
+        }
+        if (!cur->load_tgt(ctx_tgt, slot.id, LLAMA_STATE_SEQ_FLAGS_PARTIAL_ONLY) ||
+            !cur->load_dft(ctx_dft, slot.id, LLAMA_STATE_SEQ_FLAGS_PARTIAL_ONLY)) {
+            return false;
+        }
+        common_speculative_set_state(spec.get(), slot.id, cur->data_spec);
+        return true;
+    }
+
     void create_checkpoint(server_slot & slot, const int64_t n_tokens_cur, llama_pos pos_min, llama_pos pos_max) {
         const int id_task = slot.task->id;
 
@@ -3599,6 +3746,7 @@ private:
 
         monitor_state(slot.id, 0, t_ckpt_us, (int32_t) cur.n_tokens, cur.size());
         slot.prompt.checkpoints.push_back(std::move(ckpt));
+        ckpt_queue_write(slot, slot.prompt.checkpoints.back());
 
         SLT_TRC(slot,
                 "created context checkpoint %d of %d (pos_min = %d, pos_max = %d, n_tokens = %" PRId64 ", size = %.3f MiB)\n",
@@ -3826,6 +3974,56 @@ private:
         }
     }
 
+    // one checkpoint of the appendix (a checkpoint on the disk cache: its data is read from its file)
+    static bool ckpt_write_one(std::ofstream & ofs, const common_prompt_checkpoint & ckpt, size_t & n_written) {
+        common_prompt_checkpoint tmp;
+        const common_prompt_checkpoint * cur = &ckpt;
+        if (ckpt.data_tgt.empty() && !ckpt.file.empty()) {
+            std::ifstream ifs(ckpt.file, std::ios::binary | std::ios::ate);
+            const size_t n_avail = ifs ? (size_t) ifs.tellg() : 0;
+            size_t n_read = 0;
+            if (!ifs || !ifs.seekg(0) || !ckpt_read_file(ifs, tmp, n_avail, n_read)) {
+                return false;
+            }
+            cur = &tmp;
+        }
+        ckpt_write(ofs, &cur->n_tokens, sizeof(cur->n_tokens), n_written);
+        ckpt_write(ofs, &cur->pos_min,  sizeof(cur->pos_min),  n_written);
+        ckpt_write(ofs, &cur->pos_max,  sizeof(cur->pos_max),  n_written);
+        ckpt_write_buf(ofs, cur->data_tgt,  n_written);
+        ckpt_write_buf(ofs, cur->data_dft,  n_written);
+        ckpt_write_buf(ofs, cur->data_spec, n_written);
+        return true;
+    }
+
+    static bool ckpt_read_one(std::ifstream & ifs, common_prompt_checkpoint & cur, size_t n_avail, size_t & n_read) {
+        return ckpt_read(ifs, &cur.n_tokens, sizeof(cur.n_tokens), n_read) &&
+               ckpt_read(ifs, &cur.pos_min,  sizeof(cur.pos_min),  n_read) &&
+               ckpt_read(ifs, &cur.pos_max,  sizeof(cur.pos_max),  n_read) &&
+               ckpt_read_buf(ifs, cur.data_tgt,  n_avail, n_read) &&
+               ckpt_read_buf(ifs, cur.data_dft,  n_avail, n_read) &&
+               ckpt_read_buf(ifs, cur.data_spec, n_avail, n_read);
+    }
+
+    // the file of a checkpoint on the disk cache: an appendix of one checkpoint
+    static void ckpt_write_file(std::ofstream & ofs, const common_prompt_checkpoint & cur, size_t & n_written) {
+        const uint32_t magic   = SLOT_CKPT_MAGIC;
+        const uint32_t version = SLOT_CKPT_VERSION;
+        const uint32_t count   = 1;
+        ckpt_write(ofs, &magic,   sizeof(magic),   n_written);
+        ckpt_write(ofs, &version, sizeof(version), n_written);
+        ckpt_write(ofs, &count,   sizeof(count),   n_written);
+        ckpt_write_one(ofs, cur, n_written);
+    }
+
+    static bool ckpt_read_file(std::ifstream & ifs, common_prompt_checkpoint & cur, size_t n_avail, size_t & n_read) {
+        uint32_t magic = 0, version = 0, count = 0;
+        return ckpt_read(ifs, &magic, sizeof(magic), n_read) && magic == SLOT_CKPT_MAGIC &&
+               ckpt_read(ifs, &version, sizeof(version), n_read) && version == SLOT_CKPT_VERSION &&
+               ckpt_read(ifs, &count, sizeof(count), n_read) && count == 1 &&
+               ckpt_read_one(ifs, cur, n_avail, n_read);
+    }
+
     // returns false if the appendix could not be written completely
     bool save_slot_checkpoints(const std::string & filepath, const server_slot & slot, size_t & n_written) const {
         n_written = 0;
@@ -3843,17 +4041,12 @@ private:
         ckpt_write(ofs, &magic,   sizeof(magic),   n_written);
         ckpt_write(ofs, &version, sizeof(version), n_written);
         ckpt_write(ofs, &count,   sizeof(count),   n_written);
+        bool ok = true;
         for (const auto & ckpt : slot.prompt.checkpoints) {
-            const auto & cur = *ckpt;
-            ckpt_write(ofs, &cur.n_tokens, sizeof(cur.n_tokens), n_written);
-            ckpt_write(ofs, &cur.pos_min,  sizeof(cur.pos_min),  n_written);
-            ckpt_write(ofs, &cur.pos_max,  sizeof(cur.pos_max),  n_written);
-            ckpt_write_buf(ofs, cur.data_tgt,  n_written);
-            ckpt_write_buf(ofs, cur.data_dft,  n_written);
-            ckpt_write_buf(ofs, cur.data_spec, n_written);
+            ok = ok && ckpt_write_one(ofs, *ckpt, n_written);
         }
         ofs.flush();
-        if (!ofs) {
+        if (!ok || !ofs) {
             SLT_WRN(slot, "failed to append context checkpoints to '%s' - the appendix is incomplete\n", filepath.c_str());
             return false;
         }
@@ -3887,12 +4080,7 @@ private:
             auto ckpt = std::make_shared<common_prompt_checkpoint>();
             auto & cur = *ckpt;
             cur.id_task = -1; // not created by a task - marks a checkpoint restored from a slot file
-            if (!ckpt_read(ifs, &cur.n_tokens, sizeof(cur.n_tokens), n_read) ||
-                !ckpt_read(ifs, &cur.pos_min,  sizeof(cur.pos_min),  n_read) ||
-                !ckpt_read(ifs, &cur.pos_max,  sizeof(cur.pos_max),  n_read) ||
-                !ckpt_read_buf(ifs, cur.data_tgt,  n_avail, n_read) ||
-                !ckpt_read_buf(ifs, cur.data_dft,  n_avail, n_read) ||
-                !ckpt_read_buf(ifs, cur.data_spec, n_avail, n_read)) {
+            if (!ckpt_read_one(ifs, cur, n_avail, n_read)) {
                 SLT_WRN(slot, "truncated context checkpoint appendix in '%s' - ignored\n", filepath.c_str());
                 return 0;
             }
@@ -4003,7 +4191,8 @@ private:
         return n_read;
     }
 
-    size_t save_slot_file(const server_slot & slot, const std::string & filepath, const std::vector<char> & packed) const {
+    // with_ckpts: the checkpoints go along (the disk cache keeps them as entries of their own)
+    size_t save_slot_file(const server_slot & slot, const std::string & filepath, const std::vector<char> & packed, bool with_ckpts = true) const {
         const int64_t t_mon_us = llama_monitor_now_us();
         GGML_ASSERT(packed.size() % sizeof(llama_token) == 0);
         const size_t nwrite = llama_state_seq_save_file(
@@ -4014,7 +4203,7 @@ private:
         }
 
         size_t nwrite_ckpt = 0;
-        if (!save_slot_checkpoints(filepath, slot, nwrite_ckpt)) {
+        if (with_ckpts && !save_slot_checkpoints(filepath, slot, nwrite_ckpt)) {
             throw std::runtime_error("Unable to save slot: incomplete context checkpoints");
         }
 
@@ -4067,12 +4256,18 @@ private:
         return nread + nread_ckpt + nread_dft;
     }
 
-    bool save_disk_slot(const server_slot & slot) const {
+    bool save_disk_slot(const server_slot & slot) {
         if (!disk_cache || !ctx_tgt || slot.disk_cache_key.empty() ||
                 slot.prompt.tokens.size() < (size_t) params_base.cache_disk_min_reuse) {
             return false;
         }
         try {
+            // the snapshot names its checkpoints on the disk cache, they are not written again: one that is not there
+            // yet (still being written, or restored with an older snapshot) is waited for
+            for (const auto & checkpoint : slot.prompt.checkpoints) {
+                ckpt_queue_write(slot, checkpoint);
+            }
+            ckpt_drain(true);
             const auto pos_min = llama_memory_seq_pos_min(llama_get_memory(ctx_tgt), slot.id);
             if (pos_min < 0) {
                 return false;
@@ -4085,14 +4280,11 @@ private:
             if (ctx_dft) {
                 reserve += llama_state_seq_get_size_ext(ctx_dft, slot.id, LLAMA_STATE_SEQ_FLAGS_NONE);
             }
-            for (const auto & checkpoint : slot.prompt.checkpoints) {
-                reserve += checkpoint->size() + 128;
-            }
             std::vector<uint8_t> spec_data;
             common_speculative_get_state(spec.get(), slot.id, spec_data);
             reserve += spec_data.size() + (1ull << 20);
             return disk_cache->save(slot.disk_cache_key, slot.prompt, pos_min, n_swa_reuse, reserve, [&](const std::string & filepath) {
-                return save_slot_file(slot, filepath, slot.prompt.tokens.serialize()) != 0;
+                return save_slot_file(slot, filepath, slot.prompt.tokens.serialize(), /* with_ckpts */ false) != 0;
             }, llama_dsv4_swa_rollback_window(ctx_tgt));
         } catch (const std::exception & error) {
             SLT_WRN(slot, "disk cache snapshot failed: %s\n", error.what());
@@ -4100,7 +4292,7 @@ private:
         }
     }
 
-    void flush_disk_cache() const {
+    void flush_disk_cache() {
         if (!disk_cache || !ctx_tgt) {
             return;
         }
@@ -4147,9 +4339,19 @@ private:
         slot.disk_cache_key = key;
         slot.lora = adapters;
         disk_cache->load(key, task.tokens, slot.n_ctx, mctx != nullptr, n_swa_reuse, params_base.n_ctx_checkpoints,
-            params_base.cache_disk_min_reuse, n_live_eff, [&](const std::string & filepath) {
+            params_base.cache_disk_min_reuse, n_live_eff, [&](const std::string & filepath, const server_prompt & meta) {
                 try {
                     restore_slot_file(slot, filepath);
+                    // a snapshot without the appendix: its checkpoints are entries of the disk cache
+                    if (slot.prompt.checkpoints.empty()) {
+                        for (const auto & ckpt : meta.checkpoints) {
+                            if (!ckpt->file.empty()) {
+                                auto ck = std::make_shared<common_prompt_checkpoint>(*ckpt);
+                                ck->id_task = -1;
+                                slot.prompt.checkpoints.push_back(std::move(ck));
+                            }
+                        }
+                    }
                     // the restored state was processed with the adapters of its key
                     slot.prompt.lora = adapters;
                     return true;
@@ -4743,6 +4945,7 @@ private:
     }
 
     void update_slots() {
+        ckpt_drain(false);
         suspend_gpu_if_idle();
         if (gpu_suspended) {
             return;
@@ -5297,15 +5500,13 @@ private:
                 if (reuse.ckpt) {
                     const auto & cur = *reuse.ckpt;
                     const int64_t t_rest_us = llama_monitor_now_us();
-                    if (!cur.load_tgt(ctx_tgt, slot.id, LLAMA_STATE_SEQ_FLAGS_PARTIAL_ONLY) ||
-                        !cur.load_dft(ctx_dft, slot.id, LLAMA_STATE_SEQ_FLAGS_PARTIAL_ONLY)) {
-                        if (cur.id_task != -1) {
+                    if (!ckpt_restore(slot, cur)) {
+                        if (cur.id_task != -1 && !cur.data_tgt.empty()) {
                             GGML_ABORT("failed to restore context checkpoint\n");
                         }
-                        SLT_WRN(slot, "%s", "failed to load context checkpoint restored from a slot file\n");
+                        SLT_WRN(slot, "%s", "failed to load context checkpoint restored from a slot file or the disk cache\n");
                         reuse = {};
                     } else {
-                        common_speculative_set_state(spec.get(), slot.id, cur.data_spec);
                         monitor_state(slot.id, 1, t_rest_us, (int32_t) cur.n_tokens, cur.size());
                         SLT_TRC(slot, "restored context checkpoint (pos_min = %d, pos_max = %d, n_tokens = %" PRId64 ", n_past = %d, size = %.3f MiB)\n",
                                 cur.pos_min, cur.pos_max, cur.n_tokens, reuse.n_past, (float) cur.size() / 1024 / 1024);
@@ -6361,19 +6562,13 @@ private:
                     const auto first_user_pos = spans.first_user_message_pos();
                     const bool dsv4_sys_ckpt  = dsv4_swa && do_checkpoint && first_user_pos > 16;
 
-                    // recurrent models checkpoint at the start of the prompt batches, where it is free, and break no batch
-                    // for it: only at the end of the system prompt, if the rest of the prompt takes no more batches
+                    // recurrent models checkpoint at the start of the prompt batches, where it is free, and break a batch
+                    // for it only at the end of the system prompt (as DS4.1), once: the next chat resumes there
                     const bool rs_ckpt = !dsv4_swa && do_checkpoint && rs_free_checkpoints();
                     int32_t rs_sys_break = -1;
                     if (rs_ckpt && first_user_pos > 16 && std::none_of(slot.prompt.checkpoints.begin(), slot.prompt.checkpoints.end(),
                             [&](const auto & ckpt) { return ckpt->n_tokens == first_user_pos; })) {
-                        const int64_t start = slot.prompt.n_tokens();
-                        const int64_t f     = first_user_pos - start;
-                        const int64_t r     = slot.task->n_tokens() - start;
-                        const int64_t u     = std::max(1, n_share);
-                        if (f > 0 && f < r && (f + u - 1)/u + (r - f + u - 1)/u <= (r + u - 1)/u) {
-                            rs_sys_break = first_user_pos;
-                        }
+                        rs_sys_break = first_user_pos;
                     }
 
                     const int32_t n_decision_first = slot.task->type == SERVER_TASK_TYPE_DECISION ? slot.task->decision.pos_first() : -1;
@@ -6783,13 +6978,10 @@ private:
                         if (cur.pos_max >= pos_abort || cur.n_tokens > (int64_t) slot.prompt.tokens.size()) {
                             continue;
                         }
-                        const bool ok_rest =
-                            cur.load_tgt(ctx_tgt, slot.id, LLAMA_STATE_SEQ_FLAGS_PARTIAL_ONLY) &&
-                            cur.load_dft(ctx_dft, slot.id, LLAMA_STATE_SEQ_FLAGS_PARTIAL_ONLY);
+                        const bool ok_rest = ckpt_restore(slot, cur);
                         if (ok_rest &&
                                 llama_memory_seq_rm(llama_get_memory(ctx_tgt), slot.id, cur.pos_max + 1, -1) &&
                                 (ctx_dft == nullptr || llama_memory_seq_rm(llama_get_memory(ctx_dft), slot.id, cur.pos_max + 1, -1))) {
-                            common_speculative_set_state(spec.get(), slot.id, cur.data_spec);
                             slot.prompt.tokens.keep_first(cur.n_tokens);
                             const llama_pos ckpt_pos_max = cur.pos_max;
                             for (auto cit = slot.prompt.checkpoints.begin(); cit != slot.prompt.checkpoints.end(); ) {
