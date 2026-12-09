@@ -67,6 +67,17 @@ struct llm_build_delta_net_base : public llm_graph_context {
             ggml_tensor *        b,
             ggml_tensor *        s,
             int                  il);
+
+    // rollback tape of the memory (llama_memory_recurrent::rs_tape): reads the states itself, s of the above is unused
+    ggml_tensor * build_recurrent_attn_tape(
+            llm_graph_input_rs * inp,
+            ggml_tensor *        ssm_states_all,
+            ggml_tensor *        q,
+            ggml_tensor *        k,
+            ggml_tensor *        v,
+            ggml_tensor *        g,
+            ggml_tensor *        b,
+            int                  il);
 };
 
 struct llm_build_lfm_base : public llm_graph_context {

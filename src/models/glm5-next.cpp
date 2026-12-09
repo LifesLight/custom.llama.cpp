@@ -854,9 +854,13 @@ ggml_tensor * llama_model_glm5_next::graph::build_kda_layer(
     beta = ggml_sigmoid(ctx0, beta);
     cb(beta, "kda_beta", il);
 
+    // with the rollback tape, build_recurrent_attn reads the states itself
     ggml_tensor * ssm_states_all = mctx_cur->get_s_l(il);
-    ggml_tensor * state = build_rs(inp_rs, ssm_states_all, hparams.n_embd_s(), n_seqs);
-    state = ggml_reshape_4d(ctx0, state, head_dim, head_dim, n_head_kda, n_seqs);
+    ggml_tensor * state = nullptr;
+    if (!mctx_cur->has_tape()) {
+        state = build_rs(inp_rs, ssm_states_all, hparams.n_embd_s(), n_seqs);
+        state = ggml_reshape_4d(ctx0, state, head_dim, head_dim, n_head_kda, n_seqs);
+    }
 
     // Match FLA l2 norm
     constexpr float l2_eps = 1e-6f;

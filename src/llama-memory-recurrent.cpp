@@ -26,7 +26,8 @@ llama_memory_recurrent::llama_memory_recurrent(
                  uint32_t   mem_size,
                  uint32_t   n_seq_max,
                  uint32_t   n_rs_seq,
-    const layer_filter_cb & filter) : hparams(model.hparams), n_seq_max(n_seq_max), ctxs_bufs(no_alloc) {
+    const layer_filter_cb & filter,
+                     bool   rs_tape) : hparams(model.hparams), n_seq_max(n_seq_max), ctxs_bufs(no_alloc) {
     const int32_t n_layer = hparams.n_layer();
 
     head = 0;
@@ -35,6 +36,12 @@ llama_memory_recurrent::llama_memory_recurrent(
 
     this->n_rs_seq = n_rs_seq;
     rs_idx.assign(n_seq_max, 0);
+
+    // the tape holds the inputs of the KDA delta net: k, v, the per-channel gate and beta of each token
+    this->rs_tape = rs_tape && n_rs_seq > 0;
+    if (rs_tape && hparams.n_embd_head_kda == 0) {
+        throw std::runtime_error("recurrent rollback tape requires KDA layers");
+    }
 
     cells.clear();
     cells.resize(mem_size);
@@ -52,8 +59,8 @@ llama_memory_recurrent::llama_memory_recurrent(
         auto it = ctx_map.find(buft);
         if (it == ctx_map.end()) {
             ggml_init_params params = {
-                // r and s per layer, plus the separate PLE conv row where the model has one
-                /*.mem_size   =*/ size_t((hparams.ple_conv_state() > 0 ? 3u : 2u)*n_layer*ggml_tensor_overhead()),
+                // r and s per layer, plus the separate PLE conv row where the model has one and the tape
+                /*.mem_size   =*/ size_t(4u*n_layer*ggml_tensor_overhead()),
                 /*.mem_buffer =*/ NULL,
                 /*.no_alloc   =*/ true,
             };
@@ -74,6 +81,7 @@ llama_memory_recurrent::llama_memory_recurrent(
     r_l.resize(n_layer);
     s_l.resize(n_layer);
     p_l.resize(n_layer);
+    t_l.resize(n_layer);
 
     for (int i = 0; i < n_layer; i++) {
         if (filter && !filter(i)) {
@@ -101,11 +109,20 @@ llama_memory_recurrent::llama_memory_recurrent(
 
         const uint32_t n_rows = mem_size * (1 + n_rs_seq);
         ggml_tensor * r = ggml_new_tensor_2d(ctx, type_r, hparams.n_embd_r(), n_rows);
-        ggml_tensor * s = ggml_new_tensor_2d(ctx, type_s, hparams.n_embd_s(), n_rows);
+        ggml_tensor * s = ggml_new_tensor_2d(ctx, type_s, hparams.n_embd_s(), this->rs_tape ? mem_size : n_rows);
         ggml_format_name(r, "cache_r_l%d", i);
         ggml_format_name(s, "cache_s_l%d", i);
         r_l[i] = r;
         s_l[i] = s;
+
+        if (this->rs_tape) {
+            // k, v, g [head_dim, n_head] and beta [n_head] of a token
+            const uint32_t d_inner = hparams.n_head(i) * hparams.n_embd_head_kda;
+            n_tape = 3*d_inner + hparams.n_head(i);
+            ggml_tensor * t = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, n_tape, n_rows);
+            ggml_format_name(t, "cache_tape_l%d", i);
+            t_l[i] = t;
+        }
 
         // the PLE history needs its own row: Meta must mirror it while the delta-net conv state next door stays split
         if (hparams.ple_conv_state() > 0 && hparams.is_ple(i)) {
@@ -125,6 +142,7 @@ llama_memory_recurrent::llama_memory_recurrent(
     if (is_empty()) {
         if (n_rs_seq > 0) {
             n_rs_seq = 0;
+            this->rs_tape = false;
             LLAMA_LOG_INFO("%s: disabling rollback snapshots because the memory module is empty\n", __func__);
         }
     }
@@ -133,12 +151,14 @@ llama_memory_recurrent::llama_memory_recurrent(
         const size_t memory_size_r = size_r_bytes();
         const size_t memory_size_s = size_s_bytes();
         const size_t memory_size_p = size_p_bytes();
+        const size_t memory_size_t = size_t_bytes();
 
-        LLAMA_LOG_INFO("%s: size = %7.2f MiB (%6u cells, %3d layers, %2u seqs %2u rs_seq), R (%s): %7.2f MiB, S (%s): %7.2f MiB, P (%s): %7.2f MiB\n", __func__,
-                (float)(memory_size_r + memory_size_s + memory_size_p) / (1024.0f * 1024.0f), mem_size, n_layer, n_seq_max, n_rs_seq,
+        LLAMA_LOG_INFO("%s: size = %7.2f MiB (%6u cells, %3d layers, %2u seqs %2u rs_seq), R (%s): %7.2f MiB, S (%s): %7.2f MiB, P (%s): %7.2f MiB, tape (f32): %7.2f MiB\n", __func__,
+                (float)(memory_size_r + memory_size_s + memory_size_p + memory_size_t) / (1024.0f * 1024.0f), mem_size, n_layer, n_seq_max, n_rs_seq,
                 ggml_type_name(type_r), (float)memory_size_r / (1024.0f * 1024.0f),
                 ggml_type_name(type_s), (float)memory_size_s / (1024.0f * 1024.0f),
-                ggml_type_name(type_r), (float)memory_size_p / (1024.0f * 1024.0f));
+                ggml_type_name(type_r), (float)memory_size_p / (1024.0f * 1024.0f),
+                (float)memory_size_t / (1024.0f * 1024.0f));
     }
 }
 
@@ -149,6 +169,9 @@ void llama_memory_recurrent::clear(bool data) {
         cells[i].src = -1;
         cells[i].tail = -1;
         cells[i].rs_max = 0;
+        cells[i].tape_n = 0;
+        cells[i].tape_keep = 0;
+        cells[i].n_replay = 0;
     }
 
     head = 0;
@@ -212,6 +235,10 @@ bool llama_memory_recurrent::seq_rm(llama_seq_id seq_id, llama_pos p0, llama_pos
                 if (!pending && rollback >= 1 && rollback <= (llama_pos) cell.rs_max) {
                     set_rs_idx(seq_id, (uint32_t) rollback);
                     cell.pos = p0 - 1;
+                    if (rs_tape) {
+                        GGML_ASSERT((uint32_t) rollback <= cell.tape_keep);
+                        cell.tape_keep -= (uint32_t) rollback;
+                    }
                     return true;
                 }
                 return false;
@@ -615,6 +642,8 @@ bool llama_memory_recurrent::find_slot(const llama_ubatch & ubatch) {
                 auto & orig_cell = cells[seq_meta.tail];
                 empty_cell.pos = orig_cell.pos;
                 empty_cell.src = orig_cell.src;
+                empty_cell.tape_n    = orig_cell.tape_n;
+                empty_cell.tape_keep = orig_cell.tape_keep;
                 orig_cell.seq_id.erase(seq_id);
                 empty_cell.seq_id.insert(seq_id); // will be overwritten
                 GGML_ASSERT(!orig_cell.is_empty()); // has at least one remaining seq_id
@@ -646,6 +675,8 @@ bool llama_memory_recurrent::find_slot(const llama_ubatch & ubatch) {
             std::swap(dst_cell.pos, src_cell.pos);
             std::swap(dst_cell.src, src_cell.src);
             std::swap(dst_cell.seq_id, src_cell.seq_id);
+            std::swap(dst_cell.tape_n, src_cell.tape_n);
+            std::swap(dst_cell.tape_keep, src_cell.tape_keep);
 
             // swap tails
             for (uint32_t j = 0; j < size; ++j) {
@@ -656,6 +687,17 @@ bool llama_memory_recurrent::find_slot(const llama_ubatch & ubatch) {
                     tail = src_id;
                 }
             }
+        }
+    }
+
+    // the graph replays the kept tape tokens of every cell in the range (their tape comes with the state, from src)
+    // and writes the result back, so all of them start over without a tape
+    if (rs_tape) {
+        for (int32_t i = min; i <= max; ++i) {
+            auto & cell = cells[i];
+            cell.n_replay  = cell.src >= 0 ? cell.tape_keep : 0;
+            cell.tape_n    = 0;
+            cell.tape_keep = 0;
         }
     }
 
@@ -674,6 +716,11 @@ bool llama_memory_recurrent::find_slot(const llama_ubatch & ubatch) {
         }
         cell.pos = last_pos;
         cell.rs_max = n_seq_tokens <= n_rs_seq + 1 ? n_seq_tokens - 1 : 0;
+        if (rs_tape && n_seq_tokens <= n_rs_seq + 1) {
+            // the state stays at the start of the ubatch, its tokens go on the tape
+            cell.tape_n    = n_seq_tokens;
+            cell.tape_keep = n_seq_tokens;
+        }
         cell.seq_id.clear();
         for (int32_t j = 0; j < ubatch.n_seq_id[i]; ++j) {
             const llama_seq_id seq_id = ubatch.seq_id[i][j];
@@ -756,6 +803,18 @@ size_t llama_memory_recurrent::size_r_bytes() const {
     return size_r_bytes;
 }
 
+size_t llama_memory_recurrent::size_t_bytes() const {
+    size_t size_t_bytes = 0;
+
+    for (const auto & t : t_l) {
+        if (t != nullptr) {
+            size_t_bytes += ggml_nbytes(t);
+        }
+    }
+
+    return size_t_bytes;
+}
+
 size_t llama_memory_recurrent::size_s_bytes() const {
     size_t size_s_bytes = 0;
 
@@ -785,6 +844,7 @@ void llama_memory_recurrent::state_write(llama_io_write_i & io, llama_seq_id seq
 
     std::vector<std::pair<uint32_t, uint32_t>> cell_ranges; // ranges, from inclusive, to exclusive
     std::vector<std::pair<uint32_t, uint32_t>> cell_ranges_data; // logical source row ranges
+    std::vector<std::pair<uint32_t, uint32_t>> tape_cells;       // rs_tape: plane 0 row and kept tape tokens
     uint32_t cell_count = 0;
 
     // Count the number of cells with the specified seq_id
@@ -818,6 +878,9 @@ void llama_memory_recurrent::state_write(llama_io_write_i & io, llama_seq_id seq
             }
 
             const uint32_t cell_id = rs_idx_cur * size + (cell.src >= 0 ? cell.src : (int32_t) i);
+            if (rs_tape) {
+                tape_cells.emplace_back(cell.src >= 0 ? cell.src : (int32_t) i, cell.src >= 0 ? cell.tape_keep : 0);
+            }
             if (cell_ranges_data.empty() || cell_ranges_data.back().second != cell_id) {
                 cell_ranges_data.emplace_back(cell_id, cell_id + 1);
             } else {
@@ -858,7 +921,7 @@ void llama_memory_recurrent::state_write(llama_io_write_i & io, llama_seq_id seq
     io.write(&cell_count, sizeof(cell_count));
 
     state_write_meta(io, cell_ranges, seq_id);
-    state_write_data(io, cell_ranges_data);
+    state_write_data(io, cell_ranges_data, tape_cells);
 }
 
 void llama_memory_recurrent::state_read(llama_io_read_i & io, llama_seq_id seq_id, llama_state_seq_flags flags) {
@@ -911,7 +974,8 @@ void llama_memory_recurrent::state_write_meta(llama_io_write_i & io, const std::
     }
 }
 
-void llama_memory_recurrent::state_write_data(llama_io_write_i & io, const std::vector<std::pair<uint32_t, uint32_t>> & cell_ranges) const {
+void llama_memory_recurrent::state_write_data(llama_io_write_i & io, const std::vector<std::pair<uint32_t, uint32_t>> & cell_ranges,
+        const std::vector<std::pair<uint32_t, uint32_t>> & tape_cells) const {
     const uint32_t s_trans = 0;
     const uint32_t n_layer = hparams.n_layer();
 
@@ -967,6 +1031,13 @@ void llama_memory_recurrent::state_write_data(llama_io_write_i & io, const std::
 
             // Write each logical cell row range. With pending recurrent rollback,
             // the logical current state may live in a rollback snapshot plane.
+            // with the tape there is one plane: the state before the tape, which the tape below completes
+            if (rs_tape) {
+                for (const auto & [row, keep] : tape_cells) {
+                    io.write_tensor(s_l[il], row * s_size_row, s_size_row);
+                }
+                continue;
+            }
             for (const auto & range : cell_ranges) {
                 const size_t range_size = range.second - range.first;
                 const size_t buf_size = range_size * s_size_row;
@@ -1004,6 +1075,60 @@ void llama_memory_recurrent::state_write_data(llama_io_write_i & io, const std::
             }
         }
     }
+
+    if (rs_tape) {
+        state_write_tape(io, tape_cells);
+    }
+}
+
+void llama_memory_recurrent::state_write_tape(llama_io_write_i & io, const std::vector<std::pair<uint32_t, uint32_t>> & tape_cells) const {
+    // the tokens each cell still replays, then their tape rows layer by layer
+    for (const auto & [row, keep] : tape_cells) {
+        io.write(&keep, sizeof(keep));
+    }
+
+    const uint32_t n_tok = n_rs_seq + 1;
+    for (uint32_t il = 0; il < hparams.n_layer(); ++il) {
+        if (t_l[il] == nullptr) continue;
+
+        const size_t t_size_row = ggml_row_size(t_l[il]->type, n_tape);
+        for (const auto & [row, keep] : tape_cells) {
+            if (keep > 0) {
+                io.write_tensor(t_l[il], (size_t) row*n_tok*t_size_row, keep*t_size_row);
+            }
+        }
+    }
+}
+
+bool llama_memory_recurrent::state_read_tape(llama_io_read_i & io, uint32_t cell_count) {
+    const uint32_t n_tok = n_rs_seq + 1;
+
+    std::vector<uint32_t> keep(cell_count);
+    for (uint32_t i = 0; i < cell_count; ++i) {
+        io.read(&keep[i], sizeof(keep[i]));
+        if (keep[i] > n_tok) {
+            LLAMA_LOG_ERROR("%s: the state replays %u tokens, the tape holds %u\n", __func__, keep[i], n_tok);
+            return false;
+        }
+    }
+
+    for (uint32_t il = 0; il < hparams.n_layer(); ++il) {
+        if (t_l[il] == nullptr) continue;
+
+        const size_t t_size_row = ggml_row_size(t_l[il]->type, n_tape);
+        for (uint32_t i = 0; i < cell_count; ++i) {
+            if (keep[i] > 0) {
+                io.read_tensor(t_l[il], (size_t) (head + i)*n_tok*t_size_row, keep[i]*t_size_row);
+            }
+        }
+    }
+
+    for (uint32_t i = 0; i < cell_count; ++i) {
+        cells[head + i].tape_n    = keep[i];
+        cells[head + i].tape_keep = keep[i];
+    }
+
+    return true;
 }
 
 bool llama_memory_recurrent::state_read_meta(llama_io_read_i & io, uint32_t cell_count, llama_seq_id dest_seq_id) {
@@ -1242,6 +1367,10 @@ bool llama_memory_recurrent::state_read_data(llama_io_read_i & io, uint32_t cell
         }
     }
 
+    if (rs_tape && !state_read_tape(io, cell_count)) {
+        return false;
+    }
+
     return true;
 }
 
@@ -1358,6 +1487,26 @@ ggml_tensor * llama_memory_recurrent_context::get_s_l(int32_t il) const {
 
 ggml_tensor * llama_memory_recurrent_context::get_p_l(int32_t il) const {
     return mem->p_l[il];
+}
+
+ggml_tensor * llama_memory_recurrent_context::get_t_l(int32_t il) const {
+    return mem->rs_tape ? mem->t_l[il] : nullptr;
+}
+
+int32_t llama_memory_recurrent_context::s_copy_base(int i) const {
+    return mem->cells[i + mem->head].src0;
+}
+
+uint32_t llama_memory_recurrent_context::n_replay(int i) const {
+    return is_full ? 0 : mem->cells[i + mem->head].n_replay;
+}
+
+uint32_t llama_memory_recurrent_context::get_n_tape_tok() const {
+    return mem->n_rs_seq + 1;
+}
+
+bool llama_memory_recurrent_context::has_tape() const {
+    return mem->rs_tape;
 }
 
 int32_t llama_memory_recurrent_context::s_copy(int i) const {
