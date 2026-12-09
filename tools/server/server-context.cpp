@@ -3606,8 +3606,13 @@ private:
                 cur.pos_max, cur.n_tokens, (float) cur.size() / 1024 / 1024);
     }
 
+    // a model whose state is complete after every batch (recurrent): a checkpoint between batches costs only its copy
+    bool rs_free_checkpoints() const {
+        return llama_dsv4_swa_rollback_window(ctx_tgt) == 0 && ctx_tgt_seq_rm_type == COMMON_CONTEXT_SEQ_RM_TYPE_RS;
+    }
+
     void create_free_checkpoint(server_slot & slot) {
-        if (params_base.n_ctx_checkpoints <= 0 || llama_dsv4_swa_rollback_window(ctx_tgt) == 0) {
+        if (params_base.n_ctx_checkpoints <= 0 || (llama_dsv4_swa_rollback_window(ctx_tgt) == 0 && !rs_free_checkpoints())) {
             return;
         }
         create_end_checkpoint(slot);
@@ -6356,13 +6361,28 @@ private:
                     const auto first_user_pos = spans.first_user_message_pos();
                     const bool dsv4_sys_ckpt  = dsv4_swa && do_checkpoint && first_user_pos > 16;
 
+                    // recurrent models checkpoint at the start of the prompt batches, where it is free, and break no batch
+                    // for it: only at the end of the system prompt, if the rest of the prompt takes no more batches
+                    const bool rs_ckpt = !dsv4_swa && do_checkpoint && rs_free_checkpoints();
+                    int32_t rs_sys_break = -1;
+                    if (rs_ckpt && first_user_pos > 16 && std::none_of(slot.prompt.checkpoints.begin(), slot.prompt.checkpoints.end(),
+                            [&](const auto & ckpt) { return ckpt->n_tokens == first_user_pos; })) {
+                        const int64_t start = slot.prompt.n_tokens();
+                        const int64_t f     = first_user_pos - start;
+                        const int64_t r     = slot.task->n_tokens() - start;
+                        const int64_t u     = std::max(1, n_share);
+                        if (f > 0 && f < r && (f + u - 1)/u + (r - f + u - 1)/u <= (r + u - 1)/u) {
+                            rs_sys_break = first_user_pos;
+                        }
+                    }
+
                     const int32_t n_decision_first = slot.task->type == SERVER_TASK_TYPE_DECISION ? slot.task->decision.pos_first() : -1;
 
                     // the last checkpoint for the spacing of the breaks below: the checkpoint at the start of this batch is
                     // created only after the batch is filled, but counts already (otherwise every checkpointed user message
                     // is followed by a break at the next user message, a short batch without a checkpoint)
                     int64_t ckpt_last = -1;
-                    if (!dsv4_swa) {
+                    if (!dsv4_swa && !rs_ckpt) {
                         const int32_t start = slot.prompt.n_tokens();
                         const auto & checkpoints = slot.prompt.checkpoints;
                         const int64_t back = checkpoints.empty() ? -1 : checkpoints.back()->n_tokens;
@@ -6440,6 +6460,10 @@ private:
                                 batch.set_output(batch.size() - 1, true);
                                 break;
                             }
+                        } else if (rs_ckpt) {
+                            if (slot.prompt.n_tokens() == rs_sys_break) {
+                                break;
+                            }
                         } else {
                             if (do_checkpoint && spans.is_user_start(slot.prompt.n_tokens()) && ckpt_break(slot.prompt.n_tokens(), ckpt_last)) {
                                 break;
@@ -6496,7 +6520,7 @@ private:
                         // message or we are near the end of the prompt
                         if (dsv4_swa) {
                             do_checkpoint = dsv4_sys_ckpt && n_tokens_start == first_user_pos;
-                        } else if (!is_user_start && !near_prompt_end) {
+                        } else if (!rs_ckpt && !is_user_start && !near_prompt_end) {
                             do_checkpoint = false;
                         }
                     }
@@ -6521,6 +6545,7 @@ private:
                     do_checkpoint = do_checkpoint && (
                             slot.prompt.checkpoints.empty() ||
                             is_last_user_message || near_prompt_end ||
+                            (rs_ckpt && n_tokens_start == first_user_pos) ||
                             n_tokens_start > slot.prompt.checkpoints.back()->n_tokens + params_base.checkpoint_min_step);
                     SLT_DBG(slot, "main/do_checkpoint = %s, pos_min = %d, pos_max = %d\n", do_checkpoint ? "yes" : "no", pos_min, pos_max);
 
