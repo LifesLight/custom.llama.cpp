@@ -1302,6 +1302,104 @@ static void test_disk_cache(testing & t) {
     });
 }
 
+//
+// server_slot_sched
+//
+
+static void test_server_slot_sched(testing & t) {
+    auto make_tokens_vec = [](size_t shared, size_t total, llama_token diverge_base) {
+        llama_tokens toks(total);
+        for (size_t i = 0; i < total; i++) {
+            toks[i] = i < shared ? (llama_token) (100 + i) : (llama_token) (diverge_base + i);
+        }
+        return toks;
+    };
+
+    auto make_ckpt = [](int32_t pos_min, int32_t pos_max, int64_t n_tokens) {
+        auto ckpt = std::make_shared<common_prompt_checkpoint>();
+        ckpt->pos_min  = pos_min;
+        ckpt->pos_max  = pos_max;
+        ckpt->n_tokens = n_tokens;
+        return ckpt;
+    };
+
+    auto make_task = [&](const llama_tokens & toks) {
+        server_task task;
+        task.type   = SERVER_TASK_TYPE_COMPLETION;
+        task.tokens = server_tokens(toks, false);
+        return task;
+    };
+
+    auto run_select = [&](const server_prompt & p3, llama_pos p3_pos_min, const llama_tokens & in_toks,
+                          int32_t n_swa_reuse, uint32_t swa_rollback_win) {
+        server_prompt p0;
+        std::vector<server_slot_info> slots = {
+            { 0, nullptr, false, 1, -1,         &p0 },
+            { 3, nullptr, false, 2, p3_pos_min, &p3 },
+        };
+        server_slot_sched sched;
+        sched.slot_prompt_similarity = 0.1f;
+        sched.n_swa_reuse            = n_swa_reuse;
+        sched.swa_rollback_win       = swa_rollback_win;
+        return sched.select(slots, make_task(in_toks), {});
+    };
+
+    // 1. Recurrent slot with uncheckpointed short prefix (GLM-5.3 log case): empty slot wins
+    t.test("recurrent uncheckpointed short prefix", [&](testing & t) {
+        server_prompt p3;
+        p3.tokens = server_tokens(make_tokens_vec(4063, 4063, 10000), false);
+        p3.checkpoints.push_back(make_ckpt(3456, 3456, 3457));
+        p3.checkpoints.push_back(make_ckpt(3972, 3972, 3973));
+        p3.checkpoints.push_back(make_ckpt(4022, 4022, 4023));
+        p3.checkpoints.push_back(make_ckpt(4062, 4062, 4063));
+
+        const auto plan = run_select(p3, 4062, make_tokens_vec(22, 37, 20000), 0, 0);
+        t.assert_equal("empty slot selected", 0, plan.id_slot);
+    });
+
+    // 2. Recurrent live-tail continuation: reuses populated slot without saving cache
+    t.test("recurrent live-tail continuation", [&](testing & t) {
+        server_prompt p3;
+        p3.tokens = server_tokens(make_tokens_vec(4063, 4063, 10000), false);
+        p3.checkpoints.push_back(make_ckpt(4022, 4022, 4023));
+        p3.checkpoints.push_back(make_ckpt(4062, 4062, 4063));
+
+        const auto plan = run_select(p3, 4062, make_tokens_vec(4063, 4090, 20000), 0, 0);
+        t.assert_equal("reuses slot 3", 3, plan.id_slot);
+        t.assert_true("no cache update", !plan.update_cache);
+    });
+
+    // 3. Recurrent checkpointed system prompt: reuses slot with matching checkpoint
+    t.test("recurrent checkpointed system prompt", [&](testing & t) {
+        server_prompt p3;
+        p3.tokens = server_tokens(make_tokens_vec(4063, 4063, 10000), false);
+        p3.checkpoints.push_back(make_ckpt(1499, 1499, 1500));
+        p3.checkpoints.push_back(make_ckpt(4062, 4062, 4063));
+
+        const auto plan = run_select(p3, 4062, make_tokens_vec(1500, 1600, 20000), 0, 0);
+        t.assert_equal("reuses checkpointed slot 3", 3, plan.id_slot);
+        t.assert_true("f_keep < 0.5 saves cache", plan.update_cache);
+    });
+
+    // 4. Pure attention (pos_min = 0, n_swa_reuse = 0): short common prefix still reuses slot
+    t.test("pure attention short prefix", [&](testing & t) {
+        server_prompt p3;
+        p3.tokens = server_tokens(make_tokens_vec(100, 100, 10000), false);
+
+        const auto plan = run_select(p3, 0, make_tokens_vec(22, 37, 20000), 0, 0);
+        t.assert_equal("reuses slot 3", 3, plan.id_slot);
+    });
+
+    // 5. SWA without rollback (pos_min = 85, n_swa_reuse = 16): uncheckpointed early prefix selects empty slot
+    t.test("swa without rollback skips uncheckpointed prefix", [&](testing & t) {
+        server_prompt p3;
+        p3.tokens = server_tokens(make_tokens_vec(100, 100, 10000), false);
+
+        const auto plan = run_select(p3, 85, make_tokens_vec(22, 37, 20000), 16, 0);
+        t.assert_equal("empty slot selected", 0, plan.id_slot);
+    });
+}
+
 int main(int argc, char ** argv) {
     if (argc == 4 && std::string(argv[1]) == "--disk-cache-child") {
         server_disk_cache cache(argv[2]);
@@ -1334,6 +1432,7 @@ int main(int argc, char ** argv) {
     t.test("json_helpers",  test_json_helpers);
     t.test("lora_helpers",  test_lora_helpers);
     t.test("server_prompt_reuse", test_server_prompt_reuse);
+    t.test("server_slot_sched",   test_server_slot_sched);
     t.test("server_pipe",   test_server_pipe);
     t.test("decision_escape", test_decision_escape);
     t.test("rerank_template", test_rerank_template);

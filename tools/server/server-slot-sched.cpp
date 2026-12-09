@@ -352,7 +352,7 @@ server_slot_plan server_slot_sched::select(const std::vector<server_slot_info> &
     }
 
     // find the slot that has at least n% prompt similarity
-    if (slot_prompt_similarity != 0.0f) {
+    if (slot_prompt_similarity != 0.0f && !task.tokens.empty()) {
         float f_sim_best = 0;
 
         for (const auto & slot : slots) {
@@ -381,9 +381,8 @@ server_slot_plan server_slot_sched::select(const std::vector<server_slot_info> &
             }
 
             // fraction of the net reusable prefix length with respect to the input prompt length
-            const size_t lcp_len = swa_rollback_win > 0
-                ? server_cache_effective_reuse(*slot.prompt, task.tokens, slot.pos_min, n_swa_reuse, swa_rollback_win)
-                : tokens.get_common_prefix(task.tokens);
+            const size_t lcp_len = server_cache_effective_reuse(
+                *slot.prompt, task.tokens, slot.pos_min, n_swa_reuse, swa_rollback_win);
             const float f_sim_cur = float(lcp_len) / task.tokens.size();
 
             SLT_TRC(slot, " - checking sim = %.3f (%zu/%zu) > %.3f\n", f_sim_cur, lcp_len, task.tokens.size(), slot_prompt_similarity);
