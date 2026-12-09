@@ -167,7 +167,14 @@ llama_memory_context_ptr llama_memory_hybrid_idx::init_batch(llama_batch_allocr 
                 //   so that the rollback snapshots remain valid
                 const uint32_t n_rs_seq = get_mem_recr()->n_rs_seq;
 
-                ubatch = balloc.split_equal(n_ubatch, !unified, n_rs_seq > 0 ? n_rs_seq + 1 : 0, seq_map);
+                const char * pad_env = getenv("LLAMA_GLM5_PAD");
+                const bool   pad_on  = !pad_env || atoi(pad_env) != 0;
+                const bool allow_pad = !unified && get_mem_recr()->per_seq_cells() && pad_on &&
+                    balloc.get_n_outputs() < balloc.get_n_tokens();
+
+                ubatch = allow_pad ?
+                    balloc.split_equal_pad(n_ubatch, n_rs_seq > 0 ? n_rs_seq + 1 : 0, seq_map, /*pad_trailing=*/true) :
+                    balloc.split_equal(n_ubatch, !unified, n_rs_seq > 0 ? n_rs_seq + 1 : 0, seq_map);
             }
 
             if (ubatch.n_tokens == 0) {
@@ -821,6 +828,9 @@ void llama_memory_hybrid_idx_context::kpool_build_state(const llama_ubatch & uba
     const uint32_t n_tps = by_order ? (uint32_t) sinfo->size() : 0;
 
     for (uint32_t i = 0; i < ubatch.n_tokens; ++i) {
+        if (ubatch.is_pad(i)) {
+            continue;
+        }
         const llama_pos p = ubatch.pos[i];
         for (int32_t k = 0; k < ubatch.n_seq_id[i]; ++k) {
             const llama_seq_id s = ubatch.seq_id[i][k];
@@ -921,12 +931,16 @@ void llama_memory_hybrid_idx_context::set_input_kpool(ggml_tensor * pool_cells, 
 
     // a cell of this ubatch, written before any read, so the padded pools read a finite K row
     int64_t dummy_cell = 0;
-    {
-        const llama_seq_id s = ubatch->seq_id[0][0];
+    for (uint32_t i = 0; i < n_tokens; ++i) {
+        if (ubatch->is_pad(i)) {
+            continue;
+        }
+        const llama_seq_id s = ubatch->seq_id[i][0];
         const auto & sq = lay.seqs[s];
-        auto it = std::lower_bound(sq.cells.begin(), sq.cells.end(), std::make_pair(ubatch->pos[0], 0u));
-        GGML_ASSERT(it != sq.cells.end() && it->first == ubatch->pos[0]);
+        auto it = std::lower_bound(sq.cells.begin(), sq.cells.end(), std::make_pair(ubatch->pos[i], 0u));
+        GGML_ASSERT(it != sq.cells.end() && it->first == ubatch->pos[i]);
         dummy_cell = gcell(sq, it->second);
+        break;
     }
 
     // in order mode a token sees the pools and the tail up to its own rank in the sequence, which its cell pins down
@@ -937,7 +951,12 @@ void llama_memory_hybrid_idx_context::set_input_kpool(ggml_tensor * pool_cells, 
 
         rank.resize(n_tokens);
         for (uint32_t i = 0; i < n_tokens; ++i) {
-            rank[i] = kpool_rank(lay.seqs[ubatch->seq_id[i][0]].cells, ubatch->pos[i], sinfo.idxs[i / n_tps][i % n_tps]);
+            const auto & sq = lay.seqs[ubatch->seq_id[i][0]];
+            if (ubatch->is_pad(i)) {
+                rank[i] = sq.cells.empty() ? 0 : (int64_t) sq.cells.size() - 1;
+                continue;
+            }
+            rank[i] = kpool_rank(sq.cells, ubatch->pos[i], sinfo.idxs[i / n_tps][i % n_tps]);
             GGML_ASSERT(rank[i] >= 0);
         }
     }

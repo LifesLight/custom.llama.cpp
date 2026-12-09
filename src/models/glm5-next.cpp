@@ -854,6 +854,11 @@ ggml_tensor * llama_model_glm5_next::graph::build_kda_layer(
     beta = ggml_sigmoid(ctx0, beta);
     cb(beta, "kda_beta", il);
 
+    if (inp_rs->pad_mask != nullptr) {
+        g1   = ggml_mul(ctx0, g1,   inp_rs->pad_mask);
+        beta = ggml_mul(ctx0, beta, inp_rs->pad_mask);
+    }
+
     // with the rollback tape, build_recurrent_attn reads the states itself
     ggml_tensor * ssm_states_all = mctx_cur->get_s_l(il);
     ggml_tensor * state = nullptr;

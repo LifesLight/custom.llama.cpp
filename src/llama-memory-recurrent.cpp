@@ -1096,22 +1096,26 @@ bool llama_memory_recurrent::find_slot(const llama_ubatch & ubatch) {
     // update the pos of the used seqs
     for (uint32_t s = 0; s < n_seqs; ++s) {
         const uint32_t i = s*n_seq_tokens;
-        const llama_pos last_pos = ubatch.pos[i + n_seq_tokens - 1];
+        const uint32_t n_real_s = ubatch.n_real(s);
         const int32_t cell_id = s + min;
         auto & cell = cells[cell_id];
 
-        if (ubatch.n_pos == 1 && cell.pos >= 0 && last_pos != cell.pos + (llama_pos) n_seq_tokens) {
-            // What should happen when the pos backtracks or skips a value?
-            // Clearing the state mid-batch would require special-casing which isn't done.
-            LLAMA_LOG_WARN("%s: non-consecutive token position %d after %d for sequence %d with %u new tokens\n",
-                __func__, last_pos, cell.pos, ubatch.seq_id[i][0], n_seq_tokens);
+        if (n_real_s > 0) {
+            const llama_pos last_pos = ubatch.pos[i + n_real_s - 1];
+
+            if (ubatch.n_pos == 1 && cell.pos >= 0 && last_pos != cell.pos + (llama_pos) n_real_s) {
+                // What should happen when the pos backtracks or skips a value?
+                // Clearing the state mid-batch would require special-casing which isn't done.
+                LLAMA_LOG_WARN("%s: non-consecutive token position %d after %d for sequence %d with %u new tokens\n",
+                    __func__, last_pos, cell.pos, ubatch.seq_id[i][0], n_real_s);
+            }
+            cell.pos = last_pos;
         }
-        cell.pos = last_pos;
-        cell.rs_max = n_seq_tokens <= n_rs_seq + 1 ? n_seq_tokens - 1 : 0;
+        cell.rs_max = n_seq_tokens <= n_rs_seq + 1 && n_real_s > 0 ? n_real_s - 1 : 0;
         if (rs_tape && n_seq_tokens <= n_rs_seq + 1) {
-            // the state stays at the start of the ubatch, its tokens go on the tape
-            cell.tape_n    = n_seq_tokens;
-            cell.tape_keep = n_seq_tokens;
+            // the state stays at the start of the ubatch, its real tokens go on the tape
+            cell.tape_n    = n_real_s;
+            cell.tape_keep = n_real_s;
         }
         cell.seq_id.clear();
         for (int32_t j = 0; j < ubatch.n_seq_id[i]; ++j) {

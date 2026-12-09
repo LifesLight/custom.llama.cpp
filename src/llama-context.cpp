@@ -5878,6 +5878,7 @@ int llama_context::decode(const llama_batch_ext & batch_inp, bool startup_probe)
 
     int64_t n_outputs_prev = 0;
     int64_t n_tokens_prev  = 0;
+    int64_t n_nextn_prev   = 0;
 
     // ordering for the layer input device buffer
     llama_context * inject_src     = has_embd_row ? cparams.ctx_other : nullptr;
@@ -5953,6 +5954,9 @@ int llama_context::decode(const llama_batch_ext & batch_inp, bool startup_probe)
             }
 
             for (uint32_t i = 0; i < ubatch.n_tokens; ++i) {
+                if (ubatch.is_pad(i)) {
+                    continue;
+                }
                 const auto & seq_id = ubatch.seq_id[i][0];
 
                 pos_min[seq_id] = std::min(pos_min[seq_id], ubatch.pos[i]);
@@ -6065,14 +6069,15 @@ int llama_context::decode(const llama_batch_ext & batch_inp, bool startup_probe)
         }
 
         // [TAG_EXTRACT_TARGET_EMBEDDINGS]
-        bool extract_all_idxs = extract_layer_inputs(res, n_tokens_prev, ubatch.n_tokens);
+        const bool extract_layer_inp = extract_layer_inputs(res, n_tokens_prev, ubatch.n_tokens);
+        bool extract_all_idxs = extract_layer_inp;
 
         // extract nextn embeddings before
         // only meaningful in LLAMA_POOLING_TYPE_NONE (per-token); other pooling modes are ignored.
         {
             const bool masked    = cparams.embeddings_nextn_masked;
-            const int64_t n_rows = masked ? n_outputs       : (int64_t) ubatch.n_tokens;
-            const int64_t offset = masked ? n_outputs_prev  : n_tokens_prev;
+            const int64_t n_rows = masked ? n_outputs       : (int64_t) ubatch.n_real();
+            const int64_t offset = masked ? n_outputs_prev  : n_nextn_prev;
 
             // the device buffer replaces the host extraction, see build_h_nextn_dev()
             if (embd_nextn.data && t_h_nextn && n_rows > 0 && cparams.pooling_type == LLAMA_POOLING_TYPE_NONE && !write_h_nextn) {
@@ -6090,9 +6095,18 @@ int llama_context::decode(const llama_batch_ext & batch_inp, bool startup_probe)
 
         if (extract_all_idxs) {
             GGML_ASSERT(ubatch.data && ubatch.data->batch_idxs.size() == ubatch.n_tokens);
-            GGML_ASSERT(embd_batch_idxs.size() == (size_t) n_tokens_prev);
             const auto & batch_idxs = ubatch.data->batch_idxs;
-            embd_batch_idxs.insert(embd_batch_idxs.end(), batch_idxs.begin(), batch_idxs.end());
+            if (!extract_layer_inp) {
+                GGML_ASSERT(embd_batch_idxs.size() == (size_t) n_nextn_prev);
+                for (uint32_t i = 0; i < ubatch.n_tokens; ++i) {
+                    if (!ubatch.is_pad(i)) {
+                        embd_batch_idxs.push_back(batch_idxs[i]);
+                    }
+                }
+            } else {
+                GGML_ASSERT(embd_batch_idxs.size() == (size_t) n_tokens_prev);
+                embd_batch_idxs.insert(embd_batch_idxs.end(), batch_idxs.begin(), batch_idxs.end());
+            }
         }
 
         if (has_samplers) {
@@ -6107,6 +6121,7 @@ int llama_context::decode(const llama_batch_ext & batch_inp, bool startup_probe)
 
         n_outputs_prev += n_outputs;
         n_tokens_prev  += ubatch.n_tokens;
+        n_nextn_prev   += ubatch.n_real();
     } while (mctx->next());
 
     if (layer_inp_dev && ev_layer_inp_written) {

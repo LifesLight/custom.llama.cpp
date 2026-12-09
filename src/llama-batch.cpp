@@ -916,7 +916,20 @@ uint32_t llama_ubatch::n_real() const {
     return n;
 }
 
-llama_ubatch llama_batch_allocr::split_equal_pad(uint32_t n_ubatch, uint32_t n_keep_tail, const std::vector<uint32_t> * seq_map) {
+uint32_t llama_ubatch::n_real(uint32_t seq_idx) const {
+    GGML_ASSERT(seq_idx < n_seqs);
+    if (pad == nullptr) {
+        return n_seq_tokens;
+    }
+    const uint32_t i0 = seq_idx*n_seq_tokens;
+    uint32_t n = 0;
+    for (uint32_t k = 0; k < n_seq_tokens; ++k) {
+        n += pad[i0 + k] == 0;
+    }
+    return n;
+}
+
+llama_ubatch llama_batch_allocr::split_equal_pad(uint32_t n_ubatch, uint32_t n_keep_tail, const std::vector<uint32_t> * seq_map, bool pad_trailing) {
     if (has_cpl) {
         return split_equal(n_ubatch, true, n_keep_tail, seq_map);
     }
@@ -988,19 +1001,17 @@ llama_ubatch llama_batch_allocr::split_equal_pad(uint32_t n_ubatch, uint32_t n_k
     const uint32_t L = std::min(n_ubatch/n_seqs, n_max);
     // a short sequence padded to a long one only pays off when the padding finishes all of them in this ubatch (one
     // pass less): otherwise the long one needs another ubatch anyway, and the split without padding takes no more
-    if (L == 0 || (n_keep_tail > 0 && L <= n_keep_tail && n_max > L) ||
+    if (n_seqs <= 1 || L == 0 || (n_keep_tail > 0 && L <= n_keep_tail && n_max > L) ||
             (n_seqs > 1 && n_min <= 256 && L > 512 && L > 4*n_min && n_max > L)) {
         return split_equal(n_ubatch, true, n_keep_tail, seq_map);
     }
 
-    std::vector<int32_t> idxs;
-    std::vector<int8_t>  pad;
-    idxs.reserve((size_t) L*n_seqs);
-    pad .reserve((size_t) L*n_seqs);
-    bool any_pad = false;
-    for (llama_seq_id s : seqs) {
+    std::vector<std::vector<int32_t>> takes(n_seqs);
+    uint32_t L_eff = 0;
+    for (uint32_t si = 0; si < n_seqs; ++si) {
+        const llama_seq_id s = seqs[si];
         const auto & all = idxs_of(s);
-        std::vector<int32_t> take;
+        auto & take = takes[si];
         for (int32_t idx : all) {
             if (!used[idx] && take.size() < L) {
                 take.push_back(idx);
@@ -1011,18 +1022,47 @@ llama_ubatch llama_batch_allocr::split_equal_pad(uint32_t n_ubatch, uint32_t n_k
         if (n_keep_tail > 0 && rem > take.size() && rem - take.size() < n_keep_tail) {
             take.resize(rem - n_keep_tail);
         }
-        // leading padding: copies of the first row taken, or of the last row of a used-up sequence
-        const int32_t twin = take.empty() ? all.back() : take.front();
-        for (uint32_t k = (uint32_t) take.size(); k < L; ++k) {
-            idxs.push_back(twin);
-            pad .push_back(1);
-            any_pad = true;
-        }
-        for (int32_t idx : take) {
-            idxs.push_back(idx);
-            pad .push_back(0);
-            used[idx] = true;
-            ++n_used;
+        L_eff = std::max<uint32_t>(L_eff, (uint32_t) take.size());
+    }
+    if (L_eff == 0) {
+        return split_equal(n_ubatch, true, n_keep_tail, seq_map);
+    }
+
+    std::vector<int32_t> idxs;
+    std::vector<int8_t>  pad;
+    idxs.reserve((size_t) L_eff*n_seqs);
+    pad .reserve((size_t) L_eff*n_seqs);
+    bool any_pad = false;
+    for (uint32_t si = 0; si < n_seqs; ++si) {
+        const llama_seq_id s = seqs[si];
+        const auto & all = idxs_of(s);
+        const auto & take = takes[si];
+        // padding: copies of a row of the sequence (first taken for leading pad, last taken for trailing pad), or last row of a used-up sequence
+        const int32_t twin = take.empty() ? all.back() : (pad_trailing ? take.back() : take.front());
+        if (pad_trailing) {
+            for (int32_t idx : take) {
+                idxs.push_back(idx);
+                pad .push_back(0);
+                used[idx] = true;
+                ++n_used;
+            }
+            for (uint32_t k = (uint32_t) take.size(); k < L_eff; ++k) {
+                idxs.push_back(twin);
+                pad .push_back(1);
+                any_pad = true;
+            }
+        } else {
+            for (uint32_t k = (uint32_t) take.size(); k < L_eff; ++k) {
+                idxs.push_back(twin);
+                pad .push_back(1);
+                any_pad = true;
+            }
+            for (int32_t idx : take) {
+                idxs.push_back(idx);
+                pad .push_back(0);
+                used[idx] = true;
+                ++n_used;
+            }
         }
     }
 

@@ -95,6 +95,7 @@ struct llama_ubatch {
 
     // the rows that are not padding
     uint32_t n_real() const;
+    uint32_t n_real(uint32_t seq_idx) const;
 };
 
 // crash if a mixed ubatch reaches code that expects only tokens or only embd
@@ -207,9 +208,9 @@ public:
     // (nullptr: the stream is the sequence id)
     llama_ubatch split_equal(uint32_t n_ubatch, bool sequential, uint32_t n_keep_tail, const std::vector<uint32_t> * seq_map = nullptr);
 
-    // split_equal for sequences of different lengths: they share a ubatch, the shorter ones with leading padding
+    // split_equal for sequences of different lengths: they share a ubatch, the shorter ones with padding
     // rows (llama_ubatch::pad, same token/pos/seq as another row of the sequence) up to the longest one
-    llama_ubatch split_equal_pad(uint32_t n_ubatch, uint32_t n_keep_tail, const std::vector<uint32_t> * seq_map = nullptr);
+    llama_ubatch split_equal_pad(uint32_t n_ubatch, uint32_t n_keep_tail, const std::vector<uint32_t> * seq_map = nullptr, bool pad_trailing = false);
 
     // sequence-set-wise split - each ubatch contains a single sequence-set
     // TODO: extend to support multiple _full_ sequences in the ubatch
