@@ -112,7 +112,7 @@ ggml_tensor * llm_build_delta_net_base::build_recurrent_attn(
         ggml_build_forward_expand(gf,
                 ggml_cpy(ctx0, new_state,
                     ggml_view_2d(ctx0, ssm_states_all, hparams.n_embd_s(), n_seqs, ssm_states_all->nb[1],
-                        kv_head * hparams.n_embd_s() * ggml_element_size(ssm_states_all))));
+                        kv_head * ssm_states_all->nb[1])));
 
         return output;
     }
@@ -190,8 +190,9 @@ ggml_tensor * llm_build_delta_net_base::build_recurrent_attn_tape(
     GGML_ASSERT(n_tape == S_k*H_k + S_v*H_v + G*H_v + H_v);
     GGML_ASSERT(ssm_states_all->ne[0] == D);
 
-    const size_t s_row = ssm_states_all->nb[1];
-    const size_t t_row = tape_all->nb[1];
+    const size_t s_row  = ssm_states_all->nb[1];
+    const size_t t_row  = tape_all->nb[1];
+    const size_t t_cell = tape_all->nb[2];
 
     // clear the state that new sequences start from (see build_rs)
     ggml_tensor * state_zero = ggml_view_1d(ctx0, ssm_states_all, D*(rs_z >= 0), rs_z*s_row*(rs_z >= 0));
@@ -200,7 +201,7 @@ ggml_tensor * llm_build_delta_net_base::build_recurrent_attn_tape(
     // the states and tapes of all the cells in the range, by their source rows
     ggml_tensor * s_all = ggml_get_rows(ctx0, ssm_states_all, inp->s_copy_base);
     ggml_tensor * t_all = ggml_get_rows(ctx0,
-            ggml_view_2d(ctx0, tape_all, n_tape*n_tok, tape_all->ne[1]/n_tok, t_row*n_tok, 0), inp->s_copy_base);
+            ggml_view_2d(ctx0, tape_all, n_tape*n_tok, tape_all->ne[2], t_cell, 0), inp->s_copy_base);
 
     const size_t f = ggml_element_size(t_all);
     ggml_tensor * tk = ggml_view_4d(ctx0, t_all, S_k, H_k, n_tok, n_rs, S_k*f, n_tape*f, t_all->nb[1], 0);
@@ -221,8 +222,9 @@ ggml_tensor * llm_build_delta_net_base::build_recurrent_attn_tape(
     ggml_tensor * stored = ggml_cpy(ctx0, replayed, ggml_view_2d(ctx0, ssm_states_all, D, n_rs, s_row, head*s_row));
     ggml_build_forward_expand(gf, stored);
 
-    ggml_tensor * state = ggml_view_4d(ctx0, stored, S_v, S_v, H_v, n_seqs,
-            S_v*ggml_element_size(stored), S_v*S_v*ggml_element_size(stored), s_row, 0);
+    ggml_tensor * state_src = ggml_is_contiguous(stored) ? stored : replayed;
+    ggml_tensor * state = ggml_view_4d(ctx0, state_src, S_v, S_v, H_v, n_seqs,
+            S_v*ggml_element_size(state_src), S_v*S_v*ggml_element_size(state_src), state_src->nb[1], 0);
 
     ggml_tensor * gdn_out = ggml_gated_delta_net(ctx0, q, k, v, g, b, state, /*K=*/1);
 
@@ -244,7 +246,7 @@ ggml_tensor * llm_build_delta_net_base::build_recurrent_attn_tape(
 
     // the tokens of the ubatch go on the tapes of its cells: row cell*n_tok + token
     const auto tape_dst = [&](int64_t ne0, int64_t ne1, int64_t offs) {
-        return ggml_view_4d(ctx0, tape_all, ne0, ne1, n_seq_tokens, n_seqs, ne0*f, t_row, t_row*n_tok, head*n_tok*t_row + offs*f);
+        return ggml_view_4d(ctx0, tape_all, ne0, ne1, n_seq_tokens, n_seqs, ne0*f, t_row, t_cell, head*t_cell + offs*f);
     };
     ggml_build_forward_expand(gf, ggml_cpy(ctx0, k, tape_dst(S_k, H_k, 0)));
     ggml_build_forward_expand(gf, ggml_cpy(ctx0, v, tape_dst(S_v, H_v, S_k*H_k)));

@@ -41,7 +41,8 @@ public:
                             /* the indexer cache exists only if this is given */
     const layer_filter_cb & filter_idx,
                             /* rollback tape instead of state snapshots (llama_memory_recurrent) */
-                     bool   rs_tape = false);
+                     bool   rs_tape = false,
+                     bool   per_seq = false);
 
     // Defined out of line because kpool_layout is incomplete here.
     ~llama_memory_hybrid_idx();
@@ -60,10 +61,16 @@ public:
     llama_memory_context_ptr init_update(llama_context * lctx, bool optimize) override;
 
     // the indexer cache uses the cells of the attention cache: both have the same cap
+    bool     is_sparse() const override;
     uint32_t get_cap() const override;
+    uint32_t get_max_stream_cap() const override;
     bool     get_can_cap() const override;
     bool     set_cap(uint32_t n_cells) override;
+    bool     set_caps(const std::vector<uint32_t> & seq_caps) override;
+    uint32_t get_seq_cap(llama_seq_id seq_id) const override;
+    uint32_t get_seq_cells_end(llama_seq_id seq_id) const override;
     void     get_cell_bytes(std::map<ggml_backend_buffer_type_t, size_t> & out) const override;
+    void     get_seq_bytes(std::map<ggml_backend_buffer_type_t, size_t> & out) const override;
 
     void clear(bool data) override;
 
@@ -72,6 +79,8 @@ public:
     void seq_keep(llama_seq_id seq_id)                                                          override;
     void seq_add (llama_seq_id seq_id,                              llama_pos p0, llama_pos p1, llama_pos shift) override;
     void seq_div (llama_seq_id seq_id,                              llama_pos p0, llama_pos p1, int d) override;
+
+    void seq_stream_swap(llama_seq_id seq_id_a, llama_seq_id seq_id_b) override;
 
     std::map<ggml_backend_buffer_type_t, size_t> memory_breakdown() const override;
 
@@ -115,6 +124,11 @@ public:
 
     const stale_pos_t & mem_idx_stale_get() const { return mem_idx_stale; }
     void mem_idx_stale_clear() { mem_idx_stale.fill(POS_CLEAN); }
+    void mem_idx_stale_clear(llama_seq_id seq_id) {
+        if (seq_id >= 0 && (size_t) seq_id < mem_idx_stale.size()) {
+            mem_idx_stale[seq_id] = POS_CLEAN;
+        }
+    }
 
 private:
     // forget seq_id (all of it if seq_id < 0) in every cache at once, so a failed restore cannot leave the caches out of step

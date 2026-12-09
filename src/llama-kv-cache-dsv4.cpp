@@ -2191,6 +2191,17 @@ uint32_t llama_kv_cache_dsv4::get_cap() const {
     return sum;
 }
 
+uint32_t llama_kv_cache_dsv4::get_max_stream_cap() const {
+    if (!is_sparse()) {
+        return 0;
+    }
+    uint32_t res = 0;
+    for (uint32_t s = 0; s < n_seq_max; ++s) {
+        res = std::max(res, get_seq_cap((llama_seq_id) s));
+    }
+    return res;
+}
+
 uint32_t llama_kv_cache_dsv4::get_seq_cells_end(llama_seq_id seq_id) const {
     if (seq_id < 0 || (uint32_t) seq_id >= n_seq_max) {
         return 0;

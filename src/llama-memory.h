@@ -147,6 +147,8 @@ struct llama_memory_i {
     // sparse memory (LLAMA_KV_GROW): the device memory is mapped for the cells [0, cap) only, 0 = not sparse
     virtual bool     is_sparse() const { return get_cap() > 0; }
     virtual uint32_t get_cap() const { return 0; }
+    // max mapped cells of any single stream (equals get_cap() when single-stream)
+    virtual uint32_t get_max_stream_cap() const { return get_cap(); }
     // whether this memory would map its cells in steps with LLAMA_KV_GROW (also when it was not allocated so)
     virtual bool get_can_cap() const { return false; }
     // map the cells [0, n_cells), at least the cells in use, and unmap the others. false if out of memory (unchanged)
@@ -163,6 +165,8 @@ struct llama_memory_i {
     virtual uint32_t get_cells_end() const { return 0; }
     // the device memory per cell of the sparse buffers, by buffer type
     virtual void get_cell_bytes(std::map<ggml_backend_buffer_type_t, size_t> & out) const { GGML_UNUSED(out); }
+    // the device memory a sequence maps besides its cells (a recurrent state), by buffer type
+    virtual void get_seq_bytes(std::map<ggml_backend_buffer_type_t, size_t> & out) const { GGML_UNUSED(out); }
 
     //
     // ops

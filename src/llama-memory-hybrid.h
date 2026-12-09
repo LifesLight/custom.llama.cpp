@@ -40,7 +40,8 @@ public:
                             /* layer filters */
     const layer_filter_cb & filter_attn = nullptr,
     const layer_filter_cb & filter_recr = nullptr,
-                     bool   rs_tape     = false);
+                     bool   rs_tape     = false,
+                     bool   per_seq     = false);
 
     ~llama_memory_hybrid() = default;
 
@@ -59,11 +60,17 @@ public:
 
     bool get_can_shift() const override;
 
+    bool     is_sparse() const override;
     uint32_t get_cap() const override;
+    uint32_t get_max_stream_cap() const override;
     bool     get_can_cap() const override;
     bool     set_cap(uint32_t n_cells) override;
+    bool     set_caps(const std::vector<uint32_t> & seq_caps) override;
+    uint32_t get_seq_cap(llama_seq_id seq_id) const override;
+    uint32_t get_seq_cells_end(llama_seq_id seq_id) const override;
     uint32_t get_cells_end() const override;
     void     get_cell_bytes(std::map<ggml_backend_buffer_type_t, size_t> & out) const override;
+    void     get_seq_bytes(std::map<ggml_backend_buffer_type_t, size_t> & out) const override;
 
     void clear(bool data) override;
 
@@ -75,6 +82,9 @@ public:
 
     llama_pos seq_pos_min(llama_seq_id seq_id) const override;
     llama_pos seq_pos_max(llama_seq_id seq_id) const override;
+
+    int32_t seq_stream(llama_seq_id seq_id) const override;
+    void    seq_stream_swap(llama_seq_id seq_id_a, llama_seq_id seq_id_b) override;
 
     std::map<ggml_backend_buffer_type_t, size_t> memory_breakdown() const override;
 

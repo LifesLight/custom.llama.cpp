@@ -26,7 +26,8 @@ public:
                      uint32_t   n_seq_max,
                      uint32_t   n_rs_seq,
         const layer_filter_cb & filter,
-                         bool   rs_tape = false);
+                         bool   rs_tape = false,
+                         bool   per_seq = false);
 
     ~llama_memory_recurrent() = default;
 
@@ -62,6 +63,21 @@ public:
     bool find_slot(const llama_ubatch & ubatch);
 
     bool get_can_shift() const override;
+
+    // per_seq: a cell per sequence, the one of its stream (llama_memory_i::seq_stream_swap moves the contents), so
+    // the sequences of a ubatch (consecutive streams) are in consecutive cells. the states of a cell are contiguous
+    // per buffer, and with LLAMA_KV_GROW a sparse buffer maps only the cells in use (set_seqs_mapped)
+    bool    per_seq_cells() const { return per_seq; }
+    int32_t seq_cell(llama_seq_id seq_id) const;
+    // exchange the cells of two sequences, contents included
+    void    seq_cell_swap(llama_seq_id seq_id_a, llama_seq_id seq_id_b);
+    // map the cells of the sequences in want (indexed by seq_id) and the cells in use, unmap the others.
+    // false if out of memory (unchanged)
+    bool    set_seqs_mapped(const std::vector<bool> & want);
+    bool    seq_mapped(llama_seq_id seq_id) const;
+    // the device memory a mapped cell takes, by buffer type (none if not sparse)
+    void    get_seq_bytes(std::map<ggml_backend_buffer_type_t, size_t> & out) const override;
+    bool    is_sparse() const override { return !ctxs_bufs.sparse.empty(); }
 
     // state write/load
 
@@ -131,7 +147,7 @@ public:
     std::vector<ggml_tensor *> s_l;
     // a second conv history that must stay replicated across devices, so it cannot share the r row
     std::vector<ggml_tensor *> p_l;
-    // rs_tape: [n_tape, mem_size*(n_rs_seq + 1)], row cell*(n_rs_seq + 1) + token
+    // rs_tape: [n_tape, n_rs_seq + 1, mem_size], token rows of a cell
     std::vector<ggml_tensor *> t_l;
 
 private:
@@ -142,6 +158,26 @@ private:
 
     // ggml contexts for the RS cache along with the allocated backend buffers:
     llama_memory_bufs ctxs_bufs;
+
+    // per_seq: the tensors of a buffer, R [n_embd_r, n_layer_buf, (1 + n_rs_seq)*size] (plane-major, as the layer
+    // views index it), S [n_embd_s, n_layer_buf, size] and the tape [n_tape, n_tok, n_layer_buf, size]. the layer
+    // tensors are views into them
+    struct cell_store {
+        ggml_backend_buffer_t buf = nullptr;
+        ggml_tensor * r = nullptr;
+        ggml_tensor * s = nullptr;
+        ggml_tensor * t = nullptr;
+    };
+    bool per_seq = false;
+    std::vector<cell_store> stores;
+    std::vector<uint32_t> seq_to_cell;
+    std::vector<bool>     cell_mapped;
+
+    // the (offset, size) ranges of cell c in the buffer of store st
+    void cell_ranges(const cell_store & st, uint32_t c, std::vector<size_t> & out) const;
+    bool map_cells(const std::vector<bool> & want);
+    void cell_copy(uint32_t src, uint32_t dst);
+    void cell_swap_data(uint32_t ca, uint32_t cb);
 
     // true if no layers - can happen if the layer filter removes all layers
     bool is_empty() const;

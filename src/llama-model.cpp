@@ -3161,11 +3161,12 @@ llama_memory_i * llama_model::create_memory(const llama_memory_params & params, 
                     /* n_seq_max         */ cparams.n_seq_max,
                     /* n_rs_seq          */ cparams.n_rs_seq,
                     /* offload           */ cparams.offload_kqv,
-                    /* unified           */ cparams.kv_unified,
+                    /* unified           */ cparams.n_seq_max <= 1,
                     /* filter_attn       */ std::move(filter_attn),
                     /* filter_recr       */ std::move(filter_recr),
                     /* filter_idx        */ std::move(filter_idx),
-                    /* rs_tape           */ true);
+                    /* rs_tape           */ true,
+                    /* per_seq           */ cparams.n_seq_max > 1);
             } break;
         case LLM_ARCH_HY_V4:
             {

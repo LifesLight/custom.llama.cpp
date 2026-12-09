@@ -39,14 +39,15 @@ llama_memory_hybrid_idx::llama_memory_hybrid_idx(
     const layer_filter_cb & filter_attn,
     const layer_filter_cb & filter_recr,
     const layer_filter_cb & filter_idx,
-                     bool   rs_tape) :
+                     bool   rs_tape,
+                     bool   per_seq) :
     llama_memory_hybrid(
         model,
         no_alloc,
         type_k, type_v, v_trans, kv_size, n_swa, swa_type,
         type_r, type_s, rs_size,
         n_seq_max, n_rs_seq, offload, unified,
-        filter_attn, filter_recr, rs_tape),
+        filter_attn, filter_recr, rs_tape, per_seq),
     hparams_idx(model.hparams),
     mem_idx(filter_idx == nullptr ? nullptr : [&] {
         // MQA with a single key head of indexer_head_size, as llama_kv_cache_dsa shapes its own
@@ -71,6 +72,10 @@ llama_memory_hybrid_idx::llama_memory_hybrid_idx(
             nullptr, filter_idx, nullptr, nullptr, "idx_");
     }()) {}
 
+bool llama_memory_hybrid_idx::is_sparse() const {
+    return llama_memory_hybrid::is_sparse() || (mem_idx && mem_idx->is_sparse());
+}
+
 bool llama_memory_hybrid_idx::get_can_cap() const {
     return llama_memory_hybrid::get_can_cap() && (!mem_idx || mem_idx->get_can_cap());
 }
@@ -80,27 +85,61 @@ uint32_t llama_memory_hybrid_idx::get_cap() const {
     return mem_idx && mem_idx->get_cap() > 0 ? (cap > 0 ? std::min(cap, mem_idx->get_cap()) : mem_idx->get_cap()) : cap;
 }
 
+uint32_t llama_memory_hybrid_idx::get_max_stream_cap() const {
+    const uint32_t cap = llama_memory_hybrid::get_max_stream_cap();
+    return mem_idx && mem_idx->is_sparse() ?
+        (cap > 0 ? std::min(cap, mem_idx->get_max_stream_cap()) : mem_idx->get_max_stream_cap()) : cap;
+}
+
 bool llama_memory_hybrid_idx::set_cap(uint32_t n_cells) {
-    const uint32_t old = llama_memory_hybrid::get_cap();
-    if (!llama_memory_hybrid::set_cap(n_cells)) {
+    return set_caps(std::vector<uint32_t>(get_mem_attn()->get_n_seq_max(), n_cells));
+}
+
+bool llama_memory_hybrid_idx::set_caps(const std::vector<uint32_t> & seq_caps) {
+    const uint32_t n_seq_max = get_mem_attn()->get_n_seq_max();
+    std::vector<uint32_t> old_caps(n_seq_max, 0);
+    for (uint32_t s = 0; s < n_seq_max; ++s) {
+        old_caps[s] = llama_memory_hybrid::get_seq_cap((llama_seq_id) s);
+    }
+    if (!llama_memory_hybrid::set_caps(seq_caps)) {
         return false;
     }
-    // the indexer gets the cap of the attention cache (padded the same way)
-    const uint32_t cap = llama_memory_hybrid::get_cap();
-    if (mem_idx && !mem_idx->set_cap(cap > 0 ? cap : n_cells)) {
-        // back to the old cells, which only unmaps
-        if (old > 0) {
-            llama_memory_hybrid::set_cap(old);
+    if (mem_idx) {
+        // the indexer gets the cap of the attention cache (padded the same way), or seq_caps if attention is not sparse
+        std::vector<uint32_t> idx_caps(n_seq_max, 0);
+        for (uint32_t s = 0; s < n_seq_max; ++s) {
+            const uint32_t cap_s = llama_memory_hybrid::get_seq_cap((llama_seq_id) s);
+            const uint32_t req_s = s < seq_caps.size() ? seq_caps[s] : 0;
+            idx_caps[s] = cap_s > 0 ? cap_s : req_s;
         }
-        return false;
+        if (!mem_idx->set_caps(idx_caps)) {
+            llama_memory_hybrid::set_caps(old_caps);
+            return false;
+        }
     }
     return true;
+}
+
+uint32_t llama_memory_hybrid_idx::get_seq_cap(llama_seq_id seq_id) const {
+    const uint32_t cap = llama_memory_hybrid::get_seq_cap(seq_id);
+    return mem_idx && mem_idx->is_sparse() ? (cap > 0 ? std::min(cap, mem_idx->get_seq_cap(seq_id)) : mem_idx->get_seq_cap(seq_id)) : cap;
+}
+
+uint32_t llama_memory_hybrid_idx::get_seq_cells_end(llama_seq_id seq_id) const {
+    return std::max(llama_memory_hybrid::get_seq_cells_end(seq_id), mem_idx ? mem_idx->get_seq_cells_end(seq_id) : 0);
 }
 
 void llama_memory_hybrid_idx::get_cell_bytes(std::map<ggml_backend_buffer_type_t, size_t> & out) const {
     llama_memory_hybrid::get_cell_bytes(out);
     if (mem_idx) {
         mem_idx->get_cell_bytes(out);
+    }
+}
+
+void llama_memory_hybrid_idx::get_seq_bytes(std::map<ggml_backend_buffer_type_t, size_t> & out) const {
+    llama_memory_hybrid::get_seq_bytes(out);
+    if (mem_idx) {
+        mem_idx->get_seq_bytes(out);
     }
 }
 
@@ -121,13 +160,14 @@ llama_memory_context_ptr llama_memory_hybrid_idx::init_batch(llama_batch_allocr 
             } else {
                 // Use non-sequential split when KV cache is unified (needed for hellaswag/winogrande/multiple-choice)
                 const bool unified = (get_mem_attn()->get_n_stream() == 1);
+                const std::vector<uint32_t> * seq_map = unified ? nullptr : &get_mem_attn()->get_seq_to_stream();
 
                 // [TAG_RECURRENT_ROLLBACK_SPLITS]
                 // the trailing (1 + n_rs_seq) tokens of each seq must stay in the same ubatch
                 //   so that the rollback snapshots remain valid
                 const uint32_t n_rs_seq = get_mem_recr()->n_rs_seq;
 
-                ubatch = balloc.split_equal(n_ubatch, !unified, n_rs_seq > 0 ? n_rs_seq + 1 : 0);
+                ubatch = balloc.split_equal(n_ubatch, !unified, n_rs_seq > 0 ? n_rs_seq + 1 : 0, seq_map);
             }
 
             if (ubatch.n_tokens == 0) {
@@ -511,6 +551,22 @@ const llama_memory_hybrid_idx::kpool_layout & llama_memory_hybrid_idx::kpool_lay
     return lay;
 }
 
+void llama_memory_hybrid_idx::seq_stream_swap(llama_seq_id seq_id_a, llama_seq_id seq_id_b) {
+    llama_memory_hybrid::seq_stream_swap(seq_id_a, seq_id_b);
+
+    if (mem_idx) {
+        try {
+            mem_idx->seq_stream_swap(seq_id_a, seq_id_b);
+        } catch (...) {
+            llama_memory_hybrid::seq_stream_swap(seq_id_a, seq_id_b);
+            throw;
+        }
+        if (kpool_lay && seq_id_a >= 0 && (size_t) seq_id_a < LLAMA_MAX_SEQ && seq_id_b >= 0 && (size_t) seq_id_b < LLAMA_MAX_SEQ) {
+            std::swap(kpool_lay->seqs[seq_id_a].strm, kpool_lay->seqs[seq_id_b].strm);
+        }
+    }
+}
+
 llama_memory_hybrid_idx_context::llama_memory_hybrid_idx_context(llama_memory_status status) :
     llama_memory_hybrid_context(status) {}
 
@@ -520,7 +576,11 @@ llama_memory_hybrid_idx_context::llama_memory_hybrid_idx_context(llama_memory_hy
     // graph reservation walks a full context, and qwen4exp builds the sparse attention only when this is set
     // without it the reserved worst case is the dense graph, so ggml-alloc must grow the buffer on the first decode
     ns_ubatch(mem->get_mem_idx() == nullptr ?
-        std::vector<uint32_t>() : std::vector<uint32_t>{ mem->get_mem_idx()->get_n_stream() }),
+        std::vector<uint32_t>() : [&] {
+            const uint32_t n_strm = mem->get_mem_idx()->get_n_stream();
+            const uint32_t n_res  = llama_memory_reserve_n_streams();
+            return std::vector<uint32_t>{ n_strm > 1 && n_res > 0 ? std::min(n_strm, n_res) : n_strm };
+        }()),
     ctx_idx(mem->get_mem_idx() == nullptr ? nullptr :
         new llama_kv_cache_context(mem->get_mem_idx())) {
     if (kpool_track()) {
@@ -532,9 +592,10 @@ llama_memory_hybrid_idx_context::llama_memory_hybrid_idx_context(llama_memory_hy
         if (const uint32_t n_res = llama_memory_reserve_n_cells(); n_res > 0) {
             n_cells = std::min<uint32_t>(n_cells, std::max<uint32_t>(256, GGML_PAD(n_res, 256)));
         }
-        const uint64_t n_pool_max = uint64_t(n_cells / mem->get_kpool()) * idx->get_n_seq_max();
+        const uint32_t n_strm_res = idx->get_n_stream() > 1 ? ns_ubatch[0] : idx->get_n_seq_max();
+        const uint64_t n_pool_max = uint64_t(n_cells / mem->get_kpool()) * n_strm_res;
         GGML_ASSERT(n_pool_max <= UINT32_MAX - 64);
-        st.n_pool_real = std::max(st.n_pool_real, uint32_t(n_pool_max));
+        st.n_pool_real = idx->get_n_stream() > 1 ? uint32_t(n_pool_max) : std::max(st.n_pool_real, uint32_t(n_pool_max));
         st.n_new   = st.n_pool_real;
         st.n_new_g = std::max(st.n_new, 1u);
         kpool_st = std::make_unique<kpool_state>(std::move(st));
@@ -571,9 +632,20 @@ llama_memory_hybrid_idx_context::llama_memory_hybrid_idx_context(
 llama_memory_hybrid_idx_context::~llama_memory_hybrid_idx_context() = default;
 
 bool llama_memory_hybrid_idx_context::next() {
-    // Clear only after a successful ubatch.
-    if (i_cur == 0 && mem != nullptr) {
-        mem->mem_idx_stale_clear();
+    // Clear only after a successful ubatch; for multi-stream caches, only clear sequences in this ubatch.
+    if (mem != nullptr && mem->get_mem_idx() != nullptr) {
+        if (mem->get_mem_idx()->get_n_stream() > 1) {
+            const auto & ub = get_ubatch();
+            for (uint32_t i = 0; i < ub.n_tokens; ++i) {
+                for (int32_t k = 0; k < ub.n_seq_id[i]; ++k) {
+                    const llama_seq_id s = ub.seq_id[i][k];
+                    mem->mem_idx_stale_clear(s);
+                    mem_idx_stale_batch[s] = llama_memory_hybrid_idx::POS_CLEAN;
+                }
+            }
+        } else if (i_cur == 0) {
+            mem->mem_idx_stale_clear();
+        }
     }
 
     if (ctx_idx) {
@@ -677,21 +749,39 @@ void llama_memory_hybrid_idx_context::kpool_build_state(const llama_ubatch & uba
     const auto & lay = mem->kpool_layout_get();
     auto & st = *kpool_st;
 
-    const auto *   idx     = mem->get_mem_idx();
-    const uint32_t kv_size = idx->get_size();
-    const uint32_t kpool   = mem->get_kpool();
+    const auto *   idx         = mem->get_mem_idx();
+    const uint32_t kv_size     = idx->get_size();
+    const uint32_t n_stream_kv = idx->get_n_stream();
+    const uint32_t kpool       = mem->get_kpool();
 
-    st.n_pool_real = lay.n_pool_real;
+    std::array<uint8_t, LLAMA_MAX_SEQ> seq_in_ub{};
+    if (n_stream_kv > 1) {
+        for (uint32_t i = 0; i < ubatch.n_tokens; ++i) {
+            for (int32_t k = 0; k < ubatch.n_seq_id[i]; ++k) {
+                seq_in_ub[ubatch.seq_id[i][k]] = 1;
+            }
+        }
+    }
+
+    std::array<uint32_t, LLAMA_MAX_SEQ> pool_start;
+    uint32_t n_pool_real = 0;
+    for (llama_seq_id s = 0; s < LLAMA_MAX_SEQ; ++s) {
+        pool_start[s] = n_pool_real;
+        if (n_stream_kv > 1 && !seq_in_ub[s]) {
+            continue;
+        }
+        n_pool_real += (uint32_t) lay.seqs[s].pools.size();
+    }
+
+    st.n_pool_real = n_pool_real;
     st.n_new       = 0;
     if (++st.generation == 0) {
         std::fill(st.is_new.begin(),  st.is_new.end(),  0);
         std::fill(st.rep_gen.begin(), st.rep_gen.end(), 0);
         st.generation = 1;
     }
-    st.is_new.resize(lay.n_pool_real, 0);
-    st.rep_gen.resize((size_t) kv_size*idx->get_n_stream(), 0);
-
-    std::array<uint32_t, LLAMA_MAX_SEQ> pool_start;
+    st.is_new.resize(n_pool_real, 0);
+    st.rep_gen.resize((size_t) kv_size*n_stream_kv, 0);
 
     // a pool is marked once per rep: sequences sharing cells (a seq_cp, or tokens decoded for several sequences)
     // share their pools, whose single pooled row they all read through pool_cells, so the scatter rows stay unique
@@ -705,14 +795,14 @@ void llama_memory_hybrid_idx_context::kpool_build_state(const llama_ubatch & uba
         }
     };
 
-    uint32_t ip = 0;
     for (llama_seq_id s = 0; s < LLAMA_MAX_SEQ; ++s) {
+        if (n_stream_kv > 1 && !seq_in_ub[s]) {
+            continue;
+        }
         const auto & sq = lay.seqs[s];
-        pool_start[s] = ip;
-        ip += (uint32_t) sq.pools.size();
 
         // A sequence edit invalidates only pools ending after the edited position.
-        const llama_pos stale_from = i_cur == 0 ?
+        const llama_pos stale_from = (n_stream_kv > 1 || i_cur == 0) ?
             mem_idx_stale_batch[s] : llama_memory_hybrid_idx::POS_CLEAN;
         if (stale_from == llama_memory_hybrid_idx::POS_CLEAN) {
             continue;
@@ -724,7 +814,6 @@ void llama_memory_hybrid_idx_context::kpool_build_state(const llama_ubatch & uba
             mark(s, it - sq.pools.begin());
         }
     }
-    GGML_ASSERT(ip == st.is_new.size());
 
     // in order mode a token's cell gives its rank, and the rank its pool: positions cannot, as an image shares one
     const bool by_order = mem->get_kpool_by_order();
@@ -758,7 +847,7 @@ void llama_memory_hybrid_idx_context::kpool_build_state(const llama_ubatch & uba
 
     // a ubatch touches at most t_s/kpool + 1 pools per sequence, pad to that bound so the graph keeps its shape
     // as the count moves; reserve sizes the list for every pool the cache can hold, so never pad past n_pool_max
-    const uint32_t n_pool_max = kv_size / kpool * idx->get_n_seq_max();
+    const uint32_t n_pool_max = kv_size / kpool * (n_stream_kv > 1 ? ubatch.n_seqs_unq : idx->get_n_seq_max());
     const uint32_t bound = ubatch.n_tokens/kpool + ubatch.n_seqs_unq;
     st.n_new_g = std::max({st.n_new, 1u, std::min({bound, kpool_pad(st.n_pool_real) - 1, n_pool_max})});
 }
@@ -887,10 +976,11 @@ void llama_memory_hybrid_idx_context::set_input_kpool(ggml_tensor * pool_cells, 
 
     uint32_t i_new = 0;
     for (llama_seq_id s = 0; s < LLAMA_MAX_SEQ; ++s) {
-        const auto & sq = lay.seqs[s];
         seq_pool_start[s] = (uint32_t) pool_end.size();
-
-        const bool inert = n_stream_kv > 1 && !seq_in_ub[s];
+        if (n_stream_kv > 1 && !seq_in_ub[s]) {
+            continue;
+        }
+        const auto & sq = lay.seqs[s];
 
         for (size_t pi = 0; pi < sq.pools.size(); ++pi) {
             const uint32_t j  = sq.pools[pi];
@@ -902,7 +992,7 @@ void llama_memory_hybrid_idx_context::set_input_kpool(ggml_tensor * pool_cells, 
             pcell[ip] = (int32_t) gcell(sq, rep);
 
             for (uint32_t k = 0; k < kpool; ++k) {
-                pidx[(size_t) ip*kpool + k] = inert ? sentinel : (int32_t) sq.cells[j + k].second;
+                pidx[(size_t) ip*kpool + k] = (int32_t) sq.cells[j + k].second;
             }
 
             if (st.is_new[ip] == st.generation) {
@@ -930,16 +1020,47 @@ void llama_memory_hybrid_idx_context::set_input_kpool(ggml_tensor * pool_cells, 
 
     // Padded entries re-pool cells whose pooled slot is never read: only the reps of complete pools are read.
     // Each entry takes its own cell, entries sharing one would write it from several threads in the scatter.
+    // Pick cells strictly inside the mapped cells of the ubatch's active streams.
     if (n_new_g > n_new) {
         std::vector<int64_t> reps(pcell, pcell + pool_end.size());
         std::sort(reps.begin(), reps.end());
 
-        int64_t pad_cell = 0;
-        for (uint32_t i = n_new; i < n_new_g; ++i, ++pad_cell) {
-            while (std::binary_search(reps.begin(), reps.end(), pad_cell)) {
-                ++pad_cell;
+        const auto * idx = mem->get_mem_idx();
+        std::vector<llama_seq_id> active_seqs;
+        if (n_stream_kv > 1) {
+            for (llama_seq_id s = 0; s < LLAMA_MAX_SEQ; ++s) {
+                if (seq_in_ub[s]) {
+                    active_seqs.push_back(s);
+                }
             }
-            GGML_ASSERT(pad_cell < (int64_t) kv_size*n_stream_kv);
+        } else {
+            active_seqs.push_back(0);
+        }
+
+        size_t   si       = 0;
+        uint32_t cell_off = 0;
+        for (uint32_t i = n_new; i < n_new_g; ++i) {
+            int64_t pad_cell = -1;
+            while (si < active_seqs.size()) {
+                const llama_seq_id s     = active_seqs[si];
+                const uint32_t     cap_s = idx->is_sparse() ?
+                    (n_stream_kv > 1 ? idx->get_seq_cap(s) : idx->get_cap()) : kv_size;
+                const uint32_t     strm  = n_stream_kv > 1 ? lay.seqs[s].strm : 0u;
+                while (cell_off < cap_s) {
+                    const int64_t cand = (int64_t) strm*kv_size + cell_off;
+                    ++cell_off;
+                    if (!std::binary_search(reps.begin(), reps.end(), cand)) {
+                        pad_cell = cand;
+                        break;
+                    }
+                }
+                if (pad_cell >= 0) {
+                    break;
+                }
+                ++si;
+                cell_off = 0;
+            }
+            GGML_ASSERT(pad_cell >= 0);
             for (uint32_t k = 0; k < kpool; ++k) {
                 nidx[(size_t) i*kpool + k] = (int32_t) pad_cell;
             }

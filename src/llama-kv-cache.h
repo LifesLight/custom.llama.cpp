@@ -138,6 +138,7 @@ public:
 
     bool     is_sparse() const override;
     uint32_t get_cap() const override;
+    uint32_t get_max_stream_cap() const override { return sparse ? n_cap : 0; }
     bool     get_can_cap() const override;
     bool     set_cap(uint32_t n_cells) override;
     bool     set_caps(const std::vector<uint32_t> & seq_caps) override;

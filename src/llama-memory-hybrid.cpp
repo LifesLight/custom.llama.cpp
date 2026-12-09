@@ -30,7 +30,8 @@ llama_memory_hybrid::llama_memory_hybrid(
                             /* layer filters */
     const layer_filter_cb & filter_attn,
     const layer_filter_cb & filter_recr,
-                     bool   rs_tape) :
+                     bool   rs_tape,
+                     bool   per_seq) :
     hparams(model.hparams),
     mem_attn(new llama_kv_cache(
         model,
@@ -64,7 +65,8 @@ llama_memory_hybrid::llama_memory_hybrid(
         filter_recr == nullptr ?
             [&](int32_t il) { return hparams.is_recr(il); }
             : filter_recr,
-        rs_tape
+        rs_tape,
+        per_seq
     )) {}
 
 llama_memory_context_ptr llama_memory_hybrid::init_batch(llama_batch_allocr & balloc, uint32_t n_ubatch, bool embd_all) {
@@ -83,13 +85,14 @@ llama_memory_context_ptr llama_memory_hybrid::init_batch(llama_batch_allocr & ba
             } else {
                 // Use non-sequential split when KV cache is unified (needed for hellaswag/winogrande/multiple-choice)
                 const bool unified = (mem_attn->get_n_stream() == 1);
+                const std::vector<uint32_t> * seq_map = unified ? nullptr : &mem_attn->get_seq_to_stream();
 
                 // [TAG_RECURRENT_ROLLBACK_SPLITS]
                 // the trailing (1 + n_rs_seq) tokens of each seq must stay in the same ubatch
                 //   so that the rollback snapshots remain valid
                 const uint32_t n_rs_seq = mem_recr->n_rs_seq;
 
-                ubatch = balloc.split_equal(n_ubatch, !unified, n_rs_seq > 0 ? n_rs_seq + 1 : 0);
+                ubatch = balloc.split_equal(n_ubatch, !unified, n_rs_seq > 0 ? n_rs_seq + 1 : 0, seq_map);
             }
 
             if (ubatch.n_tokens == 0) {
@@ -133,8 +136,16 @@ llama_memory_context_ptr llama_memory_hybrid::init_update(llama_context * lctx, 
     return std::make_unique<llama_memory_hybrid_context>(this, lctx, optimize);
 }
 
+bool llama_memory_hybrid::is_sparse() const {
+    return mem_attn->is_sparse();
+}
+
 uint32_t llama_memory_hybrid::get_cap() const {
     return mem_attn->get_cap();
+}
+
+uint32_t llama_memory_hybrid::get_max_stream_cap() const {
+    return mem_attn->get_max_stream_cap();
 }
 
 bool llama_memory_hybrid::get_can_cap() const {
@@ -142,7 +153,35 @@ bool llama_memory_hybrid::get_can_cap() const {
 }
 
 bool llama_memory_hybrid::set_cap(uint32_t n_cells) {
-    return mem_attn->set_cap(n_cells);
+    return set_caps(std::vector<uint32_t>(mem_attn->get_n_seq_max(), n_cells));
+}
+
+bool llama_memory_hybrid::set_caps(const std::vector<uint32_t> & seq_caps) {
+    const uint32_t n_seq_max = mem_attn->get_n_seq_max();
+    std::vector<uint32_t> old_caps(n_seq_max, 0);
+    for (uint32_t s = 0; s < n_seq_max; ++s) {
+        old_caps[s] = mem_attn->get_seq_cap((llama_seq_id) s);
+    }
+    if (!mem_attn->set_caps(seq_caps)) {
+        return false;
+    }
+    std::vector<bool> want(n_seq_max, false);
+    for (size_t s = 0; s < n_seq_max && s < seq_caps.size(); ++s) {
+        want[s] = seq_caps[s] > 0;
+    }
+    if (!mem_recr->set_seqs_mapped(want)) {
+        mem_attn->set_caps(old_caps);
+        return false;
+    }
+    return true;
+}
+
+uint32_t llama_memory_hybrid::get_seq_cap(llama_seq_id seq_id) const {
+    return mem_attn->get_seq_cap(seq_id);
+}
+
+uint32_t llama_memory_hybrid::get_seq_cells_end(llama_seq_id seq_id) const {
+    return mem_attn->get_seq_cells_end(seq_id);
 }
 
 uint32_t llama_memory_hybrid::get_cells_end() const {
@@ -151,6 +190,11 @@ uint32_t llama_memory_hybrid::get_cells_end() const {
 
 void llama_memory_hybrid::get_cell_bytes(std::map<ggml_backend_buffer_type_t, size_t> & out) const {
     mem_attn->get_cell_bytes(out);
+}
+
+void llama_memory_hybrid::get_seq_bytes(std::map<ggml_backend_buffer_type_t, size_t> & out) const {
+    mem_attn->get_seq_bytes(out);
+    mem_recr->get_seq_bytes(out);
 }
 
 bool llama_memory_hybrid::get_can_shift() const {
@@ -200,6 +244,20 @@ llama_pos llama_memory_hybrid::seq_pos_min(llama_seq_id seq_id) const {
 llama_pos llama_memory_hybrid::seq_pos_max(llama_seq_id seq_id) const {
     // the max of the total cache is the min of the two caches' max values
     return std::min(mem_attn->seq_pos_max(seq_id), mem_recr->seq_pos_max(seq_id));
+}
+
+int32_t llama_memory_hybrid::seq_stream(llama_seq_id seq_id) const {
+    return mem_attn->seq_stream(seq_id);
+}
+
+void llama_memory_hybrid::seq_stream_swap(llama_seq_id seq_id_a, llama_seq_id seq_id_b) {
+    mem_attn->seq_stream_swap(seq_id_a, seq_id_b);
+    try {
+        mem_recr->seq_cell_swap(seq_id_a, seq_id_b);
+    } catch (...) {
+        mem_attn->seq_stream_swap(seq_id_a, seq_id_b);
+        throw;
+    }
 }
 
 std::map<ggml_backend_buffer_type_t, size_t> llama_memory_hybrid::memory_breakdown() const {

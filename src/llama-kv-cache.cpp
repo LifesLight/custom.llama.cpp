@@ -1330,11 +1330,12 @@ llama_kv_cache::slot_info llama_kv_cache::find_slot(const llama_ubatch & ubatch,
     res.resize(n_seqs);
 
     for (uint32_t s = 0; s < n_seqs; ++s) {
-        const auto seq_id = ubatch.seq_id_unq[s];
+        // with a stream per sequence the token groups are in the order of their streams, which after a stream swap
+        // is not the order of the ids (seq_id_unq)
+        const auto seq_id = n_stream > 1 ? ubatch.seq_id[s*n_tokens][0] : ubatch.seq_id_unq[s];
 
         if (n_stream > 1) {
-            GGML_ASSERT(ubatch.n_seq_id[s*n_tokens]    == 1);
-            GGML_ASSERT(ubatch.seq_id  [s*n_tokens][0] == seq_id);
+            GGML_ASSERT(ubatch.n_seq_id[s*n_tokens] == 1);
         }
 
         res.s0 = std::min<uint32_t>(res.s0, seq_to_stream[seq_id]);
@@ -2831,17 +2832,20 @@ const slot_info_vec_t *   sinfos_in) {
         clear(true);
     }
 
+    bool read_any = false;
     for (uint32_t s = 0; s < n_stream_cur; ++s) {
         uint32_t cell_count;
         io.read(&cell_count, sizeof(cell_count));
 
         if (cell_count == 0) {
-            // a mirrored cache must be empty here as well, or the two no longer agree cell for cell
-            if (sinfos_in && !(*sinfos_in)[s].empty()) {
+            // a mirrored cache must be empty here as well, or the two no longer agree cell for cell (a single sequence:
+            // the other streams of the file are empty, its own one is checked below)
+            if (seq_id == -1 && sinfos_in && !(*sinfos_in)[s].empty()) {
                 throw std::runtime_error("failed to restore kv cache: mirrored cache holds cells this one does not");
             }
             continue;
         }
+        read_any = true;
 
         const uint32_t strm = seq_id == -1 ? s : seq_to_stream[seq_id];
         const uint32_t sx   = seq_id == -1 ? s : strm;
@@ -2865,6 +2869,10 @@ const slot_info_vec_t *   sinfos_in) {
         if (sinfos_out) {
             (*sinfos_out)[sx] = sinfo;
         }
+    }
+
+    if (seq_id != -1 && !read_any && sinfos_in && !(*sinfos_in)[seq_to_stream[seq_id]].empty()) {
+        throw std::runtime_error("failed to restore kv cache: mirrored cache holds cells this one does not");
     }
 }
 
