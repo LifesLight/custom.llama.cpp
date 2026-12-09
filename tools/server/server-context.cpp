@@ -7177,7 +7177,12 @@ private:
                     common_speculative_begin(spec.get(), slot.id, slot.prompt.tokens.get_text_tokens());
                 }
 
-                create_free_checkpoint(slot);
+                // the end of the prompt, unless the checkpoint before its last tokens is there (a prompt that
+                // continues other than the reply resumes there, the few tokens run as a decode step)
+                if (std::none_of(slot.prompt.checkpoints.begin(), slot.prompt.checkpoints.end(),
+                        [&](const auto & ckpt) { return slot.prompt.n_tokens() - ckpt->n_tokens <= 4; })) {
+                    create_free_checkpoint(slot);
+                }
             } else if (slot.state != SLOT_STATE_GENERATING) {
                 return;
             }
