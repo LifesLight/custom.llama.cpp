@@ -23,6 +23,7 @@ struct server_prefill_slot_desc {
     bool    can_split      = true;
     bool    has_media      = false;
     bool    dsv4_ced       = false;
+    bool    free_ckpt      = false;
     std::vector<server_prefill_media_span> media_spans;
 
     int32_t new_tokens() const {
@@ -34,7 +35,7 @@ struct server_prefill_slot_desc {
     }
 
     bool needs_sys_ckpt() const {
-        return dsv4_ced && !has_sys_ckpt && first_user_pos > 16 && total_tokens > first_user_pos;
+        return (dsv4_ced || free_ckpt) && !has_sys_ckpt && first_user_pos > 16 && total_tokens > first_user_pos;
     }
 
     // Target work offset where [0 .. first_user_pos) is complete and should be checkpointed.
@@ -43,7 +44,7 @@ struct server_prefill_slot_desc {
         return swa_replay_len + delta;
     }
 
-    // Hold-back tokens kept for the synchronized final CED pass.
+    // Hold-back tokens kept for the synchronized final pass.
     int32_t final_hold_tokens() const {
         if (!dsv4_ced) {
             return 0;

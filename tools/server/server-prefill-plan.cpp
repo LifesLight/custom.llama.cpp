@@ -52,10 +52,11 @@ struct slot_work_view {
     int32_t swa_replay_len = 0;
     int32_t total_tokens   = 0;
     int32_t first_user_pos = -1;
-    bool    has_sys_ckpt   = false;
-    bool    can_split      = true;
-    bool    has_media      = false;
-    bool    dsv4_ced       = false;
+    bool    has_sys_ckpt    = false;
+    bool    can_split       = true;
+    bool    has_media       = false;
+    bool    dsv4_ced        = false;
+    bool    free_ckpt       = false;
     std::vector<server_prefill_media_span> media_spans;
 
     int32_t work_len() const {
@@ -133,11 +134,12 @@ static slot_work_view make_view(const server_prefill_slot_desc & s) {
     v.swa_replay_len = s.swa_replay_len;
     v.total_tokens   = s.total_tokens;
     v.first_user_pos = s.first_user_pos;
-    v.has_sys_ckpt   = s.has_sys_ckpt;
-    v.can_split      = s.can_split;
-    v.has_media      = s.has_media;
-    v.dsv4_ced       = s.dsv4_ced;
-    v.media_spans    = s.media_spans;
+    v.has_sys_ckpt    = s.has_sys_ckpt;
+    v.can_split       = s.can_split;
+    v.has_media       = s.has_media;
+    v.dsv4_ced        = s.dsv4_ced;
+    v.free_ckpt       = s.free_ckpt;
+    v.media_spans     = s.media_spans;
     std::sort(v.media_spans.begin(), v.media_spans.end(),
             [](const server_prefill_media_span & a, const server_prefill_media_span & b) {
                 return a.start < b.start;
@@ -146,7 +148,7 @@ static slot_work_view make_view(const server_prefill_slot_desc & s) {
 }
 
 static bool slot_needs_sys_ckpt(const slot_work_view & v) {
-    if (!v.dsv4_ced || v.has_sys_ckpt || v.first_user_pos <= 16 || v.total_tokens <= v.first_user_pos) {
+    if ((!v.dsv4_ced && !v.free_ckpt) || v.has_sys_ckpt || v.first_user_pos <= 16 || v.total_tokens <= v.first_user_pos) {
         return false;
     }
     const int32_t delta = v.first_user_pos > v.cached_tokens ? v.first_user_pos - v.cached_tokens : 0;
@@ -1257,8 +1259,8 @@ static server_prefill_plan solve_phase_optimal(
                 }
                 const auto [any_finish_f, nst_f] = push_transition(std::move(adv_f), max_tok_f, sum_tok_f, max_cells_f, media_f);
 
-                // Mode H: if Mode F finished a CED slot without finishing all remaining slots, also explore
-                // holding back >= hold_tokens so its decoder flush stays deferred for a merged end pass.
+                // Mode H: if Mode F finished a synchronized-final slot without finishing all remaining slots, also explore
+                // holding back >= hold_tokens so the final pass stays synchronized / merged.
                 if (any_ced && any_finish_f && !is_phase_done(nst_f.done)) {
                     std::vector<int32_t> adv_h(ks, 0);
                     int32_t max_tok_h = 0;
@@ -1357,12 +1359,16 @@ static server_prefill_plan solve_with_sys_ckpts(
         std::vector<int32_t> c_ends(K, 0);
         server_prefill_step st;
         st.type = SERVER_PREFILL_STEP_CED_FLUSH_CKPT;
+        bool any_ced_ck = false;
         for (int idx : ck_ids) {
             st.slot_idxs.push_back(views[idx].slot_idx);
-            def_lens[idx] = std::max<int32_t>(0, end_w[idx] - flushed_at[idx]);
-            c_ends[idx]   = views[idx].cells_at(end_w[idx]);
+            if (views[idx].dsv4_ced) {
+                any_ced_ck = true;
+                def_lens[idx] = std::max<int32_t>(0, end_w[idx] - flushed_at[idx]);
+                c_ends[idx]   = views[idx].cells_at(end_w[idx]);
+            }
         }
-        server_prefill_cost c = eval_decoder_flush_cost(def_lens, c_ends, oracle, true);
+        server_prefill_cost c = eval_decoder_flush_cost(def_lens, c_ends, oracle, any_ced_ck);
         return std::make_pair(st, c);
     };
 
@@ -1600,7 +1606,7 @@ server_prefill_plan server_prefill_plan_solve(
         for (size_t c = 0; c < clusters.size(); ++c) {
             const auto & origin = input.slots[clusters[c][0]];
             const int32_t goal_w = L_cut - origin.cached_tokens;
-            const bool need_ck_at_zero = (goal_w == 0 && origin.dsv4_ced && !origin.has_sys_ckpt &&
+            const bool need_ck_at_zero = (goal_w == 0 && (origin.dsv4_ced || origin.free_ckpt) && !origin.has_sys_ckpt &&
                     origin.first_user_pos > 16 && origin.first_user_pos <= L_cut);
             if (goal_w > 0 || need_ck_at_zero) {
                 leader_descs.push_back(origin);
@@ -1645,7 +1651,7 @@ server_prefill_plan server_prefill_plan_solve(
             for (int li = 0; li < L; ++li) {
                 const auto & origin = leader_descs[li];
                 const int32_t ck_rel = origin.first_user_pos - origin.cached_tokens;
-                if (origin.dsv4_ced && !origin.has_sys_ckpt && origin.first_user_pos > 16 &&
+                if ((origin.dsv4_ced || origin.free_ckpt) && !origin.has_sys_ckpt && origin.first_user_pos > 16 &&
                         origin.first_user_pos <= L_cut && ck_rel >= 0 && ck_rel <= ld_goal_all[li] &&
                         !ld_views[li].pos_inside_media(ck_rel)) {
                     ld_need_ckpt.push_back(li);
@@ -1661,16 +1667,20 @@ server_prefill_plan server_prefill_plan_solve(
                 std::vector<int32_t> defs(L, 0);
                 std::vector<int32_t> cends(L, 0);
                 std::vector<int32_t> ld_flushed = ld_flushed_init;
+                bool any_ced_ld = false;
                 for (int li : ld_need_ckpt) {
                     ck.slot_idxs.push_back(ld_views[li].slot_idx);
-                    defs[li] = std::max<int32_t>(0, ld_ck_w[li] - ld_flushed_init[li]);
-                    cends[li] = ld_views[li].cells_at(ld_ck_w[li]);
-                    ld_flushed[li] = ld_ck_w[li];
+                    if (ld_views[li].dsv4_ced) {
+                        any_ced_ld = true;
+                        defs[li] = std::max<int32_t>(0, ld_ck_w[li] - ld_flushed_init[li]);
+                        cends[li] = ld_views[li].cells_at(ld_ck_w[li]);
+                        ld_flushed[li] = ld_ck_w[li];
+                        cluster_deferred[leader_cluster_idx[li]] = L_cut - leader_descs[li].first_user_pos;
+                    }
                     cluster_ckpted[leader_cluster_idx[li]] = true;
-                    cluster_deferred[leader_cluster_idx[li]] = L_cut - leader_descs[li].first_user_pos;
                 }
                 plan_d.steps.push_back(std::move(ck));
-                plan_d.cost += eval_decoder_flush_cost(defs, cends, oracle, true);
+                plan_d.cost += eval_decoder_flush_cost(defs, cends, oracle, any_ced_ld);
                 auto p2 = solve_phase_optimal(ld_views, ld_ck_w, ld_goal_all, ld_flushed, n_batch_max, oracle);
                 append_plan(plan_d, p2);
             } else {

@@ -1725,6 +1725,9 @@ private:
         if (consecutive) {
             return;
         }
+        if (mem == llama_get_memory(ctx_tgt) || (ctx_dft && mem == llama_get_memory(ctx_dft))) {
+            llama_moe_hot_release(ctx_tgt);
+        }
         const int64_t t_start = ggml_time_us();
         // the sequence in each stream
         std::vector<llama_seq_id> seq_at(slots.size(), -1);
@@ -5679,10 +5682,13 @@ private:
         return true;
     }
 
-    // Optimal DS4.1 CED prefill planner step execution.
+    // Optimal prefill planner step execution (DS4.1 CED and per-stream recurrent GLM-5.3).
     // Returns true when handled (caller ends pre_decode for this step), false to use generic path.
-    bool add_dsv4_planned_step(const std::vector<server_slot *> & prompting_in) {
-        if (prompting_in.empty() || use_mixed_batch() || llama_dsv4_swa_rollback_window(ctx_tgt) == 0) {
+    bool add_planned_prefill_step(const std::vector<server_slot *> & prompting_in) {
+        const bool is_dsv4_ced = llama_dsv4_swa_rollback_window(ctx_tgt) > 0;
+        const bool is_rs_np    = !is_dsv4_ced && ctx_tgt_seq_rm_type == COMMON_CONTEXT_SEQ_RM_TYPE_RS &&
+            llama_memory_seq_stream(llama_get_memory(ctx_tgt), 0) >= 0;
+        if (prompting_in.empty() || use_mixed_batch() || (!is_dsv4_ced && !is_rs_np)) {
             return false;
         }
         for (const auto * s : prompting_in) {
@@ -5697,6 +5703,8 @@ private:
 
         const int32_t n_batch_max = llama_n_batch(ctx_tgt);
         const int32_t n_ubatch_fixed = llama_n_ubatch(ctx_tgt);
+        const int32_t sys_min = is_dsv4_ced ? 16 : 1024;
+        const bool rs_ckpt = is_rs_np && params_base.n_ctx_checkpoints > 0 && rs_free_checkpoints();
 
         for (int iter = 0; iter < 16; ++iter) {
             std::vector<server_slot *> active;
@@ -5712,7 +5720,7 @@ private:
 
             server_prefill_plan_input pin;
             pin.n_batch_max  = n_batch_max;
-            pin.ced_tail_cap = (int32_t) llama_dsv4_ced_tail_cap(ctx_tgt);
+            pin.ced_tail_cap = is_dsv4_ced ? (int32_t) llama_dsv4_ced_tail_cap(ctx_tgt) : 0;
             const int K = (int) active.size();
             pin.slots.reserve(K);
 
@@ -5724,7 +5732,8 @@ private:
                 const int32_t rp_end = slot.swa_replay_end;
                 const int32_t rp_len = slot.n_swa_replay_rem();
                 const int32_t first_user_pos = slot.task->params.message_spans.first_user_message_pos();
-                const bool has_sys_ckpt = (params_base.n_ctx_checkpoints <= 0) || (first_user_pos > 16 && std::any_of(
+                const bool ckpt_on = is_dsv4_ced ? (params_base.n_ctx_checkpoints > 0) : (rs_ckpt && slot.task->params.cache_prompt);
+                const bool has_sys_ckpt = !ckpt_on || (first_user_pos > sys_min && std::any_of(
                         slot.prompt.checkpoints.begin(), slot.prompt.checkpoints.end(),
                         [&](const auto & ckpt) { return ckpt->n_tokens == first_user_pos; }));
                 const bool mix_mtmd = mtmd_mixed_causal && input_tokens.has_mtmd && !slot.need_embd();
@@ -5734,23 +5743,24 @@ private:
                 d.slot_id        = slot.id;
                 d.cached_tokens   = cached;
                 d.swa_replay_len  = rp_len;
-                d.deferred_tokens = (int32_t) llama_dsv4_ced_deferred_tokens(ctx_tgt, slot.id);
+                d.deferred_tokens = is_dsv4_ced ? (int32_t) llama_dsv4_ced_deferred_tokens(ctx_tgt, slot.id) : 0;
                 d.total_tokens    = slot.task->n_tokens();
-                d.first_user_pos = first_user_pos;
-                d.has_sys_ckpt   = has_sys_ckpt;
-                // once the system prompt has its checkpoint, the cut for a checkpoint goes to the last token of the prompt:
+                d.first_user_pos  = first_user_pos > sys_min ? first_user_pos : -1;
+                d.has_sys_ckpt    = has_sys_ckpt;
+                // once the system prompt has its checkpoint, DS4.1 CED cuts before the last token of the prompt:
                 // its decoder is flushed and checkpointed there, the last token runs as a decode step, and a regenerate
                 // resumes there (the reply is too long to roll back)
                 const int32_t n_total = slot.task->n_tokens();
-                if (params_base.n_ctx_checkpoints > 0 && (has_sys_ckpt || first_user_pos <= 16 || n_total <= first_user_pos) &&
+                if (is_dsv4_ced && params_base.n_ctx_checkpoints > 0 && (has_sys_ckpt || first_user_pos <= sys_min || n_total <= first_user_pos) &&
                         n_total - 1 > 16 && cached < n_total) {
                     d.first_user_pos = n_total - 1;
                     d.has_sys_ckpt   = std::any_of(slot.prompt.checkpoints.begin(), slot.prompt.checkpoints.end(),
                         [&](const auto & ckpt) { return ckpt->n_tokens == n_total - 1; });
                 }
-                d.can_split      = slot.can_split();
-                d.has_media      = input_tokens.has_mtmd;
-                d.dsv4_ced       = true;
+                d.can_split       = slot.can_split();
+                d.has_media       = input_tokens.has_mtmd;
+                d.dsv4_ced        = is_dsv4_ced;
+                d.free_ckpt       = is_rs_np && ckpt_on;
 
                 // Collect media spans in work coordinates [0 .. rp_len + (total - cached)).
                 if (input_tokens.has_mtmd) {
@@ -5829,6 +5839,7 @@ private:
             const auto & step = plan.steps[0];
 
             if (step.type == SERVER_PREFILL_STEP_DEDUP_COPY) {
+                llama_moe_hot_release(ctx_tgt);
                 server_slot & src = *active[step.src_slot_idx];
                 GGML_ASSERT(src.prompt.n_tokens() == step.copy_tokens);
                 std::vector<uint8_t> spec_state;
@@ -5851,6 +5862,11 @@ private:
                     SLT_INF(dst, "deduplicated prefix (%d tokens, prev %d) from slot %d via seq_cp\n",
                             step.copy_tokens, prev_cached, src.id);
                 }
+                // flush pending cross-stream copies before the next step's compact_streams swaps streams
+                llama_memory_flush(ctx_tgt);
+                if (ctx_dft) {
+                    llama_memory_flush(ctx_dft);
+                }
                 continue;
             }
 
@@ -5861,42 +5877,44 @@ private:
                     flush_slots.push_back(active[idx]);
                     flush_seqs.push_back(active[idx]->id);
                 }
-                if (flush_slots.size() > 1) {
-                    compact_streams(llama_get_memory(ctx_tgt), flush_slots);
-                    if (ctx_dft) {
-                        compact_streams(llama_get_memory(ctx_dft), flush_slots);
+                if (is_dsv4_ced) {
+                    if (flush_slots.size() > 1) {
+                        compact_streams(llama_get_memory(ctx_tgt), flush_slots);
+                        if (ctx_dft) {
+                            compact_streams(llama_get_memory(ctx_dft), flush_slots);
+                        }
                     }
-                }
-                update_ubatch_hints_for(flush_slots);
+                    update_ubatch_hints_for(flush_slots);
 
-                if (!abort_cb_armed) {
-                    llama_set_abort_callback(ctx_tgt, abort_callback_fn, this);
-                    abort_cb_armed = true;
-                }
-                decode_task_ids.clear();
-                for (server_slot * fs : flush_slots) {
-                    if (fs->task) {
-                        decode_task_ids.push_back(fs->task->id);
+                    if (!abort_cb_armed) {
+                        llama_set_abort_callback(ctx_tgt, abort_callback_fn, this);
+                        abort_cb_armed = true;
                     }
-                }
-                decode_task_cancelled.assign(decode_task_ids.size(), 0);
-                abort_decode.store(terminating.load(std::memory_order_relaxed), std::memory_order_relaxed);
-                int32_t rc_flush = 0;
-                queue_tasks.yield_to_queue([&]() {
-                    rc_flush = llama_ced_flush_deferred(ctx_tgt, flush_seqs.data(), (int32_t) flush_seqs.size());
-                });
-                decode_task_ids.clear();
-                decode_task_cancelled.clear();
-                abort_decode.store(terminating.load(std::memory_order_relaxed), std::memory_order_relaxed);
-
-                if (rc_flush == 2) {
+                    decode_task_ids.clear();
                     for (server_slot * fs : flush_slots) {
-                        fs->prompt_clear();
+                        if (fs->task) {
+                            decode_task_ids.push_back(fs->task->id);
+                        }
                     }
-                    return true;
-                }
-                if (rc_flush != 0) {
-                    throw std::runtime_error(string_format("CED decoder flush failed for system checkpoint (rc=%d)", rc_flush));
+                    decode_task_cancelled.assign(decode_task_ids.size(), 0);
+                    abort_decode.store(terminating.load(std::memory_order_relaxed), std::memory_order_relaxed);
+                    int32_t rc_flush = 0;
+                    queue_tasks.yield_to_queue([&]() {
+                        rc_flush = llama_ced_flush_deferred(ctx_tgt, flush_seqs.data(), (int32_t) flush_seqs.size());
+                    });
+                    decode_task_ids.clear();
+                    decode_task_cancelled.clear();
+                    abort_decode.store(terminating.load(std::memory_order_relaxed), std::memory_order_relaxed);
+
+                    if (rc_flush == 2) {
+                        for (server_slot * fs : flush_slots) {
+                            fs->prompt_clear();
+                        }
+                        return true;
+                    }
+                    if (rc_flush != 0) {
+                        throw std::runtime_error(string_format("CED decoder flush failed for system checkpoint (rc=%d)", rc_flush));
+                    }
                 }
 
                 for (server_slot * fs : flush_slots) {
@@ -5980,6 +5998,16 @@ private:
                 slot.print_timings_pp();
                 if (!slot.has_swa_replay()) {
                     slot.mem.seq_rm(slot.id, slot.prompt.tokens.pos_next(), -1);
+                }
+                if (rs_ckpt && slot.task->params.cache_prompt && slot.can_split() && !slot.has_swa_replay() &&
+                        slot.prompt.n_tokens() > 0 &&
+                        (slot.prompt.checkpoints.empty() ||
+                         slot.prompt.n_tokens() > slot.prompt.checkpoints.back()->n_tokens + params_base.checkpoint_min_step)) {
+                    const llama_pos pmin = llama_memory_seq_pos_min(llama_get_memory(ctx_tgt), slot.id);
+                    const llama_pos pmax = llama_memory_seq_pos_max(llama_get_memory(ctx_tgt), slot.id);
+                    if (pmin >= 0) {
+                        create_checkpoint(slot, /* n_tokens_cur = */ 0, pmin, pmax);
+                    }
                 }
 
                 int32_t rem = step.n_tokens_per[j];
@@ -6308,8 +6336,10 @@ private:
             slot.handle_last_sampled_token(batch);
         });
 
-        const bool dsv4_planned_mode = !use_mixed_batch() && llama_dsv4_swa_rollback_window(ctx_tgt) > 0;
-        const bool skip_pre_reserve  = dsv4_planned_mode && !prompting.empty();
+        const bool use_planned_prefill = !use_mixed_batch() &&
+            (llama_dsv4_swa_rollback_window(ctx_tgt) > 0 ||
+             (ctx_tgt_seq_rm_type == COMMON_CONTEXT_SEQ_RM_TYPE_RS && llama_memory_seq_stream(llama_get_memory(ctx_tgt), 0) >= 0));
+        const bool skip_pre_reserve  = use_planned_prefill && !prompting.empty();
         if (!skip_pre_reserve) {
             update_ubatch_hints();
         }
@@ -6348,17 +6378,17 @@ private:
                         compact_streams(llama_get_memory(ctx_dft), prompting);
                     }
                 }
-                if (!(dsv4_planned_mode && !prompting.empty())) {
+                if (!(use_planned_prefill && !prompting.empty())) {
                     update_ubatch_hints();
                     n_batch  = n_batch_prompt(true);
                     n_ubatch = params_base.ubatch_auto ? llama_n_ubatch_cur(ctx_tgt) : llama_n_ubatch(ctx_tgt);
                 }
             }
 
-            if (add_dsv4_planned_step(prompting)) {
+            if (add_planned_prefill_step(prompting)) {
                 return;
             }
-            if (skip_pre_reserve || (dsv4_planned_mode && !prompting.empty())) {
+            if (skip_pre_reserve || (use_planned_prefill && !prompting.empty())) {
                 update_ubatch_hints();
                 n_batch  = n_batch_prompt(had_started);
                 n_ubatch = params_base.ubatch_auto ? llama_n_ubatch_cur(ctx_tgt) : llama_n_ubatch(ctx_tgt);
