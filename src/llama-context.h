@@ -337,19 +337,21 @@ private:
 
     // switch the workspace for a batch of n_tokens (small or large), and manage the GPU expert tier, false on failure
     // n_seqs: the sequences of the batch, the small workspace takes up to LLAMA_DECODE_WORKSPACE tokens of each
-    bool sched_reserve_for_batch(uint32_t n_tokens, bool media, bool startup_probe, bool force_large = false, uint32_t n_seqs = 1, uint32_t n_tokens_grow = UINT32_MAX);
+    bool sched_reserve_for_batch(uint32_t n_tokens, bool media, bool startup_probe, bool force_large = false, uint32_t n_seqs = 1, uint32_t n_tokens_grow = UINT32_MAX, uint32_t max_seq_tok = 0);
     // the sequences of the graphs of the current workspace: with workspace switching a large batch is the prompts of the
-    // prompt hint (the server does not batch prompts with decode steps)
+    // prompt hint (or sched_large_seqs when no hint is set, e.g. an MTP draft context)
     uint32_t n_seqs_reserve() const {
         if (sched_decode_workspace == 0) {
             return cparams.n_seq_max;
         }
         return sched_workspace_small ? std::min(cparams.n_seq_max, sched_small_seqs) :
-            std::min<uint32_t>(cparams.n_seq_max, std::max<uint32_t>(1, (uint32_t) ubatch_seqs.size()));
+            std::min<uint32_t>(cparams.n_seq_max, std::max<uint32_t>(1u, ubatch_seqs.empty() ? sched_large_seqs : (uint32_t) ubatch_seqs.size()));
     }
     // the small workspace holds the decode steps of this many sequences (not -np): set at the switch from a prompt,
     // grown when more sequences decode together (see small_seqs_grow)
     uint32_t sched_small_seqs = 1;
+    // fallback large-workspace sequence count when ubatch_seqs is empty (e.g. MTP)
+    uint32_t sched_large_seqs = 1;
     // grow the small workspace to n_seqs sequences, true if it needs a reservation (the GPU tier is rebuilt)
     bool small_seqs_grow(uint32_t n_seqs);
 

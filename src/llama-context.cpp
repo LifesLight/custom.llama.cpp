@@ -412,6 +412,7 @@ llama_context::llama_context(
         return false;
     }();
     const bool dsv4_arch = model.arch == LLM_ARCH_DEEPSEEK4 || model.arch == LLM_ARCH_DEEPSEEK41;
+    const bool np_per_seq_arch = dsv4_arch || model.arch == LLM_ARCH_GLM5_NEXT;
     uint32_t dsv4_kv_grow_default = 0;
     if (dsv4_arch && cparams.ctx_type == LLAMA_CONTEXT_TYPE_DEFAULT && !params.ctx_other && !model.no_alloc()) {
         if (getenv("LLAMA_KV_GROW")) {
@@ -421,10 +422,19 @@ llama_context::llama_context(
         }
     }
 
-    if (cparams.kv_unified && cparams.n_seq_max > 1 && dsv4_arch && dsv4_kv_grow_default == 0) {
-        LLAMA_LOG_WARN("%s: %s uses per-sequence KV streams; disabling kv_unified and dividing n_ctx (%u) across %u sequences\n",
-                __func__, llm_arch_name(model.arch), cparams.n_ctx, cparams.n_seq_max);
-        cparams.kv_unified = false;
+    if (cparams.kv_unified && cparams.n_seq_max > 1 && np_per_seq_arch) {
+        const bool sparse = model.arch == LLM_ARCH_GLM5_NEXT
+            ? (params.ctx_other ? params.ctx_other->get_cparams().kv_unified :
+                has_sparse_vmm && llama_env_uint("LLAMA_KV_GROW", 0, 0, UINT32_MAX/2) > 0)
+            : dsv4_kv_grow_default > 0;
+        if (!sparse) {
+            LLAMA_LOG_WARN("%s: %s uses per-sequence KV streams; disabling kv_unified and dividing n_ctx (%u) across %u sequences\n",
+                    __func__, llm_arch_name(model.arch), cparams.n_ctx, cparams.n_seq_max);
+            cparams.kv_unified = false;
+        }
+    }
+    if (cparams.ctx_type == LLAMA_CONTEXT_TYPE_MTP && params.ctx_other) {
+        cparams.kv_unified = params.ctx_other->get_cparams().kv_unified;
     }
     cparams.moe_cache_size      = params.moe_cache_size;
     cparams.moe_cache_cpu_share = params.moe_cache_cpu_share;
@@ -627,9 +637,21 @@ llama_context::llama_context(
                 kv_set_cap(kv_grow_step);
             }
         }
-        if (kv_follow && memory && memory->is_sparse() && memory->set_cap(params.ctx_other->memory->get_cap())) {
-            kv_lead = params.ctx_other;
-            kv_lead->kv_followers.push_back(this);
+        if (kv_follow && memory && memory->is_sparse()) {
+            bool ok = false;
+            if (cparams.n_seq_max > 1 && memory->seq_stream(0) >= 0) {
+                std::vector<uint32_t> follow_caps(cparams.n_seq_max, 0);
+                for (uint32_t s = 0; s < cparams.n_seq_max; ++s) {
+                    follow_caps[s] = params.ctx_other->memory->get_seq_cap((llama_seq_id) s);
+                }
+                ok = memory->set_caps(follow_caps);
+            } else {
+                ok = memory->set_cap(params.ctx_other->memory->get_cap());
+            }
+            if (ok) {
+                kv_lead = params.ctx_other;
+                kv_lead->kv_followers.push_back(this);
+            }
         }
     }
 
@@ -726,7 +748,13 @@ llama_context::llama_context(
         // the GPU expert tier of the MoE stream (LLAMA_MOE_HOT=1), in the VRAM that decode workspace switching frees
         const bool hot_requested = moe_stream && cparams.ctx_type == LLAMA_CONTEXT_TYPE_DEFAULT && llama_env_uint("LLAMA_MOE_HOT", 0, 0, 1) != 0;
         {
-            const uint64_t value = llama_env_uint("LLAMA_DECODE_WORKSPACE", hot_requested ? 32 : 0, 0, UINT32_MAX);
+            uint64_t value = llama_env_uint("LLAMA_DECODE_WORKSPACE", hot_requested ? 32 : 0, 0, UINT32_MAX);
+            // a small ubatch holds the rollback tail of a sequence (n_rs_seq + 1 tokens) and more (split_equal)
+            if (value > 0 && cparams.n_rs_seq > 0 && value < cparams.n_rs_seq + 2) {
+                LLAMA_LOG_WARN("workspace_switch: small workspace raised from %" PRIu64 " to %u tokens (n_rs_seq = %u)\n",
+                        value, cparams.n_rs_seq + 2, cparams.n_rs_seq);
+                value = cparams.n_rs_seq + 2;
+            }
             const uint32_t full  = std::min(cparams.n_ctx, cparams.n_ubatch);
             if (value > 0) {
                 if (!cparams.causal_attn || !memory || llama_model_has_encoder(&model) || model.no_alloc()) {
@@ -1042,6 +1070,10 @@ bool llama_context::kv_set_cap(uint32_t n_cells) {
 bool llama_context::kv_set_caps(const std::vector<uint32_t> & seq_caps) {
     const int64_t t_start_us = ggml_time_us();
     const uint32_t cap = memory->get_cap();
+    std::vector<uint32_t> old_caps(cparams.n_seq_max, 0);
+    for (uint32_t s = 0; s < cparams.n_seq_max; ++s) {
+        old_caps[s] = memory->get_seq_cap((llama_seq_id) s);
+    }
     if (!memory->set_caps(seq_caps)) {
         return false;
     }
@@ -1050,9 +1082,9 @@ bool llama_context::kv_set_caps(const std::vector<uint32_t> & seq_caps) {
         llama_memory_i * mem = kv_followers[i]->memory.get();
         if (!mem->set_caps(seq_caps)) {
             for (size_t j = 0; j < i; ++j) {
-                kv_followers[j]->memory->set_cap(cap);
+                kv_followers[j]->memory->set_caps(old_caps);
             }
-            memory->set_cap(cap);
+            memory->set_caps(old_caps);
             return false;
         }
     }
@@ -1101,20 +1133,14 @@ std::map<ggml_backend_buffer_type_t, int64_t> llama_context::kv_bytes(uint64_t f
 }
 
 void llama_context::kv_grow(uint32_t n_tokens, bool small) {
-    if (kv_lead && memory->get_cells_end() + n_tokens > memory->get_cap()) {
-        const int64_t  t_start_us = ggml_time_us();
-        const uint32_t cap = memory->get_cap();
-        if (!memory->set_cap(memory->get_cells_end() + n_tokens + kv_lead->kv_grow_ahead)) {
-            LLAMA_LOG_WARN("%s: kv_grow: cannot map %u cells of the %s context\n", __func__, memory->get_cells_end() + n_tokens, log_name());
-        }
-        kv_log_cap(cap, memory->get_cap(), t_start_us, false, "");
-    }
-    if (kv_grow_step == 0 || cparams.training) {
+    const uint32_t step  = kv_lead ? kv_lead->kv_grow_step  : kv_grow_step;
+    const uint32_t ahead = kv_lead ? kv_lead->kv_grow_ahead : kv_grow_ahead;
+    if (step == 0 || cparams.training || !memory) {
         return;
     }
     if (cparams.n_seq_max > 1 && memory->seq_stream(0) >= 0) {
         const uint32_t n_seq = cparams.n_seq_max;
-        if (kv_used_last_seqs.size() != n_seq) {
+        if (!kv_lead && kv_used_last_seqs.size() != n_seq) {
             kv_used_last_seqs.assign(n_seq, 0);
         }
         std::vector<uint32_t> used(n_seq, 0);
@@ -1146,7 +1172,7 @@ void llama_context::kv_grow(uint32_t n_tokens, bool small) {
         }
         int32_t min_strm = INT32_MAX;
         int32_t max_strm = -1;
-        uint64_t active_end = 0;
+        uint64_t active_max = 0;
         bool active_fewer = false;
         for (uint32_t s = 0; s < n_seq; ++s) {
             if (!active[s]) {
@@ -1155,11 +1181,40 @@ void llama_context::kv_grow(uint32_t n_tokens, bool small) {
             const int32_t strm = memory->seq_stream((llama_seq_id) s);
             min_strm = std::min(min_strm, strm);
             max_strm = std::max(max_strm, strm);
-            active_end   = std::max<uint64_t>(active_end, (uint64_t) used[s] + add[s] + kv_grow_ahead);
-            active_fewer = active_fewer || used[s] < kv_used_last_seqs[s];
+            active_max = std::max<uint64_t>(active_max, (uint64_t) used[s] + add[s]);
+            if (!kv_lead) {
+                active_fewer = active_fewer || used[s] < kv_used_last_seqs[s];
+            }
         }
+        // Attention views every stream in [min_strm, max_strm] up to get_n_kv (256-padded active_max).
+        const uint32_t active_need = (uint32_t) std::min<uint64_t>(
+                cparams.n_ctx_seq, std::max<uint64_t>(256u, GGML_PAD(active_max, 256u)));
         const uint32_t active_target = (uint32_t) std::min<uint64_t>(
-                cparams.n_ctx_seq, std::max<uint64_t>(kv_grow_step, GGML_PAD(active_end, (uint64_t) kv_grow_step)));
+                cparams.n_ctx_seq, std::max<uint64_t>(step, GGML_PAD(active_max + ahead, (uint64_t) step)));
+
+        if (kv_lead) {
+            bool need_grow = false;
+            std::vector<uint32_t> want(n_seq, 0);
+            for (uint32_t s = 0; s < n_seq; ++s) {
+                const int32_t strm = memory->seq_stream((llama_seq_id) s);
+                const bool in_span = strm >= min_strm && strm <= max_strm;
+                if (in_span && cur_cap[s] < active_need) {
+                    need_grow = true;
+                }
+                want[s] = in_span ? std::max(cur_cap[s], active_target) : cur_cap[s];
+            }
+            if (!need_grow) {
+                return;
+            }
+            kv_lead->moe_hot_release();
+            const int64_t t_start_us = ggml_time_us();
+            const uint32_t cap = memory->get_cap();
+            if (!memory->set_caps(want)) {
+                LLAMA_LOG_WARN("%s: kv_grow: cannot map cells of the %s context\n", __func__, log_name());
+            }
+            kv_log_cap(cap, memory->get_cap(), t_start_us, false, "");
+            return;
+        }
 
         std::vector<uint32_t> want(n_seq, 0);
         uint64_t cur_tot = 0, want_tot = 0;
@@ -1198,12 +1253,28 @@ void llama_context::kv_grow(uint32_t n_tokens, bool small) {
     }
     const uint32_t cap  = memory->get_cap();
     const uint32_t used = memory->get_cells_end();
+    if (kv_lead) {
+        const uint32_t need = (uint32_t) std::min<uint64_t>(
+                cparams.n_ctx_seq, std::max<uint64_t>(256u, GGML_PAD((uint64_t) used + n_tokens, 256u)));
+        if (need <= cap) {
+            return;
+        }
+        const uint32_t target = (uint32_t) std::min<uint64_t>(
+                cparams.n_ctx_seq, std::max<uint64_t>(step, GGML_PAD((uint64_t) used + n_tokens + ahead, (uint64_t) step)));
+        kv_lead->moe_hot_release();
+        const int64_t t_start_us = ggml_time_us();
+        if (!memory->set_cap(target)) {
+            LLAMA_LOG_WARN("%s: kv_grow: cannot map %u cells of the %s context\n", __func__, target, log_name());
+        }
+        kv_log_cap(cap, memory->get_cap(), t_start_us, false, "");
+        return;
+    }
     // fewer cells in use than at the previous batch: a new prompt (or a shorter one), which may give back cells
     const bool fewer = used < kv_used_last;
     kv_used_last = used;
     // a prompt maps the cells of each batch as it reaches them: ubatch_auto plans the memory of its later batches
-    const uint64_t want = (uint64_t) used + n_tokens + kv_grow_ahead;
-    const uint32_t target = (uint32_t) std::min<uint64_t>(cparams.n_ctx_seq, GGML_PAD(want, (uint64_t) kv_grow_step));
+    const uint64_t want = (uint64_t) used + n_tokens + ahead;
+    const uint32_t target = (uint32_t) std::min<uint64_t>(cparams.n_ctx_seq, GGML_PAD(want, (uint64_t) step));
     // within a prompt or a generation the cells only grow: a short batch (the server cuts one before a checkpoint)
     // does not give back the cells of the next one
     if (target == cap || (target < cap && (small || !fewer))) {
@@ -1290,11 +1361,11 @@ void llama_context::prefill_end() {
 
 }
 
-// the rows of the ubatches the rest of the prompt needs: its tokens, but DSV4 runs the prompts of sequences in streams
-// of their own side by side, each padded to the longest (llama_batch_allocr::split_equal_pad)
+// the rows of the ubatches the rest of the prompt needs: its tokens, but DSV4 and GLM5-Next run the prompts of
+// sequences in streams of their own side by side, each padded to the longest (llama_batch_allocr::split_equal_pad)
 uint64_t llama_context::rows_left(uint64_t used) const {
     const uint64_t left = ubatch_need_tok > used ? ubatch_need_tok - used : 0;
-    if (!get_kv_dsv4() || ubatch_seq_ends.size() < 2 || memory->seq_stream(ubatch_seqs[0]) < 0) {
+    if ((!get_kv_dsv4() && model.arch != LLM_ARCH_GLM5_NEXT) || ubatch_seq_ends.size() < 2 || ubatch_seqs.empty() || memory->seq_stream(ubatch_seqs[0]) < 0) {
         return left;
     }
     uint64_t n = 0;
@@ -1309,14 +1380,18 @@ uint64_t llama_context::rows_left(uint64_t used) const {
     return n > 1 ? std::max(left, n*longest) : left;
 }
 
-bool llama_context::sched_reserve_for_batch(uint32_t n_tokens, bool media, bool startup_probe, bool force_large, uint32_t n_seqs, uint32_t n_tokens_grow) {
+bool llama_context::sched_reserve_for_batch(uint32_t n_tokens, bool media, bool startup_probe, bool force_large, uint32_t n_seqs, uint32_t n_tokens_grow, uint32_t max_seq_tok) {
     const uint32_t n_grow = n_tokens_grow == UINT32_MAX ? n_tokens : n_tokens_grow;
+    const uint32_t ns_eff = std::max(1u, n_seqs);
+    const uint32_t eff_seq_tok = max_seq_tok > 0 ? max_seq_tok : (n_tokens + ns_eff - 1) / ns_eff;
     const bool small = !force_large && !startup_probe && sched_decode_workspace > 0 && !cparams.training &&
-        n_tokens <= sched_decode_workspace*std::max(1u, n_seqs);
-    if (!startup_probe) {
+        n_tokens <= sched_decode_workspace*ns_eff && eff_seq_tok <= sched_decode_workspace;
+    const bool probe_maps = startup_probe && !get_kv_dsv4() && memory && cparams.n_seq_max > 1 &&
+        (kv_grow_step > 0 || kv_lead) && memory->seq_stream(0) >= 0;
+    if (!startup_probe || probe_maps) {
         kv_grow(n_grow, small);
         // the graphs were reserved for fewer mapped cells than the batch can attend to now
-        if (sched_res_cap > 0 && memory->get_cap() > sched_res_cap) {
+        if (sched_res_cap > 0 && memory && memory->get_max_stream_cap() > sched_res_cap) {
             sched_need_reserve = true;
         }
     }
@@ -1363,9 +1438,21 @@ bool llama_context::sched_reserve_for_batch(uint32_t n_tokens, bool media, bool 
         ubatch_query_cache.clear();
         if (small) {
             sched_small_seqs = std::min(cparams.n_seq_max, std::max(1u, n_seqs));
+        } else if (ubatch_seqs.empty() && !get_kv_dsv4()) {
+            const uint32_t new_large = std::min(cparams.n_seq_max, std::max(1u, n_seqs));
+            if (new_large > sched_large_seqs) {
+                sched_large_seqs = new_large;
+            }
         }
     } else if (small) {
         small_seqs_grow(n_seqs);
+    } else if (sched_decode_workspace > 0 && ubatch_seqs.empty() && !get_kv_dsv4()) {
+        const uint32_t new_large = std::min(cparams.n_seq_max, std::max(1u, n_seqs));
+        if (new_large > sched_large_seqs) {
+            sched_large_seqs = new_large;
+            sched_workspace_recreate = true;
+            sched_need_reserve = true;
+        }
     }
 
     // ubatch_auto: the prompt workspace plans for the cells after this batch, rounded up, and covers the next batches
@@ -1449,6 +1536,11 @@ bool llama_context::sched_reserve_for_batch(uint32_t n_tokens, bool media, bool 
         sched_need_reserve = true;
         sched_reserve();
     };
+
+    // release leader GPU tier before a follower allocates or expands its workspace
+    if (kv_lead && sched_need_reserve) {
+        kv_lead->moe_hot_release();
+    }
 
     try {
         sched_reserve();
@@ -1537,6 +1629,11 @@ void llama_context::moe_hot_release() {
     moe_hot_drop = true;
     sched_workspace_recreate = true;
     sched_need_reserve = true;
+    // release leader GPU tier before a follower allocates or expands its workspace
+    if (kv_lead && sched_need_reserve) {
+        kv_lead->moe_hot_release();
+    }
+
     try {
         sched_reserve();
     } catch (const std::exception & e) {
@@ -1583,8 +1680,14 @@ void llama_context::workspace_shrink() {
         sched_workspace_small = true;
     }
     sched_small_seqs = 1;
+    sched_large_seqs = 1;
     sched_workspace_recreate = true;
     sched_need_reserve = true;
+    // release leader GPU tier before a follower allocates or expands its workspace
+    if (kv_lead && sched_need_reserve) {
+        kv_lead->moe_hot_release();
+    }
+
     try {
         sched_reserve();
     } catch (const std::exception & e) {
@@ -1690,10 +1793,14 @@ void llama_context::sched_reserve() {
     // ubatch_auto: the graphs of the prompt workspace attend to the cells the prompt needs, not to the full context
     uint32_t n_cells_res = ub_sel ? ubatch_need : 0;
     // the other workspaces (decode, a draft context) attend to the cells a sparse KV cache maps (LLAMA_KV_GROW), and
-    // are reserved again when it maps more: -c costs them nothing until the context is used
+    // are reserved again when it maps more: -c costs them nothing until the context is used.
+    // never pass 0 to reserve_scope at startup when multi-stream sparse caches have max_cap == 0 (0 means full -c)
     sched_res_cap = 0;
-    if (!ub_sel && memory && memory->is_sparse() && memory->get_cap() < cparams.n_ctx) {
-        n_cells_res = sched_res_cap = memory->get_cap();
+    if (!ub_sel && memory && memory->is_sparse()) {
+        const uint32_t max_cap = memory->get_max_stream_cap();
+        if (max_cap < cparams.n_ctx_seq) {
+            n_cells_res = sched_res_cap = std::max<uint32_t>(256u, max_cap);
+        }
     }
     std::optional<llama_memory_reserve_scope> reserve_scope;
     reserve_scope.emplace(n_cells_res);
@@ -1745,7 +1852,8 @@ void llama_context::sched_reserve() {
     }
 
     // the last n_rs_seq + 1 tokens of a sequence stay in one ubatch (rollback of the recurrent state)
-    const uint32_t ub_min = std::min(n_tokens, std::max<uint32_t>(ubatch_need_min, cparams.n_rs_seq + 1));
+    const uint32_t ns_step = (memory && cparams.n_seq_max > 1 && memory->seq_stream(0) >= 0) ? n_seqs : 1u;
+    const uint32_t ub_min = std::min(n_tokens, std::max<uint32_t>(ubatch_need_min, (cparams.n_rs_seq > 0 ? cparams.n_rs_seq + 2 : 1u) * ns_step));
     // ubatch_auto: with fewer tokens left than the maximum ubatch, the buffers are those of these tokens (the pinned
     // host buffer costs about 0.6 ms per MiB to allocate and free). only with workspace switching, where generation
     // runs in a workspace of its own
@@ -1765,7 +1873,6 @@ void llama_context::sched_reserve() {
         const uint32_t n_ctx_c = cparams.n_ctx;
         const uint32_t step_c  = 4096;
         auto pad_c = [&](uint64_t n) { return (uint32_t) std::min<uint64_t>(n_ctx_c, GGML_PAD(n, (uint64_t) step_c)); };
-        const uint32_t ns_step = (memory && cparams.n_seq_max > 1 && memory->seq_stream(0) >= 0) ? n_seqs : 1u;
         const uint32_t u_per_seq_0 = std::max<uint32_t>(1u, n_tokens / ns_step);
         // nothing to plan when one ubatch takes all that is left
         if (memory && n_cells_res > 0 && ubatch_need_min <= 1 && ubatch_need_tok > ubatch_need_used && !(ub_short && n_tokens == ub_max)) {
@@ -5299,14 +5406,13 @@ int llama_context::decode(const llama_batch_ext & batch_inp, bool startup_probe)
 
     auto * kv_dsv4 = get_kv_dsv4();
     uint32_t n_new_tokens_all = n_tokens_all;
+    uint32_t max_seq_tok = 0;
     std::vector<uint32_t> batch_seq_tok;
-    if (kv_dsv4 || (kv_grow_step > 0 && cparams.n_seq_max > 1)) {
+    if (kv_dsv4 || ((kv_grow_step > 0 || kv_lead != nullptr || sched_decode_workspace > 0) && cparams.n_seq_max > 1)) {
         const auto & b = balloc->get_batch();
         if (b.seq_id && b.n_seq_id) {
             uint32_t n_replay_tok = 0;
-            if (kv_grow_step > 0 && cparams.n_seq_max > 1) {
-                batch_seq_tok.assign(cparams.n_seq_max, 0);
-            }
+            std::vector<uint32_t> seq_tok_cnt(cparams.n_seq_max, 0);
             for (int32_t i = 0; i < b.n_tokens; ++i) {
                 bool is_rp = kv_dsv4 && b.n_seq_id[i] > 0;
                 if (is_rp) {
@@ -5318,14 +5424,18 @@ int llama_context::decode(const llama_batch_ext & batch_inp, bool startup_probe)
                     ++n_replay_tok;
                     continue;
                 }
-                if (!batch_seq_tok.empty()) {
-                    for (int32_t j = 0; j < b.n_seq_id[i]; ++j) {
-                        const llama_seq_id s = b.seq_id[i][j];
-                        if (s >= 0 && (uint32_t) s < cparams.n_seq_max) {
-                            batch_seq_tok[s]++;
-                        }
+                for (int32_t j = 0; j < b.n_seq_id[i]; ++j) {
+                    const llama_seq_id s = b.seq_id[i][j];
+                    if (s >= 0 && (uint32_t) s < cparams.n_seq_max) {
+                        seq_tok_cnt[s]++;
                     }
                 }
+            }
+            for (uint32_t s = 0; s < cparams.n_seq_max; ++s) {
+                max_seq_tok = std::max(max_seq_tok, seq_tok_cnt[s]);
+            }
+            if (kv_grow_step > 0 || kv_lead != nullptr) {
+                batch_seq_tok = std::move(seq_tok_cnt);
             }
             n_new_tokens_all = n_tokens_all > n_replay_tok ? n_tokens_all - n_replay_tok : 0;
         }
@@ -5790,7 +5900,7 @@ int llama_context::decode(const llama_batch_ext & batch_inp, bool startup_probe)
         }
     }
 
-    if (!sched_reserve_for_batch(n_tokens_all, batch_inp.n_embd > 0, startup_probe, false, n_seqs_all)) {
+    if (!sched_reserve_for_batch(n_tokens_all, batch_inp.n_embd > 0, startup_probe, false, n_seqs_all, UINT32_MAX, max_seq_tok)) {
         return -2;
     }
 
@@ -6897,7 +7007,19 @@ std::vector<int64_t> llama_context::ubatch_budget(uint32_t n_cells, uint32_t n_s
         } else {
             need = std::min<uint64_t>(cparams.n_ctx_seq, GGML_PAD((uint64_t) n_cells + kv_grow_ahead, (uint64_t) kv_grow_step));
         }
-        const auto kv = kv_bytes(cap, need);
+        auto kv = kv_bytes(cap, need);
+        // the sequences that start in a stream without memory map their recurrent state too
+        std::map<ggml_backend_buffer_type_t, size_t> seq_bytes;
+        memory->get_seq_bytes(seq_bytes);
+        if (!seq_bytes.empty() && cparams.n_seq_max > 1 && memory->seq_stream(0) >= 0) {
+            int64_t n_new = 0;
+            for (const llama_seq_id s : ubatch_seqs) {
+                n_new += memory->get_seq_cap(s) == 0;
+            }
+            for (const auto & [buft, n] : seq_bytes) {
+                kv[buft] += n_new*(int64_t) n;
+            }
+        }
         for (size_t i = 0; i < backend_ptrs.size(); ++i) {
             const auto it = kv.find(ggml_backend_dev_buffer_type(ggml_backend_get_device(backend_ptrs[i])));
             if (it != kv.end() && budget[i] != INT64_MAX) {
@@ -8146,6 +8268,8 @@ size_t llama_context::state_read_data(llama_io_read_i & io) {
 
         if (kv_grow_step > 0) {
             moe_hot_release();
+        } else if (kv_lead) {
+            kv_lead->moe_hot_release();
         }
         const uint32_t cap = memory->get_cap();
         memory->state_read(io);
@@ -8215,6 +8339,8 @@ size_t llama_context::state_seq_read_data(llama_io_read_i & io, llama_seq_id seq
         // a sparse KV cache maps the cells it restores: the GPU tier gives back its memory first (a prompt follows)
         if (kv_grow_step > 0 && !(flags & LLAMA_STATE_SEQ_FLAGS_PARTIAL_ONLY)) {
             moe_hot_release();
+        } else if (kv_lead && !(flags & LLAMA_STATE_SEQ_FLAGS_PARTIAL_ONLY)) {
+            kv_lead->moe_hot_release();
         }
         const uint32_t cap = memory->get_cap();
         memory->state_read(io, seq_id, flags);
@@ -9571,6 +9697,13 @@ llama_memory_breakdown llama_get_memory_breakdown(const struct llama_context * c
 
 bool llama_kv_grow_due(const struct llama_context * ctx, llama_seq_id seq_id) {
     return ctx->kv_grow_due(seq_id);
+}
+
+void llama_memory_flush(struct llama_context * ctx) {
+    if (ctx) {
+        ctx->memory_update(false);
+        ctx->synchronize();
+    }
 }
 
 bool llama_kv_can_grow(const struct llama_context * ctx) {

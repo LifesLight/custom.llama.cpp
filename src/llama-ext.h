@@ -125,6 +125,9 @@ LLAMA_API bool llama_kv_can_grow(const struct llama_context * ctx);
 // LLAMA_KV_GROW: whether the next decode step of seq_id (up to the tokens of the decode workspace) maps more cells
 LLAMA_API bool llama_kv_grow_due(const struct llama_context * ctx, llama_seq_id seq_id);
 
+// flush pending memory cache updates (such as cross-stream sequence copies) and synchronize
+LLAMA_API void llama_memory_flush(struct llama_context * ctx);
+
 // the backend buffers that a state write of this memory would touch - empty caches report none
 LLAMA_API std::vector<ggml_backend_buffer_t> llama_memory_get_buffers(const llama_memory_t mem);
 
