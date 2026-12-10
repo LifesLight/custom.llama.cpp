@@ -2270,6 +2270,12 @@ private:
         // try speculative decoding
         if (ctx_tgt_seq_rm_type != COMMON_CONTEXT_SEQ_RM_TYPE_NO) {
             try {
+                // a draft without a model file of its own (MTP) keeps its adaptive state next to the target model
+                auto & dft = params_base.speculative.draft;
+                if (dft.adaptive_state.empty() && !getenv("LLAMA_SPEC_ADAPTIVE_STATE") &&
+                        dft.mparams.path.empty() && !params_base.model.path.empty()) {
+                    dft.adaptive_state = params_base.model.path + ".spec-adaptive";
+                }
                 spec.reset(common_speculative_init(params_base.speculative, params_base.n_parallel));
             } catch (const std::exception & e) {
                 SRV_ERR("failed to initialize speculative decoding context: %s\n", e.what());
