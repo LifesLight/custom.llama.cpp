@@ -374,7 +374,7 @@ const S = {
   st: null,          // [graph start or -1, tokens, phase, kv used, kv mapped, suspended]
   ced: false, has: {}, lastG: null, lastUb: null, pendG: null, run: null, reqOpen: {}, nSlots: 0, slotIds: [],
   acc: [], pendUb: [],
-  heat: [], where: [], lstat: [], lkey: "", lyVer: 0, lyDrawn: "",
+  heat: [], where: [], lstat: [], lkey: "", lyVer: 0, lyDrawn: "", runVer: 0,
   selLayer: -1, lyFilter: -1,
   view: "timeline", inspOpen: false, sel: null,
   mode: qParam.get("view") ? "follow" : "all",
@@ -453,7 +453,7 @@ function linkRequest(q) {
   for (let i = S.ev.length - 1; i >= 0; i--) {
     const e = S.ev[i];
     if (e.t + e.d < q.t - 1) break;
-    if (e.ty === T.RUN && e.t >= q.t - 1 && e.t <= q.t + q.d + 1) { e.reqs = (e.reqs || []).concat(q); e.req = e.req || q; return; }
+    if (e.ty === T.RUN && e.t >= q.t - 1 && e.t <= q.t + q.d + 1) { e.reqs = (e.reqs || []).concat(q); e.req = e.req || q; S.runVer++; return; }
   }
 }
 const reqTps = (q) => q.n[2] > 1 && q.x[2] > 0 ? (q.n[2] - 1) / (q.x[2] / 1e6) : 0; // as the server log
@@ -472,6 +472,7 @@ function onEvent(e) {
     if (s) {
       s.drafted = (s.drafted || 0) + e.n[0]; s.acc = (s.acc || 0) + e.n[1];
       (s.drafts || (s.drafts = {}))[e.fl] = { drafted: e.n[0], acc: e.n[1] };
+      S.runVer++;
       S.nSlots = Math.max(S.nSlots, e.fl + 1);
     }
     return;
@@ -481,7 +482,7 @@ function onEvent(e) {
     useSlot(e.fl);
     if (S.lastUb && Math.abs(e.t - S.lastUb.t) < 1) {
       (S.lastUb.slots || (S.lastUb.slots = [])).push({ slot: e.fl, tok: e.n[0], pad: e.n[1], out: e.n[2], rp: (e.x && e.x[0]) || 0 });
-      S.dataVer++;
+      S.dataVer++; S.runVer++;
     }
     return;
   }
@@ -496,6 +497,7 @@ function onEvent(e) {
       if (e.k === 1 || e.k === 2 || e.k === 4 || e.k === 5) S.ced = true;
       if (S.lastG && S.lastG.t >= e.t - 5 && S.lastG.t <= e.t + e.d + 5) e.g = S.lastG;
       if (isStep(e)) {
+        S.runVer++;
         const r = S.run;
         if (r && e.t - (r.t + r.d) < IDLE_MS) {
           r.steps.push(e);
@@ -1004,14 +1006,18 @@ function ubSlots(e) {
   }));
 }
 
+// cached on the run: a decode run is drawn step by step, each step asks for the slots of its run
 function runSlotIds(run) {
+  if (run._idsVer === S.runVer) return run._ids;
   const set = new Set();
   for (const s of run.steps) {
     for (const sl of ubSlots(s)) set.add(sl.slot);
     if (s.drafts) for (const k of Object.keys(s.drafts)) set.add(+k);
   }
   if (run.reqs) for (const r of run.reqs) set.add(r.fl);
-  return Array.from(set).sort((a, b) => a - b);
+  run._ids = Array.from(set).sort((a, b) => a - b);
+  run._idsVer = S.runVer;
+  return run._ids;
 }
 
 // the tokens a decode run generated: of each step its real rows without the rejected drafts
@@ -1359,8 +1365,12 @@ function drawTracks(W, tk, w, evs) {
             if (s.drafts) for (const k of Object.keys(s.drafts)) if (!m[k]) m[k] = s.drafts[k].drafted + 1;
             return Object.keys(m).map((k) => [+k, m[k]]).filter(([, tok]) => tok > 0).sort((p, q) => p[0] - q[0]);
           };
-          let mx = stepMax();
-          for (const s of e.steps) for (const [, tok] of stepSlots(s)) mx = Math.max(mx, tok);
+          if (e._mxVer !== S.runVer) {
+            e._mx = stepMax();
+            for (const s of e.steps) for (const [, tok] of stepSlots(s)) e._mx = Math.max(e._mx, tok);
+            e._mxVer = S.runVer;
+          }
+          const mx = e._mx;
           for (const s of e.steps) {
             const sx = tk.xOfT(s.t), sw = Math.max(1.5, tk.xOfT(s.t + s.d) - sx - 0.8);
             if (sx + sw < LW || sx > w) continue;
@@ -1382,12 +1392,18 @@ function drawTracks(W, tk, w, evs) {
             }
           }
         } else {
-          const mx = Math.max(stepMax(), ...e.steps.map((s) => s.n[0]));
+          if (e._mxVer !== S.runVer) {
+            e._mx = stepMax();
+            for (const s of e.steps) e._mx = Math.max(e._mx, s.n[0]);
+            e._mxVer = S.runVer;
+          }
+          const mx = e._mx, col = evColor(e, key);
           for (const s of e.steps) {
             const sx = tk.xOfT(s.t), sw = Math.max(1.5, tk.xOfT(s.t + s.d) - sx - 0.8);
+            if (sx + sw < LW || sx > w) continue;
             const sh = Math.max(4, (bh - 14) * s.n[0] / mx);
             const sy0 = by0 + bh - sh - 1;
-            g.fillStyle = S.sel === s ? css("--sel") : evColor(e, key);
+            g.fillStyle = S.sel === s ? css("--sel") : col;
             g.fillRect(sx, sy0, sw, sh);
             if (rejected(s) && S.sel !== s) { // the rejected drafts, from the top
               g.fillStyle = REJ_SHADE;
