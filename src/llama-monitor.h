@@ -35,6 +35,9 @@ public:
     void count(int il, int32_t e, uint32_t n) {
         if (il >= 0 && il < n_layer && e >= 0 && e < n_expert && heat) {
             heat[(size_t) il*n_expert + e].fetch_add(n, std::memory_order_relaxed);
+            if (phase.load(std::memory_order_relaxed) == LLAMA_MONITOR_PHASE_GENERATION) {
+                heat_gen[(size_t) il*n_expert + e].fetch_add(n, std::memory_order_relaxed);
+            }
         }
     }
     void layer_done(int il, int distinct, int hit_gpu, int hit_ram, int miss, uint64_t routes);
@@ -45,6 +48,8 @@ public:
     void layout(llama_monitor_layout * out) const;
     // counts / layers copied, where is filled by the caller
     void snapshot(llama_monitor_layer * layers, uint32_t * counts) const;
+    // the part of the counts in the generation phase
+    void counts_gen(uint32_t * counts) const;
 
     const int32_t n_layer, n_expert, n_expert_used;
 
@@ -64,6 +69,6 @@ private:
     uint32_t                            next_seq = 0;
     uint64_t                            dropped = 0;
 
-    std::unique_ptr<std::atomic<uint32_t>[]> heat;
+    std::unique_ptr<std::atomic<uint32_t>[]> heat, heat_gen;
     std::unique_ptr<layer_stat[]>            stat;
 };

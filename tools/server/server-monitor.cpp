@@ -13,6 +13,8 @@
 
 #include <atomic>
 #include <chrono>
+#include <cmath>
+#include <cstdlib>
 #include <condition_variable>
 #include <cstdarg>
 #include <cstdio>
@@ -24,6 +26,13 @@
 #include <vector>
 
 static constexpr int TICK_MS = 150;
+
+// the expert usage histograms of /api/experts: bin 0 never selected, then XB_PER bins per decade of the selection
+// rate (selections per token) from 10^XB_LO up to 1
+static constexpr int XB_LO  = -6;
+static constexpr int XB_PER = 10;
+static constexpr int XB_N   = 1 - XB_LO*XB_PER;
+static constexpr size_t XS_MAX = 1500; // samples kept: beyond, every other one goes and the interval doubles
 
 // an event of the server only: a span in which nothing was recorded, no page was connected
 static constexpr int EV_NOT_RECORDED = 99;
@@ -89,6 +98,27 @@ struct server_monitor::impl {
     std::map<int, uint32_t> clients; // id -> topics
     int                     next_client = 1;
     std::string             last_where;
+    // the expert usage while pages were connected (/api/experts): selections per layer and expert of the prompt and
+    // the generation phase, and the histograms of their rates over time. tick thread writes, xmtx guards
+    struct xsample {
+        uint64_t id;
+        double   t;
+        uint64_t tok[2];
+        int32_t  h[3][XB_N]; // prompt, generation, both
+    };
+    std::mutex              xmtx;
+    uint32_t                x_epoch = 1;    // changes when the counts start again
+    int32_t                 x_nl = 0, x_ne = 0, x_k = 0;
+    std::vector<int32_t>    x_lne;          // experts of each layer, 0: not a tracked MoE layer
+    std::vector<int32_t>    x_hot, x_cached;
+    std::string             x_where;        // the last residency of the experts, as in the feed
+    std::vector<uint64_t>   x_cum[2];       // all phases, generation: each read on its own, prompt = all - gen
+    std::vector<uint32_t>   x_prev[2];      // of the context generation x_gen
+    uint64_t                x_gen = 0;
+    double                  x_t0 = -1, x_last = -1, x_dt = 2000;
+    uint64_t                x_tok_last = 0, x_next_id = 1;
+    std::deque<xsample>     x_samples;
+
     // what was recorded while pages were connected, a page that connects gets this history
     struct hist_entry { uint64_t id; std::string tl; int32_t n; };
     std::deque<hist_entry>  hist;
@@ -171,7 +201,7 @@ struct server_monitor::impl {
     // what the tick thread keeps between the ticks
     struct tick_state {
         std::vector<llama_monitor_event> evs = std::vector<llama_monitor_event>(2048);
-        std::vector<uint32_t> counts, prev;
+        std::vector<uint32_t> counts, prev, counts_gen;
         std::vector<uint8_t>  where;
         std::vector<llama_monitor_layer> layers;
         uint64_t generation = 0; // of the context the topics are set on
@@ -181,7 +211,7 @@ struct server_monitor::impl {
     };
 
     // with the context held: set the topics, then drain and snapshot into tk
-    void collect(tick_state & s, llama_context * ctx, uint64_t generation, bool suspended, uint32_t t, tick & tk) {
+    void collect(tick_state & s, llama_context * ctx, uint64_t generation, bool suspended, uint32_t t, bool want_ex, tick & tk) {
         if (generation != s.generation || t != s.topics) {
             llama_monitor_set_topics(ctx, t);
             s.generation = generation;
@@ -224,6 +254,15 @@ struct server_monitor::impl {
             const bool with_where = s.n_tick % 7 == 0;
             s.where.assign((size_t) lo.n_layer*ne, 0);
             llama_monitor_snapshot(ctx, s.layers.data(), s.counts.data(), with_where ? s.where.data() : nullptr);
+            s.counts_gen.resize(s.counts.size());
+            llama_monitor_counts_gen(ctx, s.counts_gen.data());
+            x_update(s, lo, generation, with_where);
+        }
+        if ((t & LLAMA_MONITOR_TOPIC_EXPERTS) && want_ex) {
+            llama_monitor_layout lo = {};
+            llama_monitor_get_layout(ctx, &lo);
+            const size_t ne = lo.n_expert;
+            const bool with_where = s.n_tick % 7 == 0;
             tk.ex = "{\"l\":[";
             for (int il = 0; il < lo.n_layer; ++il) {
                 const auto & l = s.layers[il];
@@ -266,8 +305,187 @@ struct server_monitor::impl {
             }
             tk.ex += "}";
             s.prev = s.counts;
+        } else {
+            s.prev.clear();
         }
         s.n_tick++;
+    }
+
+    // the selections of expert i in a phase (0 prompt, 1 generation, 2 both). the two counters are read one after
+    // the other: a selection of the generation may be in the second only, for a tick
+    uint64_t x_count(int ph, size_t i) const {
+        const uint64_t a = x_cum[0][i], g = std::min(x_cum[1][i], a);
+        return ph == 2 ? a : ph == 1 ? g : a - g;
+    }
+
+    // the rate histogram of a phase over the experts of the tracked layers
+    void x_hist(int ph, int32_t * h, uint64_t * tok) const {
+        std::fill(h, h + XB_N, 0);
+        uint64_t tmax = 0;
+        for (int il = 0; il < x_nl; ++il) {
+            const size_t o = (size_t) il*x_ne;
+            uint64_t routes = 0;
+            for (int e = 0; e < x_lne[il]; ++e) {
+                routes += x_count(ph, o + e);
+            }
+            const double tokens = (double) routes/std::max(x_k, 1);
+            if (routes == 0) {
+                continue;
+            }
+            tmax = std::max<uint64_t>(tmax, (uint64_t) (tokens + 0.5));
+            for (int e = 0; e < x_lne[il]; ++e) {
+                const uint64_t c = x_count(ph, o + e);
+                int b = 0;
+                if (c > 0) {
+                    b = 1 + (int) std::floor((std::log10(c/tokens) - XB_LO)*XB_PER + 1e-9);
+                    b = std::max(1, std::min(XB_N - 1, b));
+                }
+                h[b]++;
+            }
+        }
+        if (tok) {
+            *tok = tmax;
+        }
+    }
+
+    // on the tick thread, with the counters of the context just read into s
+    void x_update(tick_state & s, const llama_monitor_layout & lo, uint64_t generation, bool with_where) {
+        std::lock_guard<std::mutex> lk(xmtx);
+        const size_t n = s.counts.size();
+        if (lo.n_layer != x_nl || lo.n_expert != x_ne) {
+            x_reset();
+            x_nl = lo.n_layer;
+            x_ne = lo.n_expert;
+            x_k  = lo.n_expert_used;
+            x_cum[0].assign(n, 0);
+            x_cum[1].assign(n, 0);
+            x_prev[0].clear();
+        }
+        // a new context counts from 0
+        if (generation != x_gen || x_prev[0].size() != n) {
+            x_gen = generation;
+            x_prev[0].assign(n, 0);
+            x_prev[1].assign(n, 0);
+        }
+        bool any = false;
+        for (size_t i = 0; i < n; ++i) {
+            const uint32_t a = s.counts[i]     - x_prev[0][i];
+            x_cum[0][i] += a;
+            x_cum[1][i] += s.counts_gen[i] - x_prev[1][i];
+            any = any || a;
+        }
+        x_prev[0] = s.counts;
+        x_prev[1] = s.counts_gen;
+        x_lne.resize(x_nl);
+        x_hot.resize(x_nl);
+        x_cached.resize(x_nl);
+        for (int il = 0; il < x_nl; ++il) {
+            x_lne[il]    = s.layers[il].moe ? std::min(s.layers[il].n_expert, x_ne) : 0;
+            x_hot[il]    = s.layers[il].n_hot;
+            x_cached[il] = s.layers[il].n_cached;
+        }
+        if (with_where) {
+            x_where.clear();
+            for (int il = 0; il < x_nl; ++il) {
+                x_where += il ? ",\"" : "\"";
+                for (int e = 0; e < x_ne; ++e) {
+                    x_where += (char) ('0' + s.where[(size_t) il*x_ne + e]);
+                }
+                x_where += "\"";
+            }
+        }
+        const double now = ms(llama_monitor_now_us());
+        if (any && x_t0 < 0) {
+            x_t0 = now;
+        }
+        // a sample when something was counted since the last one, x_dt apart
+        if (x_t0 < 0 || now - x_last < x_dt) {
+            return;
+        }
+        xsample xs = {};
+        uint64_t tok_all = 0;
+        x_hist(0, xs.h[0], &xs.tok[0]);
+        x_hist(1, xs.h[1], &xs.tok[1]);
+        x_hist(2, xs.h[2], &tok_all);
+        if (tok_all == x_tok_last) {
+            return;
+        }
+        x_tok_last = tok_all;
+        x_last = now;
+        xs.id = x_next_id++;
+        xs.t  = now;
+        x_samples.push_back(xs);
+        if (x_samples.size() > XS_MAX) {
+            std::deque<xsample> kept;
+            for (size_t i = 0; i < x_samples.size(); ++i) {
+                if (i % 2 == 1 || i + 1 == x_samples.size()) {
+                    kept.push_back(x_samples[i]);
+                }
+            }
+            x_samples.swap(kept);
+            x_dt *= 2;
+        }
+    }
+
+    // with xmtx held: the counts start again (the counters of the context keep going)
+    void x_reset() {
+        x_epoch++;
+        std::fill(x_cum[0].begin(), x_cum[0].end(), 0);
+        std::fill(x_cum[1].begin(), x_cum[1].end(), 0);
+        x_samples.clear();
+        x_t0 = x_last = -1;
+        x_dt = 2000;
+        x_tok_last = 0;
+    }
+
+    // GET /api/experts?since=<sample id>&epoch=<epoch>: the counts, and the samples after since (all of them if the
+    // epoch is not the current one)
+    std::string experts_json(uint64_t since, uint32_t epoch) {
+        std::lock_guard<std::mutex> lk(xmtx);
+        if (epoch != x_epoch) {
+            since = 0;
+        }
+        std::string r;
+        r.reserve(16 + (size_t) x_nl*x_ne*12);
+        append(r, "{\"epoch\":%u,\"nl\":%d,\"ne\":%d,\"k\":%d,\"t0\":%.1f,\"now\":%.1f,\"dt\":%.0f,\"bins\":[%d,%d,%d],",
+                x_epoch, x_nl, x_ne, x_k, x_t0, ms(llama_monitor_now_us()), x_dt, XB_LO, XB_PER, XB_N);
+        auto ints = [&](const char * key, const std::vector<int32_t> & v) {
+            append(r, "\"%s\":[", key);
+            for (size_t i = 0; i < v.size(); ++i) {
+                append(r, "%s%d", i ? "," : "", v[i]);
+            }
+            r += "],";
+        };
+        ints("lne", x_lne);
+        ints("hot", x_hot);
+        ints("cached", x_cached);
+        r += "\"w\":[" + x_where + "],";
+        for (int ph = 0; ph < 2; ++ph) {
+            r += ph ? "\"cg\":[" : "\"cp\":[";
+            for (size_t i = 0; i < x_cum[0].size(); ++i) {
+                append(r, "%s%llu", i ? "," : "", (unsigned long long) x_count(ph, i));
+            }
+            r += "],";
+        }
+        r += "\"samples\":[";
+        bool first = true;
+        for (const auto & xs : x_samples) {
+            if (xs.id <= since) {
+                continue;
+            }
+            append(r, "%s[%llu,%.1f,%llu,%llu", first ? "" : ",", (unsigned long long) xs.id, xs.t,
+                    (unsigned long long) xs.tok[0], (unsigned long long) xs.tok[1]);
+            first = false;
+            for (int ph = 0; ph < 3; ++ph) {
+                r += ",[";
+                for (int b = 0; b < XB_N; ++b) {
+                    append(r, "%s%d", b ? "," : "", xs.h[ph][b]);
+                }
+                r += "]";
+            }
+            r += "]";
+        }
+        return r + "]}";
     }
 
     void push_history(uint64_t id, const std::string & tl, int32_t n) {
@@ -285,6 +503,7 @@ struct server_monitor::impl {
         tick_state s;
         while (!stopping) {
             uint32_t t;
+            bool     want_ex;
             {
                 std::unique_lock<std::mutex> lk(mtx);
                 if (clients.empty() && s.topics == 0) {
@@ -296,8 +515,10 @@ struct server_monitor::impl {
                     break;
                 }
                 t = topics_all();
+                want_ex = (t & LLAMA_MONITOR_TOPIC_EXPERTS) != 0;
+                // the expert usage (/api/experts) is counted while any page is connected
                 if (t != 0) {
-                    t |= LLAMA_MONITOR_TOPIC_TIMELINE;
+                    t |= LLAMA_MONITOR_TOPIC_TIMELINE | LLAMA_MONITOR_TOPIC_EXPERTS;
                 }
             }
             if (t != 0 && s.t_off >= 0) {
@@ -310,7 +531,7 @@ struct server_monitor::impl {
             }
             tick tk;
             const bool have = with_ctx([&](llama_context * ctx, uint64_t generation, bool suspended) {
-                collect(s, ctx, generation, suspended, t, tk);
+                collect(s, ctx, generation, suspended, t, want_ex, tk);
             });
             if (!have) {
                 s.topics = 0;
@@ -419,6 +640,17 @@ struct server_monitor::impl {
         });
         svr.Get("/api/layout", [this](const httplib::Request &, httplib::Response & res) {
             res.set_content(layout_json(), "application/json");
+        });
+        svr.Get("/api/experts", [this](const httplib::Request & req, httplib::Response & res) {
+            res.set_content(experts_json(std::strtoull(req.get_param_value("since").c_str(), nullptr, 10),
+                    (uint32_t) atoi(req.get_param_value("epoch").c_str())), "application/json");
+        });
+        svr.Post("/api/experts/reset", [this](const httplib::Request &, httplib::Response & res) {
+            {
+                std::lock_guard<std::mutex> lk(xmtx);
+                x_reset();
+            }
+            res.set_content("{}", "application/json");
         });
         // change the topics of a stream: ?id= of its hello message, &topics=
         svr.Get("/api/topics", [this](const httplib::Request & req, httplib::Response & res) {

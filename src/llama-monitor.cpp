@@ -21,7 +21,8 @@ void llama_monitor::set_topics(uint32_t t) {
         stat.reset(new layer_stat[n_layer]);
     }
     if ((t & LLAMA_MONITOR_TOPIC_EXPERTS) && !heat && n_layer > 0 && n_expert > 0) {
-        heat.reset(new std::atomic<uint32_t>[(size_t) n_layer*n_expert]());
+        heat    .reset(new std::atomic<uint32_t>[(size_t) n_layer*n_expert]());
+        heat_gen.reset(new std::atomic<uint32_t>[(size_t) n_layer*n_expert]());
     }
     const uint32_t old = topics.load(std::memory_order_relaxed);
     if (t == 0) {
@@ -145,6 +146,12 @@ void llama_monitor::snapshot(llama_monitor_layer * layers, uint32_t * counts) co
     }
 }
 
+void llama_monitor::counts_gen(uint32_t * counts) const {
+    for (size_t i = 0; i < (size_t) n_layer*n_expert; ++i) {
+        counts[i] = heat_gen ? heat_gen[i].load(std::memory_order_relaxed) : 0;
+    }
+}
+
 //
 // C API
 //
@@ -182,4 +189,8 @@ void llama_monitor_emit(llama_context * ctx, const llama_monitor_event * ev) {
 
 void llama_monitor_snapshot(llama_context * ctx, llama_monitor_layer * layers, uint32_t * counts, uint8_t * where) {
     ctx->monitor_snapshot(layers, counts, where);
+}
+
+void llama_monitor_counts_gen(const llama_context * ctx, uint32_t * counts) {
+    ctx->monitor->counts_gen(counts);
 }

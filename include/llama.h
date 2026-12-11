@@ -2010,6 +2010,8 @@ extern "C" {
     // layers[n_layer]; counts[n_layer*n_expert] (selections since the topic was set) and where[n_layer*n_expert]
     // (0 model file, 1 RAM cache, 2 GPU tier) may be NULL. needs the experts topic for the counters
     LLAMA_API void    llama_monitor_snapshot(struct llama_context * ctx, struct llama_monitor_layer * layers, uint32_t * counts, uint8_t * where);
+    // counts[n_layer*n_expert]: the part of the snapshot counts selected in the generation phase
+    LLAMA_API void    llama_monitor_counts_gen(const struct llama_context * ctx, uint32_t * counts);
 
 #ifdef __cplusplus
 }

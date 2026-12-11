@@ -161,6 +161,25 @@ canvas { display: block; }
 #lyd-info { font: 11px var(--mono); color: var(--dim); }
 #lyg-wrap { flex: 1; min-height: 0; position: relative; }
 #lyg { position: absolute; left: 0; top: 0; cursor: crosshair; }
+
+#xs-bar { flex: 0 0 30px; display: flex; align-items: center; gap: 10px; padding: 0 8px; background: var(--bg-alt); border-bottom: 1px solid var(--rule); overflow: hidden; white-space: nowrap; }
+#xs-bar > * { flex-shrink: 0; }
+#xs-sum { font: 11px var(--mono); color: var(--dim); flex-shrink: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; }
+#xs-body { flex: 1; min-height: 0; overflow-y: auto; padding: 8px; display: flex; flex-direction: column; gap: 8px; }
+.xs-row { display: flex; gap: 8px; flex-wrap: wrap; }
+.xs-row > .xs-card { flex: 1 1 360px; min-width: 0; }
+.xs-row > .xs-card.narrow { flex: 0 0 auto; }
+.xs-card { background: var(--panel); border: 1px solid var(--rule); padding: 6px 8px 8px; }
+.xs-h { display: flex; align-items: center; gap: 12px; font-size: 11px; color: var(--fg); margin-bottom: 4px; white-space: nowrap; }
+.xs-h .leg { flex-shrink: 1; min-width: 0; overflow: hidden; }
+.xs-card canvas { width: 100%; cursor: crosshair; }
+.xs-tbl { border-collapse: collapse; font: 11px/1.6 var(--mono); font-variant-numeric: tabular-nums; }
+.xs-tbl th { color: var(--dim); font-weight: normal; text-align: right; padding: 0 0 2px 14px; border-bottom: 1px solid var(--rule); }
+.xs-tbl td { text-align: right; padding: 0 0 0 14px; }
+.xs-tbl th:first-child, .xs-tbl td:first-child { text-align: left; padding-left: 0; }
+.xs-tbl td:first-child i { display: inline-block; width: 8px; height: 8px; margin-right: 6px; }
+.xs-tbl tr.ref td { color: var(--dim); border-top: 1px solid var(--rule); }
+#xs-empty { color: var(--dim); padding: 20px; }
 </style>
 </head>
 <body>
@@ -169,7 +188,7 @@ canvas { display: block; }
   <span class="brand"><span id="conn-dot" class="dot"></span><span id="hdr-arch">llama monitor</span></span>
   <div id="hdr-metrics"></div>
   <div class="seg" title="Layout (1, 2, 3)" id="view-seg">
-    <button data-v="timeline">Timeline</button><button data-v="split">Split</button><button data-v="layers">Layers</button>
+    <button data-v="timeline">Timeline</button><button data-v="split">Split</button><button data-v="layers">Layers</button><button data-v="experts">Experts</button>
   </div>
   <button id="btn-insp" class="tbtn" title="I">Inspector</button>
   <button id="btn-clear" class="tbtn" title="Drop what this page holds">Clear</button>
@@ -234,6 +253,26 @@ canvas { display: block; }
         </div>
       </div>
     </div>
+
+    <div id="p-experts" class="pane hidden" style="flex: 1 1 0">
+      <div id="xs-bar">
+        <div class="seg" id="xs-phase" title="Which tokens the rates are of"><button data-p="1">Generation</button><button data-p="0">Prompt</button><button data-p="2">Both</button></div>
+        <div class="seg" id="xs-form"><button data-f="bands">Bands</button><button data-f="cont">Continuous</button></div>
+        <span id="xs-sum"></span>
+        <div class="bar-sp"></div>
+        <button id="xs-reset" class="tbtn" title="Count again from now">Reset</button>
+      </div>
+      <div id="xs-body">
+        <div id="xs-empty">No expert selections counted yet. They are counted while a monitor page is open.</div>
+        <div class="xs-row">
+          <div class="xs-card narrow"><div class="xs-h">Experts by selection rate</div><table class="xs-tbl" id="xs-tbl"></table></div>
+          <div class="xs-card"><div class="xs-h"><span>Rate at least x</span><div class="leg"><span><i style="background:var(--c-acc)"></i>experts</span><span><i style="background:var(--c-enc)"></i>their selections</span></div></div><canvas id="xs-dist"></canvas></div>
+          <div class="xs-card"><div class="xs-h"><span>Selections covered by the most used experts</span><div class="leg"><span><i class="l" style="background:var(--gpu)"></i>GPU tier now</span><span><i class="l" style="background:var(--ram)"></i>+ RAM cache now</span></div></div><canvas id="xs-cov"></canvas></div>
+        </div>
+        <div class="xs-card"><div class="xs-h"><span>Over time (rates since the start)</span><div class="leg" id="xs-leg"></div></div><canvas id="xs-time"></canvas></div>
+        <div class="xs-card"><div class="xs-h"><span>Per layer</span></div><canvas id="xs-layer"></canvas></div>
+      </div>
+    </div>
   </div>
 
   <div id="insp-split" class="vsplit"></div>
@@ -259,7 +298,7 @@ canvas { display: block; }
     <tr><td>Double-click</td><td>zoom to a block; decode: its steps</td></tr>
     <tr><td>W S / A D</td><td>zoom / pan</td></tr>
     <tr><td>F L Space Z</td><td>all, live, hold, undo zoom</td></tr>
-    <tr><td>1 2 3 / I</td><td>layout / inspector</td></tr>
+    <tr><td>1 2 3 4 / I</td><td>layout / inspector</td></tr>
   </table>
 </div>
 
@@ -626,7 +665,7 @@ function connect() {
     }
     if (d.ex) {
       onExperts(d.ex);
-      if (S.view !== "timeline" && (Object.keys(d.ex.h || {}).length || d.ex.w)) dirty = true;
+      if ((S.view === "layers" || S.view === "split") && (Object.keys(d.ex.h || {}).length || d.ex.w)) dirty = true;
     }
     if (runningSince() >= 0) dirty = true; // the block in progress grows with the time
     trim();
@@ -1849,7 +1888,7 @@ function sumHeat(list) {
 
 function setInspectorOpen(open) {
   S.inspOpen = open;
-  const show = open && S.view !== "layers";
+  const show = open && (S.view === "timeline" || S.view === "split");
   $("insp").classList.toggle("on", show);
   $("insp-split").classList.toggle("on", show);
   $("btn-insp").classList.toggle("on", show);
@@ -2620,15 +2659,377 @@ lyG.addEventListener("mousemove", (e) => {
 lyG.addEventListener("mouseleave", hideTip);
 for (const b of $("ly-fseg").children) b.onclick = () => { S.lyFilter = +b.dataset.f; dirty = true; };
 
+// ---- Expert usage (GET /api/experts) ----
+// the server counts the selections of each expert while a monitor page is open, per phase, and keeps histograms of
+// their rates over time. rate: selections per token of the layer (an expert is selected by at most every token)
+const XS = { d: null, epoch: 0, since: 0, samples: [], phase: 1, form: "bands", timer: 0, calc: null, calcKey: "" };
+const XB = [ // the buckets of the table and the bands: [name, lowest rate]
+  ["never", 0], ["< 1/1000", 1e-9], ["1/1000 – 1/100", 1e-3], ["1/100 – 1/10", 1e-2], ["1/10 – 1/5", 0.1], ["≥ 1/5", 0.2],
+];
+const xbColor = (i) => (i === 0 ? css("--muted") : heatCol(0.1 + 0.18 * i));
+const xbOf = (r) => { let i = XB.length - 1; while (i > 0 && r < XB[i][1]) i--; return i; };
+const PHASE = ["prompt", "generation", "prompt + generation"];
+const fmtN = (n) => Math.round(n).toLocaleString("en-US");
+const fmtTok = (n) => n >= 1e6 ? +(n / 1e6).toFixed(n >= 1e7 ? 1 : 2) + "M" : n >= 1e4 ? (n / 1e3).toFixed(0) + "k" : n >= 1e3 ? +(n / 1e3).toFixed(1) + "k" : String(Math.round(n));
+const xsPow = (p) => (p === 0 ? "1" : p >= -3 ? "1/" + 10 ** -p : "1/" + fmtTok(10 ** -p));
+const fmtSel = (r) => r <= 0 ? "0" : r >= 0.5 ? (100 * r).toFixed(0) + "%" : `1/${fmtN(1 / r)} (${(100 * r).toPrecision(2)}%)`;
+
+function xsPoll() {
+  clearTimeout(XS.timer);
+  if (S.view !== "experts" || document.hidden) return;
+  fetch(`/api/experts?since=${XS.since}&epoch=${XS.epoch}`).then((r) => r.json()).then((d) => {
+    if (d.epoch !== XS.epoch) { XS.samples = []; XS.epoch = d.epoch; }
+    for (const s of d.samples) XS.samples.push(s);
+    if (d.samples.length) XS.since = d.samples[d.samples.length - 1][0];
+    XS.d = d; XS.calcKey = "";
+    dirty = true;
+  }).catch(() => {}).finally(() => { XS.timer = setTimeout(xsPoll, 2000); });
+}
+
+// the rates of the phase: every expert of the layers that have selections, sorted, with the selections
+function xsCalc() {
+  const d = XS.d, key = XS.phase + ":" + d.now;
+  if (XS.calcKey === key) return XS.calc;
+  const ne = d.ne, k = Math.max(d.k, 1), ph = XS.phase;
+  const cnt = (i) => ph === 2 ? d.cp[i] + d.cg[i] : ph ? d.cg[i] : d.cp[i];
+  const items = [], layers = [];
+  let routes = 0, tok = 0, gpu = [0, 0], ram = [0, 0];
+  for (let il = 0; il < d.nl; il++) {
+    const n = d.lne[il] || 0;
+    let lr = 0;
+    for (let e = 0; e < n; e++) lr += cnt(il * ne + e);
+    const L = { il, n, routes: lr, tok: lr / k, rates: [] };
+    if (n) layers.push(L);
+    if (!lr) continue;
+    routes += lr; tok = Math.max(tok, L.tok);
+    const w = d.w[il] || "";
+    for (let e = 0; e < n; e++) {
+      const c = cnt(il * ne + e), r = c / L.tok;
+      items.push([r, c, il, e]);
+      L.rates.push(r);
+      const where = w.charCodeAt(e) - 48;
+      if (where === 2) { gpu[0]++; gpu[1] += c; } else if (where === 1) { ram[0]++; ram[1] += c; }
+    }
+  }
+  items.sort((a, b) => a[0] - b[0]);
+  // selections of the experts at and above each rate, and the coverage of the most used ones
+  const suf = new Float64Array(items.length + 1);
+  for (let i = items.length - 1; i >= 0; i--) suf[i] = suf[i + 1] + items[i][1];
+  const byCount = items.map((x) => x[1]).sort((a, b) => b - a);
+  const cov = new Float64Array(byCount.length + 1);
+  for (let i = 0; i < byCount.length; i++) cov[i + 1] = cov[i] + byCount[i];
+  const bk = XB.map(() => [0, 0]);
+  for (const it of items) { const b = xbOf(it[0]); bk[b][0]++; bk[b][1] += it[1]; }
+  XS.calc = { items, suf, cov, routes, tok, gpu, ram, bk, layers, minR: items.find((x) => x[0] > 0)?.[0] || 1 };
+  XS.calcKey = key;
+  return XS.calc;
+}
+// experts with a rate >= r
+const xsAtLeast = (c, r) => {
+  let lo = 0, hi = c.items.length;
+  while (lo < hi) { const m = (lo + hi) >> 1; if (c.items[m][0] < r) lo = m + 1; else hi = m; }
+  return lo;
+};
+
+// the plot area of a chart, with its frame and grid: y is 0..100%
+function xsFrame(c, h) {
+  const w = c.parentElement.clientWidth - 16, g = sizeCanvas(c, w, h);
+  c.style.width = w + "px";
+  g.clearRect(0, 0, w, h);
+  g.font = `10px ${css("--mono")}`;
+  const P = { x0: 44, x1: w - 8, y0: 6, y1: h - 18 };
+  g.textBaseline = "middle"; g.textAlign = "right";
+  for (const f of [0, 0.25, 0.5, 0.75, 1]) {
+    const y = P.y1 - f * (P.y1 - P.y0);
+    g.fillStyle = css("--rule"); g.fillRect(P.x0, Math.round(y), P.x1 - P.x0, 1);
+    g.fillStyle = css("--dim"); g.fillText(Math.round(f * 100) + "%", P.x0 - 4, y);
+  }
+  g.textAlign = "center"; g.textBaseline = "top";
+  return [g, P, w];
+}
+
+// x on a log rate axis from 10^lo to 1
+const xsLogX = (P, lo) => (r) => P.x0 + (Math.log10(Math.max(r, 10 ** lo)) - lo) / -lo * (P.x1 - P.x0);
+function xsRateAxis(g, P, lo, X, refs) {
+  for (let p = lo; p <= 0; p++) {
+    const x = X(10 ** p);
+    g.fillStyle = css("--rule"); g.fillRect(Math.round(x), P.y0, 1, P.y1 - P.y0);
+    g.fillStyle = css("--dim"); g.fillText(xsPow(p), x, P.y1 + 4);
+  }
+  if (refs) {
+    // the rate if every expert of a layer were selected equally often
+    const u = XS.d.k / XS.d.ne, x = X(u);
+    g.strokeStyle = css("--dim"); g.setLineDash([3, 3]); g.beginPath(); g.moveTo(x + 0.5, P.y0); g.lineTo(x + 0.5, P.y1); g.stroke(); g.setLineDash([]);
+    g.fillStyle = css("--dim"); g.textAlign = "left"; g.fillText("uniform", x + 3, P.y0); g.textAlign = "center";
+  }
+}
+
+function drawXsTable(c) {
+  const n = c.items.length || 1, R = c.routes || 1;
+  let html = `<tr><th>rate</th><th>experts</th><th></th><th>selections</th></tr>`;
+  XB.forEach(([name], i) => {
+    html += `<tr><td><i style="background:${xbColor(i)}"></i>${esc(name)}</td><td>${fmtN(c.bk[i][0])}</td><td>${(100 * c.bk[i][0] / n).toFixed(1)}%</td><td>${(100 * c.bk[i][1] / R).toFixed(1)}%</td></tr>`;
+  });
+  const top = c.items[c.items.length - 1];
+  html += `<tr class="ref"><td>uniform</td><td colspan="3">${fmtSel(XS.d.k / XS.d.ne)}</td></tr>`;
+  if (top) html += `<tr class="ref"><td>most used</td><td colspan="3">${fmtSel(top[0])} · L${top[2]} #${top[3]}</td></tr>`;
+  $("xs-tbl").innerHTML = html;
+}
+
+function drawXsDist(c) {
+  const cv = $("xs-dist"), [g, P] = xsFrame(cv, 190);
+  const lo = Math.min(-1, Math.floor(Math.log10(c.minR))), X = xsLogX(P, lo);
+  xsRateAxis(g, P, lo, X, true);
+  const n = c.items.length, R = c.routes, Y = (f) => P.y1 - f * (P.y1 - P.y0);
+  // steps over the sorted rates: at x the experts (and their selections) with a rate >= x
+  for (const [col, val] of [["--c-enc", (i) => c.suf[i] / R], ["--c-acc", (i) => (n - i) / n]]) {
+    g.strokeStyle = css(col); g.lineWidth = 2; g.beginPath();
+    let i = xsAtLeast(c, 10 ** lo);
+    g.moveTo(P.x0, Y(val(i)));
+    while (i < n) {
+      const r = c.items[i][0], x = X(r);
+      g.lineTo(x, Y(val(i)));
+      while (i < n && c.items[i][0] === r) i++;
+      g.lineTo(x, Y(i < n ? val(i) : 0));
+    }
+    g.lineTo(P.x1, Y(0));
+    g.stroke();
+  }
+  g.lineWidth = 1;
+  cv._meta = { P, lo, c };
+}
+
+function drawXsCov(c) {
+  const cv = $("xs-cov"), [g, P] = xsFrame(cv, 190);
+  const n = c.items.length, R = c.routes, X = (i) => P.x0 + i / Math.max(n, 1) * (P.x1 - P.x0), Y = (f) => P.y1 - f * (P.y1 - P.y0);
+  for (const f of [0, 0.25, 0.5, 0.75, 1]) {
+    const x = X(f * n);
+    g.fillStyle = css("--rule"); g.fillRect(Math.round(x), P.y0, 1, P.y1 - P.y0);
+    g.fillStyle = css("--dim"); g.fillText(fmtN(f * n), clamp(x, P.x0 + 14, P.x1 - 18), P.y1 + 4);
+  }
+  g.strokeStyle = css("--c-enc"); g.lineWidth = 2; g.beginPath();
+  const step = Math.max(1, Math.floor(n / (P.x1 - P.x0) / 2));
+  for (let i = 0; i <= n; i += step) (i ? g.lineTo : g.moveTo).call(g, X(i), Y(c.cov[i] / R));
+  g.lineTo(X(n), Y(1));
+  g.stroke(); g.lineWidth = 1;
+  // where the experts are held now: how much they cover, against the most used experts of the same count
+  const marks = [[c.gpu[0], c.gpu[1], "--gpu"], [c.gpu[0] + c.ram[0], c.gpu[1] + c.ram[1], "--ram"]];
+  for (const [m, sel, col] of marks) {
+    if (!m) continue;
+    const x = Math.round(X(m)) + 0.5;
+    g.strokeStyle = css(col); g.beginPath(); g.moveTo(x, P.y0); g.lineTo(x, P.y1); g.stroke();
+    g.fillStyle = css(col); g.beginPath(); g.arc(x, Y(sel / R), 4, 0, 2 * Math.PI); g.fill();
+    g.strokeStyle = css("--panel"); g.lineWidth = 2; g.stroke(); g.lineWidth = 1;
+    g.fillStyle = css("--fg"); g.textAlign = "left"; g.textBaseline = "middle";
+    g.fillText(`${(100 * sel / R).toFixed(0)}% (best ${(100 * c.cov[Math.min(m, n)] / R).toFixed(0)}%)`, x + 7, Y(sel / R));
+    g.textAlign = "center"; g.textBaseline = "top";
+  }
+  cv._meta = { P, n, c, marks };
+}
+
+// the samples of the phase where it had new tokens: [tokens, histogram, time]
+function xsSeries() {
+  const out = [], ph = XS.phase;
+  for (const s of XS.samples) {
+    const tok = ph === 2 ? s[2] + s[3] : s[2 + ph];
+    if (tok > 0 && (!out.length || tok > out[out.length - 1][0])) out.push([tok, s[4 + ph], s[1]]);
+  }
+  return out;
+}
+// the bucket of a histogram bin (its lowest rate), and the histogram summed into the buckets
+const xsBinRate = (b) => (b === 0 ? 0 : 10 ** (XS.d.bins[0] + (b - 1) / XS.d.bins[1]));
+// (1/5 is no bin edge: the bin from 10^-0.7 = 1/5.01 counts as >= 1/5)
+const xsBinBucket = (b) => xbOf(xsBinRate(b) * 1.01);
+function xsBuckets(h) {
+  const r = XB.map(() => 0);
+  for (let b = 0; b < h.length; b++) r[xsBinBucket(b)] += h[b];
+  return r;
+}
+
+function drawXsTime() {
+  const cv = $("xs-time"), [g, P] = xsFrame(cv, 180), ser = xsSeries();
+  $("xs-leg").innerHTML = XS.form === "bands" ? XB.map(([name], i) => `<span><i style="background:${xbColor(i)}"></i>${esc(name)}</span>`).join("") : "color: experts in the bin";
+  cv._meta = null;
+  if (!ser.length) return;
+  // from the first sample: a prompt can come in one ubatch
+  const t1 = ser[ser.length - 1][0], t0 = ser.length > 1 ? ser[0][0] : 0, X = (t) => P.x0 + (t - t0) / Math.max(t1 - t0, 1) * (P.x1 - P.x0);
+  for (let i = 0; i <= 4; i++) {
+    const t = t0 + (t1 - t0) * i / 4;
+    g.fillStyle = css("--dim"); g.fillText(fmtTok(t) + (i === 4 ? " tok" : ""), clamp(X(t), P.x0 + 14, P.x1 - 24), P.y1 + 4);
+  }
+  if (XS.form === "bands") {
+    const Y = (f) => P.y1 - f * (P.y1 - P.y0);
+    const fr = ser.map(([, h]) => { const b = xsBuckets(h), n = b.reduce((a, v) => a + v, 0) || 1; return b.map((v) => v / n); });
+    let base = ser.map(() => 0);
+    XB.forEach((_, bi) => {
+      const top = base.map((v, i) => v + fr[i][bi]);
+      g.fillStyle = xbColor(bi); g.beginPath();
+      g.moveTo(X(ser[0][0]), Y(top[0]));
+      for (let i = 0; i < ser.length; i++) g.lineTo(X(ser[i][0]), Y(top[i]));
+      for (let i = ser.length - 1; i >= 0; i--) g.lineTo(X(ser[i][0]), Y(base[i]));
+      g.fill();
+      base = top;
+    });
+  } else {
+    // y: the rate bins, "never" in the bottom row
+    // the never row at the bottom, then a row per rate bin from the lowest one seen
+    const lo = Math.min(...ser.map(([, h]) => { const b = h.findIndex((v, i) => i > 0 && v > 0); return b < 0 ? h.length - 1 : b; }));
+    const NH = 10, yb = P.y1 - NH - 2, rh = (yb - P.y0) / (ser[0][1].length - lo);
+    let max = 1;
+    for (const [, h] of ser) for (let b = 1; b < h.length; b++) max = Math.max(max, h[b]);
+    for (let i = 0; i < ser.length; i++) {
+      const xa = i ? X(ser[i - 1][0]) : P.x0, xb = Math.max(X(ser[i][0]), xa + 1), h = ser[i][1];
+      const n = h.reduce((a, v) => a + v, 0) || 1;
+      if (h[0]) { g.fillStyle = heatCol(0.12 + 0.88 * Math.sqrt(h[0] / n)); g.fillRect(xa, P.y1 - NH, xb - xa, NH); }
+      for (let b = lo; b < h.length; b++) {
+        if (!h[b]) continue;
+        g.fillStyle = heatCol(0.12 + 0.88 * Math.sqrt(h[b] / max));
+        g.fillRect(xa, yb - (b - lo + 1) * rh, xb - xa, Math.ceil(rh));
+      }
+    }
+    // the y labels replace the % of the frame
+    g.clearRect(0, 0, P.x0 - 1, P.y1 + 8);
+    g.textAlign = "right"; g.textBaseline = "middle"; g.fillStyle = css("--dim");
+    g.fillText("never", P.x0 - 4, P.y1 - NH / 2);
+    for (let p = Math.ceil(XS.d.bins[0] + (lo - 1) / XS.d.bins[1]); p <= 0; p++) {
+      const y = yb - (1 + (p - XS.d.bins[0]) * XS.d.bins[1] - lo) * rh;
+      if (y < yb - 6) g.fillText(xsPow(p), P.x0 - 4, Math.max(y, P.y0 + 4));
+    }
+    cv._meta = { lo, rh, yb, NH };
+  }
+  cv._meta = Object.assign(cv._meta || {}, { P, X, ser, t0, t1 });
+}
+
+function drawXsLayers(c) {
+  const cv = $("xs-layer"), RH = 7, TOP = 5, n = c.layers.length, h = TOP + n * RH + 22;
+  const w = cv.parentElement.clientWidth - 16, g = sizeCanvas(cv, w, h);
+  cv.style.width = w + "px";
+  g.clearRect(0, 0, w, h);
+  g.font = `10px ${css("--mono")}`; g.textBaseline = "middle"; g.textAlign = "right";
+  const P = { x0: XS.form === "bands" ? 34 : 84, x1: w - 8, y0: TOP };
+  const every = Math.ceil(11 / RH);
+  const bins = XS.d.bins, lo = Math.min(-1, Math.floor(Math.log10(c.minR) * bins[1] + 1e-9) / bins[1]), X = xsLogX(P, lo);
+  const nx = Math.round(-lo * bins[1]);
+  c.layers.forEach((L, i) => {
+    const y = TOP + i * RH;
+    if (i % every === 0) { g.fillStyle = css("--dim"); g.fillText(String(L.il), 28, y + RH / 2); }
+    if (!L.rates.length) return;
+    if (XS.form === "bands") {
+      const b = XB.map(() => 0);
+      for (const r of L.rates) b[xbOf(r)]++;
+      let x = P.x0;
+      b.forEach((v, bi) => {
+        const ww = v / L.n * (P.x1 - P.x0);
+        g.fillStyle = xbColor(bi); g.fillRect(x, y, ww, RH - 1);
+        x += ww;
+      });
+    } else {
+      // never at the left of the axis, then the rate bins
+      const hb = new Array(nx + 1).fill(0);
+      for (const r of L.rates) hb[r > 0 ? clamp(1 + Math.floor((Math.log10(r) - lo) * bins[1] + 1e-9), 1, nx) : 0]++;
+      const cw = (P.x1 - P.x0) / nx;
+      for (let b = 0; b <= nx; b++) {
+        if (!hb[b]) continue;
+        g.fillStyle = heatCol(0.12 + 0.88 * Math.sqrt(hb[b] / L.n));
+        if (b === 0) g.fillRect(34, y, P.x0 - 42, RH - 1);
+        else g.fillRect(P.x0 + (b - 1) * cw, y, Math.ceil(cw), RH - 1);
+      }
+    }
+  });
+  g.textAlign = "center"; g.textBaseline = "top"; g.fillStyle = css("--dim");
+  const ya = TOP + n * RH + 4;
+  if (XS.form === "bands") {
+    for (const f of [0, 0.25, 0.5, 0.75, 1]) g.fillText(Math.round(f * 100) + "%", clamp(P.x0 + f * (P.x1 - P.x0), P.x0 + 10, P.x1 - 14), ya);
+  } else {
+    g.fillText("never", (34 + P.x0 - 8) / 2, ya);
+    for (let p = Math.ceil(lo); p <= 0; p++) g.fillText(xsPow(p), clamp(X(10 ** p), P.x0 + 16, P.x1 - 6), ya);
+  }
+  cv._meta = { P, RH, lo, X, c };
+}
+
+function drawExperts() {
+  const d = XS.d;
+  for (const b of $("xs-phase").children) b.classList.toggle("on", +b.dataset.p === XS.phase);
+  for (const b of $("xs-form").children) b.classList.toggle("on", b.dataset.f === XS.form);
+  const c = d && d.nl && d.ne ? xsCalc() : null;
+  const empty = !c || !c.routes;
+  setText($("xs-empty"), d && d.t0 >= 0 ? `No ${PHASE[XS.phase]} tokens counted yet.` : "No expert selections counted yet. They are counted while a monitor page is open.");
+  for (const el of $("xs-body").children) el.style.display = (el.id === "xs-empty") === empty ? "" : "none";
+  if (!d) { setText($("xs-sum"), ""); return; }
+  const nexp = c ? c.items.length : 0;
+  setText($("xs-sum"), d.t0 < 0 ? "" : `since ${clock(d.t0)} · ${fmtTok(c ? c.tok : 0)} ${PHASE[XS.phase]} tokens · ${fmtN(nexp)} experts in ${c ? c.layers.filter((L) => L.routes).length : 0} layers · ${d.k} of ${d.ne} per token`);
+  $("xs-sum").title = "Counted while a monitor page is open";
+  if (empty) return;
+  drawXsTable(c);
+  drawXsDist(c);
+  drawXsCov(c);
+  drawXsTime();
+  drawXsLayers(c);
+}
+
+function bindXsTip(id, fn) {
+  const cv = $(id);
+  cv.addEventListener("mousemove", (ev) => {
+    const r = cv.getBoundingClientRect(), html = cv._meta ? fn(cv._meta, ev.clientX - r.left, ev.clientY - r.top) : null;
+    if (html) showTip(ev.clientX, ev.clientY, html); else hideTip();
+  });
+  cv.addEventListener("mouseleave", hideTip);
+}
+bindXsTip("xs-dist", (m, x) => {
+  if (x < m.P.x0 || x > m.P.x1) return null;
+  const r = 10 ** (m.lo + (x - m.P.x0) / (m.P.x1 - m.P.x0) * -m.lo), c = m.c, i = xsAtLeast(c, r), n = c.items.length;
+  return `<span class="th">rate ≥ ${fmtSel(r)}</span>\n${fmtN(n - i)} experts (${(100 * (n - i) / n).toFixed(1)}%)\n${(100 * c.suf[i] / c.routes).toFixed(1)}% of the selections`;
+});
+bindXsTip("xs-cov", (m, x) => {
+  if (x < m.P.x0 || x > m.P.x1) return null;
+  const i = Math.round((x - m.P.x0) / (m.P.x1 - m.P.x0) * m.n), c = m.c;
+  let html = `<span class="th">the ${fmtN(i)} most used experts</span>\n${(100 * c.cov[i] / c.routes).toFixed(1)}% of the selections`;
+  const names = ["GPU tier", "GPU tier + RAM cache"];
+  m.marks.forEach(([k, sel], j) => {
+    if (k) html += `\n<span class="td">${names[j]}: ${fmtN(k)} experts, ${(100 * sel / c.routes).toFixed(1)}% (the most used: ${(100 * c.cov[Math.min(k, m.n)] / c.routes).toFixed(1)}%)</span>`;
+  });
+  return html;
+});
+bindXsTip("xs-time", (m, x, y) => {
+  if (x < m.P.x0 || x > m.P.x1 || !m.ser.length) return null;
+  const t = m.t0 + (x - m.P.x0) / (m.P.x1 - m.P.x0) * (m.t1 - m.t0);
+  let i = m.ser.findIndex((s) => s[0] >= t);
+  if (i < 0) i = m.ser.length - 1;
+  const [tok, h, tm] = m.ser[i], b = xsBuckets(h), n = b.reduce((a, v) => a + v, 0) || 1;
+  let html = `<span class="th">${fmtN(tok)} tokens · ${clock(tm)}</span>`;
+  if (m.rh) {
+    const bin = y > m.P.y1 - m.NH ? 0 : m.lo + Math.floor((m.yb - y) / m.rh);
+    if (bin >= 0 && bin < h.length && y <= m.P.y1) html += `\n${bin ? `rate ${fmtSel(xsBinRate(bin))} – ${fmtSel(xsBinRate(bin + 1))}` : "never"}: ${fmtN(h[bin])} experts`;
+  }
+  XB.forEach(([name], j) => { html += `\n<span class="td">${name.padEnd(15)}</span>${String(b[j]).padStart(6)}  ${(100 * b[j] / n).toFixed(1).padStart(5)}%`; });
+  return html;
+});
+bindXsTip("xs-layer", (m, x, y) => {
+  const L = m.c.layers[Math.floor((y - m.P.y0) / m.RH)];
+  if (!L || !L.rates.length) return null;
+  const b = XB.map(() => 0);
+  for (const r of L.rates) b[xbOf(r)]++;
+  const top = Math.max(...L.rates);
+  let html = `<span class="th">layer ${L.il}</span> · ${fmtN(L.tok)} tokens · most used ${fmtSel(top)}`;
+  XB.forEach(([name], j) => { html += `\n<span class="td">${name.padEnd(15)}</span>${String(b[j]).padStart(5)}  ${(100 * b[j] / L.n).toFixed(1).padStart(5)}%`; });
+  return html;
+});
+for (const b of $("xs-phase").children) b.onclick = () => { XS.phase = +b.dataset.p; XS.calcKey = ""; dirty = true; };
+for (const b of $("xs-form").children) b.onclick = () => { XS.form = b.dataset.f; dirty = true; };
+$("xs-reset").onclick = () => { fetch("/api/experts/reset", { method: "POST" }).finally(xsPoll); };
+document.addEventListener("visibilitychange", () => { if (!document.hidden && S.view === "experts") xsPoll(); });
+
 // ---- Toolbar & View Controls ----
 function updateHash() {
-  history.replaceState(null, "", location.search + "#" + S.view + (S.view !== "timeline" && S.selLayer >= 0 ? "/" + S.selLayer : ""));
+  history.replaceState(null, "", location.search + "#" + S.view + ((S.view === "split" || S.view === "layers") && S.selLayer >= 0 ? "/" + S.selLayer : ""));
 }
 function setView(v) {
   S.view = v;
   for (const b of $("view-seg").children) b.classList.toggle("on", b.dataset.v === v);
-  $("p-timeline").classList.toggle("hidden", v === "layers");
-  $("p-layers").classList.toggle("hidden", v === "timeline");
+  $("p-timeline").classList.toggle("hidden", v === "layers" || v === "experts");
+  $("p-layers").classList.toggle("hidden", v === "timeline" || v === "experts");
+  $("p-experts").classList.toggle("hidden", v !== "experts");
+  if (v === "experts") xsPoll();
   $("main-split").style.display = v === "split" ? "block" : "none";
   if (v === "timeline") $("p-timeline").style.flex = "1 1 0";
   else if (v === "layers") $("p-layers").style.flex = "1 1 0";
@@ -2682,7 +3083,7 @@ function togglePop(id) {
 
 for (const b of $("view-seg").children) b.onclick = () => setView(b.dataset.v);
 $("btn-insp").onclick = () => {
-  if (S.view === "layers") setView("split");
+  if (S.view === "layers" || S.view === "experts") setView("split");
   setInspectorOpen(!S.inspOpen);
 };
 $("insp-close").onclick = () => setInspectorOpen(false);
@@ -2743,10 +3144,11 @@ window.addEventListener("keydown", (e) => {
   else if (k === "l") setMode("follow");
   else if (k === " ") { e.preventDefault(); setMode(S.mode === "hold" ? "follow" : "hold"); }
   else if (k === "z" || k === "backspace") popZoom();
-  else if (k === "i") { if (S.view === "layers") setView("split"); setInspectorOpen(!S.inspOpen); }
+  else if (k === "i") { if (S.view === "layers" || S.view === "experts") setView("split"); setInspectorOpen(!S.inspOpen); }
   else if (k === "1") setView("timeline");
   else if (k === "2") setView("split");
   else if (k === "3") setView("layers");
+  else if (k === "4") setView("experts");
   else if (k === "?") togglePop("help-pop");
   else if (k === "escape") {
     $("help-pop").style.display = "none";
@@ -2766,8 +3168,9 @@ function frame() {
   if (dirty && !selecting) {
     dirty = false;
     drawHeader();
-    if (S.view !== "layers") drawTimeline();
-    if (S.view !== "timeline") drawLayers();
+    if (S.view === "timeline" || S.view === "split") drawTimeline();
+    if (S.view === "layers" || S.view === "split") drawLayers();
+    if (S.view === "experts") drawExperts();
   }
   requestAnimationFrame(frame);
 }
@@ -2788,7 +3191,7 @@ function fetchLayout() {
   }).catch(() => {});
 }
 
-const hash = location.hash.match(/^#(timeline|split|layers)(?:\/(\d+))?/);
+const hash = location.hash.match(/^#(timeline|split|layers|experts)(?:\/(\d+))?/);
 if (hash && hash[2]) S.selLayer = +hash[2];
 applyCfg();
 setView(hash ? hash[1] : "timeline");
