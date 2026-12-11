@@ -1344,10 +1344,25 @@ private:
 
     // the context checkpoints go to the disk cache on a thread of their own, the prompt does not wait for them. A
     // checkpoint stays in RAM until it is written, then the slot keeps it as its file (ckpt_drain())
+    // an idle slot moved to the disk cache (flush_idle_slots()): its state was copied to RAM and the slot cleared, the
+    // same thread writes the snapshot
+    struct snap_job {
+        int32_t              id_slot = -1;
+        std::string          key;
+        server_prompt        prompt;
+        llama_pos            pos_min  = -1;
+        uint32_t             swa_win  = 0;
+        std::vector<char>    packed;   // the tokens of the state
+        std::vector<uint8_t> state;    // llama_state_seq_get_data(): io header + the state of the slot file
+        std::vector<uint8_t> data_dft;
+        std::vector<uint8_t> data_spec;
+        int64_t              t_queued = 0;
+    };
     struct ckpt_job {
         std::shared_ptr<const common_prompt_checkpoint> ckpt;
         std::string       key;
         std::vector<char> prefix; // the tokens before the checkpoint, its name on the disk cache
+        std::shared_ptr<snap_job> snap; // set: a snapshot instead of a checkpoint
     };
     std::thread             ckpt_thread;
     std::mutex              ckpt_mtx;
@@ -1355,6 +1370,7 @@ private:
     std::deque<ckpt_job>    ckpt_jobs;  // guarded by ckpt_mtx
     std::vector<std::pair<std::shared_ptr<const common_prompt_checkpoint>, std::string>> ckpt_done; // guarded by ckpt_mtx
     int32_t                 ckpt_busy = 0;     // guarded by ckpt_mtx
+    int32_t                 snap_n    = 0;     // guarded by ckpt_mtx: snapshots queued or being written
     bool                    ckpt_stop = false; // guarded by ckpt_mtx
     std::unordered_set<const common_prompt_checkpoint *> ckpt_pending; // main thread
 
@@ -2728,10 +2744,11 @@ private:
                     continue;
                 }
             }
+            // the state goes to RAM, the writer thread saves it: the prompt waiting for the memory does not wait for the disk
             const bool saved = disk_cache && slot.n_tokens_input_cached() >= (size_t) std::max(1, params_base.cache_disk_min_reuse) &&
-                save_disk_slot(slot);
+                snap_queue(slot);
             SLT_INF(slot, "idle slot flushed (%zu tokens, %s) in %.1f ms\n", slot.prompt.tokens.size(),
-                    saved ? "saved to the disk cache" : "not saved", (ggml_time_us() - t_start)/1000.0);
+                    saved ? "copied to RAM for the disk cache" : "not saved", (ggml_time_us() - t_start)/1000.0);
             slot.prompt_clear();
         }
     }
@@ -3578,6 +3595,17 @@ private:
                     ckpt_jobs.pop_front();
                     ++ckpt_busy;
                 }
+                if (job.snap) {
+                    snap_write(*job.snap);
+                    job.snap.reset(); // the RAM copy goes now
+                    {
+                        std::lock_guard<std::mutex> lock(ckpt_mtx);
+                        --snap_n;
+                        --ckpt_busy;
+                    }
+                    ckpt_cv.notify_all();
+                    continue;
+                }
                 const auto & cur = *job.ckpt;
                 const std::string file = disk_cache->save_checkpoint(job.key, job.prefix, cur.size(), [&](const std::string & path) {
                     std::ofstream ofs(path, std::ios::binary | std::ios::trunc);
@@ -3632,6 +3660,129 @@ private:
             ckpt_jobs.push_back(std::move(job));
         }
         ckpt_cv.notify_all();
+    }
+
+    // copies the state of an idle slot to RAM for the disk cache, the writer thread saves it (snap_write()); the slot can
+    // then be cleared. false: nothing queued
+    bool snap_queue(const server_slot & slot) {
+        if (!ckpt_thread.joinable() || !disk_cache || slot.disk_cache_key.empty() ||
+                slot.prompt.tokens.size() < (size_t) params_base.cache_disk_min_reuse) {
+            return false;
+        }
+        auto job = std::make_shared<snap_job>();
+        try {
+            job->id_slot = slot.id;
+            job->key     = slot.disk_cache_key;
+            job->prompt  = slot.prompt.clone();
+            job->pos_min = llama_memory_seq_pos_min(llama_get_memory(ctx_tgt), slot.id);
+            job->swa_win = llama_dsv4_swa_rollback_window(ctx_tgt);
+            job->packed  = slot.prompt.tokens.serialize();
+            if (job->pos_min < 0 || !common_speculative_flush_ced(spec.get(), slot.id)) {
+                return false;
+            }
+            job->state.resize(llama_state_seq_get_size_ext(ctx_tgt, slot.id, LLAMA_STATE_SEQ_FLAGS_NONE));
+            if (job->state.size() < 8 || llama_state_seq_get_data_ext(ctx_tgt, job->state.data(), job->state.size(), slot.id,
+                    LLAMA_STATE_SEQ_FLAGS_NONE) != job->state.size()) {
+                return false;
+            }
+            if (ctx_dft != nullptr) {
+                job->data_dft.resize(llama_state_seq_get_size_ext(ctx_dft, slot.id, LLAMA_STATE_SEQ_FLAGS_NONE));
+                llama_state_seq_get_data_ext(ctx_dft, job->data_dft.data(), job->data_dft.size(), slot.id, LLAMA_STATE_SEQ_FLAGS_NONE);
+            }
+            common_speculative_get_state(spec.get(), slot.id, job->data_spec);
+        } catch (const std::exception & error) {
+            SLT_WRN(slot, "disk cache snapshot failed: %s\n", error.what());
+            return false;
+        }
+        job->t_queued = ggml_time_us();
+        ckpt_job cj;
+        cj.snap = std::move(job);
+        {
+            std::lock_guard<std::mutex> lock(ckpt_mtx);
+            ++snap_n;
+            ckpt_jobs.push_back(std::move(cj));
+        }
+        ckpt_cv.notify_all();
+        return true;
+    }
+
+    // writer thread: the snapshot as save_disk_slot() writes it (the slot file of save_slot_file() without checkpoints,
+    // the checkpoints as entries of their own)
+    void snap_write(snap_job & job) {
+        // the checkpoints the snapshot lists must be on the disk cache: an equal one already written is found by its name
+        std::list<std::shared_ptr<const common_prompt_checkpoint>> ckpts;
+        for (const auto & ckpt : job.prompt.checkpoints) {
+            std::string file = ckpt->file;
+            if (file.empty() && !ckpt->data_tgt.empty()) {
+                try {
+                    server_tokens prefix = job.prompt.tokens.clone();
+                    prefix.keep_first(ckpt->n_tokens);
+                    file = disk_cache->save_checkpoint(job.key, prefix.serialize(), ckpt->size(), [&](const std::string & path) {
+                        std::ofstream ofs(path, std::ios::binary | std::ios::trunc);
+                        size_t n = 0;
+                        ckpt_write_file(ofs, *ckpt, n);
+                        ofs.close();
+                        return (bool) ofs;
+                    });
+                } catch (const std::exception & error) {
+                    SRV_WRN("context checkpoint not saved to the disk cache: %s\n", error.what());
+                }
+            }
+            if (file.empty()) {
+                continue;
+            }
+            auto ck = std::make_shared<common_prompt_checkpoint>();
+            ck->n_tokens = ckpt->n_tokens;
+            ck->id_task  = ckpt->id_task;
+            ck->pos_min  = ckpt->pos_min;
+            ck->pos_max  = ckpt->pos_max;
+            ck->file     = file;
+            ckpts.push_back(std::move(ck));
+        }
+        job.prompt.checkpoints = std::move(ckpts);
+
+        // llama_state_seq_get_data() = io magic + seq id + the state that llama_state_seq_save_file() writes after the tokens
+        const uint64_t reserve = job.state.size() + job.packed.size() + job.data_dft.size() + job.data_spec.size() + (1ull << 20);
+        const int64_t t_start = ggml_time_us();
+        const bool ok = disk_cache->save(job.key, job.prompt, job.pos_min, n_swa_reuse, reserve, [&](const std::string & path) {
+            std::ofstream ofs(path, std::ios::binary | std::ios::trunc);
+            size_t n = 0;
+            const uint32_t magic    = LLAMA_STATE_SEQ_MAGIC;
+            const uint32_t version  = LLAMA_STATE_SEQ_VERSION;
+            const uint32_t n_tokens = (uint32_t) (job.packed.size() / sizeof(llama_token));
+            ckpt_write(ofs, &magic,    sizeof(magic),    n);
+            ckpt_write(ofs, &version,  sizeof(version),  n);
+            ckpt_write(ofs, &n_tokens, sizeof(n_tokens), n);
+            ckpt_write(ofs, job.packed.data(), job.packed.size(), n);
+            ckpt_write(ofs, job.state.data() + 8, job.state.size() - 8, n);
+            // the draft state, as save_slot_draft() appends it
+            if (!job.data_dft.empty() || !job.data_spec.empty()) {
+                const uint32_t dmagic   = SLOT_DRAFT_MAGIC;
+                const uint32_t dversion = SLOT_DRAFT_VERSION;
+                ckpt_write(ofs, &dmagic,   sizeof(dmagic),   n);
+                ckpt_write(ofs, &dversion, sizeof(dversion), n);
+                ckpt_write_buf(ofs, job.data_dft,  n);
+                ckpt_write_buf(ofs, job.data_spec, n);
+            }
+            ofs.close();
+            return (bool) ofs;
+        }, job.swa_win);
+        SRV_INF("idle slot %d %s the disk cache in %.1f ms (%.1f ms after the flush)\n", job.id_slot,
+                ok ? "written to" : "NOT written to", (ggml_time_us() - t_start)/1000.0, (ggml_time_us() - job.t_queued)/1000.0);
+    }
+
+    // a disk cache lookup sees the snapshots of the slots flushed before it
+    void snap_wait() {
+        const int64_t t_start = ggml_time_us();
+        bool waited = false;
+        {
+            std::unique_lock<std::mutex> lock(ckpt_mtx);
+            waited = snap_n > 0;
+            ckpt_cv.wait(lock, [&]() { return snap_n == 0; });
+        }
+        if (waited) {
+            SRV_INF("waited %.1f ms for the idle slot snapshots to be written\n", (ggml_time_us() - t_start)/1000.0);
+        }
     }
 
     // the written checkpoints leave RAM: the slots keep them as their file. wait: until no write is left
@@ -4344,6 +4495,7 @@ private:
         }
         slot.disk_cache_key = key;
         slot.lora = adapters;
+        snap_wait();
         disk_cache->load(key, task.tokens, slot.n_ctx, mctx != nullptr, n_swa_reuse,
             params_base.cache_disk_min_reuse, n_live_eff, [&](const std::string & filepath, const server_prompt & meta) {
                 try {
