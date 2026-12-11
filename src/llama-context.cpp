@@ -7020,31 +7020,44 @@ std::vector<int64_t> llama_context::ubatch_budget(uint32_t n_cells, uint32_t n_s
 
     if (kv_grow_step > 0 && memory) {
         const uint64_t cap = memory->get_cap();
-        uint64_t need = 0;
+        std::map<ggml_backend_buffer_type_t, int64_t> kv;
         if (cparams.n_seq_max > 1 && memory->seq_stream(0) >= 0) {
+            // the streams outside the batch get the caps kv_grow() sets before the reservation: the cells they use, an
+            // empty one is unmapped with its recurrent state (the idle slots just moved to the disk cache: their memory
+            // goes to the prompt). the batch maps the cells of the plan for ns sequences, counted as growth only
             const uint32_t ns = n_seqs_override > 0 ? n_seqs_override : n_seqs_reserve();
             const uint64_t per = std::min<uint64_t>(cparams.n_ctx_seq, GGML_PAD((uint64_t) n_cells + kv_grow_ahead, (uint64_t) kv_grow_step));
-            need = per * ns;
+            int64_t  d_cells = 0;
+            int64_t  d_seqs  = 0;
+            uint64_t cap_in  = 0;
             for (uint32_t s = 0; s < cparams.n_seq_max; ++s) {
-                if (std::find(ubatch_seqs.begin(), ubatch_seqs.end(), (llama_seq_id) s) == ubatch_seqs.end()) {
-                    need += GGML_PAD((uint64_t) memory->get_seq_cells_end((llama_seq_id) s), 256u);
+                const uint64_t cur = memory->get_seq_cap((llama_seq_id) s);
+                if (std::find(ubatch_seqs.begin(), ubatch_seqs.end(), (llama_seq_id) s) != ubatch_seqs.end()) {
+                    cap_in += cur;
+                    d_seqs += cur == 0; // a sequence starting in a stream without memory maps its recurrent state too
+                    continue;
                 }
+                const uint64_t want = GGML_PAD((uint64_t) memory->get_seq_cells_end((llama_seq_id) s), 256u);
+                d_cells += (int64_t) want - (int64_t) cur;
+                d_seqs  += (int64_t) (want > 0) - (int64_t) (cur > 0);
+            }
+            d_cells += (int64_t) std::max<uint64_t>(per*ns, cap_in) - (int64_t) cap_in;
+            std::map<ggml_backend_buffer_type_t, size_t> cell_bytes;
+            memory->get_cell_bytes(cell_bytes);
+            for (const auto * follower : kv_followers) {
+                follower->memory->get_cell_bytes(cell_bytes);
+            }
+            for (const auto & [buft, n] : cell_bytes) {
+                kv[buft] += d_cells*(int64_t) n;
+            }
+            std::map<ggml_backend_buffer_type_t, size_t> seq_bytes;
+            memory->get_seq_bytes(seq_bytes);
+            for (const auto & [buft, n] : seq_bytes) {
+                kv[buft] += d_seqs*(int64_t) n;
             }
         } else {
-            need = std::min<uint64_t>(cparams.n_ctx_seq, GGML_PAD((uint64_t) n_cells + kv_grow_ahead, (uint64_t) kv_grow_step));
-        }
-        auto kv = kv_bytes(cap, need);
-        // the sequences that start in a stream without memory map their recurrent state too
-        std::map<ggml_backend_buffer_type_t, size_t> seq_bytes;
-        memory->get_seq_bytes(seq_bytes);
-        if (!seq_bytes.empty() && cparams.n_seq_max > 1 && memory->seq_stream(0) >= 0) {
-            int64_t n_new = 0;
-            for (const llama_seq_id s : ubatch_seqs) {
-                n_new += memory->get_seq_cap(s) == 0;
-            }
-            for (const auto & [buft, n] : seq_bytes) {
-                kv[buft] += n_new*(int64_t) n;
-            }
+            const uint64_t need = std::min<uint64_t>(cparams.n_ctx_seq, GGML_PAD((uint64_t) n_cells + kv_grow_ahead, (uint64_t) kv_grow_step));
+            kv = kv_bytes(cap, need);
         }
         for (size_t i = 0; i < backend_ptrs.size(); ++i) {
             const auto it = kv.find(ggml_backend_dev_buffer_type(ggml_backend_get_device(backend_ptrs[i])));
