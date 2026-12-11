@@ -3912,6 +3912,13 @@ private:
     }
 
     // a model whose state is complete after every batch (recurrent): a checkpoint between batches costs only its copy
+    // the end of the system prompt gets a checkpoint of its own (a batch cut: a pass over the streamed experts) when the
+    // disk cache can resume a later chat from it, the same for every model: from --cache-disk-min-reuse tokens (at least
+    // 17). a shorter system prompt runs again with the user message, almost for free. checkpointed: first_user_pos > this
+    int32_t sys_ckpt_after() const {
+        return std::max<int32_t>(16, params_base.cache_disk_min_reuse - 1);
+    }
+
     bool rs_free_checkpoints() const {
         return llama_dsv4_swa_rollback_window(ctx_tgt) == 0 && ctx_tgt_seq_rm_type == COMMON_CONTEXT_SEQ_RM_TYPE_RS;
     }
@@ -5569,7 +5576,7 @@ private:
                     int32_t n_target = has_new_tokens ? n_past : (n_past > 0 ? n_past - 1 : 0);
                     const int32_t first_user_pos = slot.task->params.message_spans.first_user_message_pos();
                     if (params_base.n_ctx_checkpoints > 0 && slot.task->type == SERVER_TASK_TYPE_COMPLETION &&
-                            first_user_pos > 16 && n_target > first_user_pos &&
+                            first_user_pos > sys_ckpt_after() && n_target > first_user_pos &&
                             (int64_t) n_target - first_user_pos <= (int64_t) swa_win &&
                             std::none_of(slot.prompt.checkpoints.begin(), slot.prompt.checkpoints.end(),
                                 [&](const auto & ckpt) { return ckpt->n_tokens == first_user_pos; })) {
@@ -5861,7 +5868,7 @@ private:
 
         const int32_t n_batch_max = llama_n_batch(ctx_tgt);
         const int32_t n_ubatch_fixed = llama_n_ubatch(ctx_tgt);
-        const int32_t sys_min = is_dsv4_ced ? 16 : 1024;
+        const int32_t sys_min = sys_ckpt_after();
         const bool rs_ckpt = is_rs_np && params_base.n_ctx_checkpoints > 0 && rs_free_checkpoints();
 
         for (int iter = 0; iter < 16; ++iter) {
@@ -6758,14 +6765,14 @@ private:
                     const auto & spans = slot.task->params.message_spans;
                     const auto last_user_pos = spans.last_user_message_pos();
                     const auto first_user_pos = spans.first_user_message_pos();
-                    const bool dsv4_sys_ckpt  = dsv4_swa && do_checkpoint && first_user_pos > 16;
+                    const bool dsv4_sys_ckpt  = dsv4_swa && do_checkpoint && first_user_pos > sys_ckpt_after();
                     const int32_t n_tail_start   = slot.task->n_tokens() - 4;
 
                     // recurrent models checkpoint at the start of the prompt batches, where it is free, and break a batch
                     // for it only at the end of the system prompt (as DS4.1), once: the next chat resumes there
                     const bool rs_ckpt = !dsv4_swa && do_checkpoint && rs_free_checkpoints();
                     int32_t rs_sys_break = -1;
-                    if (rs_ckpt && first_user_pos > 16 && std::none_of(slot.prompt.checkpoints.begin(), slot.prompt.checkpoints.end(),
+                    if (rs_ckpt && first_user_pos > sys_ckpt_after() && std::none_of(slot.prompt.checkpoints.begin(), slot.prompt.checkpoints.end(),
                             [&](const auto & ckpt) { return ckpt->n_tokens == first_user_pos; })) {
                         rs_sys_break = first_user_pos;
                     }
