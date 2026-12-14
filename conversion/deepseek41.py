@@ -120,8 +120,10 @@ def _e8m0_check(scale_u8: np.ndarray, name: str) -> None:
 class DeepseekV41Model(DeepseekV4Model):
     """DeepSeek-V4.1 text model, lossless: FP8 (e4m3, 32x32 ue8m0 blocks) linears dequantized to BF16 (F32 with
     --outtype f32), routed experts copied bit-exact as MXFP4, Engram tables (e4m3 rows, one e8m0 scale per 32) as the
-    exact BF16 lookup (F32 with --outtype f32), router and Engram gate F32. DSpark (mtp.*) is not converted here
-    (--dspark, DeepseekV41DSparkModel); the vision tower goes to an mmproj (--mmproj, DeepseekV41VisionModel).
+    exact BF16 lookup (F32 with --outtype f32), router and Engram gate F32. --outtype auto keeps the checkpoint's FP8
+    bytes instead: E4M3 linears with one F32 scale per block (.fp8_block_scale, the layout of
+    convert_deepseek41_fp8_overlay.py) and MXFP8 Engram tables; --outtype q8_0 stores the FP8 linears as Q8_0.
+    DSpark (mtp.*) is not converted here (--dspark, DeepseekV41DSparkModel); the vision tower goes to an mmproj (--mmproj, DeepseekV41VisionModel).
     The Engram tables of all layers are written as one per_layer_token_embd (rows concatenated in layer order) with
     the PLE keys of qwen4exp: absolute head offsets and bucket counts, so the runtime can read it lazily."""
     model_arch = gguf.MODEL_ARCH.DEEPSEEK41
@@ -137,6 +139,9 @@ class DeepseekV41Model(DeepseekV4Model):
         self._fp8_block = tuple(qc.get("weight_block_size") or (32, 32))
         if qc.get("scale_fmt", "ue8m0") != "ue8m0":
             raise ValueError(f"unsupported FP8 scale format {qc.get('scale_fmt')!r}")
+        # --outtype auto: the FP8 linears and the Engram tables keep their checkpoint bytes (see the class doc)
+        self._fp8_native = self._preserve_fp8
+        self._fp8_native_pairs: list[tuple[str, Callable[[], Tensor], Callable[[], Tensor]]] = []
         if self.hparams.get("gate_temp", 1.0) != 1.0:
             raise ValueError("gate_temp != 1 is not supported (the router logits would need dividing by it)")
 
@@ -199,6 +204,12 @@ class DeepseekV41Model(DeepseekV4Model):
             out_f, in_f = w().shape
             if tuple(s().shape) != (-(-out_f // bo), -(-in_f // bi)):
                 raise ValueError(f"{weight_name}: scale shape {tuple(s().shape)} does not match {(bo, bi)} blocks")
+            if self._fp8_native:
+                if bo != bi or bo % 32 or out_f % bo or in_f % bi or w().dtype != torch.float8_e4m3fn:
+                    raise ValueError(f"{weight_name}: FP8 {w().dtype} with {(bo, bi)} blocks cannot be kept as E4M3 blocks")
+                del self.model_tensors[weight_name]
+                self._fp8_native_pairs.append((weight_name, w, s))
+                continue
             _e8m0_check(LazyTorchTensor.to_eager(s()).view(torch.uint8).numpy(), name)
             self.model_tensors[weight_name] = lambda w=w, s=s: dequant(w(), s())
             self._dsv4_fp8_dequantized.add(weight_name)
@@ -222,6 +233,20 @@ class DeepseekV41Model(DeepseekV4Model):
         data = cast(np.ndarray, _StreamedBytes((len(pairs), rows, packed_cols * 2 // 32 * 17), chunks))
         self.gguf_writer.add_tensor(self.format_tensor_name(key, bid), data, raw_dtype=gguf.GGMLQuantizationType.MXFP4)
 
+    def _write_fp8_native(self) -> None:
+        for wn, w, s in self._fp8_native_pairs:
+            m = re.match(r"layers\.(\d+)\.", wn)
+            bid = int(m.group(1)) if m is not None else None
+            key, suffix = self._map_dsv4_tensor_name(wn, bid)
+            out_f, in_f = w().shape
+            data = cast(np.ndarray, _StreamedBytes((out_f, in_f), lambda w=w: [LazyTorchTensor.to_eager(w()).view(torch.uint8).numpy()]))
+            self.gguf_writer.add_tensor(self.format_tensor_name(key, bid, suffix), data, raw_dtype=gguf.GGMLQuantizationType.F8_E4M3)
+            e = LazyTorchTensor.to_eager(s()).view(torch.uint8)
+            if int(e.max()) == 0xFF:
+                raise ValueError(f"{wn}: NaN E8M0 block scale")
+            scale = torch.exp2(e.double() - 127).float().numpy()  # 2^(e-127) is exact in F32 for e in [0, 254]
+            self.gguf_writer.add_tensor(self.format_tensor_name(key, bid, ".fp8_block_scale"), scale, raw_dtype=gguf.GGMLQuantizationType.F32)
+
     def _write_engram_tables(self, layer_ids: list[int]) -> None:
         # official lookup e4m3 * 2^(e8m0 - 127), exact in BF16
         parts, dim = [], None
@@ -237,6 +262,21 @@ class DeepseekV41Model(DeepseekV4Model):
         assert dim is not None
         name = self.format_tensor_name(gguf.MODEL_TENSOR.PER_LAYER_TOKEN_EMBD)
         n_rows = sum(p[2] for p in parts)
+
+        def mxfp8_chunks() -> Iterable[np.ndarray]:
+            # block_mxfp8 = the e8m0 scale, then its 32 e4m3 codes
+            from safetensors import safe_open
+            for wn, sn, rows, wpart, spart in parts:
+                with safe_open(wpart, framework="pt") as fw, safe_open(spart, framework="pt") as fs:
+                    ws, ss = fw.get_slice(wn), fs.get_slice(sn)
+                    for r0 in range(0, rows, 1 << 18):
+                        q = ws[r0:r0 + (1 << 18)].view(torch.uint8).reshape(-1, 32).numpy()
+                        e = ss[r0:r0 + (1 << 18)].view(torch.uint8).reshape(-1, 1).numpy()
+                        yield np.concatenate([e, q], axis=1)
+        if self._fp8_native:
+            data = cast(np.ndarray, _StreamedBytes((n_rows, dim // 32 * 33), mxfp8_chunks))
+            self.gguf_writer.add_tensor(name, data, raw_dtype=gguf.GGMLQuantizationType.MXFP8)
+            return
 
         def chunks() -> Iterable[np.ndarray]:
             from safetensors import safe_open
@@ -261,6 +301,7 @@ class DeepseekV41Model(DeepseekV4Model):
                 self._write_mxfp4_experts(bid, "w3", gguf.MODEL_TENSOR.FFN_UP_EXP)
             if self.hparams.get("engram_layer_ids"):
                 self._write_engram_tables(list(self.hparams["engram_layer_ids"]))
+            self._write_fp8_native()
             self._dsv4_mxfp4_generated = True
         return ()
 
@@ -289,6 +330,8 @@ class DeepseekV41Model(DeepseekV4Model):
     def tensor_force_quant(self, name: str, new_name: str, bid: int | None, n_dims: int) -> gguf.GGMLQuantizationType | bool:
         if new_name.endswith((".engram_gate.weight", ".ffn_gate_inp.weight")) or name in self._dsv4_f32_tensors:
             return gguf.GGMLQuantizationType.F32
+        if n_dims >= 2 and name in self._dsv4_fp8_dequantized and self.ftype == gguf.LlamaFileType.MOSTLY_Q8_0:
+            return gguf.GGMLQuantizationType.Q8_0
         if n_dims >= 2 and (name in self._dsv4_fp8_dequantized or name in self._dsv4_bf16_tensors):
             return gguf.GGMLQuantizationType.F32 if self._f32 else gguf.GGMLQuantizationType.BF16
         return False
@@ -314,6 +357,7 @@ class DeepseekV41DSparkModel(DeepseekV41Model):
         self._n_stage = hp["num_nextn_predict_layers"]
         if self._n_stage <= 0 or "dspark_block_size" not in hp:
             raise ValueError("DeepSeek-V4.1 DSpark export needs num_nextn_predict_layers > 0 and the dspark_* config")
+        self._fp8_native = False  # the DFLASH loader has no FP8 block path
         # stages keep main-model block ids (mtp.M -> layers.n_main+M); format_tensor_name() maps them back
         self.tensor_map = gguf.get_tensor_name_map(self.model_arch, self._n_stage)
 
