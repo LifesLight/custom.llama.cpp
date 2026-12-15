@@ -764,11 +764,9 @@ void llama_memory_hybrid_idx_context::kpool_build_state(const llama_ubatch & uba
     const uint32_t kpool       = mem->get_kpool();
 
     std::array<uint8_t, LLAMA_MAX_SEQ> seq_in_ub{};
-    if (n_stream_kv > 1) {
-        for (uint32_t i = 0; i < ubatch.n_tokens; ++i) {
-            for (int32_t k = 0; k < ubatch.n_seq_id[i]; ++k) {
-                seq_in_ub[ubatch.seq_id[i][k]] = 1;
-            }
+    for (uint32_t i = 0; i < ubatch.n_tokens; ++i) {
+        for (int32_t k = 0; k < ubatch.n_seq_id[i]; ++k) {
+            seq_in_ub[ubatch.seq_id[i][k]] = 1;
         }
     }
 
@@ -824,9 +822,13 @@ void llama_memory_hybrid_idx_context::kpool_build_state(const llama_ubatch & uba
         }
     }
 
-    // the indexer scores the pools of n_pool_real: with a stream per sequence only those of the ubatch's sequences,
-    // which also keep their new pools (upstream #32519 scores only the ubatch's sequences in a unified cache too)
-    st.n_pool_ub = st.n_pool_real;
+    // the indexer scores only the pools of the ubatch's sequences (with a stream per sequence, n_pool_real has no others)
+    st.n_pool_ub = 0;
+    for (llama_seq_id s = 0; s < LLAMA_MAX_SEQ; ++s) {
+        if (seq_in_ub[s]) {
+            st.n_pool_ub += (uint32_t) lay.seqs[s].pools.size();
+        }
+    }
 
     // in order mode a token's cell gives its rank, and the rank its pool: positions cannot, as an image shares one
     const bool by_order = mem->get_kpool_by_order();
@@ -999,7 +1001,11 @@ void llama_memory_hybrid_idx_context::set_input_kpool(ggml_tensor * pool_cells, 
         std::fill(npos, npos + 4*n_new_g, 0);
     }
 
-    uint32_t i_new = 0;
+    // the reps of all pools, the padded new entries must not write them
+    std::vector<int64_t> reps;
+
+    uint32_t i_new  = 0;
+    uint32_t ip_all = 0;
     for (llama_seq_id s = 0; s < LLAMA_MAX_SEQ; ++s) {
         seq_pool_start[s] = (uint32_t) pool_end.size();
         if (n_stream_kv > 1 && !seq_in_ub[s]) {
@@ -1007,20 +1013,16 @@ void llama_memory_hybrid_idx_context::set_input_kpool(ggml_tensor * pool_cells, 
         }
         const auto & sq = lay.seqs[s];
 
-        for (size_t pi = 0; pi < sq.pools.size(); ++pi) {
-            const uint32_t j  = sq.pools[pi];
-            const uint32_t ip = (uint32_t) pool_end.size();
-            GGML_ASSERT(ip + 1 < n_pool);
+        for (size_t pi = 0; pi < sq.pools.size(); ++pi, ++ip_all) {
+            const uint32_t j = sq.pools[pi];
 
             // The pooled key lives in the last member's row.
             const uint32_t rep = sq.cells[j + kpool - 1].second;
-            pcell[ip] = (int32_t) gcell(sq, rep);
-
-            for (uint32_t k = 0; k < kpool; ++k) {
-                pidx[(size_t) ip*kpool + k] = (int32_t) sq.cells[j + k].second;
+            if (n_new_g > n_new) {
+                reps.push_back(gcell(sq, rep));
             }
 
-            if (st.is_new[ip] == st.generation) {
+            if (st.is_new[ip_all] == st.generation) {
                 GGML_ASSERT(i_new < n_new);
                 for (uint32_t k = 0; k < kpool; ++k) {
                     nidx[(size_t) i_new*kpool + k] = (int32_t) gcell(sq, sq.cells[j + k].second);
@@ -1038,16 +1040,29 @@ void llama_memory_hybrid_idx_context::set_input_kpool(ggml_tensor * pool_cells, 
                 ++i_new;
             }
 
+            // a unified cache holds the pools of other sequences too, only the ubatch's are scored
+            if (!seq_in_ub[s]) {
+                continue;
+            }
+
+            const uint32_t ip = (uint32_t) pool_end.size();
+            GGML_ASSERT(ip + 1 < n_pool);
+
+            pcell[ip] = (int32_t) gcell(sq, rep);
+            for (uint32_t k = 0; k < kpool; ++k) {
+                pidx[(size_t) ip*kpool + k] = (int32_t) sq.cells[j + k].second;
+            }
+
             pool_end.push_back(sq.cells[j + kpool - 1].first);
         }
     }
     GGML_ASSERT(i_new == n_new);
+    GGML_ASSERT(ip_all == st.n_pool_real && pool_end.size() == st.n_pool_ub);
 
     // Padded entries re-pool cells whose pooled slot is never read: only the reps of complete pools are read.
     // Each entry takes its own cell, entries sharing one would write it from several threads in the scatter.
     // Pick cells strictly inside the mapped cells of the ubatch's active streams.
     if (n_new_g > n_new) {
-        std::vector<int64_t> reps(pcell, pcell + pool_end.size());
         std::sort(reps.begin(), reps.end());
 
         const auto * idx = mem->get_mem_idx();
