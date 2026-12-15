@@ -69,7 +69,6 @@ public:
     // the sequences of a ubatch (consecutive streams) are in consecutive cells. the states of a cell are contiguous
     // per buffer, and with LLAMA_KV_GROW a sparse buffer maps only the cells in use (set_seqs_mapped)
     bool    per_seq_cells() const { return per_seq; }
-    int32_t seq_cell(llama_seq_id seq_id) const;
     // exchange the cells of two sequences, contents included
     void    seq_cell_swap(llama_seq_id seq_id_a, llama_seq_id seq_id_b);
     // map the cells of the sequences in want (indexed by seq_id) and the cells in use, unmap the others.

@@ -344,10 +344,6 @@ void llama_memory_recurrent::clear(bool data) {
     std::fill(rs_idx.begin(), rs_idx.end(), 0);
 }
 
-int32_t llama_memory_recurrent::seq_cell(llama_seq_id seq_id) const {
-    return seq_id >= 0 && (size_t) seq_id < seq_to_cell.size() ? (int32_t) seq_to_cell[seq_id] : -1;
-}
-
 void llama_memory_recurrent::cell_ranges(const cell_store & st, uint32_t c, std::vector<size_t> & out) const {
     const char * base = (const char *) ggml_backend_buffer_get_base(st.buf);
     // R: a row per plane, S: one row, tape: the token rows

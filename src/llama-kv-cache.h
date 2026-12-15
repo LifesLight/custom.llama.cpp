@@ -149,7 +149,6 @@ public:
 
     bool     set_stream_caps(const std::vector<uint32_t> & caps);
     uint32_t get_stream_cap(uint32_t strm) const;
-    uint32_t get_stream_cells_end(uint32_t strm) const;
 
     void clear(bool data) override;
 

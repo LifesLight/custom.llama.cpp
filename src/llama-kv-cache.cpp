@@ -482,10 +482,6 @@ uint32_t llama_kv_cache::get_stream_cap(uint32_t strm) const {
     return v_cap[strm];
 }
 
-uint32_t llama_kv_cache::get_stream_cells_end(uint32_t strm) const {
-    return strm < v_cells.size() ? v_cells[strm].used_max_p1() : 0;
-}
-
 uint32_t llama_kv_cache::get_seq_cap(llama_seq_id seq_id) const {
     if (!sparse || seq_id < 0 || (size_t) seq_id >= seq_to_stream.size()) {
         return 0;

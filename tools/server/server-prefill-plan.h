@@ -37,29 +37,6 @@ struct server_prefill_slot_desc {
     bool needs_sys_ckpt() const {
         return (dsv4_ced || free_ckpt) && !has_sys_ckpt && first_user_pos > 16 && total_tokens > first_user_pos;
     }
-
-    // Target work offset where [0 .. first_user_pos) is complete and should be checkpointed.
-    int32_t sys_ckpt_work() const {
-        const int32_t delta = first_user_pos > cached_tokens ? first_user_pos - cached_tokens : 0;
-        return swa_replay_len + delta;
-    }
-
-    // Hold-back tokens kept for the synchronized final pass.
-    int32_t final_hold_tokens() const {
-        if (!dsv4_ced) {
-            return 0;
-        }
-        const int32_t w = work_len();
-        if (w <= 0) {
-            return 0;
-        }
-        for (const auto & span : media_spans) {
-            if (span.start + span.len == w) {
-                return span.len;
-            }
-        }
-        return 1;
-    }
 };
 
 struct server_prefill_cap {
