@@ -1424,7 +1424,9 @@ void llama_memory_recurrent::state_write_data(llama_io_write_i & io, const std::
             if (cell_mapped[row % size]) {
                 write_rows(io, t, row_size, row, 1);
             } else {
-                zeros.assign(row_size, 0);
+                if (zeros.size() < row_size) {
+                    zeros.resize(row_size, 0); // only grows, so the row stays zero (GCC cannot bound an assign here)
+                }
                 io.write(zeros.data(), row_size);
             }
         }
