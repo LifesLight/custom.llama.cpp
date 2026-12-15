@@ -1,3 +1,7 @@
+#include "common-arch.cuh"
+#include "common-context.cuh"
+#include "common-reduce.cuh"
+#include "common-math.cuh"
 #include "gated-delta-net-mma.cuh"
 #include "mma.cuh"
 
@@ -83,7 +87,7 @@ __device__ __forceinline__ tile_t load(const matrix<R, C> & m, int row, int col,
 #pragma unroll
         for (int i = 0; i < tile_t::ne; ++i) {
             const int r = row + tile_t::get_i(i), c = col + 2 * tile_t::get_j(i);
-            ggml_cuda_memcpy_1<4>(t.x + i, data + m.index(r, c));
+            t.x[i] = *reinterpret_cast<const nv_bfloat162 *>(data + m.index(r, c));
         }
     } else {
 #pragma unroll
@@ -468,7 +472,7 @@ static gdn_path select_gdn_mma_path(int device, const ggml_cuda_gdn_mma_args & a
     // Enable only architectures benchmarked for this schedule. MMA support alone does not imply a speedup.
     if (!ampere_mma_available(info.cc) ||
         (info.cc != GGML_CUDA_CC_AMPERE_GA10X && info.cc != GGML_CUDA_CC_ADA_LOVELACE &&
-         info.cc != GGML_CUDA_CC_BLACKWELL && info.cc != GGML_CUDA_CC_DGX_SPARK)) {
+         info.cc != GGML_CUDA_CC_BLACKWELL && info.cc != GGML_CUDA_CC_GB10)) {
         return gdn_path::ar;
     }
     // Value splitting pays off when whole heads leave at least half the SMs idle.
@@ -484,6 +488,10 @@ static gdn_path select_gdn_mma_path(int device, const ggml_cuda_gdn_mma_args & a
 }
 }  // namespace
 using namespace ggml_cuda_gated_delta_net_mma;
+
+bool ggml_cuda_gdn_mma_supported(int device, const ggml_cuda_gdn_mma_args & a) {
+    return a.state_out && select_gdn_mma_path(device, a) != gdn_path::ar;
+}
 
 bool ggml_cuda_gdn_mma_launch(int device, const ggml_cuda_gdn_mma_args & a, cudaStream_t stream) {
     if (!a.state_out) {

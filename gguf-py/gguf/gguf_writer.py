@@ -32,7 +32,7 @@ from .constants import (
     ExpertGatingFuncType,
 )
 
-from .quants import quant_shape_from_byte_shape
+from .quants import byteswap, quant_shape_from_byte_shape
 
 logger = logging.getLogger(__name__)
 
@@ -392,8 +392,7 @@ class GGUFWriter:
             tensor_endianess = GGUFEndian.BIG if sys.byteorder == 'big' else GGUFEndian.LITTLE
 
         if tensor_endianess != self.endianess:
-            # Don't byteswap inplace since lazy copies cannot handle it
-            tensor = tensor.byteswap(inplace=False)
+            tensor = byteswap(tensor, raw_dtype)
         if self.use_temp_file and self.temp_file is None:
             fp = tempfile.SpooledTemporaryFile(mode="w+b", max_size=256 * 1024 * 1024)
             fp.seek(0)
@@ -412,7 +411,11 @@ class GGUFWriter:
     def write_padding(self, fp: IO[bytes], n: int, align: int | None = None) -> None:
         pad = GGUFWriter.ggml_pad(n, align if align is not None else self.data_alignment) - n
         if pad != 0:
-            fp.write(bytes([0] * pad))
+            zeros = bytes(8 * 1024)
+            while pad > 0:
+                chunk = zeros[:pad]
+                fp.write(chunk)
+                pad -= len(chunk)
 
     def write_tensor_data(self, tensor: np.ndarray[Any, Any], tensor_endianess: GGUFEndian | None = None) -> None:
         if self.state is not WriterState.TI_DATA and self.state is not WriterState.WEIGHTS:
@@ -422,10 +425,6 @@ class GGUFWriter:
         # if tensor endianness is not passed, assume it's native to system
         if tensor_endianess is None:
             tensor_endianess = GGUFEndian.BIG if sys.byteorder == 'big' else GGUFEndian.LITTLE
-
-        if tensor_endianess != self.endianess:
-            # Don't byteswap inplace since lazy copies cannot handle it
-            tensor = tensor.byteswap(inplace=False)
 
         file_id = -1
         for i, tensors in enumerate(self.tensors):
@@ -439,6 +438,9 @@ class GGUFWriter:
         first_tensor_name = next(iter(self.tensors[file_id]))
         ti = self.tensors[file_id].pop(first_tensor_name)
         assert ti.nbytes == tensor.nbytes
+
+        if tensor_endianess != self.endianess:
+            tensor = byteswap(tensor, ti.dtype)
 
         self.write_padding(fout, fout.tell())
         tensor.tofile(fout)
@@ -701,6 +703,9 @@ class GGUFWriter:
     def add_vocab_size(self, size: int) -> None:
         self.add_uint32(Keys.LLM.VOCAB_SIZE.format(arch=self.arch), size)
 
+    def add_vocab_size_out(self, size: int) -> None:
+        self.add_uint32(Keys.LLM.VOCAB_SIZE_OUT.format(arch=self.arch), size)
+
     def add_vocab_size_unpadded(self, size: int) -> None:
         self.add_uint32(Keys.LLM.VOCAB_SIZE_UNPADDED.format(arch=self.arch), size)
 
@@ -885,6 +890,9 @@ class GGUFWriter:
     def add_router_logit_softcapping(self, value: float) -> None:
         self.add_float32(Keys.LLM.ROUTER_LOGIT_SOFTCAPPING.format(arch=self.arch), value)
 
+    def add_router_hidden_size(self, value: int) -> None:
+        self.add_uint32(Keys.LLM.ROUTER_HIDDEN_SIZE.format(arch=self.arch), value)
+
     def add_final_logit_softcapping(self, value: float) -> None:
         self.add_float32(Keys.LLM.FINAL_LOGIT_SOFTCAPPING.format(arch=self.arch), value)
 
@@ -987,6 +995,21 @@ class GGUFWriter:
     def add_hrm_prefix_lm(self, value: bool) -> None:
         self.add_bool(Keys.HRM.PREFIX_LM.format(arch=self.arch), value)
 
+    def add_loop_start(self, value: int) -> None:
+        self.add_uint32(Keys.Loop.START.format(arch=self.arch), value)
+
+    def add_loop_end(self, value: int) -> None:
+        self.add_uint32(Keys.Loop.END.format(arch=self.arch), value)
+
+    def add_loop_count(self, value: int) -> None:
+        self.add_uint32(Keys.Loop.COUNT.format(arch=self.arch), value)
+
+    def add_loop_gate_rank(self, value: int) -> None:
+        self.add_uint32(Keys.Loop.GATE_RANK.format(arch=self.arch), value)
+
+    def add_loop_varying(self, value: bool) -> None:
+        self.add_bool(Keys.Loop.VARYING.format(arch=self.arch), value)
+
     def add_metis_pass_count(self, value: int) -> None:
         self.add_uint32(Keys.Metis.PASS_COUNT.format(arch=self.arch), value)
 
@@ -1034,6 +1057,9 @@ class GGUFWriter:
 
     def add_layer_norm_rms_eps(self, value: float) -> None:
         self.add_float32(Keys.Attention.LAYERNORM_RMS_EPS.format(arch=self.arch), value)
+
+    def add_latent_norm_rms_eps(self, value: float) -> None:
+        self.add_float32(Keys.Attention.LATENT_NORM_RMS_EPS.format(arch=self.arch), value)
 
     def add_group_norm_eps(self, value: float) -> None:
         self.add_float32(Keys.Attention.GROUPNORM_EPS.format(arch=self.arch), value)
@@ -1086,11 +1112,17 @@ class GGUFWriter:
     def add_selector_top_k(self, value: int) -> None:
         self.add_uint32(Keys.LLM.SELECTOR_TOP_K.format(arch=self.arch), value)
 
+    def add_selector_softcap_after_correction(self, value: bool) -> None:
+        self.add_bool(Keys.LLM.SELECTOR_SOFTCAP_AFTER_CORRECTION.format(arch=self.arch), value)
+
     def add_sample_from_anchor(self, value: bool) -> None:
         self.add_bool(Keys.LLM.SAMPLE_FROM_ANCHOR.format(arch=self.arch), value)
 
     def add_has_confidence_head(self, value: bool) -> None:
         self.add_bool(Keys.LLM.HAS_CONFIDENCE_HEAD.format(arch=self.arch), value)
+
+    def add_has_markov_context(self, value: bool) -> None:
+        self.add_bool(Keys.LLM.HAS_MARKOV_CONTEXT.format(arch=self.arch), value)
 
     def add_target_layers(self, value: Sequence[int]) -> None:
         self.add_array(Keys.LLM.TARGET_LAYERS.format(arch=self.arch), value)
@@ -1513,6 +1545,9 @@ class GGUFWriter:
     def add_decision_max_head_tokens(self, value: int) -> None:
         self.add_uint32(Keys.Decision.MAX_HEAD_TOKENS.format(arch=self.arch), value)
 
+    def add_decision_state_end_token_id(self, value: int) -> None:
+        self.add_uint32(Keys.Decision.STATE_END_TOKEN_ID.format(arch=self.arch), value)
+
     def add_decision_labels(self, labels: Sequence[str]) -> None:
         self.add_array(Keys.Decision.LABELS.format(arch=self.arch), labels)
 
@@ -1572,6 +1607,9 @@ class GGUFWriter:
 
     def add_vision_max_pixels(self, value: int) -> None:
         self.add_uint32(Keys.ClipVision.IMAGE_MAX_PIXELS, value)
+
+    def add_vision_image_input_max_pixels(self, value: int) -> None:
+        self.add_uint32(Keys.ClipVision.IMAGE_INPUT_MAX_PIXELS, value)
 
     def add_vision_min_pixels(self, value: int) -> None:
         self.add_uint32(Keys.ClipVision.IMAGE_MIN_PIXELS, value)
@@ -1810,6 +1848,12 @@ class GGUFWriter:
     def add_gen_audio_sampling_penalty_last_n(self, value: int) -> None:
         self.add_int32(Keys.ClipGenAudio.SAMPLING_PENALTY_LAST_N, value)
 
+    def add_gen_audio_eos_threshold(self, value: float) -> None:
+        self.add_float32(Keys.ClipGenAudio.EOS_THRESHOLD, value)
+
+    def add_gen_audio_flow_time_rms_norm(self, value: bool) -> None:
+        self.add_bool(Keys.ClipGenAudio.FLOW_TIME_RMS_NORM, value)
+
     def add_gen_audio_head_count(self, value: int) -> None:
         self.add_uint32(Keys.ClipGenAudio.Attention.HEAD_COUNT, value)
 
@@ -1905,8 +1949,8 @@ class GGUFWriter:
             if not isinstance(val, Sequence):
                 raise ValueError("Invalid GGUF metadata array, expecting sequence")
 
-            if len(val) == 0:
-                raise ValueError("Invalid GGUF metadata array. Empty array")
+            if len(val) == 0 and sub_type is None:
+                raise ValueError("Invalid GGUF metadata array. Empty array with no sub_type")
 
             if sub_type is not None:
                 ltype = sub_type

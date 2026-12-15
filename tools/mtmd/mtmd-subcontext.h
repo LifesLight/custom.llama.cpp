@@ -12,6 +12,7 @@
 #include <map>
 #include <memory>
 #include <random>
+#include <functional>
 #include <vector>
 
 // !!! Internal header, to be used by mtmd only !!!
@@ -47,6 +48,18 @@ struct mtmd_backends {
     // its buffers fit the largest graph reserved by the subcontexts
     ggml_backend_sched_ptr sched;
 
+    // reallocations of a graph with the same size as the previous one, the GGML_SCHED_NO_REALLOC builds abort on them
+    int32_t n_reallocs_unexpected = 0;
+
+    // shapes of the last allocated graph, see alloc_graph()
+    uint64_t last_graph_sig = 0;
+
+    // build a graph and allocate it in the buffers reserved by the warmup
+    // the graphs change shape with the input, so a graph can need another layout than the last graph with the same size:
+    // in that case its layout is planned first, the buffers only grow if the graph is bigger than the warmup graphs
+    // the reserve splits the graph in place, so the graph to allocate is built again after it
+    ggml_cgraph * alloc_graph(const std::function<ggml_cgraph * ()> & build);
+
     // device nullptr means CPU
     mtmd_backends(ggml_backend_dev_t device, int n_threads, int max_nodes,
                   ggml_backend_sched_eval_callback cb_eval, void * cb_eval_user_data);
@@ -77,6 +90,9 @@ struct mtmd_backends {
 struct mtmd_audio_mel_config;
 bool mtmd_audio_log_mel(const mtmd_audio_mel_config & config, const float * samples, const float * window, int64_t n_frames, float * out);
 
+// reserve the compute buffer of the log-mel graph, call it during the warmup
+void mtmd_audio_log_mel_reserve(const mtmd_audio_mel_config & config);
+
 enum mtmd_subctx_gen_process {
     MTMD_SUBCTX_GEN_PROCESS_GEN_UNKNOWN,
     MTMD_SUBCTX_GEN_PROCESS_GEN_CODE, // h_state to codes
@@ -86,6 +102,7 @@ enum mtmd_subctx_gen_process {
     MTMD_SUBCTX_GEN_PROCESS_TOKENIZE,   // raw PCM audio to semantic speech tokens
     MTMD_SUBCTX_GEN_PROCESS_LATENT_IN,  // internal: flow latent rows to backbone embd rows (tiny-voca: token states to durations)
     MTMD_SUBCTX_GEN_PROCESS_LATENT_OUT, // internal: backbone hidden rows to flow velocity rows (tiny-voca: to source-filter params)
+    MTMD_SUBCTX_GEN_PROCESS_RES_INP,    // internal: backbone row to residual LM input row (voxcpm2)
     MTMD_SUBCTX_GEN_PROCESS_FLOW_COND,  // internal: frame rows to flow condition rows
     MTMD_SUBCTX_GEN_PROCESS_FLOW_STEP,  // internal: one velocity pass of the flow transformer
 };
@@ -162,6 +179,7 @@ struct mtmd_subctx_encode_params {
     float   temp = 0.0f;                      // sampling temperature, noise scale for flow-matching decoders
     float   cfg_scale = 1.0f;                 // classifier-free guidance, 1.0 = off
     float   flow_t = 0.0f;                    // FLOW_STEP: flow-matching time, 0 = noise
+    int     n_steps   = 0;                    // steps of the flow-matching ODE solver (voxcpm2)
     bool * out_is_eos = nullptr;
 
     // TOKENIZE: speech embedding rows of the produced codes
@@ -244,6 +262,17 @@ private:
     // kokoro GEN_WAV: codes are the phoneme tokens, feats the voice row followed by the backbone state of each token
     bool encode_kokoro(mtmd_subctx_encode_params * params);
 
+    // GEN_WAV input longer than the reserved graph: n_piece input values per graph
+    bool encode_gen_wav_pieces(mtmd_subctx_encode_params * params, size_t n_piece);
+
+    // streaming audio encoders: a clip longer than max_frames is encoded in pieces, the encoder state carried between them
+    bool encode_audio_pieces(mtmd_subctx_encode_params * params, int64_t max_frames);
+
     // only initialize backend buffers, but do not allocate them yet
     support_info_graph reserve_compute_meta(const mtmd_image_f32_batch & batch);
+
+    // reserve the worst-case graph of every step the model can run, besides the one of get_dummy_batch()
+    // each step is reserved with reserve_step(), so that no encode() needs a bigger compute buffer than the warmup
+    void warmup_steps();
+    void reserve_step(const mtmd_image_f32_batch & imgs, const mtmd_subctx_encode_params & params);
 };

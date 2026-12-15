@@ -61,6 +61,30 @@ We provide a set of helper functions via `mtmd_helper` to make using libmtmd eas
 - Image, audio and video file decoding (for example, decode raw JPEG into RGB bitmap)
 - Manage `llama_batch` and calls to `llama_decode`
 
+## Testing a new model (`test-mtmd-model`)
+
+`tests/test-mtmd-model.cpp` runs every projector type end-to-end with random weights, similar to `tests/test-llama-archs.cpp` on the libllama side. A new projector type must come with a case in this test.
+
+For each projector, the test:
+- builds a tiny mmproj from a hand-written table of GGUF KVs and tensor shapes (`make_mmproj()`), writes it to a temp GGUF and loads it with `mtmd_init_from_file()`, on the CPU and on each GPU backend
+- encodes images and audio clips, runs an `mtmd_audio_stream`, or drives a few audio generation steps
+- fails if a step grows the compute buffer reserved by the warmup (`REALLOC`), if an output is not finite, or if a GPU output differs from the CPU output (NMSE > 1e-4)
+
+Run it with `test-mtmd-model -p <projector regex> -v` (`-v -v` also prints the mtmd logs).
+
+Adding a case:
+1. Write the table from the loader (`load_hparams()` and `load_tensors()` in `mtmd-model.cpp`: a key or tensor without `false` is required) and from the graph in `models/`. Keep the model tiny (n_embd 64, 2 heads, 1-2 layers) but keep the real structure: patch size, merge factors, and at least one layer of each type
+2. Set what the test runs and checks:
+    - `tm.vision` / `tm.audio`: encode the default inputs, which include images above the default cap and audio longer than one chunk. Override them with `tm.image_sizes` / `tm.audio_seconds` only if the model needs it
+    - `tm.stream`: for the models supported by `mtmd_support_audio_stream()`
+    - `tm.gen`: a driver that runs the real pipeline for a few steps, the same way `mtmd-helper-gen.cpp` does (GEN_CODE then GEN_WAV), with fixed inputs in place of the backbone. It must be deterministic (fixed seed, greedy), so that the backends can be compared
+    - `tm.n_embd_out`: the output size, also used as `n_embd` of the test text model. Set `tm.text_mrope` if the projector needs an M-RoPE text model
+3. For an mmproj with several modalities (e.g. a gen model with its speaker encoder), use the `mixed = true` argument of `add_vision_kv()` / `add_audio_kv()` / `add_gen_audio_kv()`
+
+The no-realloc rule: the warmup must reserve the worst-case graph of every step the model can run. The image size is capped by `set_default_max_tokens()`, and the warmup uses that cap. Audio and gen steps must have a bounded size (chunking, fixed blocks), and the warmup must reserve their largest graph.
+
+A case that fails because of a known bug in mtmd keeps its table and sets `tm.todo = "reason"`: it is skipped and the reason is printed. The reason must be precise (which graph or step, which sizes), so that it can be fixed in a follow-up. A new model must not add a TODO.
+
 ## Audio generation support
 
 Audio generation is added to mtmd in PR [#26254](https://github.com/ggml-org/llama.cpp/pull/26254)
@@ -86,15 +110,16 @@ Due to wide variety of audio generation pipelines, the `mtmd_gen_audio` system i
 
 ### Running a transformer stage on libllama (mtmd-owned `llama_context`)
 
-Some stages are a full LLM-sized transformer that attends to the keys/values of the backbone, for example the flow-matching NAR of YuE2 (same layer shapes as the backbone, its own weights, bidirectional over its rows, and it reads the backbone KV). Do not re-implement it as an mtmd graph. Instead, mtmd can own a second `llama_model` + `llama_context` (see `mtmd_yue2_nar_load()` and `mtmd_gen_flow_yue2()` in `mtmd.cpp`):
+Some stages are a full LLM-sized transformer that attends to the keys/values of the backbone, for example the flow-matching NAR of YuE2 (same layer shapes as the backbone, its own weights, bidirectional over its rows, and it reads the backbone KV). Do not re-implement it as an mtmd graph. Instead, mtmd can own a second `llama_model` + `llama_context` (see `mtmd_yue2_nar_load()` and `mtmd_gen_flow_yue2()`, or `mtmd_voxcpm2_res_load()` and `mtmd_gen_code_voxcpm2()` in `mtmd.cpp`):
 
 - Conversion: store the layers in the mmproj under `a.gen.<stage>.` with the libllama tensor names of an existing arch (e.g. `a.gen.nar.blk.0.attn_q.weight`)
-- Loading: build a synthetic `gguf_context` with the arch hparams (`general.architecture`, `tokenizer.ggml.model = none`, `vocab_size = 1`, ...) and one tensor info per mmproj tensor (only the type is used, the shapes come from the hparams), then call `llama_model_init_from_user()`. The `set_tensor_data` callback reads the data from the mmproj file, so no copy is kept in the mtmd model
-    - libllama also creates every optional tensor of the arch (biases, `*.scale`, `*.input_scale`, `dense_2`, ...) for a model built from metadata. The callback must fill them with values that leave the graph unchanged: 0 for biases, 1 for scales, identity for `dense_2`. Zeros everywhere silently make every matmul output 0
+- Loading: build a synthetic `gguf_context` with the arch hparams (`general.architecture`, `tokenizer.ggml.model = none`, `vocab_size = 1`, ...) and one tensor info per mmproj tensor (only the type is used, the shapes come from the hparams), then call `llama_model_init_from_user()` (`mtmd_owned_llama_load()` does this, the caller only writes the hparams). The `set_tensor_data` callback reads the data from the mmproj file, so no copy is kept in the mtmd model
+    - libllama also creates every optional tensor of the arch (biases, `*.scale`, `*.input_scale`, `dense_2`, ...) for a model built from metadata. The callback must fill them with values that leave the graph unchanged: 0 for biases, 1 for scales and `rope_freqs`, identity for `dense_2`. Zeros everywhere silently make every matmul output 0
 - Backbone keys/values: the helper passes the backbone sequence state (`llama_state_seq_get_data()`) through `mtmd_gen_inp`, mtmd loads it into its context with `llama_state_seq_set_data()`. This only checks the layer count and the K/V types and row sizes, so it works across models with the same KV layout. The two contexts must agree on the KV type and on flash attention (`v_trans`)
 - Inputs and outputs are embedding rows (`llama_batch::embd`, `llama_get_embeddings()` with `LLAMA_POOLING_TYPE_NONE`), the projections around them stay small mtmd graphs
 - Non-causal rows: `LLAMA_ATTENTION_TYPE_NON_CAUSAL`, all rows in one ubatch (`n_ubatch` >= rows), they see every cached position of the sequence. Remove them with `llama_memory_seq_rm()` after each pass
 - Size the context per call (`n_ctx`, `n_ubatch`) instead of keeping one for the whole session
+- Causal stage with its own KV cache across calls (the residual LM of VoxCPM2): the `mtmd_gen_state` owns the `llama_context`, `mtmd_gen_state_reset()` clears its memory. Options of the arch may switch parts off, e.g. RoPE with `rope.scaling.finetuned = false` on granite
 
 ### Text preprocessing (the `tts` chat template)
 
@@ -144,9 +169,10 @@ G2P in jinja has limits, mostly for languages other than English (no lexicon, or
     - 60% changes inside `mtmd-helper-gen.cpp`
     - 10% changes inside `libmtmd` core (`mtmd-model`, `mtmd-subcontext`, `models/`)
     - The rest downstream code (CLI, server) should have no changes at all
-5. Validate with several concurrent requests on `llama-server` (e.g. `-np 2`, one plain and one streaming request at the same time), not only with `llama-tts`
+5. Add a case in `tests/test-mtmd-model.cpp`, see [Testing a new model](#testing-a-new-model-test-mtmd-model)
+6. Validate with several concurrent requests on `llama-server` (e.g. `-np 2`, one plain and one streaming request at the same time), not only with `llama-tts`
     - The server interleaves the slots on one `llama_context`, so a pipeline must copy what it needs (hidden state, logits) right after its own decode, not read it at the next step
-6. Update usage documentation in `docs/multimodal/tts.md`
+7. Update usage documentation in `docs/multimodal/tts.md`
 
 IMPORTANT: If your model needs changes that don't fit the existing infrastructure, **open an issue first for discussion**.
 
