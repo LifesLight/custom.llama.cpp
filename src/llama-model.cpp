@@ -3264,7 +3264,6 @@ llama_memory_i * llama_model::create_memory(const llama_memory_params & params, 
                     /* filter_attn       */ std::move(filter_attn),
                     /* filter_recr       */ std::move(filter_recr),
                     /* filter_idx        */ std::move(filter_idx),
-                    /* rs_tape           */ true,
                     /* per_seq           */ cparams.n_seq_max > 1);
             } break;
         case LLM_ARCH_MOSHI:

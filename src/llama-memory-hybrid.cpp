@@ -31,7 +31,6 @@ llama_memory_hybrid::llama_memory_hybrid(
                             /* layer filters */
     const layer_filter_cb & filter_attn,
     const layer_filter_cb & filter_recr,
-                     bool   rs_tape,
                      bool   per_seq) :
     hparams(model.hparams),
     mem_attn(new llama_kv_cache(
@@ -67,7 +66,6 @@ llama_memory_hybrid::llama_memory_hybrid(
         filter_recr == nullptr ?
             [&](int32_t il) { return hparams.is_recr(il); }
             : filter_recr,
-        rs_tape,
         per_seq
     )) {}
 

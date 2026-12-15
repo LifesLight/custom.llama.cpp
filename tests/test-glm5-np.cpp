@@ -555,7 +555,7 @@ static void run_suite(ggml_backend_dev_t dev, const char * dev_name, bool is_gpu
     }
 
     // 4. State save and restore into another sequence (another stream and cell), a checkpoint (partial state) restore
-    //    after a rollback past the tape, seq_cp, a full state save and load after a swap, clear and reuse
+    //    after a rollback past the pending tokens, seq_cp, a full state save and load after a swap, clear and reuse
     {
         const uint32_t n_seq = 3;
         auto ctx_np = make_ctx(model.get(), n_seq, 4);
@@ -586,7 +586,7 @@ static void run_suite(ggml_backend_dev_t dev, const char * dev_name, bool is_gpu
         }
         r.run({ 0, 2 }, { 1, 3 }, "4 restored into seq 2");
 
-        // a checkpoint of seq 0, decode past the tape, back to the checkpoint
+        // a checkpoint of seq 0, decode past the pending tokens, back to the checkpoint
         std::vector<uint8_t> ck(llama_state_seq_get_size_ext(ctx_np.get(), 0, LLAMA_STATE_SEQ_FLAGS_PARTIAL_ONLY));
         std::vector<uint8_t> ck1(llama_state_seq_get_size_ext(r.ctx_one[0], 0, LLAMA_STATE_SEQ_FLAGS_PARTIAL_ONLY));
         GGML_ASSERT(llama_state_seq_get_data_ext(ctx_np.get(), ck.data(), ck.size(), 0, LLAMA_STATE_SEQ_FLAGS_PARTIAL_ONLY) == ck.size());
@@ -748,7 +748,7 @@ static void run_suite(ggml_backend_dev_t dev, const char * dev_name, bool is_gpu
                 r.pos.push_back((llama_pos) n_prompt[s]);
             }
             if (n_rs > 0) {
-                // uneven tail ubatch <= n_rs_seq + 1 (split_equal_pad with trailing pad) populates rs_tape
+                // uneven tail ubatch <= n_rs_seq + 1 (split_equal_pad with trailing pad) leaves its real tokens pending (rs_replay)
                 const uint32_t n_tail[n_seq] = { 4, 3, 5 };
                 common_batch bt(ctx_np.get());
                 std::vector<int32_t> bt_out(n_seq, -1);

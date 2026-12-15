@@ -4,6 +4,7 @@
 #include "llama-graph.h"
 #include "llama-memory.h"
 
+#include <array>
 #include <map>
 #include <set>
 #include <vector>
@@ -27,7 +28,6 @@ public:
                      uint32_t   n_rs_seq,
                          bool   rs_replay,
         const layer_filter_cb & filter,
-                         bool   rs_tape = false,
                          bool   per_seq = false);
 
     ~llama_memory_recurrent() = default;
@@ -94,11 +94,6 @@ public:
     // per-seq rollback index
     std::vector<uint32_t> rs_idx;
 
-    // rs_tape: the S state has no snapshot planes. a cell keeps its state from before the last ubatch of up to
-    // n_rs_seq + 1 tokens plus that ubatch's delta-net inputs (k, v, g, beta per token), and the next graph replays the
-    // tokens that were kept. the R (conv) state keeps its snapshot planes
-    bool     rs_tape = false;
-    uint32_t n_tape  = 0; // floats per token of the tape
     // deferred commit: keep one state plane plus the inputs of the last ubatch, replay the accepted part in the next ubatch
     bool rs_replay = false;
 
@@ -121,11 +116,6 @@ public:
         // writes snapshots 0..n-1, a longer one only guarantees the final state (ggml_ssm_scan)
         uint32_t rs_max = 0;
 
-        // rs_tape: tokens recorded on the tape of this cell, how many of them the state still has to replay, and the
-        // count the current graph replays (set by find_slot, read when setting the inputs)
-        uint32_t tape_n    = 0;
-        uint32_t tape_keep = 0;
-        uint32_t n_replay  = 0;
         // rs_replay: valid tokens in the pending rows, and the pending tokens the current ubatch replays
         uint32_t rs_pend = 0;
         uint32_t rs_rep  = 0;
@@ -152,8 +142,6 @@ public:
     std::vector<ggml_tensor *> s_l;
     // a second conv history that must stay replicated across devices, so it cannot share the r row
     std::vector<ggml_tensor *> p_l;
-    // rs_tape: [n_tape, n_rs_seq + 1, mem_size], token rows of a cell
-    std::vector<ggml_tensor *> t_l;
     // rs_replay pending gdn inputs: k, v, and the gates then the betas
     std::vector<ggml_tensor *> spk_l;
     std::vector<ggml_tensor *> spv_l;
@@ -168,14 +156,11 @@ private:
     // ggml contexts for the RS cache along with the allocated backend buffers:
     llama_memory_bufs ctxs_bufs;
 
-    // per_seq: the tensors of a buffer, R [n_embd_r, n_layer_buf, (1 + n_rs_seq)*size] (plane-major, as the layer
-    // views index it), S [n_embd_s, n_layer_buf, size] and the tape [n_tape, n_tok, n_layer_buf, size]. the layer
-    // tensors are views into them
+    // per_seq: the tensors of a buffer, [row, n_layer_buf, size]: R, S and with rs_replay the pending k, v and gb (one
+    // plane each). the layer tensors are views into them
     struct cell_store {
-        ggml_backend_buffer_t buf = nullptr;
-        ggml_tensor * r = nullptr;
-        ggml_tensor * s = nullptr;
-        ggml_tensor * t = nullptr;
+        ggml_backend_buffer_t        buf = nullptr;
+        std::array<ggml_tensor *, 5> t   = {};
     };
     bool per_seq = false;
     std::vector<cell_store> stores;
@@ -196,19 +181,12 @@ private:
     size_t size_r_bytes() const;
     size_t size_s_bytes() const;
     size_t size_p_bytes() const;
-    size_t size_t_bytes() const;
 
     void state_write_meta(llama_io_write_i & io, const std::vector<std::pair<uint32_t, uint32_t>> & cell_ranges, llama_seq_id seq_id = -1) const;
-    // tape_cells (rs_tape): the plane 0 row of each written cell and the tape tokens it keeps
-    void state_write_data(llama_io_write_i & io, const std::vector<std::pair<uint32_t, uint32_t>> & cell_ranges,
-            const std::vector<std::pair<uint32_t, uint32_t>> & tape_cells) const;
+    void state_write_data(llama_io_write_i & io, const std::vector<std::pair<uint32_t, uint32_t>> & cell_ranges) const;
 
     bool state_read_meta(llama_io_read_i & io, uint32_t cell_count, llama_seq_id dest_seq_id = -1);
     bool state_read_data(llama_io_read_i & io, uint32_t cell_count);
-
-    // rs_tape: the kept tape tokens of the written cells, after the data
-    void state_write_tape(llama_io_write_i & io, const std::vector<std::pair<uint32_t, uint32_t>> & tape_cells) const;
-    bool state_read_tape (llama_io_read_i  & io, uint32_t cell_count);
 
     void state_clear(llama_seq_id seq_id, uint32_t cell_head, uint32_t cell_count);
 };
@@ -252,19 +230,12 @@ public:
     ggml_tensor * get_r_l(int32_t il) const;
     ggml_tensor * get_s_l(int32_t il) const;
     ggml_tensor * get_p_l(int32_t il) const;
-    // rs_tape only, nullptr otherwise
-    ggml_tensor * get_t_l(int32_t il) const;
     ggml_tensor * get_spk_l (int32_t il) const;
     ggml_tensor * get_spv_l (int32_t il) const;
     ggml_tensor * get_spgb_l(int32_t il) const;
 
     int32_t s_copy(int i) const;
 
-    // rs_tape: the plane 0 row the state of cell head + i comes from, and the tape tokens it replays
-    int32_t  s_copy_base(int i) const;
-    uint32_t n_replay(int i) const;
-    uint32_t get_n_tape_tok() const; // n_rs_seq + 1
-    bool     has_tape() const;
     bool     get_rs_replay() const;
     bool     get_rs_snapshots() const; // rollback keeps per-seq snapshots: the states are never in place
     uint32_t get_rs_rep(int i) const; // pending tokens replayed by ubatch seq i

@@ -134,6 +134,16 @@ static bool rs_replay_keep(const llama_cparams & cparams, int64_t n_seq_tokens) 
     return n_seq_tokens >= 2 && n_seq_tokens <= (int64_t) cparams.n_rs_seq + 1;
 }
 
+// the cell rows of t [row, cells] as [ne0, ne1, ne2, cells]: a reshape, or a view where the rows of the cells are strided
+// (a recurrent cell per sequence, llama_memory_recurrent::per_seq)
+static ggml_tensor * rs_rows_4d(ggml_context * ctx, ggml_tensor * t, int64_t ne0, int64_t ne1, int64_t ne2) {
+    if (ggml_is_contiguous(t)) {
+        return ggml_reshape_4d(ctx, t, ne0, ne1, ne2, t->ne[1]);
+    }
+    const size_t es = ggml_element_size(t);
+    return ggml_view_4d(ctx, t, ne0, ne1, ne2, t->ne[1], ne0*es, ne0*ne1*es, t->nb[1], 0);
+}
+
 ggml_tensor * llm_build_delta_net_base::build_conv_state_replay(
         llm_graph_input_rs * inp,
         ggml_tensor *        conv_states_all,
@@ -189,7 +199,25 @@ ggml_tensor * llm_build_delta_net_base::build_conv_state_replay(
     ggml_tensor * tail = ggml_view_3d(ctx0, cols, channels, n_dst, n_seqs, cols->nb[1], cols->nb[2],
             (n_conv + n_seq_tokens - n_dst)*cols->nb[1]);
     // the rows as [channels, n_blk*n_hist, cells], so that the view of the ubatch cells keeps their strides (-sm tensor)
-    ggml_tensor * hist_all = ggml_reshape_3d(ctx0, conv_states_all, channels, n_blk*n_hist, conv_states_all->ne[1]);
+    // (per_seq: the rows of the cells are strided)
+    ggml_tensor * hist_all = ggml_is_contiguous(conv_states_all) ?
+        ggml_reshape_3d(ctx0, conv_states_all, channels, n_blk*n_hist, conv_states_all->ne[1]) :
+        ggml_view_3d(ctx0, conv_states_all, channels, n_blk*n_hist, conv_states_all->ne[1],
+                ggml_row_size(conv_states_all->type, channels), conv_states_all->nb[1], 0);
+
+    if (ubatch.pad != nullptr && n_dst == n_conv) {
+        // trailing pads: the committed window ends at the last real token of each sequence
+        for (int64_t si = 0; si < n_seqs; ++si) {
+            const int64_t n_i = (int64_t) ubatch.n_real((uint32_t) si);
+            ggml_tensor * tail_i = ggml_view_3d(ctx0, cols, channels, n_conv, 1, cols->nb[1], cols->nb[2],
+                    si*cols->nb[2] + n_i*cols->nb[1]);
+            ggml_tensor * dst_i  = ggml_view_3d(ctx0, hist_all, channels, n_conv, 1, hist_all->nb[1], hist_all->nb[2],
+                    (kv_head + si)*hist_all->nb[2] + blk*n_hist*hist_all->nb[1]);
+            ggml_build_forward_expand(gf, ggml_cpy(ctx0, tail_i, dst_i));
+        }
+        return conv_input;
+    }
+
     ggml_tensor * hist_dst = ggml_view_3d(ctx0, hist_all, channels, n_dst, n_seqs, hist_all->nb[1], hist_all->nb[2],
             kv_head*hist_all->nb[2] + blk*n_hist*hist_all->nb[1]);
     ggml_build_forward_expand(gf, ggml_cpy(ctx0, tail, hist_dst));
@@ -221,8 +249,6 @@ ggml_tensor * llm_build_delta_net_base::build_recurrent_attn_replay(
     const int64_t H_v = v->ne[1];
     const int64_t g0  = g->ne[0];
 
-    const size_t row_size = ggml_row_size(ssm_states_all->type, hparams.n_embd_s());
-
     // the pending inputs of the cells: k [S_k, H_k, n_pend], v [S_v, H_v, n_pend], gb [g0, H_v, 2*n_pend] (the gates,
     // then the betas). The views of the ubatch cells keep the strides of these 4D views, so that -sm tensor can split
     // them by heads
@@ -230,9 +256,9 @@ ggml_tensor * llm_build_delta_net_base::build_recurrent_attn_replay(
     ggml_tensor * spv  = mctx_cur->get_spv_l(il);
     ggml_tensor * spgb = mctx_cur->get_spgb_l(il);
 
-    ggml_tensor * ck  = ggml_reshape_4d(ctx0, spk,  S_k, H_k,   n_pend, spk->ne[1]);
-    ggml_tensor * cv  = ggml_reshape_4d(ctx0, spv,  S_v, H_v,   n_pend, spv->ne[1]);
-    ggml_tensor * cgb = ggml_reshape_4d(ctx0, spgb, g0,  H_v, 2*n_pend, spgb->ne[1]);
+    ggml_tensor * ck  = rs_rows_4d(ctx0, spk,  S_k, H_k,   n_pend);
+    ggml_tensor * cv  = rs_rows_4d(ctx0, spv,  S_v, H_v,   n_pend);
+    ggml_tensor * cgb = rs_rows_4d(ctx0, spgb, g0,  H_v, 2*n_pend);
 
     const auto gather = [&](ggml_tensor * rows, ggml_tensor * c) {
         // the gdn op can store the new inputs into these rows while it replays them, so it reads a copy
@@ -245,7 +271,8 @@ ggml_tensor * llm_build_delta_net_base::build_recurrent_attn_replay(
 
     const bool keep = rs_replay_keep(cparams, n_seq_tokens);
 
-    ggml_tensor * state_dst = ggml_view_2d(ctx0, ssm_states_all, hparams.n_embd_s(), n_seqs, ssm_states_all->nb[1], kv_head*row_size);
+    // per_seq: the rows of the cells are strided
+    ggml_tensor * state_dst = ggml_view_2d(ctx0, ssm_states_all, hparams.n_embd_s(), n_seqs, ssm_states_all->nb[1], kv_head*ssm_states_all->nb[1]);
 
     // store the inputs of the new tokens as pending; only used when keep, a longer ubatch stores its first n_pend tokens
     const auto store_inputs = [&]() {
@@ -297,11 +324,8 @@ ggml_tensor * llm_build_delta_net_base::build_recurrent_attn(
     if (cparams.rs_replay) {
         return build_recurrent_attn_replay(inp, ssm_states_all, q, k, v, g, b, s, il);
     }
-    if (inp->mctx->has_tape()) {
-        return build_recurrent_attn_tape(inp, ssm_states_all, q, k, v, g, b, il);
-    }
 
-    // a rollback replays the kept tokens (rs_replay or the tape), the gdn op does not write state snapshots
+    // a rollback replays the kept tokens, the gdn op does not write state snapshots
     GGML_ASSERT(cparams.n_rs_seq == 0);
 
     const auto    kv_head = inp->mctx->get_head();
@@ -317,106 +341,6 @@ ggml_tensor * llm_build_delta_net_base::build_recurrent_attn(
             ggml_cpy(ctx0, new_state,
                 ggml_view_2d(ctx0, ssm_states_all, hparams.n_embd_s(), n_seqs, ssm_states_all->nb[1],
                     kv_head * ssm_states_all->nb[1]))); // per_seq: the rows of the cells are strided
-
-    return output;
-}
-
-// the state of a cell is the one from before its last short ubatch, plus that ubatch's k, v, g and beta on the tape.
-// this graph replays the tape tokens the cell kept (the others have g = beta = 0, which leaves the state bit for bit
-// unchanged) through the same kernel, writes the result back, and runs the ubatch from there. a ubatch of up to
-// n_rs_seq + 1 tokens keeps the replayed state and puts its own tokens on the tape, a longer one stores its final state
-ggml_tensor * llm_build_delta_net_base::build_recurrent_attn_tape(
-        llm_graph_input_rs * inp,
-        ggml_tensor *        ssm_states_all,
-        ggml_tensor *        q,
-        ggml_tensor *        k,
-        ggml_tensor *        v,
-        ggml_tensor *        g,
-        ggml_tensor *        b,
-        int                  il) {
-    const auto * mctx_cur = inp->mctx;
-
-    const int64_t S_k          = q->ne[0];
-    const int64_t H_k          = q->ne[1];
-    const int64_t n_seq_tokens = q->ne[2];
-    const int64_t n_seqs       = q->ne[3];
-    const int64_t S_v          = v->ne[0];
-    const int64_t H_v          = v->ne[1];
-    const int64_t G            = g->ne[0];
-
-    const int64_t D     = S_v * S_v * H_v;
-    const int64_t n_rs  = mctx_cur->get_n_rs();
-    const int64_t n_tok = mctx_cur->get_n_tape_tok();
-    const int64_t head  = mctx_cur->get_head();
-    const int32_t rs_z  = mctx_cur->get_rs_z();
-
-    ggml_tensor * tape_all = mctx_cur->get_t_l(il);
-    const int64_t n_tape   = tape_all->ne[0];
-    GGML_ASSERT(n_tape == S_k*H_k + S_v*H_v + G*H_v + H_v);
-    GGML_ASSERT(ssm_states_all->ne[0] == D);
-
-    const size_t s_row  = ssm_states_all->nb[1];
-    const size_t t_row  = tape_all->nb[1];
-    const size_t t_cell = tape_all->nb[2];
-
-    // clear the state that new sequences start from (see build_rs)
-    ggml_tensor * state_zero = ggml_view_1d(ctx0, ssm_states_all, D*(rs_z >= 0), rs_z*s_row*(rs_z >= 0));
-    ggml_build_forward_expand(gf, ggml_fill_inplace(ctx0, state_zero, 0.0f));
-
-    // the states and tapes of all the cells in the range, by their source rows
-    ggml_tensor * s_all = ggml_get_rows(ctx0, ssm_states_all, inp->s_copy_base);
-    ggml_tensor * t_all = ggml_get_rows(ctx0,
-            ggml_view_2d(ctx0, tape_all, n_tape*n_tok, tape_all->ne[2], t_cell, 0), inp->s_copy_base);
-
-    const size_t f = ggml_element_size(t_all);
-    ggml_tensor * tk = ggml_view_4d(ctx0, t_all, S_k, H_k, n_tok, n_rs, S_k*f, n_tape*f, t_all->nb[1], 0);
-    ggml_tensor * tv = ggml_view_4d(ctx0, t_all, S_v, H_v, n_tok, n_rs, S_v*f, n_tape*f, t_all->nb[1], (S_k*H_k)*f);
-    ggml_tensor * tg = ggml_view_4d(ctx0, t_all, G,   H_v, n_tok, n_rs, G*f,   n_tape*f, t_all->nb[1], (S_k*H_k + S_v*H_v)*f);
-    ggml_tensor * tb = ggml_view_4d(ctx0, t_all, 1,   H_v, n_tok, n_rs, f,     n_tape*f, t_all->nb[1], (S_k*H_k + S_v*H_v + G*H_v)*f);
-
-    tg = ggml_mul(ctx0, tg, inp->tape_mask);
-    tb = ggml_mul(ctx0, tb, inp->tape_mask);
-
-    ggml_tensor * replay = ggml_gated_delta_net(ctx0, tk, tk, tv, tg, tb,
-            ggml_reshape_4d(ctx0, s_all, S_v, S_v, H_v, n_rs), /*K=*/1);
-    cb(replay, "tape_replay", il);
-
-    // the replayed states replace the stored ones (one cpy right after the op, which CUDA fuses into it)
-    ggml_tensor * replayed = ggml_view_2d(ctx0, replay, D, n_rs, ggml_row_size(replay->type, D),
-            ggml_row_size(replay->type, S_v*H_v*n_tok*n_rs));
-    ggml_tensor * stored = ggml_cpy(ctx0, replayed, ggml_view_2d(ctx0, ssm_states_all, D, n_rs, s_row, head*s_row));
-    ggml_build_forward_expand(gf, stored);
-
-    ggml_tensor * state_src = ggml_is_contiguous(stored) ? stored : replayed;
-    ggml_tensor * state = ggml_view_4d(ctx0, state_src, S_v, S_v, H_v, n_seqs,
-            S_v*ggml_element_size(state_src), S_v*S_v*ggml_element_size(state_src), state_src->nb[1], 0);
-
-    ggml_tensor * gdn_out = ggml_gated_delta_net(ctx0, q, k, v, g, b, state, /*K=*/1);
-
-    ggml_tensor * output = ggml_view_4d(ctx0, gdn_out,
-        S_v, H_v, n_seq_tokens, n_seqs,
-        ggml_row_size(gdn_out->type, S_v),
-        ggml_row_size(gdn_out->type, S_v * H_v),
-        ggml_row_size(gdn_out->type, S_v * H_v * n_seq_tokens),
-        0);
-    cb(output, "attn_output", il);
-
-    if (n_seq_tokens > n_tok) {
-        ggml_tensor * new_state = ggml_view_2d(ctx0, gdn_out, D, n_seqs, ggml_row_size(gdn_out->type, D),
-                ggml_row_size(gdn_out->type, S_v*H_v*n_seq_tokens*n_seqs));
-        ggml_build_forward_expand(gf, ggml_cpy(ctx0, new_state, ggml_view_2d(ctx0, ssm_states_all, D, n_seqs, s_row, head*s_row)));
-
-        return output;
-    }
-
-    // the tokens of the ubatch go on the tapes of its cells: row cell*n_tok + token
-    const auto tape_dst = [&](int64_t ne0, int64_t ne1, int64_t offs) {
-        return ggml_view_4d(ctx0, tape_all, ne0, ne1, n_seq_tokens, n_seqs, ne0*f, t_row, t_cell, head*t_cell + offs*f);
-    };
-    ggml_build_forward_expand(gf, ggml_cpy(ctx0, k, tape_dst(S_k, H_k, 0)));
-    ggml_build_forward_expand(gf, ggml_cpy(ctx0, v, tape_dst(S_v, H_v, S_k*H_k)));
-    ggml_build_forward_expand(gf, ggml_cpy(ctx0, g, tape_dst(G,   H_v, S_k*H_k + S_v*H_v)));
-    ggml_build_forward_expand(gf, ggml_cpy(ctx0, b, tape_dst(1,   H_v, S_k*H_k + S_v*H_v + G*H_v)));
 
     return output;
 }

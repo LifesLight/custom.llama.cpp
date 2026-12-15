@@ -41,8 +41,7 @@ public:
     const layer_filter_cb & filter_recr,
                             /* the indexer cache exists only if this is given */
     const layer_filter_cb & filter_idx,
-                            /* rollback tape instead of state snapshots (llama_memory_recurrent) */
-                     bool   rs_tape = false,
+                            /* a recurrent cell per sequence (llama_memory_recurrent) */
                      bool   per_seq = false);
 
     // Defined out of line because kpool_layout is incomplete here.

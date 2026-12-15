@@ -361,14 +361,10 @@ public:
     ggml_tensor * s_copy_main; // I32 [n_seqs]
     ggml_tensor * s_copy_tail; // I32 [n_rs - 1]
 
-    // rollback tape (llama_memory_recurrent::rs_tape), nullptr otherwise
-    ggml_tensor * s_copy_base = nullptr; // I32 [n_rs], the plane 0 rows of the states and their tapes
-    ggml_tensor * tape_mask   = nullptr; // F32 [1, 1, n_tape_tok, n_rs], 1 for the tape tokens to replay
     // padding mask for padded equal-seq ubatches, nullptr otherwise
     ggml_tensor * pad_mask    = nullptr; // F32 [1, 1, n_seq_tokens, n_seqs], 1 for real tokens, 0 for pad
     std::vector<uint32_t> n_real_seq;    // per-sequence real token counts when pad_mask is present
 
-    void set_input_tape(const llama_memory_recurrent_context * mctx_rs);
     void set_input_pad(const llama_ubatch * ubatch);
     bool can_reuse_pad(const llm_graph_params & params) const;
     // rs_replay: the ubatch first replays the kept pending tokens of the last ubatch (none is a no-op)

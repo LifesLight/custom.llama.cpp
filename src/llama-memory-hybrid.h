@@ -41,7 +41,6 @@ public:
                             /* layer filters */
     const layer_filter_cb & filter_attn = nullptr,
     const layer_filter_cb & filter_recr = nullptr,
-                     bool   rs_tape     = false,
                      bool   per_seq     = false);
 
     ~llama_memory_hybrid() = default;

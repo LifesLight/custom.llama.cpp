@@ -605,8 +605,6 @@ void llm_graph_input_rs::set_input(const llama_ubatch * ubatch) {
 
     set_input_pad(ubatch);
 
-    set_input_tape(mctx);
-
     set_input_rep(mctx, ubatch);
 }
 
@@ -619,30 +617,6 @@ void llm_graph_input_rs::set_input_pad(const llama_ubatch * ubatch) {
     float * data = (float *) pad_mask->data;
     for (uint32_t i = 0; i < ubatch->n_tokens; ++i) {
         data[i] = ubatch->is_pad(i) ? 0.0f : 1.0f;
-    }
-}
-
-void llm_graph_input_rs::set_input_tape(const llama_memory_recurrent_context * mctx_rs) {
-    if (!s_copy_base || !s_copy_base->buffer) {
-        return;
-    }
-
-    const int64_t n_rs  = mctx_rs->get_n_rs();
-    const int64_t n_tok = mctx_rs->get_n_tape_tok();
-
-    GGML_ASSERT(ggml_backend_buffer_is_host(s_copy_base->buffer));
-    GGML_ASSERT(ggml_backend_buffer_is_host(tape_mask->buffer));
-
-    int32_t * rows = (int32_t *) s_copy_base->data;
-    float   * mask = (float   *) tape_mask->data;
-
-    for (int64_t i = 0; i < n_rs; ++i) {
-        rows[i] = mctx_rs->s_copy_base(i);
-
-        const int64_t n_replay = mctx_rs->n_replay(i);
-        for (int64_t j = 0; j < n_tok; ++j) {
-            mask[i*n_tok + j] = j < n_replay ? 1.0f : 0.0f;
-        }
     }
 }
 
@@ -1513,7 +1487,6 @@ void llm_graph_input_mem_hybrid::set_input(const llama_ubatch * ubatch) {
     }
 
     inp_rs->set_input_pad(ubatch);
-    inp_rs->set_input_tape(mctx->get_recr());
     inp_rs->set_input_rep(mctx->get_recr(), ubatch);
 }
 
@@ -1565,7 +1538,6 @@ void llm_graph_input_mem_hybrid_k::set_input(const llama_ubatch * ubatch) {
     }
 
     inp_rs->set_input_pad(ubatch);
-    inp_rs->set_input_tape(mctx->get_recr());
     inp_rs->set_input_rep(mctx->get_recr(), ubatch);
 }
 
@@ -1628,7 +1600,6 @@ void llm_graph_input_mem_hybrid_iswa::set_input(const llama_ubatch * ubatch) {
     }
 
     inp_rs->set_input_pad(ubatch);
-    inp_rs->set_input_tape(mctx->get_recr());
     inp_rs->set_input_rep(mctx->get_recr(), ubatch);
 }
 
@@ -4943,16 +4914,6 @@ static std::unique_ptr<llm_graph_input_rs> build_rs_inp_impl(
 
     inp->head = mctx_cur->get_head();
     inp->rs_z = mctx_cur->get_rs_z();
-
-    if (mctx_cur->has_tape()) {
-        inp->s_copy_base = ggml_new_tensor_1d(ctx0, GGML_TYPE_I32, n_rs);
-        ggml_set_input(inp->s_copy_base);
-        ggml_set_name(inp->s_copy_base, "rs_s_copy_base");
-
-        inp->tape_mask = ggml_new_tensor_4d(ctx0, GGML_TYPE_F32, 1, 1, mctx_cur->get_n_tape_tok(), n_rs);
-        ggml_set_input(inp->tape_mask);
-        ggml_set_name(inp->tape_mask, "rs_tape_mask");
-    }
 
     if (ubatch.pad != nullptr) {
         inp->pad_mask = ggml_new_tensor_4d(ctx0, GGML_TYPE_F32, 1, 1, ubatch.n_seq_tokens, n_seqs);
