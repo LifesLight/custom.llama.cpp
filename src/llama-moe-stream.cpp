@@ -4554,15 +4554,19 @@ struct llama_moe_stream::impl {
             if (node->op != GGML_OP_MUL_MAT_ID || !node->src[0] || ggml_nelements(node) == 0) {
                 continue; // no tokens (e.g. the last layer of a ubatch without outputs): its experts are not copied
             }
-            // the scheduler replaces the weights of the offloaded nodes with their copies on the device,
-            // named "<backend>#<weight>#<copy>", the weights of the nodes computed on the CPU stay the same
+            // the scheduler replaces the weights of the offloaded nodes with their copies on the device, named
+            // "s<split>#<backend>#<weight>" (a copy per split, without pipeline parallelism) or "<backend>#<weight>#<copy>",
+            // the weights of the nodes computed on the CPU stay the same
             const char * name = node->src[0]->name;
             const char * beg  = strchr(name, '#');
             const char * end  = beg ? strrchr(name, '#') : nullptr;
             if (!beg || end <= beg) {
                 continue;
             }
-            auto it = name_idx.find(std::string(beg + 1, end));
+            auto it = name_idx.find(end + 1);
+            if (it == name_idx.end()) {
+                it = name_idx.find(std::string(beg + 1, end));
+            }
             if (it == name_idx.end() || !layers[tensors[it->second].layer].streamed()) {
                 continue;
             }
