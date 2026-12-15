@@ -438,6 +438,7 @@ static void run_suite(ggml_backend_dev_t dev, const char * dev_name, bool is_gpu
             }
             r.run({ 0, 2 }, { nv, 1 }, "2 unequal");
             r.run({ 0, 2 }, { 2, nv }, "2 unequal 2");
+            llama_synchronize(ctx_np.get()); // the swap moves the KV through host memory
             llama_memory_seq_stream_swap(mem, 2, 1);
             GGML_ASSERT(llama_memory_seq_stream(mem, 2) == 1 && llama_memory_seq_stream(mem, 1) == 2);
             if (n_rs > 0) {
@@ -449,6 +450,7 @@ static void run_suite(ggml_backend_dev_t dev, const char * dev_name, bool is_gpu
                 r.run({ 0, 2 }, { nv, k == 1 ? 1u : nv }, "2 swapped");
             }
             r.run({ 1 }, { 2 }, "2 moved idle");
+            llama_synchronize(ctx_np.get()); // the swap moves the KV through host memory
             llama_memory_seq_stream_swap(mem, 1, 2);
             r.run({ 0, 1, 2 }, { 2, nv, 1 }, "2 all");
             if (n_rs > 0) {
@@ -487,6 +489,7 @@ static void run_suite(ggml_backend_dev_t dev, const char * dev_name, bool is_gpu
             group.push_back((llama_seq_id) s);
             n_max = std::max(n_max, n_prompt[s]);
         }
+        llama_synchronize(ctx_np.get()); // the swap moves the KV through host memory
         llama_memory_seq_stream_swap(llama_get_memory(ctx_np.get()), 1, 2);
         std::vector<uint32_t> ends(n_prompt, n_prompt + n_seq);
         llama_set_prompt_hint(ctx_np.get(), group.data(), four ? ends.data() : nullptr, (int32_t) group.size(), n_max);
@@ -529,6 +532,7 @@ static void run_suite(ggml_backend_dev_t dev, const char * dev_name, bool is_gpu
                 }
             }
         }
+        llama_synchronize(ctx_np.get()); // the swap moves the KV through host memory
         llama_memory_seq_stream_swap(llama_get_memory(ctx_np.get()), 1, 2);
         np_runner r { ctx_np.get(), {}, {}, n_vocab };
         for (uint32_t s = 0; s < n_seq; ++s) {
@@ -613,6 +617,7 @@ static void run_suite(ggml_backend_dev_t dev, const char * dev_name, bool is_gpu
         r.run({ 0, 1 }, { 3, 1 }, "4 copy 2");
 
         // a full state after a swap, loaded into a new context
+        llama_synchronize(ctx_np.get()); // the swap moves the KV through host memory
         llama_memory_seq_stream_swap(mem, 0, 2);
         r.run({ 2, 1, 0 }, { 1, 1, 1 }, "4 swapped");
         std::vector<uint8_t> full(llama_state_get_size(ctx_np.get()));
@@ -658,6 +663,7 @@ static void run_suite(ggml_backend_dev_t dev, const char * dev_name, bool is_gpu
         GGML_ASSERT(llama_memory_seq_rm(mem, 1, -1, -1));
         r.run({ 0 }, { 2 }, "5 one left");
         GGML_ASSERT(!rs_mapped(ctx_np.get(), 1) && rs_mapped(ctx_np.get(), 2));
+        llama_synchronize(ctx_np.get()); // the swap moves the KV through host memory
         llama_memory_seq_stream_swap(mem, 1, 2);
         r.run({ 0, 2 }, { 1, 3 }, "5 swapped into an unmapped cell");
         GGML_ASSERT(rs_mapped(ctx_np.get(), 2) && !rs_mapped(ctx_np.get(), 1));
@@ -808,6 +814,8 @@ static void run_suite(ggml_backend_dev_t dev, const char * dev_name, bool is_gpu
                 }
                 decode_or_die(ctx_mtp.get(), bm, "6 mtp draft prompt");
             }
+            llama_synchronize(ctx_tgt.get()); // the swap moves the KV through host memory
+            llama_synchronize(ctx_mtp.get()); // the swap moves the KV through host memory
             llama_memory_seq_stream_swap(llama_get_memory(ctx_tgt.get()), 0, 2);
             llama_memory_seq_stream_swap(llama_get_memory(ctx_mtp.get()), 0, 2);
             common_batch bt2(ctx_tgt.get());

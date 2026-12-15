@@ -913,6 +913,7 @@ extern "C" {
               llama_seq_id seq_id);
 
     // Exchange the streams of two sequences: each keeps its contents, which move to the stream of the other
+    // The contents move through host memory: the context must be idle (llama_synchronize) before the call
     LLAMA_API void llama_memory_seq_stream_swap(
             llama_memory_t mem,
               llama_seq_id seq_id_a,

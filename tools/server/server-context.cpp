@@ -1774,6 +1774,11 @@ private:
         if (mem == llama_get_memory(ctx_tgt) || (ctx_dft && mem == llama_get_memory(ctx_dft))) {
             llama_moe_hot_release(ctx_tgt);
         }
+        // the swaps move the KV through host memory: the last decodes (e.g. a draft injection) must be done
+        llama_synchronize(ctx_tgt);
+        if (ctx_dft) {
+            llama_synchronize(ctx_dft);
+        }
         const int64_t t_start = ggml_time_us();
         // the sequence in each stream
         std::vector<llama_seq_id> seq_at(slots.size(), -1);

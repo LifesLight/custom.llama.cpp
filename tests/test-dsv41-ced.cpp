@@ -1447,6 +1447,7 @@ static void run_suite_for_device(ggml_backend_dev_t dev, const char * dev_name, 
         for (uint32_t k = 0; k < 3; ++k) {
             run_step({ 0, 2 }, k == 1 ? 1 : 3, "streams 0,2");
         }
+        llama_synchronize(ctx_np.get()); // the swap moves the KV through host memory
         llama_memory_seq_stream_swap(mem, 2, 1);
         GGML_ASSERT(llama_memory_seq_stream(mem, 2) == 1 && llama_memory_seq_stream(mem, 1) == 2);
         if (n_rs > 0) {
@@ -1458,6 +1459,7 @@ static void run_suite_for_device(ggml_backend_dev_t dev, const char * dev_name, 
             run_step({ 0, 2 }, k == 1 ? 3 : 1, "swapped");
         }
         run_step({ 1 }, 2, "moved idle");
+        llama_synchronize(ctx_np.get()); // the swap moves the KV through host memory
         llama_memory_seq_stream_swap(mem, 1, 2);
         run_step({ 0, 1, 2 }, 2, "all");
         printf("[PASS] Scenario 16: %u sequences decoding together, stream swaps (n_rs_seq %u)\n", n_seq, n_rs);
@@ -1487,6 +1489,7 @@ static void run_suite_for_device(ggml_backend_dev_t dev, const char * dev_name, 
             group.push_back((llama_seq_id) s);
             n_max = std::max(n_max, n_prompt[s]);
         }
+        llama_synchronize(ctx_np.get()); // the swap moves the KV through host memory
         llama_memory_seq_stream_swap(llama_get_memory(ctx_np.get()), 1, 2);
         llama_set_prompt_hint(ctx_np.get(), group.data(), nullptr, (int32_t) group.size(), n_max);
         std::vector<uint32_t> done(n_seq, 0);
@@ -1523,6 +1526,7 @@ static void run_suite_for_device(ggml_backend_dev_t dev, const char * dev_name, 
                 }
             }
         }
+        llama_synchronize(ctx_np.get()); // the swap moves the KV through host memory
         llama_memory_seq_stream_swap(llama_get_memory(ctx_np.get()), 1, 2);
         for (uint32_t step = 0; step < 4; ++step) {
             common_batch batch(ctx_np.get());
@@ -1711,6 +1715,7 @@ static void run_suite_for_device(ggml_backend_dev_t dev, const char * dev_name, 
         feed_tokens_split(ctx_np.get(), base1, 0, 1, { 110u }, true, l_tmp, n_vocab);
 
         // Swap seq 0 -> physical stream 1, seq 1 -> physical stream 0, then SWA rollback seq 0 to pos P - 1
+        llama_synchronize(ctx_np.get()); // the swap moves the KV through host memory
         llama_memory_seq_stream_swap(mem, 0, 1);
         GGML_ASSERT(llama_memory_seq_stream(mem, 0) == 1 && llama_memory_seq_stream(mem, 1) == 0);
 
@@ -1749,6 +1754,7 @@ static void run_suite_for_device(ggml_backend_dev_t dev, const char * dev_name, 
         std::vector<float> tmp;
         feed_tokens_split(ctx_a.get(), p0, 0, 0, { 95u }, true, tmp, n_vocab);
         feed_tokens_split(ctx_a.get(), p1, 0, 1, { 123u }, true, tmp, n_vocab);
+        llama_synchronize(ctx_a.get()); // the swap moves the KV through host memory
         llama_memory_seq_stream_swap(llama_get_memory(ctx_a.get()), 0, 1);
 
         const size_t full_sz = llama_state_get_size(ctx_a.get());
@@ -1866,6 +1872,7 @@ static void run_suite_for_device(ggml_backend_dev_t dev, const char * dev_name, 
 
         // Swap streams so seqs are permuted before batched multi-token decode
         llama_memory_t mem_np = llama_get_memory(ctx_np.get());
+        llama_synchronize(ctx_np.get()); // the swap moves the KV through host memory
         llama_memory_seq_stream_swap(mem_np, 0, 3);
         llama_memory_seq_stream_swap(mem_np, 1, 2);
 
