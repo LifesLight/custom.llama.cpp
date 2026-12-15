@@ -321,6 +321,13 @@ ggml_tensor * llm_build_delta_net_base::build_recurrent_attn(
         ggml_tensor *        b,
         ggml_tensor *        s,
         int                  il) {
+    // the trailing pads of a padded ubatch (llama_batch_allocr::split_equal_pad) leave the state as it is: a zero log
+    // gate (no decay) and a zero beta (no update). g and b are [g0, H, n_seq_tokens, n_seqs]
+    if (inp->pad_mask != nullptr) {
+        g = ggml_mul(ctx0, g, inp->pad_mask);
+        b = ggml_mul(ctx0, b, inp->pad_mask);
+    }
+
     if (cparams.rs_replay) {
         return build_recurrent_attn_replay(inp, ssm_states_all, q, k, v, g, b, s, il);
     }

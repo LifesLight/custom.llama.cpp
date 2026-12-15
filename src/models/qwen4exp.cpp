@@ -840,8 +840,11 @@ public:
     // the query tile of the flash attention kernels
     // every graph takes the lists, at any cache size: a graph of another shape replaces the reserved allocation, and
     // the growing graphs of a prompt then re-plan it at every ubatch
+    // the lists index one K view: the sequences of a ubatch in KV streams of their own (-np > 1, llm_arch_np_streams)
+    // take the mask, split into the streams
     static uint32_t sel_group(const llama_cparams & cparams, const llama_ubatch & ubatch) {
-        if (!cparams.flash_attn || !cparams.fused_kv_rows || !cparams.fused_top_k_mask) {
+        if (!cparams.flash_attn || !cparams.fused_kv_rows || !cparams.fused_top_k_mask ||
+                (cparams.n_seq_max > 1 && ubatch.n_seqs_unq > 1)) {
             return 0;
         }
         return ubatch.n_tokens <= 8*ubatch.n_seqs_unq && ubatch.n_tokens <= 64 ? 1 : 8;

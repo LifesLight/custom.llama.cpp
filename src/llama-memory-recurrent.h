@@ -156,11 +156,11 @@ private:
     // ggml contexts for the RS cache along with the allocated backend buffers:
     llama_memory_bufs ctxs_bufs;
 
-    // per_seq: the tensors of a buffer, [row, n_layer_buf, size]: R, S and with rs_replay the pending k, v and gb (one
-    // plane each). the layer tensors are views into them
+    // per_seq: the tensors of a buffer, [row, n_layer_buf, size]: R, S, with rs_replay the pending k, v and gb (one
+    // plane each), and the PLE conv rows ([row, n_ple_layer_buf, size]). the layer tensors are views into them
     struct cell_store {
         ggml_backend_buffer_t        buf = nullptr;
-        std::array<ggml_tensor *, 5> t   = {};
+        std::array<ggml_tensor *, 6> t   = {};
     };
     bool per_seq = false;
     std::vector<cell_store> stores;

@@ -268,6 +268,11 @@ set_tests_properties(test-generate-models PROPERTIES
     FIXTURES_SETUP generate-models
 )
 
+# the -np suite of test-glm5-np on the other llm_arch_np_streams archs, their tiny generated models
+llama_test(test-glm5-np NAME test-np-streams-qwen4exp LABEL "main behavior backend"
+    ARGS -m "${MODEL_DIR}/qwen4exp-moe.gguf")
+set_tests_properties(test-np-streams-qwen4exp PROPERTIES FIXTURES_REQUIRED generate-models)
+
 # Target model for test-speculative-rejection-sampling
 set(SPEC_TARGET_DIR "${CMAKE_CURRENT_BINARY_DIR}/test-speculative-models/target")
 file(MAKE_DIRECTORY "${SPEC_TARGET_DIR}")

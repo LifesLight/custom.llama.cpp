@@ -1065,4 +1065,7 @@ bool llm_arch_is_diffusion      (const llm_arch & arch);
 bool llm_arch_supports_sm_tensor(const llm_arch & arch);
 bool llm_arch_supports_rs_rollback(const llm_arch & arch);
 bool llm_arch_supports_mixed_batch(const llm_arch & arch);
+// with -np > 1: a KV stream and a recurrent cell of its own per sequence (llama_memory_hybrid_idx per_seq), the prompts
+// of several sequences prefilling side by side, padded to the longest (the delta-net graph masks the pads)
+bool llm_arch_np_streams(const llm_arch & arch);
 bool llm_arch_mmid_down_bf16(const llm_arch & arch);

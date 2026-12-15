@@ -3093,6 +3093,10 @@ llama_memory_i * llama_model::create_memory(const llama_memory_params & params, 
         return nullptr;
     }
 
+    // with -np > 1 a KV stream and a recurrent cell per sequence (the context made kv_unified false, or keeps it
+    // for sparse streams of a full n_ctx each)
+    const bool np_streams = llm_arch_np_streams(arch) && cparams.n_seq_max > 1;
+
     switch (arch) {
         // Models that need specific instantiation should be handled in the
         // switch statement
@@ -3260,11 +3264,11 @@ llama_memory_i * llama_model::create_memory(const llama_memory_params & params, 
                     /* n_rs_seq          */ cparams.n_rs_seq,
                     /* rs_replay         */ cparams.rs_replay,
                     /* offload           */ cparams.offload_kqv,
-                    /* unified           */ cparams.n_seq_max <= 1,
+                    /* unified           */ !np_streams,
                     /* filter_attn       */ std::move(filter_attn),
                     /* filter_recr       */ std::move(filter_recr),
                     /* filter_idx        */ std::move(filter_idx),
-                    /* per_seq           */ cparams.n_seq_max > 1);
+                    /* per_seq           */ np_streams);
             } break;
         case LLM_ARCH_MOSHI:
             {
@@ -3572,10 +3576,11 @@ llama_memory_i * llama_model::create_memory(const llama_memory_params & params, 
                             /* n_rs_seq          */ cparams.n_rs_seq,
                             /* rs_replay         */ cparams.rs_replay,
                             /* offload           */ cparams.offload_kqv,
-                            /* unified           */ cparams.kv_unified,
+                            /* unified           */ cparams.kv_unified && !np_streams,
                             /* filter_attn       */ std::move(filter_attn),
                             /* filter_recr       */ std::move(filter_recr),
-                            /* filter_idx        */ std::move(filter_idx));
+                            /* filter_idx        */ std::move(filter_idx),
+                            /* per_seq           */ np_streams);
                     } else {
                         res = new llama_memory_hybrid(
                             /* model             */ *this,

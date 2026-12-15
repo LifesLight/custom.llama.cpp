@@ -1,6 +1,7 @@
-// GLM-5.3 (GLM5_NEXT) with several sequences: a stream per sequence for the attention and indexer caches, a recurrent
-// cell per stream, batched decode with rollback, stream swaps, state save/restore and seq_cp, checked against each
-// sequence alone. A tiny random model of the same architecture.
+// The llm_arch_np_streams archs with several sequences: a stream per sequence for the attention and indexer caches, a
+// recurrent cell per stream, batched decode with rollback, stream swaps, state save/restore and seq_cp, checked against
+// each sequence alone. A tiny random GLM-5.3 (GLM5_NEXT) model, or -m <gguf> (a tiny model of test-llama-archs; the MTP
+// follower parts need a NextN block).
 //
 // TEST_GLM5_SAVE=<path> [TEST_GLM5_TOKENIZER=<real glm gguf>] writes a tiny model with the tokenizer and chat template
 // of the real one (for server tests) and exits.
@@ -217,6 +218,18 @@ static llama_model_ptr load_test_model(gguf_context * gguf_ctx, ggml_backend_dev
     return m;
 }
 
+static llama_model_ptr load_model_file(const char * path, ggml_backend_dev_t dev) {
+    llama_model_params mp = llama_model_default_params();
+    ggml_backend_dev_t devs[2] = { dev, nullptr };
+    mp.devices = devs;
+    mp.load_mtp = true;
+    llama_model_ptr m(llama_model_load_from_file(path, mp));
+    if (!m) {
+        throw std::runtime_error(std::string("failed to load ") + path);
+    }
+    return m;
+}
+
 static llama_context_ptr make_ctx(
         llama_model * model,
         uint32_t n_seq_max,
@@ -363,10 +376,18 @@ struct np_runner {
     }
 };
 
-static void run_suite(ggml_backend_dev_t dev, const char * dev_name, bool is_gpu) {
-    printf("=== GLM5 -np suite on %s ===\n", dev_name);
-    gguf_context_ptr gguf = make_glm5_gguf(nullptr);
-    llama_model_ptr model = load_test_model(gguf.get(), dev);
+static void run_suite(ggml_backend_dev_t dev, const char * dev_name, bool is_gpu, const char * model_path) {
+    gguf_context_ptr gguf;
+    llama_model_ptr model;
+    if (model_path) {
+        model = load_model_file(model_path, dev);
+    } else {
+        gguf  = make_glm5_gguf(nullptr);
+        model = load_test_model(gguf.get(), dev);
+    }
+    GGML_ASSERT(llm_arch_np_streams(model->arch));
+    const bool has_mtp = model->hparams.n_layer_nextn > 0;
+    printf("=== -np suite (%s) on %s ===\n", llm_arch_name(model->arch), dev_name);
     const uint32_t n_vocab = (uint32_t) llama_vocab_n_tokens(llama_model_get_vocab(model.get()));
 
     // GPUs: a ubatch of several sequences takes other kernels than one sequence alone, nmse up to ~6e-5 after a few
@@ -781,7 +802,7 @@ static void run_suite(ggml_backend_dev_t dev, const char * dev_name, bool is_gpu
         }
 
         // MTP follower context lifecycle with target sparse streams & stream swap
-        {
+        if (has_mtp) {
             const uint32_t n_seq = 3;
             auto ctx_tgt = make_ctx(model.get(), n_seq, 4, 32, 256, false, true);
             llama_context_params cp_mtp = llama_context_default_params();
@@ -830,7 +851,7 @@ static void run_suite(ggml_backend_dev_t dev, const char * dev_name, bool is_gpu
         }
 
         // Sparse MTP follower in_span growth: a long prompt joining shrunk idle streams and an empty gap stream
-        if (is_gpu) {
+        if (is_gpu && has_mtp) {
             auto ctx_tgt = make_ctx(model.get(), 3, 4, 64, 256, false, true, 65536);
             if (llama_get_memory(ctx_tgt.get())->is_sparse()) {
                 llama_context_params cp_mtp = llama_context_default_params();
@@ -909,15 +930,20 @@ static void run_suite(ggml_backend_dev_t dev, const char * dev_name, bool is_gpu
                 GGML_ASSERT(mem_mtp->get_seq_cap(0) >= 1024 && mem_mtp->get_seq_cap(1) >= 1024 && mem_mtp->get_seq_cap(2) >= 1024);
             }
         }
-        printf("[PASS] 6: trailing-pad group prefill (CPU nmse <= 1e-8, h_nextn, rollback) + MTP follower (sparse in_span)\n");
+        printf("[PASS] 6: trailing-pad group prefill (CPU nmse <= 1e-8, h_nextn, rollback)%s\n",
+                has_mtp ? " + MTP follower (sparse in_span)" : "");
     }
 
     printf("worst max_abs %.3e, worst nmse %.3e, %d outliers\n", g_worst_abs, g_worst_nmse, g_outliers);
 }
 
 int main(int argc, char ** argv) {
-    GGML_UNUSED(argc);
-    GGML_UNUSED(argv);
+    const char * model_path = nullptr;
+    for (int i = 1; i + 1 < argc; ++i) {
+        if (strcmp(argv[i], "-m") == 0) {
+            model_path = argv[++i];
+        }
+    }
 
     setvbuf(stdout, nullptr, _IONBF, 0);
     common_log_set_verbosity_thold(getenv("TEST_GLM5_VERBOSE") ? LOG_LEVEL_INFO : LOG_LEVEL_ERROR);
@@ -962,10 +988,10 @@ int main(int argc, char ** argv) {
                 strstr(ggml_backend_dev_description(dev), only))) {
             continue;
         }
-        run_suite(dev, ggml_backend_dev_description(dev), is_gpu);
+        run_suite(dev, ggml_backend_dev_description(dev), is_gpu, model_path);
     }
 
-    printf("All GLM5 -np tests PASSED!\n");
+    printf("All -np tests PASSED!\n");
     llama_backend_free();
     return 0;
 }

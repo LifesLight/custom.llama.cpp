@@ -425,7 +425,7 @@ llama_context::llama_context(
         return false;
     }();
     const bool dsv4_arch = model.arch == LLM_ARCH_DEEPSEEK4 || model.arch == LLM_ARCH_DEEPSEEK41;
-    const bool np_per_seq_arch = dsv4_arch || model.arch == LLM_ARCH_GLM5_NEXT;
+    const bool np_per_seq_arch = dsv4_arch || llm_arch_np_streams(model.arch);
     uint32_t dsv4_kv_grow_default = 0;
     if (dsv4_arch && cparams.ctx_type == LLAMA_CONTEXT_TYPE_DEFAULT && !params.ctx_other && !model.no_alloc()) {
         if (getenv("LLAMA_KV_GROW")) {
@@ -436,7 +436,7 @@ llama_context::llama_context(
     }
 
     if (cparams.kv_unified && cparams.n_seq_max > 1 && np_per_seq_arch) {
-        const bool sparse = model.arch == LLM_ARCH_GLM5_NEXT
+        const bool sparse = !dsv4_arch
             ? (params.ctx_other ? params.ctx_other->get_cparams().kv_unified :
                 has_sparse_vmm && llama_env_uint("LLAMA_KV_GROW", 0, 0, UINT32_MAX/2) > 0)
             : dsv4_kv_grow_default > 0;
@@ -1501,11 +1501,11 @@ void llama_context::prefill_end() {
 
 }
 
-// the rows of the ubatches the rest of the prompt needs: its tokens, but DSV4 and GLM5-Next run the prompts of
-// sequences in streams of their own side by side, each padded to the longest (llama_batch_allocr::split_equal_pad)
+// the rows of the ubatches the rest of the prompt needs: its tokens, but DSV4 and the llm_arch_np_streams archs run the
+// prompts of sequences in streams of their own side by side, each padded to the longest (llama_batch_allocr::split_equal_pad)
 uint64_t llama_context::rows_left(uint64_t used) const {
     const uint64_t left = ubatch_need_tok > used ? ubatch_need_tok - used : 0;
-    if ((!get_kv_dsv4() && model.arch != LLM_ARCH_GLM5_NEXT) || ubatch_seq_ends.size() < 2 || ubatch_seqs.empty() || memory->seq_stream(ubatch_seqs[0]) < 0) {
+    if ((!get_kv_dsv4() && !llm_arch_np_streams(model.arch)) || ubatch_seq_ends.size() < 2 || ubatch_seqs.empty() || memory->seq_stream(ubatch_seqs[0]) < 0) {
         return left;
     }
     uint64_t n = 0;
