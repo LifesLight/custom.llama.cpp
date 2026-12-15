@@ -434,6 +434,9 @@ private:
     // the GPU expert tier of the MoE stream, for the small-batch phase of workspace switching
     std::unique_ptr<llama_moe_hot> moe_hot;
     llama_moe_hot_params moe_hot_params = {};
+    // the routing ids of the complete layers of the tier, read after a graph: pinned (async copies), else pageable
+    ggml_backend_buffer_ptr hot_routes_host;
+    std::vector<uint8_t>    hot_routes_buf;
     bool moe_hot_enabled   = false;
     bool moe_hot_attempted = false; // in this phase: not rebuilt after a failure
     bool moe_hot_drop      = false; // released with the next workspace

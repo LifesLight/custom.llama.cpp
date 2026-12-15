@@ -804,6 +804,12 @@ llama_context::llama_context(
                 moe_hot_params.update_bytes    = llama_env_uint("LLAMA_MOE_HOT_UPDATE_MIB",   256, 0, SIZE_MAX/MiB)*MiB;
                 moe_hot_params.inflight_bytes  = llama_env_uint("LLAMA_MOE_HOT_INFLIGHT_MIB", 2048, 0, SIZE_MAX/MiB)*MiB;
                 moe_hot_params.verify          = llama_env_uint("LLAMA_MOE_HOT_VERIFY",       0, 0, 1) != 0;
+                moe_hot_params.spill           = llama_env_uint("LLAMA_MOE_HOT_SPILL",        1, 0, 1) != 0;
+                moe_hot_params.layers          = llama_env_uint("LLAMA_MOE_HOT_LAYERS",       0, 0, 1) != 0;
+                moe_hot_params.max_bytes       = llama_env_uint("LLAMA_MOE_HOT_MAX_MIB",      0, 0, SIZE_MAX/MiB)*MiB;
+                LLAMA_LOG_INFO("moe_hot: placement: %s, %s%s\n", moe_hot_params.layers ? "whole layers first" : "most used experts",
+                        moe_hot_params.spill ? "any GPU" : "the GPU of the layer only",
+                        moe_hot_params.max_bytes ? format(", at most %zu MiB per GPU", moe_hot_params.max_bytes/MiB).c_str() : "");
             }
         } else if (hot_requested) {
             LLAMA_LOG_WARN("moe_hot: disabled: requires decode workspace switching\n");
@@ -5110,6 +5116,51 @@ llm_graph_result * llama_context::process_ubatch(const llama_ubatch & ubatch, ll
 
     if (status != GGML_STATUS_SUCCESS) {
         ggml_backend_sched_synchronize(sched.get());
+    }
+
+    // the layers that the GPU tier computed alone: their routing, for the usage of the experts (one synchronization,
+    // which the caller does anyway to read the outputs)
+    if (moe_stream && status == GGML_STATUS_SUCCESS && !res->t_hot_routes.empty()) {
+        const auto & routes = res->t_hot_routes;
+        size_t total = 0;
+        for (const auto & [il, t] : routes) {
+            total += ggml_nbytes(t);
+        }
+        if (!hot_routes_host || ggml_backend_buffer_get_size(hot_routes_host.get()) < total) {
+            hot_routes_host.reset();
+            ggml_backend_t backend = ggml_backend_sched_get_tensor_backend(sched.get(), routes[0].second);
+            ggml_backend_dev_t dev = backend ? ggml_backend_get_device(backend) : nullptr;
+            ggml_backend_buffer_type_t buft = dev ? ggml_backend_dev_host_buffer_type(dev) : nullptr;
+            if (buft) {
+                hot_routes_host.reset(ggml_backend_buft_alloc_buffer(buft, total));
+            }
+        }
+        uint8_t * host = nullptr;
+        if (hot_routes_host) {
+            host = (uint8_t *) ggml_backend_buffer_get_base(hot_routes_host.get());
+        } else {
+            hot_routes_buf.resize(total);
+            host = hot_routes_buf.data();
+        }
+        size_t offs = 0;
+        for (const auto & [il, t] : routes) {
+            ggml_backend_t backend = ggml_backend_sched_get_tensor_backend(sched.get(), t);
+            if (backend) {
+                ggml_backend_tensor_get_async(backend, t, host + offs, 0, ggml_nbytes(t));
+            } else {
+                ggml_backend_tensor_get(t, host + offs, 0, ggml_nbytes(t));
+            }
+            offs += ggml_nbytes(t);
+        }
+        ggml_backend_sched_synchronize(sched.get());
+        offs = 0;
+        for (const auto & [il, t] : routes) {
+            ggml_tensor ids = *t;
+            ids.data   = host + offs;
+            ids.buffer = nullptr;
+            moe_stream->observe_hot(il, &ids);
+            offs += ggml_nbytes(t);
+        }
     }
 
     if (moe_stream) {

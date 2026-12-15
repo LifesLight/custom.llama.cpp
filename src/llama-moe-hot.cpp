@@ -110,6 +110,13 @@ struct llama_moe_hot::impl {
         std::vector<int32_t> n_owned;  // [n_devices]
         std::vector<uint8_t> branch;   // [n_devices] the graph has a GPU branch for the layer on the device
         std::vector<group *> group_of; // [n_devices] the group of its layout, nullptr if none
+        bool                 full = false; // all the experts are in the tier
+
+        // the slots of the device for its experts (-1 for the others) on the device, for the complete layers:
+        // [1, n_expert] I32, nullptr without a group. written from the compute stream when they change
+        std::vector<ggml_tensor *>        map;       // [n_devices]
+        std::vector<uint8_t>              map_dirty; // [n_devices]
+        std::vector<std::vector<int32_t>> map_host;  // [n_devices]
 
         std::vector<uint32_t> seen; // [n_expert] the distinct experts of a batch, for the byte statistics
         uint32_t generation = 0;
@@ -133,6 +140,9 @@ struct llama_moe_hot::impl {
     size_t   update_bytes    = 0;
     size_t   inflight_cap    = 0;
     bool     verify          = false;
+    bool     spill           = true;
+    bool     whole_layers    = false;
+    bool     topology        = false; // a layer became complete or incomplete since the last tick
     uint64_t last_update     = 0;
 
     std::deque<transfer *> pending; // planned, not started
@@ -180,10 +190,24 @@ struct llama_moe_hot::impl {
         return res;
     }
 
+    // the allocation of the map of a layer with n_expert experts on a device
+    static size_t map_size(const device & d, int64_t n_expert) {
+        ggml_backend_buffer_type_t buft = ggml_backend_get_default_buffer_type(d.backend);
+        ggml_tensor t = {};
+        t.type  = GGML_TYPE_I32;
+        t.ne[0] = 1;
+        t.ne[1] = n_expert;
+        t.ne[2] = t.ne[3] = 1;
+        t.nb[0] = sizeof(int32_t);
+        t.nb[1] = t.nb[0];
+        t.nb[2] = t.nb[3] = t.nb[1]*n_expert;
+        return GGML_PAD(ggml_backend_buft_get_alloc_size(buft, &t), ggml_backend_buft_get_alignment(buft));
+    }
+
     impl(const llama_model & model, const std::vector<ggml_backend_t> & backends, llama_moe_stream & stream,
             const llama_moe_hot_params & params) :
         stream(stream), layers(model.layers.size()), update_interval(params.update_interval), update_bytes(params.update_bytes),
-        inflight_cap(params.inflight_bytes), verify(params.verify) {
+        inflight_cap(params.inflight_bytes), verify(params.verify), spill(params.spill), whole_layers(params.layers) {
         t_seed_start = ggml_time_us();
 
         for (ggml_backend_t backend : backends) {
@@ -200,6 +224,9 @@ struct llama_moe_hot::impl {
             d.backend = backend;
             d.dev     = dev;
             d.budget  = free > params.headroom ? free - params.headroom : 0;
+            if (params.max_bytes > 0) {
+                d.budget = std::min(d.budget, params.max_bytes);
+            }
             LLAMA_LOG_INFO("moe_hot: %s: %.0f MiB free, %.0f MiB headroom, budget %.0f MiB\n",
                     ggml_backend_name(backend), free/MiB, params.headroom/MiB, d.budget/MiB);
         }
@@ -232,15 +259,135 @@ struct llama_moe_hot::impl {
             l.n_owned .assign(n_dev, 0);
             l.branch  .assign(n_dev, 0);
             l.group_of.assign(n_dev, nullptr);
+            l.map      .assign(n_dev, nullptr);
+            l.map_dirty.assign(n_dev, 0);
+            l.map_host .assign(n_dev, std::vector<int32_t>(n_expert, -1));
         }
 
         if (n_dev == 0) {
             return;
         }
 
-        // the most used experts first, wherever they are (an expert that is not in RAM is read from the model file,
-        // e.g. after a prompt on another topic), each on the device with the most budget left after it: one owner per
-        // expert, whatever device the layer is on. without usage, only the experts in RAM
+        // the maps of the complete layers are allocated with the banks, their room is taken first
+        for (auto & d : devices) {
+            for (const auto & l : layers) {
+                if (!l.key.empty()) {
+                    d.used += map_size(d, (int64_t) l.owner.size());
+                }
+            }
+        }
+
+        // the cost of n more slots of the layout of layer l on device id
+        auto slot_cost = [&](int id, const layer & l, int32_t n) -> size_t {
+            const auto & d = devices[id];
+            const auto it = d.groups.find(l.key);
+            const int32_t have = it == d.groups.end() ? 0 : it->second.n_slots;
+            return group_size(d, l.refs, have + n) - group_size(d, l.refs, have);
+        };
+
+        // the device of n experts of layer l: the layer's home GPU first, so that secondary GPUs (e.g. PCIe 3.0 x4)
+        // stay local to their own layers, then (spill) the GPU with the most budget left after them. -1 if none fits
+        auto choose = [&](const layer & l, int32_t n, size_t & cost_out) -> int {
+            if (l.home_dev >= 0) {
+                const size_t cost = slot_cost(l.home_dev, l, n);
+                if (devices[l.home_dev].used + cost <= devices[l.home_dev].budget) {
+                    cost_out = cost;
+                    return l.home_dev;
+                }
+            }
+            if (!spill) {
+                return -1;
+            }
+            int    best      = -1;
+            size_t best_left = 0;
+            for (size_t id = 0; id < n_dev; ++id) {
+                if ((int) id == l.home_dev) {
+                    continue;
+                }
+                const auto & d = devices[id];
+                const size_t cost = slot_cost((int) id, l, n);
+                if (d.used + cost <= d.budget) {
+                    const size_t left = d.budget - d.used - cost;
+                    if (best < 0 || left > best_left) {
+                        best      = (int) id;
+                        best_left = left;
+                        cost_out  = cost;
+                    }
+                }
+            }
+            return best;
+        };
+
+        struct placement {
+            int32_t il;
+            int32_t e;
+            int     device;
+            int32_t slot;
+            double  usage;
+            bool    cached;
+        };
+        std::vector<placement> plan;
+        std::vector<std::vector<double>>  usage(layers.size());
+        std::vector<std::vector<uint8_t>> placed(layers.size());
+        for (size_t il = 0; il < layers.size(); ++il) {
+            const auto & l = layers[il];
+            if (l.key.empty()) {
+                continue;
+            }
+            usage[il] = stream.usage((int) il);
+            usage[il].resize(l.owner.size(), 0.0);
+            placed[il].assign(l.owner.size(), 0);
+        }
+
+        // n experts of layer l, from expert e0, on the device; the cost is the one of the n slots
+        auto place = [&](int il, int e0, int32_t n, int id, size_t cost) {
+            auto & l = layers[il];
+            auto & d = devices[id];
+            auto & g = d.groups[l.key];
+            if (g.refs.empty()) {
+                g.refs = l.refs;
+            }
+            d.used += cost;
+            l.branch[id] = 1;
+            for (int e = e0; e < e0 + n; ++e) {
+                const bool cached = stream.cached(il, e);
+                plan.push_back({ (int32_t) il, (int32_t) e, id, g.n_slots++, usage[il][e], cached });
+                placed[il][e] = 1;
+                seed_file_bytes += cached ? 0 : l.bytes;
+            }
+        };
+
+        // whole layers first (LLAMA_MOE_HOT_LAYERS): a complete layer runs without the CPU. the layers whose cold
+        // half is used the most first, a partial layer would miss those routes. the experts not in RAM are read from
+        // the model file
+        if (whole_layers) {
+            std::vector<std::pair<double, int>> order;
+            for (size_t il = 0; il < layers.size(); ++il) {
+                if (layers[il].key.empty()) {
+                    continue;
+                }
+                std::vector<double> u = usage[il];
+                std::sort(u.begin(), u.end());
+                double tail = 0.0;
+                for (size_t i = 0; i < u.size()/2; ++i) {
+                    tail += u[i];
+                }
+                order.emplace_back(tail, (int) il);
+            }
+            std::stable_sort(order.begin(), order.end(), [](const auto & a, const auto & b) { return a.first > b.first; });
+            for (const auto & [tail, il] : order) {
+                const auto & l = layers[il];
+                const int32_t n = (int32_t) l.owner.size();
+                size_t cost = 0;
+                const int id = choose(l, n, cost);
+                if (id >= 0) {
+                    place(il, 0, n, id, cost);
+                }
+            }
+        }
+
+        // then the most used experts, wherever they are (an expert that is not in RAM is read from the model file,
+        // e.g. after a prompt on another topic). without usage, only the experts in RAM
         struct seed {
             double  usage;
             bool    cached;
@@ -253,81 +400,35 @@ struct llama_moe_hot::impl {
             if (l.key.empty()) {
                 continue;
             }
-            std::vector<double> usage = stream.usage((int) il);
-            usage.resize(l.owner.size(), 0.0);
             for (size_t e = 0; e < l.owner.size(); ++e) {
                 const bool cached = stream.cached((int) il, (int) e);
-                if (usage[e] > 0.0 || cached) {
-                    seeds.push_back({ usage[e], cached, (int32_t) il, (int32_t) e });
+                if (!placed[il][e] && (usage[il][e] > 0.0 || cached)) {
+                    seeds.push_back({ usage[il][e], cached, (int32_t) il, (int32_t) e });
                 }
             }
         }
         std::stable_sort(seeds.begin(), seeds.end(), [](const seed & a, const seed & b) {
             return a.usage != b.usage ? a.usage > b.usage : a.cached > b.cached;
         });
-
-        struct placement {
-            int32_t il;
-            int32_t e;
-            int     device;
-            int32_t slot;
-        };
-        std::vector<placement> plan;
         for (const auto & sd : seeds) {
-            auto & l = layers[sd.il];
-            auto fits = [&](int id, size_t & cost_out) -> bool {
-                const auto & d = devices[id];
-                const auto it = d.groups.find(l.key);
-                const int32_t n = it == d.groups.end() ? 0 : it->second.n_slots;
-                const size_t cost = group_size(d, l.refs, n + 1) - group_size(d, l.refs, n);
-                if (d.used + cost <= d.budget) {
-                    cost_out = cost;
-                    return true;
-                }
-                return false;
-            };
-
-            // place on the layer's home GPU first so secondary GPUs (e.g. PCIe 3.0 x4) stay local to their own layers
-            int    best      = -1;
-            size_t best_cost = 0;
-            if (l.home_dev >= 0 && fits(l.home_dev, best_cost)) {
-                best = l.home_dev;
-            } else {
-                size_t best_left = 0;
-                for (size_t id = 0; id < n_dev; ++id) {
-                    if ((int) id == l.home_dev) {
-                        continue;
-                    }
-                    size_t cost = 0;
-                    if (fits((int) id, cost)) {
-                        const size_t left = devices[id].budget - devices[id].used - cost;
-                        if (best < 0 || left > best_left) {
-                            best      = (int) id;
-                            best_cost = cost;
-                            best_left = left;
-                        }
-                    }
-                }
+            size_t cost = 0;
+            const int id = choose(layers[sd.il], 1, cost);
+            if (id >= 0) {
+                place(sd.il, sd.e, 1, id, cost);
             }
-            if (best < 0) {
-                continue;
-            }
-            auto & d = devices[best];
-            auto & g = d.groups[l.key];
-            if (g.refs.empty()) {
-                g.refs = l.refs;
-            }
-            d.used += best_cost;
-            l.branch[best] = 1;
-            plan.push_back({ sd.il, sd.e, best, g.n_slots++ });
-            seed_file_bytes += sd.cached ? 0 : l.bytes;
         }
 
-        for (auto & d : devices) {
+        // uploaded the most used first: the cold experts of the whole layers last
+        std::stable_sort(plan.begin(), plan.end(), [](const placement & a, const placement & b) {
+            return a.usage != b.usage ? a.usage > b.usage : a.cached > b.cached;
+        });
+
+        for (size_t id = 0; id < n_dev; ++id) {
+            auto & d = devices[id];
             if (d.groups.empty()) {
                 continue;
             }
-            size_t n_tensors = 0;
+            size_t n_tensors = layers.size(); // the maps
             for (const auto & [key, g] : d.groups) {
                 n_tensors += g.refs.size();
             }
@@ -347,6 +448,11 @@ struct llama_moe_hot::impl {
                     g.banks.push_back(t);
                 }
             }
+            for (auto & l : layers) {
+                if (!l.key.empty() && d.groups.count(l.key)) {
+                    l.map[id] = ggml_new_tensor_2d(d.ctx.get(), GGML_TYPE_I32, 1, (int64_t) l.owner.size());
+                }
+            }
             d.buffer.reset(ggml_backend_alloc_ctx_tensors_from_buft(d.ctx.get(), ggml_backend_get_default_buffer_type(d.backend)));
             if (!d.buffer) {
                 throw std::runtime_error("moe_hot: device allocation failed");
@@ -357,6 +463,11 @@ struct llama_moe_hot::impl {
             }
             ggml_backend_buffer_set_usage(d.buffer.get(), GGML_BACKEND_BUFFER_USAGE_WEIGHTS);
             ggml_backend_buffer_clear(d.buffer.get(), 0);
+            for (auto & l : layers) {
+                if (!l.map.empty() && l.map[id]) {
+                    ggml_backend_tensor_memset(l.map[id], 0xFF, 0, ggml_nbytes(l.map[id])); // -1: no expert
+                }
+            }
         }
 
         // every layer of a layout is bound to its banks, so that replacements never allocate
@@ -431,8 +542,12 @@ struct llama_moe_hot::impl {
             }
             LLAMA_LOG_INFO("moe_hot: %s: %d slots in %zu layouts, %.0f MiB\n", ggml_backend_name(d.backend), n_slots, d.groups.size(), d.used/MiB);
         }
-        LLAMA_LOG_INFO("moe_hot: seeding %zu experts in the background (%.0f MiB from the model file), planned in %.0f ms\n",
-                n_seed, seed_file_bytes/MiB, (ggml_time_us() - t_seed_start)/1000.0);
+        int n_whole = 0;
+        for (size_t il = 0; il < layers.size(); ++il) {
+            n_whole += !placed[il].empty() && std::all_of(placed[il].begin(), placed[il].end(), [](uint8_t p) { return p != 0; });
+        }
+        LLAMA_LOG_INFO("moe_hot: seeding %zu experts in the background (%.0f MiB from the model file), %d complete layers, planned in %.0f ms\n",
+                n_seed, seed_file_bytes/MiB, n_whole, (ggml_time_us() - t_seed_start)/1000.0);
     }
 
     void stop_threads() {
@@ -586,7 +701,7 @@ struct llama_moe_hot::impl {
         }
     }
 
-    void record(int il, const ggml_tensor * selected, int64_t n_pad) {
+    void record(int il, const ggml_tensor * selected, int64_t n_pad, bool complete) {
         if (il < 0 || il >= (int) layers.size() || layers[il].owner.empty()) {
             return;
         }
@@ -600,6 +715,9 @@ struct llama_moe_hot::impl {
             for (int64_t i0 = 0; i0 < selected->ne[0]; ++i0) {
                 const int32_t e = *(const int32_t *) ((const char *) selected->data + i0*selected->nb[0] + i1*selected->nb[1]);
                 GGML_ASSERT(e >= 0 && e < (int32_t) l.owner.size());
+                if (complete && l.owner[e] >= 0) {
+                    devices[l.owner[e]].hits++; // as the map op counts them
+                }
                 if (l.seen[e] == l.generation) {
                     continue;
                 }
@@ -622,6 +740,12 @@ struct llama_moe_hot::impl {
         }
         uint64_t hits = 0;
         uint64_t hit_bytes = 0;
+        int n_full = 0;
+        int n_moe  = 0;
+        for (const auto & l : layers) {
+            n_full += l.full;
+            n_moe  += !l.key.empty();
+        }
         std::string per_device;
         std::string busy;
         for (auto & d : devices) {
@@ -638,15 +762,26 @@ struct llama_moe_hot::impl {
         // percentages of all the routes of the streamed layers
         LLAMA_LOG_INFO("moe_hot: %" PRIu64 " tokens: GPU %.1f%% of routes (%.1f%% of expert bytes%s), RAM %.1f%%, GPU+RAM %.1f%%; "
                 "%" PRIu64 " updates: %" PRIu64 " promoted, %" PRIu64 " blocked, %" PRIu64 " failed, up %.0f MiB, down %.0f MiB, file %.0f MiB, "
-                "%zu planned, %.0f MiB in flight; copies %s, ticks %.0f ms\n",
+                "%zu planned, %.0f MiB in flight; copies %s, ticks %.0f ms; %d/%d layers complete\n",
                 nt, nr ? 100.0*hits/nr : 0.0, nb ? 100.0*hit_bytes/nb : 0.0, per_device.c_str(),
                 nr ? 100.0*rh/nr : 0.0, nr ? 100.0*(hits + rh)/nr : 0.0,
                 n_updates, promotions, blocked, failed, upload_bytes/MiB, download_bytes/MiB, file_bytes/MiB,
-                pending.size(), inflight/MiB, busy.c_str(), tick_ms);
+                pending.size(), inflight/MiB, busy.c_str(), tick_ms, n_full, n_moe);
         logged_tokens     = tokens;
         logged_routes     = routes;
         logged_bytes      = bytes;
         logged_ram_hits   = ram_hits;
+    }
+
+    // the layer is complete if all its experts are in the tier: a change is a change of the graph topology
+    void set_full(layer & l) {
+        int64_t n = 0;
+        for (int32_t c : l.n_owned) {
+            n += c;
+        }
+        const bool full = n == (int64_t) l.owner.size();
+        topology = topology || full != l.full;
+        l.full = full;
     }
 
     void remove(int device, group & g, int32_t s) {
@@ -655,8 +790,10 @@ struct llama_moe_hot::impl {
         l.owner[e] = -1;
         l.slot [e] = -1;
         l.n_owned[device]--;
+        l.map_dirty[device] = 1;
         g.owner[s] = { -1, -1 };
         n_cached--;
+        set_full(l);
     }
 
     // true if the layer gets a new GPU branch
@@ -665,8 +802,10 @@ struct llama_moe_hot::impl {
         l.owner[e] = device;
         l.slot [e] = s;
         l.n_owned[device]++;
+        l.map_dirty[device] = 1;
         g.owner[s] = { il, e };
         n_cached++;
+        set_full(l);
         const bool opened = !l.branch[device];
         l.branch[device] = 1;
         return opened;
@@ -781,6 +920,24 @@ struct llama_moe_hot::impl {
             }
         }
 
+        // the maps that changed, from the compute stream: the graphs after this tick read them, and the slots retired
+        // above are written after the event below
+        for (auto & l : layers) {
+            for (size_t id = 0; id < devices.size(); ++id) {
+                if (!l.map_dirty.empty() && l.map_dirty[id]) {
+                    l.map_dirty[id] = 0;
+                    if (l.map[id] == nullptr) {
+                        continue;
+                    }
+                    auto & h = l.map_host[id];
+                    for (size_t e = 0; e < h.size(); ++e) {
+                        h[e] = l.owner[e] == (int32_t) id ? l.slot[e] : -1;
+                    }
+                    ggml_backend_tensor_set_async(devices[id].backend, l.map[id], h.data(), 0, h.size()*sizeof(int32_t));
+                }
+            }
+        }
+
         for (size_t id = 0; id < devices.size(); ++id) {
             if (retired[id]) {
                 ggml_backend_event_record(devices[id].retire_ev, devices[id].backend);
@@ -793,6 +950,8 @@ struct llama_moe_hot::impl {
         if (published) {
             stream.hot_changed();
         }
+        changed  = changed || topology;
+        topology = false;
         tick_ms += (ggml_time_us() - t_start)/1000.0;
         return changed;
     }
@@ -869,6 +1028,9 @@ struct llama_moe_hot::impl {
                         continue;
                     }
                     const auto [il, e] = g.owner[s];
+                    if (whole_layers && il >= 0 && layers[il].full) {
+                        continue; // the complete layers keep their experts
+                    }
                     g.victims.emplace_back(il < 0 ? -1.0 : usage[il][e], s);
                 }
                 std::sort(g.victims.begin(), g.victims.end());
@@ -901,7 +1063,7 @@ struct llama_moe_hot::impl {
             if (l.home_dev >= 0) {
                 consider((size_t) l.home_dev);
             }
-            if (best < 0) {
+            if (best < 0 && spill) {
                 for (size_t id = 0; id < devices.size(); ++id) {
                     if ((int) id == l.home_dev) {
                         continue;
@@ -1002,6 +1164,26 @@ ggml_tensor * llama_moe_hot::build_ids(ggml_context * ctx, ggml_tensor * selecte
             impl::map_op, 1, &pimpl->ops[il][device]);
 }
 
+bool llama_moe_hot::complete(int il) const {
+    return il >= 0 && il < (int) pimpl->layers.size() && pimpl->layers[il].full;
+}
+
+int llama_moe_hot::n_held(int il, int device) const {
+    if (il < 0 || il >= (int) pimpl->layers.size() || pimpl->layers[il].n_owned.empty()) {
+        return 0;
+    }
+    return pimpl->layers[il].n_owned.at(device);
+}
+
+ggml_tensor * llama_moe_hot::build_ids_device(ggml_context * ctx, ggml_tensor * selected, int il, int device) const {
+    GGML_ASSERT(ggml_is_contiguous(selected));
+    ggml_tensor * map = pimpl->layers.at(il).map.at(device);
+    GGML_ASSERT(map != nullptr);
+    // the rows of the map: [1, n_expert] -> [1, k*n]
+    ggml_tensor * ids = ggml_get_rows(ctx, map, ggml_reshape_1d(ctx, selected, ggml_nelements(selected)));
+    return ggml_reshape_2d(ctx, ids, selected->ne[0], selected->ne[1]);
+}
+
 void llama_moe_hot::begin_batch() {
     auto & p = *pimpl;
     p.batch_routes     = p.routes;
@@ -1013,8 +1195,8 @@ void llama_moe_hot::begin_batch() {
     }
 }
 
-void llama_moe_hot::record_routes(int il, const ggml_tensor * selected, int64_t n_pad) {
-    pimpl->record(il, selected, n_pad);
+void llama_moe_hot::record_routes(int il, const ggml_tensor * selected, int64_t n_pad, bool complete) {
+    pimpl->record(il, selected, n_pad, complete);
 }
 
 void llama_moe_hot::record_ram_hits(int64_t routes) {

@@ -16,6 +16,9 @@ struct llama_moe_hot_params {
     size_t   update_bytes;    // GPU upload + download bytes planned per replacement check
     size_t   inflight_bytes;  // bytes of the transfers in progress at a time
     bool     verify;          // read every upload back and compare it with its source
+    bool     spill;           // an expert can be on another GPU than its layer (else only on the GPU of its layer)
+    bool     layers;          // whole layers first: a layer with all its experts in the tier runs without the CPU
+    size_t   max_bytes;       // the most bytes of banks on a GPU, 0 = no limit
 };
 
 // a GPU tier for the experts of the MoE stream during decode: the most used streamed experts are executed from
@@ -53,10 +56,19 @@ public:
     // the bank slots on the device of the selected experts [k, n]: the slot of the experts it holds, -1 for the others
     ggml_tensor * build_ids(ggml_context * ctx, ggml_tensor * selected, int il, int device) const;
 
+    // all the experts of the layer are in the tier (on any devices): the layer needs no CPU part. it changes only in
+    // tick and drain, which then report a topology change
+    bool complete(int il) const;
+    // the experts of the layer that the device holds
+    int  n_held(int il, int device) const;
+    // build_ids computed on the device, from its copy of the slots of the layer: selected [k, n] must be contiguous
+    ggml_tensor * build_ids_device(ggml_context * ctx, ggml_tensor * selected, int il, int device) const;
+
     // routing observations from the CPU path of the stream
     void begin_batch();
     // n_pad: rows of selected that are padding (llama_ubatch::pad), they count as no routes
-    void record_routes(int il, const ggml_tensor * selected, int64_t n_pad = 0);
+    // complete: the routes of a complete layer, which no map op counts: the GPU hits are counted here
+    void record_routes(int il, const ggml_tensor * selected, int64_t n_pad = 0, bool complete = false);
     void record_ram_hits(int64_t routes); // routes of the CPU path that found their expert in RAM
     void abort_batch();
     void end_batch(int64_t tokens, int64_t interval);

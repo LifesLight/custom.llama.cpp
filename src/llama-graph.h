@@ -1111,6 +1111,9 @@ public:
     // [0] is the LLAMA_MOE_RANDOM_ROUTING input, the rest are views of it
     std::vector<ggml_tensor *> t_moe_ids;
 
+    // the routing ids of the layers computed by the GPU tier alone (il, ids [k, n]), outputs read after the graph
+    std::vector<std::pair<int, ggml_tensor *>> t_hot_routes;
+
     std::vector<llm_graph_input_ptr> inputs;
     std::vector<llm_graph_fused_node> fused_nodes;
 

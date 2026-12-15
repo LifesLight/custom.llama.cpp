@@ -167,6 +167,9 @@ public:
 
     // true if a batch of n_tokens of layer il is computed on the CPU from the cache (see build_slots)
     bool cpu_path(int il, int64_t n_tokens) const;
+    // the routing ids [k, n] (host memory) of a layer that the GPU tier computed without the CPU (a complete layer):
+    // the usage and statistics that the slots op keeps. after the graph, before end_graph
+    void observe_hot(int il, const ggml_tensor * ids);
     ggml_tensor * build_wait(ggml_context * ctx, ggml_tensor * slots, const std::vector<ggml_tensor *> & deps, int il) const;
 
     // called before each graph compute, after the graph is allocated: the tensors are prefetched in the order

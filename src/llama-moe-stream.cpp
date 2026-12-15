@@ -3407,6 +3407,83 @@ struct llama_moe_stream::impl {
         return ggml_custom_4d(ctx, GGML_TYPE_I32, 1, 1, 1, 1, args, 2, prefetch_op, 1, const_cast<op_ctx *>(&pf_op_ctxs[li]));
     }
 
+    // expert e was selected cnt[e] times by the batch: its scores and its place in the eviction order
+    void touch(pool & p, layer & l, int32_t e, double w, double rw) {
+        if (l.prot[e]) {
+            p.prot.erase({ l.stamp[e], l.slot_of[e] });
+            p.prot.emplace(clock, l.slot_of[e]);
+        }
+        l.stamp[e]   = clock;
+        l.score[e]  += cnt[e]*w;
+        l.rscore[e] += cnt[e]*rw;
+        if (l.slot_of[e] >= 0) {
+            rekey(p, l.slot_of[e]);
+        }
+    }
+
+    // the routing of a layer that the GPU tier computed alone (a complete layer, see llama_moe_hot::complete), read
+    // after the graph: what ensure does for the experts of the tier
+    void observe(int li, const ggml_tensor * ids) {
+        auto & l = layers[li];
+        auto & p = pools[l.pool];
+
+        const int64_t k = ids->ne[0];
+        const int64_t n = ids->ne[1];
+
+        graph_cached = true;
+        int64_t n_pad = 0;
+        for (int64_t i1 = 0; i1 < n && !row_pad.empty(); ++i1) {
+            n_pad += pad_row(i1, n);
+        }
+        if (hot_observer) {
+            hot_observer->record_routes(l.il, ids, n_pad, true);
+        }
+        auto id_at = [&](int64_t i0, int64_t i1) {
+            return *(const int32_t *) ((const char *) ids->data + i0*ids->nb[0] + i1*ids->nb[1]);
+        };
+        if (trace) {
+            const int32_t hdr[3] = { l.il, (int32_t) k, (int32_t) n };
+            fwrite(hdr, sizeof(hdr), 1, trace);
+            for (int64_t i1 = 0; i1 < n; ++i1) {
+                for (int64_t i0 = 0; i0 < k; ++i0) {
+                    const int32_t e = id_at(i0, i1);
+                    fwrite(&e, sizeof(e), 1, trace);
+                }
+            }
+        }
+        if (++l.mark_gen == 0) {
+            std::fill(l.mark.begin(), l.mark.end(), 0);
+            l.mark_gen = 1;
+        }
+
+        clock++;
+
+        gpu_needed.clear();
+        for (int64_t i1 = 0; i1 < n; ++i1) {
+            for (int64_t i0 = 0; i0 < k; ++i0) {
+                const int32_t e = id_at(i0, i1);
+                GGML_ASSERT(e >= 0 && e < l.n_expert);
+                if (l.mark[e] != l.mark_gen) {
+                    l.mark[e] = l.mark_gen;
+                    cnt[e] = 0;
+                    gpu_needed.push_back(e);
+                }
+                cnt[e] += !pad_row(i1, n);
+            }
+        }
+        const double w  = gweight();
+        const double rw = weight();
+        for (int32_t e : gpu_needed) {
+            touch(p, l, e, w, rw);
+        }
+        if (mon && mon->on(LLAMA_MONITOR_TOPIC_EXPERTS)) {
+            for (int32_t e : gpu_needed) {
+                mon->count(l.il, e, cnt[e]);
+            }
+            mon->layer_done(l.il, (int) gpu_needed.size(), (int) gpu_needed.size(), 0, 0, (uint64_t) (k*(n - n_pad)));
+        }
+    }
+
     // make the experts selected by a batch computed on the CPU available and write their slots:
     // the missing experts replace cached ones, or go to the overflow window when the cache is full of experts
     // selected by the batch (or, with lfu, when they are used less than the expert they would replace)
@@ -3532,29 +3609,11 @@ struct llama_moe_stream::impl {
         }
 
         for (int32_t e : needed) {
-            if (l.prot[e]) {
-                p.prot.erase({ l.stamp[e], l.slot_of[e] });
-                p.prot.emplace(clock, l.slot_of[e]);
-            }
-            l.stamp[e]   = clock;
-            l.score[e]  += cnt[e]*w;
-            l.rscore[e] += cnt[e]*rw;
-            if (l.slot_of[e] >= 0) {
-                rekey(p, l.slot_of[e]);
-            }
+            touch(p, l, e, w, rw);
         }
         // the experts of the GPU tier keep their scores, for the tier and the reads ahead of prompt processing
         for (int32_t e : gpu_needed) {
-            if (l.prot[e]) {
-                p.prot.erase({ l.stamp[e], l.slot_of[e] });
-                p.prot.emplace(clock, l.slot_of[e]);
-            }
-            l.stamp[e]   = clock;
-            l.score[e]  += cnt[e]*w;
-            l.rscore[e] += cnt[e]*rw;
-            if (l.slot_of[e] >= 0) {
-                rekey(p, l.slot_of[e]);
-            }
+            touch(p, l, e, w, rw);
         }
 
         // LRU stack distances: how many other experts were selected since the last batch that selected e
@@ -5449,6 +5508,18 @@ ggml_tensor * llama_moe_stream::build_prefetch(ggml_context * ctx, ggml_tensor *
 
 bool llama_moe_stream::overlap_down() const {
     return pimpl->is_active && pimpl->overlap_mode && pimpl->overlap_down_mode;
+}
+
+void llama_moe_stream::observe_hot(int il, const ggml_tensor * ids) {
+#ifdef __linux__
+    auto & m = *pimpl;
+    if (m.is_active && il >= 0 && il < (int) m.layer_of_il.size() && m.layer_of_il[il] >= 0) {
+        m.observe(m.layer_of_il[il], ids);
+    }
+#else
+    GGML_UNUSED(il);
+    GGML_UNUSED(ids);
+#endif
 }
 
 bool llama_moe_stream::cpu_path(int il, int64_t n_tokens) const {
