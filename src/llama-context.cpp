@@ -1997,7 +1997,8 @@ void llama_context::sched_reserve() {
 
     // the last n_rs_seq + 1 tokens of a sequence stay in one ubatch (rollback of the recurrent state)
     const uint32_t ns_step = (memory && cparams.n_seq_max > 1 && memory->seq_stream(0) >= 0) ? n_seqs : 1u;
-    const uint32_t ub_min = std::min(n_tokens, std::max<uint32_t>(ubatch_need_min, (cparams.n_rs_seq > 0 ? cparams.n_rs_seq + 2 : 1u) * ns_step));
+    const uint32_t ub_rs_min = (cparams.n_rs_seq > 0 ? cparams.n_rs_seq + 2 : 1u) * ns_step;
+    const uint32_t ub_min = std::min(n_tokens, std::max<uint32_t>(ubatch_need_min, ub_rs_min));
     // ubatch_auto: with fewer tokens left than the maximum ubatch, the buffers are those of these tokens (the pinned
     // host buffer costs about 0.6 ms per MiB to allocate and free). only with workspace switching, where generation
     // runs in a workspace of its own
@@ -2353,6 +2354,8 @@ void llama_context::sched_reserve() {
                             }
                         }
                     }
+                    // not below the trailing n_rs_seq + 1 tokens of the sequences, which stay in one ubatch
+                    full_ub = std::max(full_ub, std::min(full_max, ub_rs_min));
                 }
             }
 
