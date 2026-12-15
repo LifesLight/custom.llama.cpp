@@ -218,19 +218,6 @@ public:
 
     uint32_t get_n_kv(const slot_info & sinfo) const;
 
-    // for the banded flash attention (ggml_flash_attn_ext_banded), which needs the K/V rows in position order with the
-    // queries at their tail:
-    //  - the cell count when position p of the ubatch's sequence lives in cell p and the ubatch is the monotonic tail
-    //    of that sequence, 0 otherwise
-    //  - the row count (padded) of the cells of the ubatch's sequence gathered in position order, when the cells are
-    //    not in position order (a wrapped SWA ring, interleaved sequences); 0 if the ubatch is not the monotonic tail
-    //    of a single sequence or a position of its attention window is missing
-    uint32_t get_n_kv_pos_contiguous(const slot_info & sinfo, const llama_ubatch & ubatch) const;
-    uint32_t get_n_kv_pos_gather    (const slot_info & sinfo, const llama_ubatch & ubatch) const;
-
-    // whether the cells can stop being in position order: SWA pruning reuses cells, unified sequences interleave
-    bool can_pos_gather() const;
-
     // attention over the cells of each sequence of the ubatch instead of the whole cache (see ggml_flash_attn_ext_rows)
     // the ubatch splits into n_slices groups of tokens with one sequence each
     // if it cannot (f.ex. interleaved or coupled sequences), it is a single slice over the cells of all its sequences
@@ -296,7 +283,6 @@ public:
     void set_input_kpool(ggml_tensor * pool_idxs, ggml_tensor * pool_pos, ggml_tensor * pool_mask, ggml_tensor * tail_idxs,
             const llama_ubatch * ubatch, const slot_info & sinfo, uint32_t kpool, uint32_t n_kv) const;
     void set_input_relative_pos(ggml_tensor * dst, const llama_ubatch * ubatch, uint32_t extent) const;
-    void set_input_pos_gather(ggml_tensor * idx, ggml_tensor * mask, const llama_ubatch * ubatch) const;
 
     // true if llama_kv_cell_ext holds information that has to survive a state save/restore
     bool has_cell_ext() const;
@@ -313,12 +299,6 @@ public:
     void get_cells_in_pos_range(llama_seq_id seq_id, llama_pos p0, llama_pos p1, uint32_t n_kv, std::vector<uint32_t> & res) const;
 
 private:
-    // the cells of positions [p_lo, ubatch tail] of the ubatch's sequence in position order, false if one is missing
-    bool get_pos_gather_cells(const llama_ubatch & ubatch, std::vector<int32_t> & res) const;
-
-    // the ubatch is the monotonic tail of a single sequence of a single stream: its seq_id, -1 otherwise
-    llama_seq_id get_pos_tail_seq(const llama_ubatch & ubatch) const;
-
     const llama_model & model;
     const llama_hparams & hparams;
 
@@ -488,10 +468,6 @@ public:
     uint32_t get_n_kv_rows() const;
     uint64_t get_stream_swap_gen() const;
 
-    // see llama_kv_cache::get_n_kv_pos_contiguous() and get_n_kv_pos_gather(), the reservation takes the worst case
-    uint32_t get_n_kv_pos_contiguous() const;
-    uint32_t get_n_kv_pos_gather() const;
-
     ggml_type type_k() const;
     ggml_type type_v() const;
 
@@ -529,9 +505,6 @@ public:
     void set_input_kpool(ggml_tensor * pool_idxs, ggml_tensor * pool_pos, ggml_tensor * pool_mask, ggml_tensor * tail_idxs,
             const llama_ubatch * ubatch, uint32_t kpool) const;
     void set_input_relative_pos(ggml_tensor * dst, const llama_ubatch * ubatch, uint32_t extent) const;
-
-    // idx: I32 [n_kv_g] cell of each gathered row, mask: F16 [n_kv_g, n_tokens], the leading rows are masked padding
-    void set_input_pos_gather(ggml_tensor * idx, ggml_tensor * mask, const llama_ubatch * ubatch) const;
 
     // see llama_kv_cache::get_prev_tokens()
     void get_prev_tokens(const llama_ubatch & ubatch, uint32_t n, std::vector<llama_token> & res) const;
