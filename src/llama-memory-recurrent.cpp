@@ -1248,7 +1248,7 @@ size_t llama_memory_recurrent::size_r_bytes() const {
 
     for (const auto & r : r_l) {
         if (r != nullptr) {
-            size_r_bytes += ggml_nelements(r)/r->ne[0]*ggml_row_size(r->type, r->ne[0]);
+            size_r_bytes += ggml_nrows(r)*ggml_row_size(r->type, r->ne[0]);
         }
     }
 
@@ -1261,7 +1261,7 @@ size_t llama_memory_recurrent::size_t_bytes() const {
 
     for (const auto & t : t_l) {
         if (t != nullptr) {
-            size_t_bytes += ggml_nelements(t)/t->ne[0]*ggml_row_size(t->type, t->ne[0]);
+            size_t_bytes += ggml_nrows(t)*ggml_row_size(t->type, t->ne[0]);
         }
     }
 
@@ -1273,7 +1273,7 @@ size_t llama_memory_recurrent::size_s_bytes() const {
 
     for (const auto & s : s_l) {
         if (s != nullptr) {
-            size_s_bytes += ggml_nelements(s)/s->ne[0]*ggml_row_size(s->type, s->ne[0]);
+            size_s_bytes += ggml_nrows(s)*ggml_row_size(s->type, s->ne[0]);
         }
     }
 
@@ -1293,7 +1293,7 @@ size_t llama_memory_recurrent::size_p_bytes() const {
 
     for (const auto & p : p_l) {
         if (p != nullptr) {
-            size_p_bytes += ggml_nelements(p)/p->ne[0]*ggml_row_size(p->type, p->ne[0]);
+            size_p_bytes += ggml_nrows(p)*ggml_row_size(p->type, p->ne[0]);
         }
     }
 
