@@ -1,7 +1,7 @@
 #include "server-prefill-plan.h"
 
 #include <algorithm>
-#include <chrono>
+#include <ctime>
 #include <cstdio>
 #include <cstdlib>
 #include <limits>
@@ -522,7 +522,7 @@ static void test_dsv41_planner_features() {
         CHECK_COND(p_nd.cost.total_real_tokens == 11602);
     }
 
-    // E. K = 8 scaling & asymmetric SWA replay + causal media + sys ckpt performance test (< 50 ms).
+    // E. K = 8 scaling & asymmetric SWA replay + causal media + sys ckpt performance test.
     {
         server_prefill_plan_input in8;
         in8.n_batch_max = 8192;
@@ -534,11 +534,13 @@ static void test_dsv41_planner_features() {
             }
             in8.slots.push_back(std::move(s));
         }
-        const auto t0 = std::chrono::steady_clock::now();
+        // CPU time, with room for a loaded machine (ctest -j, busy hyperthread siblings): about 150 ms alone. the
+        // bound catches a search that blows up, not small slowdowns
+        const std::clock_t t0 = std::clock();
         const auto p8 = server_prefill_plan_solve(in8, oracle_ds41);
-        const auto dt_ms = std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now() - t0).count();
+        const long long dt_ms = (long long) ((std::clock() - t0) * 1000 / CLOCKS_PER_SEC);
         verify_plan_invariants(in8, p8, oracle_ds41);
-        CHECK_COND(dt_ms < 200);
+        CHECK_COND(dt_ms < 1000);
         std::printf("  [PASS] K=8 mixed SWA+replay+media+sys-ckpt solved in %lld ms (%lld passes)\n",
                 (long long) dt_ms, (long long) p8.cost.total_passes);
     }

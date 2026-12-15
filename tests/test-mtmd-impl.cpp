@@ -392,11 +392,13 @@ MAKE_TEST(test_image_preprocessor_inkling2v) {
         t.assert_equal("placeholder height", output.ny(), placeholder.entries[0].ny());
     }
     // an image above image_max_pixels is resized down, the output stays aligned
+    // the preprocessors keep a copy of the hparams (the video frames have token limits of their own)
     hparams.image_max_pixels = 16 * 40 * 40;
+    const mtmd_image_preprocessor_inkling2v preproc_capped(hparams);
     mtmd_image_u8 large;
     large.set_size({1000, 300}, false);
     large.cpy_buf(std::vector<uint8_t>(1000 * 300 * 3, 17));
-    const auto capped = preproc.preprocess(large);
+    const auto capped = preproc_capped.preprocess(large);
     t.assert_true("capped area", capped.entries[0].nx() * capped.entries[0].ny() <= hparams.image_max_pixels);
     t.assert_equal("capped width aligned", 0, capped.entries[0].nx() % 40);
     t.assert_equal("capped height aligned", 0, capped.entries[0].ny() % 40);
