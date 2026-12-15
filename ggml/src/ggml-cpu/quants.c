@@ -409,6 +409,28 @@ void ggml_vec_dot_f8_e4m3_f32_generic(int n, float * GGML_RESTRICT s, size_t bs,
     *s = sumf;
 }
 
+void ggml_vec_dot_mxfp8_f32(int n, float * GGML_RESTRICT s, size_t bs, const void * GGML_RESTRICT vx, size_t bx, const void * GGML_RESTRICT vy, size_t by, int nrc) {
+    assert(nrc == 1);
+    assert(n % QK_MXFP8 == 0);
+    UNUSED(nrc);
+    UNUSED(bx);
+    UNUSED(by);
+    UNUSED(bs);
+
+    const block_mxfp8 * GGML_RESTRICT x = vx;
+    const float       * GGML_RESTRICT y = vy;
+
+    float sumf = 0.0f;
+    for (int ib = 0; ib < n/QK_MXFP8; ++ib) {
+        float sumb = 0.0f;
+        for (int j = 0; j < QK_MXFP8; ++j) {
+            sumb += ggml_table_f32_f8_e4m3[x[ib].qs[j]] * y[ib*QK_MXFP8 + j];
+        }
+        sumf += sumb * (x[ib].e == 0xFF ? NAN : GGML_E8M0_TO_FP32(x[ib].e));
+    }
+    *s = sumf;
+}
+
 void ggml_vec_dot_q5_0_q8_0_generic(int n, float * GGML_RESTRICT s, size_t bs, const void * GGML_RESTRICT vx, size_t bx, const void * GGML_RESTRICT vy, size_t by, int nrc) {
     const int qk = QK8_0;
     const int nb = n / qk;
