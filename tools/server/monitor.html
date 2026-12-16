@@ -331,7 +331,7 @@ const ROWS = [
   { key: "ws",   name: "GPU buffers", part: "tracks", h: 16, color: "--c-ws" },
   { key: "kv",   name: "KV cells",    part: "graphs", h: 30 },
   { key: "ssd",  name: "SSD → RAM",   part: "graphs", h: 34 },
-  { key: "gpu",  name: "RAM → GPU",   part: "graphs", h: 34 },
+  { key: "gpu",  name: "→ GPU",       part: "graphs", h: 34 },
   { key: "tier", name: "GPU tier",    part: "graphs", h: 34 },
   { key: "wait", name: "wait / hit",  part: "graphs", h: 34 },
 ];
@@ -518,13 +518,13 @@ function onEvent(e) {
     case T.MOE:
       S.pendG = {
         t: e.t, d: Math.max(e.d, 0.5), tokens: e.n[0], cpuL: e.n[1], gpuL: e.n[2],
-        used: e.x[0], demand: e.x[1], wasted: e.x[2], slot: 0, res: 0, stall: 0
+        used: e.x[0], demand: e.x[1], wasted: e.x[2], slot: 0, res: 0, hot: 0, stall: 0
       };
       return;
     case T.UPLOAD:
       if (S.pendG && Math.abs(S.pendG.t - e.t) < 2) {
         const g = S.pendG;
-        g.slot = e.x[0]; g.res = e.x[1]; g.stall = e.x[2] / 1000;
+        g.slot = e.x[0]; g.res = e.x[1]; g.hot = e.n[3] * 1024; g.stall = e.x[2] / 1000;
         S.gr.push(g); S.lastG = g; S.pendG = null;
       }
       return;
@@ -1569,7 +1569,7 @@ function drawSlots(g, tk, W, ly, items, decs) {
 const GRAPHS = {
   kv:   { series: [["used", "--c-kv", "in use"], ["cap", "--fg-hi", "mapped", true]] },
   ssd:  { series: [["used", "--ssd", "read ahead, used"], ["demand", "--demand", "on demand"], ["wasted", "--waste", "read ahead, unused"]] },
-  gpu:  { series: [["slot", "--ssd", "from read buffers"], ["res", "--ram", "from RAM cache"]] },
+  gpu:  { series: [["slot", "--ssd", "from read buffers"], ["res", "--ram", "from RAM cache"], ["hot", "--gpu", "from GPU tier"]] },
   tier: { series: [["up", "--gpu", "into the tier (up)"], ["seed", "--seed", "seeding"], ["down", "--ram", "out to RAM (down)"]] },
   wait: { series: [["stall", "--demand", "read stall"], ["hit", "--fg-hi", "read-ahead hit %", true]] },
 };
@@ -1733,7 +1733,7 @@ function drawGraphs(W, tk, w, gv) {
     } else {
       maxTxt = key === "wait" ? `${max.toFixed(0)} ms max` : `${max.toFixed(2)} GB/s max`;
       if (hovG && key === "ssd") readout = `used ${rate(hovG.used, hovG.d).toFixed(2)} · dem ${rate(hovG.demand, hovG.d).toFixed(2)} · unused ${rate(hovG.wasted, hovG.d).toFixed(2)} GB/s`;
-      else if (hovG && key === "gpu") readout = `buf ${rate(hovG.slot, hovG.d).toFixed(2)} · ram ${rate(hovG.res, hovG.d).toFixed(2)} GB/s`;
+      else if (hovG && key === "gpu") readout = `buf ${rate(hovG.slot, hovG.d).toFixed(2)} · ram ${rate(hovG.res, hovG.d).toFixed(2)} · tier ${rate(hovG.hot, hovG.d).toFixed(2)} GB/s`;
       else if (hovG) {
         const tot = hovG.used + hovG.demand;
         readout = `stall ${hovG.stall.toFixed(1)} ms · hit ${tot ? Math.round(100 * hovG.used / tot) + "%" : "-"}`;
@@ -1886,10 +1886,10 @@ function drawTimeline() {
 
 // ---- Inspector Drawer ----
 function ioOf(t0, t1) {
-  const s = { used: 0, demand: 0, wasted: 0, slot: 0, res: 0, stall: 0, cpuL: 0, gpuL: 0, n: 0 };
+  const s = { used: 0, demand: 0, wasted: 0, slot: 0, res: 0, hot: 0, stall: 0, cpuL: 0, gpuL: 0, n: 0 };
   for (const g of S.gr) {
     if (g.t + g.d < t0 - 1 || g.t > t1 + 1) continue;
-    for (const k of ["used", "demand", "wasted", "slot", "res", "stall", "cpuL", "gpuL"]) s[k] += g[k];
+    for (const k of ["used", "demand", "wasted", "slot", "res", "hot", "stall", "cpuL", "gpuL"]) s[k] += g[k] || 0;
     s.n++;
   }
   return s;
@@ -2031,6 +2031,7 @@ function inspectEvent(e, parentRun = null) {
       ["  read ahead, unused", fmtB(io.wasted)],
       ["read-ahead hit", io.used + io.demand > 0 ? Math.round(100 * io.used / (io.used + io.demand)) + "%" : "-"],
       ["RAM → GPU", `${fmtB(gpuTot)} (${fmtRate(gpuTot, d)} GB/s)`],
+      ["GPU tier → batch", `${fmtB(io.hot)} (${fmtRate(io.hot, d)} GB/s)`],
       ["waited for reads", `${fmtMs(io.stall)} (${d > 0 ? Math.round(100 * io.stall / d) : 0}%)`],
     ];
     if (io.cpuL + io.gpuL) ioRows.push(["expert layers", `${io.cpuL} CPU, ${io.gpuL} GPU`]);
@@ -2436,7 +2437,7 @@ function bindZone(canvasEl, zone) {
         const body = box.key === "ssd"
           ? `read ahead used ${fmtRate(ev.used, ev.d)} · on demand ${fmtRate(ev.demand, ev.d)} · unused ${fmtRate(ev.wasted, ev.d)} GB/s`
           : box.key === "gpu"
-            ? `from read buffers ${fmtRate(ev.slot, ev.d)} · from RAM cache ${fmtRate(ev.res, ev.d)} GB/s`
+            ? `from read buffers ${fmtRate(ev.slot, ev.d)} · from RAM cache ${fmtRate(ev.res, ev.d)} · from GPU tier ${fmtRate(ev.hot, ev.d)} GB/s`
             : `waited ${ev.stall.toFixed(1)} ms · read-ahead hit ${tot ? Math.round(100 * ev.used / tot) + "%" : "-"}`;
         showTip(e.clientX, e.clientY, `<div class="th">${esc(ROW[box.key].name)} · ${ev.tokens} tok</div><div class="td">${clock(ev.t, 2)} (${fmtMs(ev.d)})\n${body}</div>`);
       } else hideTip();

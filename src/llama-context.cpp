@@ -5233,8 +5233,10 @@ llm_graph_result * llama_context::process_ubatch(const llama_ubatch & ubatch, ll
     }
 
     // the layers that the GPU tier computed alone: their routing, for the usage of the experts (one synchronization,
-    // which the caller does anyway to read the outputs)
-    if (moe_stream && status == GGML_STATUS_SUCCESS && !res->t_hot_routes.empty()) {
+    // which the caller does anyway to read the outputs); in a prompt (the tier is not the observer) only for the monitor
+    const bool hot_prompt = !moe_hot_graph;
+    if (moe_stream && status == GGML_STATUS_SUCCESS && !res->t_hot_routes.empty() &&
+            (!hot_prompt || monitor->on(LLAMA_MONITOR_TOPIC_EXPERTS))) {
         const auto & routes = res->t_hot_routes;
         size_t total = 0;
         for (const auto & [il, t] : routes) {
@@ -5272,7 +5274,7 @@ llm_graph_result * llama_context::process_ubatch(const llama_ubatch & ubatch, ll
             ggml_tensor ids = *t;
             ids.data   = host + offs;
             ids.buffer = nullptr;
-            moe_stream->observe_hot(il, &ids);
+            moe_stream->observe_hot(il, &ids, hot_prompt);
             offs += ggml_nbytes(t);
         }
     }

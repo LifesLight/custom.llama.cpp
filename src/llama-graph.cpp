@@ -3284,16 +3284,14 @@ ggml_tensor * llm_graph_context::build_moe_ffn(
         // build all devices' hot_ids on the CPU up front so they share one CPU split with ensure_op/prefetch_op;
         // routes for experts not held by a device are mapped to -1 and skipped directly in mul_mat_id (zero output)
         // a complete layer: the ids are mapped on each device that holds experts of the layer, and read back after
-        // the graph for the usage of the experts (see llama_moe_stream::observe_hot)
+        // the graph for the usage of the experts (see llama_moe_stream::observe_hot; a prompt only for the monitor)
         const int n_dev = moe_hot->n_devices();
         std::vector<ggml_tensor *> hot_ids_dev(n_dev, nullptr);
         ggml_tensor * routes = nullptr;
         if (hot_full) {
             routes = ggml_cont(ctx0, selected_experts);
-            if (!moe_hot_prompt) {
-                ggml_set_output(routes);
-                res->t_hot_routes.emplace_back(il, routes);
-            }
+            ggml_set_output(routes);
+            res->t_hot_routes.emplace_back(il, routes);
             ggml_build_forward_expand(gf, routes);
         }
         for (int device = 0; device < n_dev; ++device) {

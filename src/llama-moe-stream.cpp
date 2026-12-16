@@ -3426,19 +3426,43 @@ struct llama_moe_stream::impl {
     }
 
     // the routing of a layer that the GPU tier computed alone (a complete layer, see llama_moe_hot::complete), read
-    // after the graph: what ensure does for the experts of the tier
-    void observe(int li, const ggml_tensor * ids) {
+    // after the graph: what ensure does for the experts of the tier; of a prompt only the monitor counts
+    void observe(int li, const ggml_tensor * ids, bool prompt) {
         auto & l = layers[li];
         auto & p = pools[l.pool];
 
         const int64_t k = ids->ne[0];
         const int64_t n = ids->ne[1];
 
-        graph_cached = true;
         int64_t n_pad = 0;
         for (int64_t i1 = 0; i1 < n && !row_pad.empty(); ++i1) {
             n_pad += pad_row(i1, n);
         }
+        if (prompt) {
+            if (mon && mon->on(LLAMA_MONITOR_TOPIC_EXPERTS)) {
+                std::fill(cnt.begin(), cnt.begin() + l.n_expert, 0);
+                for (int64_t i1 = 0; i1 < n; ++i1) {
+                    if (pad_row(i1, n)) {
+                        continue;
+                    }
+                    for (int64_t i0 = 0; i0 < k; ++i0) {
+                        const int32_t e = *(const int32_t *) ((const char *) ids->data + i0*ids->nb[0] + i1*ids->nb[1]);
+                        GGML_ASSERT(e >= 0 && e < l.n_expert);
+                        cnt[e]++;
+                    }
+                }
+                int distinct = 0;
+                for (int64_t e = 0; e < l.n_expert; ++e) {
+                    if (cnt[e] > 0) {
+                        mon->count(l.il, (int32_t) e, (uint32_t) cnt[e]);
+                        distinct++;
+                    }
+                }
+                mon->layer_done(l.il, distinct, distinct, 0, 0, (uint64_t) (k*(n - n_pad)));
+            }
+            return;
+        }
+        graph_cached = true;
         if (hot_observer) {
             hot_observer->record_routes(l.il, ids, n_pad, true);
         }
@@ -4418,7 +4442,9 @@ struct llama_moe_stream::impl {
             l.counts     = *counts;
             mon_gpu_layers += mon_graph;
             if (mon && mon->on(LLAMA_MONITOR_TOPIC_EXPERTS)) {
-                int distinct = 0, ram = 0, miss = 0;
+                // an expert the GPU tier holds on the device of the batch is copied from the tier (see below)
+                ggml_backend_dev_t dev = hot_source ? ggml_backend_get_device(backend) : nullptr;
+                int distinct = 0, gpu = 0, ram = 0, miss = 0;
                 uint64_t routes = 0;
                 for (int64_t e = 0; e < l.n_expert; ++e) {
                     const int32_t c = (*counts)[e];
@@ -4426,10 +4452,10 @@ struct llama_moe_stream::impl {
                         mon->count(l.il, (int32_t) e, (uint32_t) c);
                         distinct++;
                         routes += c;
-                        (l.slot_of[e] >= 0 ? ram : miss)++;
+                        (dev && hot_source->holds(l.il, e, dev) ? gpu : l.slot_of[e] >= 0 ? ram : miss)++;
                     }
                 }
-                mon->layer_done(l.il, distinct, 0, ram, miss, routes);
+                mon->layer_done(l.il, distinct, gpu, ram, miss, routes);
             }
             // the order of the reads ahead, and with a prompt weight the eviction order of generation (the cache
             // itself does not change during prompt processing)
@@ -5007,7 +5033,7 @@ struct llama_moe_stream::impl {
             const int64_t dur = graph_end_us - mon_t0;
             mon->emit(LLAMA_MONITOR_EV_MOE_GRAPH, mon_cpu_layers >= mon_gpu_layers ? 0 : 1, mon_t0, dur, (int32_t) n_tokens,
                     mon_cpu_layers, mon_gpu_layers, 0, (int64_t) mon_used, (int64_t) mon_demand, (int64_t) (mon_wasted + vain));
-            mon->emit(LLAMA_MONITOR_EV_MOE_UPLOAD, 0, mon_t0, dur, n_misses, pf_need, pf_done + pf_queue, 0,
+            mon->emit(LLAMA_MONITOR_EV_MOE_UPLOAD, 0, mon_t0, dur, n_misses, pf_need, pf_done + pf_queue, (int32_t) (bytes_up_hot >> 10),
                     (int64_t) bytes_up_slot, (int64_t) bytes_up_res, mon_stall_us + (int64_t) (t_stalled*1e6));
         }
 
@@ -5573,15 +5599,16 @@ bool llama_moe_stream::overlap_down() const {
     return pimpl->is_active && pimpl->overlap_mode && pimpl->overlap_down_mode;
 }
 
-void llama_moe_stream::observe_hot(int il, const ggml_tensor * ids) {
+void llama_moe_stream::observe_hot(int il, const ggml_tensor * ids, bool prompt) {
 #ifdef __linux__
     auto & m = *pimpl;
     if (m.is_active && il >= 0 && il < (int) m.layer_of_il.size() && m.layer_of_il[il] >= 0) {
-        m.observe(m.layer_of_il[il], ids);
+        m.observe(m.layer_of_il[il], ids, prompt);
     }
 #else
     GGML_UNUSED(il);
     GGML_UNUSED(ids);
+    GGML_UNUSED(prompt);
 #endif
 }
 
