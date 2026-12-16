@@ -7454,7 +7454,9 @@ std::vector<int64_t> llama_context::ubatch_budget(uint32_t n_cells, uint32_t n_s
         ggml_backend_dev_memory(dev, &free, &total);
         const auto it = ubatch_dev_reserve.find(dev);
         const int64_t sched_bytes = sched ? (int64_t) ggml_backend_sched_get_buffer_size(sched.get(), backend_ptrs[i]) : 0;
-        llama_context * hc = include_moe_hot || ubatch_hot_free ? hot_ctx() : nullptr;
+        // the own tier counts at any LLAMA_MOE_HOT_PREFILL (a released one leaves its bytes free), a kv follower
+        // counts the shrinkable tier of its lead
+        llama_context * hc = include_moe_hot || ubatch_hot_free ? (moe_hot ? this : hot_ctx()) : nullptr;
         const int64_t hot_bytes   = hc ? (int64_t) hc->moe_hot->device_bytes(dev) : 0;
         budget[i] = (int64_t) free + sched_bytes + hot_bytes -
             (int64_t) ubatch_margin - (int64_t) (it != ubatch_dev_reserve.end() ? it->second : 0);
