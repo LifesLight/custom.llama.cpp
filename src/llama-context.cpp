@@ -2083,13 +2083,26 @@ void llama_context::sched_reserve() {
     // reserved anew: the kept tier gives back what its buffers need
     if (switching && sched_workspace_small && moe_hot && moe_hot_graph && moe_hot_params.shrinkable && memory &&
             (sched_small_fit || n_tokens > sched_decode_workspace*n_seqs)) {
-        std::vector<size_t> need;
-        ubatch_sizes(mctx.get(), n_seqs, n_tokens, need);
-        if (ced_use_split_reserve()) {
-            auto mctx_dec = get_kv_dsv4()->init_full_dec_only();
+        // sched_reserve never splits CED in the small workspace, so measure the full graph and dec_only (capped) that it reserves
+        auto * kv_dsv4 = get_kv_dsv4();
+        const uint32_t dec_kv_cap   = (kv_dsv4 && kv_dsv4->ced_enabled() && cparams.causal_attn) ? kv_dsv4->get_ced_dec_ubatch_cap() : 0;
+        const uint32_t n_tokens_pp  = dec_kv_cap > 0 ? std::min(n_tokens, dec_kv_cap) : n_tokens;
+        const uint32_t n_outputs_pp = std::min(n_tokens_pp, cparams.n_outputs_max);
+        std::vector<size_t> need(backend_ptrs.size(), 0);
+        if (auto * gf = graph_reserve(n_tokens_pp, n_seqs, n_outputs_pp, mctx.get(), true, need.data())) {
+            ubatch_add_cuda_scratch(gf, need);
+        }
+        if (!cparams.training && kv_dsv4 && kv_dsv4->ced_enabled()) {
+            auto mctx_dec = kv_dsv4->init_full_dec_only();
+            const uint64_t dec_tail_tot = (uint64_t) kv_dsv4->get_ced_tail_cap() * n_seqs;
+            const uint64_t dec_kv_tot   = dec_kv_cap > 0 ? (uint64_t) dec_kv_cap * n_seqs : UINT64_MAX;
+            const uint64_t dec_cap_f    = std::min<uint64_t>({ (uint64_t) n_tokens_pp, dec_tail_tot, dec_kv_tot });
+            const uint32_t dec_max      = std::max<uint32_t>(n_seqs, (uint32_t) (dec_cap_f / n_seqs) * n_seqs);
             std::vector<size_t> dec_need(backend_ptrs.size(), 0);
             if (mctx_dec) {
-                ubatch_add_cuda_scratch(graph_reserve(n_tokens, n_seqs, n_seqs, mctx_dec.get(), true, dec_need.data()), dec_need);
+                if (auto * gf_dec = graph_reserve(dec_max, n_seqs, 1, mctx_dec.get(), true, dec_need.data())) {
+                    ubatch_add_cuda_scratch(gf_dec, dec_need);
+                }
             }
             for (size_t i = 0; i < need.size(); ++i) {
                 need[i] = std::max(need[i], dec_need[i]);
