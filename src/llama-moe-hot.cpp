@@ -666,7 +666,9 @@ struct llama_moe_hot::impl {
     // give back at least want bytes of the device: the last live slot of the group whose last slot is worth the
     // least goes first (empty, then by usage, the experts of complete layers last), until the unmapped chunks add up
     size_t shrink(ggml_backend_dev_t dev, size_t want) {
-        drain();
+        if (drain()) {
+            topology = true;
+        }
         size_t freed = 0;
         bool   any   = false;
         for (size_t id = 0; id < devices.size(); ++id) {

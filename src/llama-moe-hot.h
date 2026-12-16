@@ -90,8 +90,8 @@ public:
     size_t device_bytes(ggml_backend_dev_t dev) const;
 
     // a prompt keeps the tier: the banks give back at least bytes of the device (the least used slots, the complete
-    // layers last), drained first. returns the bytes given back, 0 if the banks cannot shrink. a change of the
-    // complete layers is reported by the next tick
+    // layers last), drained first. returns the bytes given back, 0 if the banks cannot shrink. a topology change (from
+    // the drain or the unmapped layers) is reported by the next tick
     size_t shrink(ggml_backend_dev_t dev, size_t bytes);
     // the banks shrunk on the device take back up to bytes, the freed slots are seeded in the background (the layers
     // that were complete first). returns the bytes taken
