@@ -2570,6 +2570,7 @@ private:
                 SRV_DBG("%s", "__TEST_TAG_CACHE_IDLE_SLOTS_ENABLED__\n");
             }
         }
+        slot_sched.idle_flush = params_base.cache_idle_slots && params_base.kv_unified;
 
         {
             const std::string & cfg = params_base.ui_config_json;

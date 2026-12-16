@@ -135,6 +135,10 @@ struct server_slot_sched {
     float slot_prompt_similarity = 0.0f;
     int32_t n_swa_reuse = 0;
     uint32_t swa_rollback_win = 0;
+    // the idle slots are saved and cleared when a task launches (--cache-idle-slots with a unified KV cache): a task
+    // that reuses no slot takes the most recently used idle one, as -np 1 takes its only slot, so that its memory
+    // stays mapped (a sparse KV cache maps the cells of another slot anew, which costs the GPU tier)
+    bool idle_flush = false;
 
     // idle slots that lose the least by being reused: empty slots first, then the least recently used ones
     std::vector<int> get_free_slots(const std::vector<server_slot_info> & slots, size_t n_slots_needed, int exclude_id_slot) const;
