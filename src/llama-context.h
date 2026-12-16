@@ -355,8 +355,11 @@ private:
     uint32_t sched_small_seqs = 1;
     // fallback large-workspace sequence count when ubatch_seqs is empty (e.g. MTP)
     uint32_t sched_large_seqs = 1;
-    // grow the small workspace to n_seqs sequences, true if it needs a reservation (the GPU tier is rebuilt)
+    // grow the small workspace to n_seqs sequences, true if it needs a reservation (a kept GPU tier gives back what it
+    // needs, a released one is rebuilt)
     bool small_seqs_grow(uint32_t n_seqs);
+    // the small workspace grew: its next reservation measures it and a kept tier gives back what it needs
+    bool sched_small_fit = false;
     // a batch of n_rows that the MoE stream computes on its CPU path while a kept GPU tier is in place
     // (LLAMA_MOE_HOT_PREFILL): it runs in the small workspace, grown for it, and computes with the tier as decode does
     // (a short prompt, a short CED decoder flush)

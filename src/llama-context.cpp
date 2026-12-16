@@ -1870,10 +1870,11 @@ bool llama_context::small_seqs_grow(uint32_t n_seqs) {
     }
     LLAMA_LOG_INFO("workspace_switch: the decode workspace grows from %u to %u sequences\n", sched_small_seqs, n_seqs);
     sched_small_seqs = n_seqs;
-    // the tier holds the free memory the larger workspace needs
-    if (moe_hot) {
+    // the tier holds the free memory the larger workspace needs: a kept one gives it back (moe_hot_fit)
+    if (moe_hot && !moe_hot_params.shrinkable) {
         moe_hot_drop = true;
     }
+    sched_small_fit = true;
     sched_workspace_recreate = true;
     sched_need_reserve = true;
     return true;
@@ -1896,6 +1897,7 @@ bool llama_context::small_tokens_grow(uint32_t n_rows) {
     }
     // in steps of 64 tokens: a conversation of short prompts grows it a few times only
     sched_small_tokens = GGML_PAD(n_rows, 64u);
+    sched_small_fit = true;
     LLAMA_LOG_INFO("workspace_switch: the decode workspace grows from %u to %u tokens for a short batch\n", cur, small_tokens(n_seqs_reserve()));
     sched_workspace_recreate = true;
     sched_need_reserve = true;
@@ -2077,9 +2079,10 @@ void llama_context::sched_reserve() {
 
     resolve_fused_ops(mctx.get(), n_seqs);
 
-    // a small workspace grown for short batches, reserved anew: the kept tier gives back what its buffers need
+    // a small workspace that grew (more sequences, short batches) or is larger than the decode steps of its sequences,
+    // reserved anew: the kept tier gives back what its buffers need
     if (switching && sched_workspace_small && moe_hot && moe_hot_graph && moe_hot_params.shrinkable && memory &&
-            n_tokens > sched_decode_workspace*n_seqs) {
+            (sched_small_fit || n_tokens > sched_decode_workspace*n_seqs)) {
         std::vector<size_t> need;
         ubatch_sizes(mctx.get(), n_seqs, n_tokens, need);
         if (ced_use_split_reserve()) {
@@ -2094,6 +2097,7 @@ void llama_context::sched_reserve() {
         }
         moe_hot_fit(need, (uint32_t) std::min<uint64_t>(cparams.n_ctx_seq, cells_used(true) + n_tokens));
     }
+    sched_small_fit = false;
 
     // debug: the compute buffer sizes of a grid of cells and ubatches, once (LLAMA_UBATCH_AUTO_PROBE=c1,c2,..:u1,u2,..)
     static bool probed = false;
