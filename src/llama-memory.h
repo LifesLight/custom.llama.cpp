@@ -207,7 +207,7 @@ using llama_memory_ptr = std::unique_ptr<llama_memory_i>;
 // current thread while the scope lives
 uint32_t llama_memory_reserve_n_cells();
 
-// the KV caches created while the scope lives allocate sparse buffers (LLAMA_KV_GROW), fully mapped until set_cap()
+// the KV caches created while the scope lives allocate sparse buffers (LLAMA_KV_GROW), unmapped until set_cap()
 bool llama_memory_sparse();
 
 struct llama_memory_sparse_scope {

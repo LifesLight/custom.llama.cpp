@@ -657,8 +657,8 @@ llama_context::llama_context(
             if (cparams.n_seq_max > 1 && memory->seq_stream(0) >= 0) {
                 kv_used_last_seqs.assign(cparams.n_seq_max, 0);
                 // multi-stream sparse caches start unmapped (0 MiB) and map per stream on demand
-            } else {
-                kv_set_cap(kv_grow_step);
+            } else if (!kv_set_cap(kv_grow_step)) {
+                throw std::runtime_error("failed to allocate the sparse KV cache buffers");
             }
         }
         if (kv_follow && memory && memory->is_sparse()) {
@@ -672,10 +672,11 @@ llama_context::llama_context(
             } else {
                 ok = memory->set_cap(params.ctx_other->memory->get_cap());
             }
-            if (ok) {
-                kv_lead = params.ctx_other;
-                kv_lead->kv_followers.push_back(this);
+            if (!ok) {
+                throw std::runtime_error("failed to allocate the sparse KV cache buffers");
             }
+            kv_lead = params.ctx_other;
+            kv_lead->kv_followers.push_back(this);
         }
     }
 

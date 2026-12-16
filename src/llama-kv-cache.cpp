@@ -291,20 +291,11 @@ llama_kv_cache::llama_kv_cache(
                 ctxs_bufs.is_sparse(buf) ? " (sparse)" : "");
     }
 
-    // single-stream sparse caches start fully mapped (context sets initial cap); multi-stream starts unmapped (0 MiB)
+    // sparse caches start unmapped (0 MiB): the context maps the first cells (set_cap), a multi-stream cache per
+    // stream on demand; mapping all of a large -c first would not fit
     sparse = !ctxs_bufs.sparse.empty();
-    if (sparse && n_stream > 1) {
-        v_cap.assign(n_stream, 0);
-        n_cap = 0;
-    } else {
-        v_cap.assign(n_stream, kv_size);
-        n_cap = kv_size;
-        for (ggml_backend_buffer_t buf : ctxs_bufs.sparse) {
-            if (!llama_memory_bufs::commit(buf, cap_ranges_streams(buf, v_cap))) {
-                throw std::runtime_error("failed to allocate the sparse KV cache buffers");
-            }
-        }
-    }
+    v_cap.assign(n_stream, sparse ? 0 : kv_size);
+    n_cap = sparse ? 0 : kv_size;
 
     {
         const size_t memory_size_k = size_k_bytes();
