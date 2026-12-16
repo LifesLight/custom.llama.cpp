@@ -2688,7 +2688,11 @@ void llama_context::sched_reserve() {
             const uint32_t dec_max = std::max<uint32_t>(n_seqs, (uint32_t) (dec_cap_f / n_seqs) * n_seqs);
             const uint32_t dec_min = std::max<uint32_t>(n_seqs, (std::min(dec_max, std::max(n_seqs, 256u)) / n_seqs) * n_seqs);
             uint32_t dec_ub = dec_max;
-            if (!model.no_alloc()) {
+            // the prompt workspace: decoder chunks no larger than the full graph's buffers hold. not in the small
+            // workspace: its search steps by 256 rows, so below that it fell to one row per chunk (a 52-row flush ran as
+            // 52 decode-sized steps); the decoder graph of its rows is a little larger there (DS4.1: on CUDA1), and a
+            // small workspace grown for short batches has the tier give back what that graph needs (moe_hot_fit)
+            if (!model.no_alloc() && !sched_workspace_small) {
                 auto dec_fits_full = [&](uint32_t u) -> bool {
                     std::vector<size_t> dec_sizes(backend_ptrs.size(), 0);
                     ggml_cgraph * gf_dec = graph_reserve(u, n_seqs, 1, mctx_dec.get(), true, dec_sizes.data());
