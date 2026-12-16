@@ -496,11 +496,12 @@ static int ggml_cuda_try_gdn_cache_fusion(
     }
 
     // dst is the [D, n_seqs, n_written] cache view; require nb[1] == D (the per-seq stride the kernel
-    // assumes). ggml_cpy pins src to the same element count.
+    // assumes), unless there is one seq (the cells of a cache with a cell per seq are strided).
+    // ggml_cpy pins src to the same element count.
     const std::array<int64_t, GGML_MAX_DIMS> expected_ne = { D, n_seqs, n_written, 1 };
     if (dst->op != GGML_OP_VIEW || dst->type != GGML_TYPE_F32 || dst->data == nullptr ||
-        !std::equal(expected_ne.begin(), expected_ne.end(), dst->ne) ||
-        dst->nb[0] != ggml_type_size(GGML_TYPE_F32) || dst->nb[1] != (size_t) ggml_row_size(GGML_TYPE_F32, D)) {
+        !std::equal(expected_ne.begin(), expected_ne.end(), dst->ne) || dst->nb[0] != ggml_type_size(GGML_TYPE_F32) ||
+        (n_seqs > 1 && dst->nb[1] != (size_t) ggml_row_size(GGML_TYPE_F32, D))) {
         return 0;
     }
 
@@ -1504,7 +1505,7 @@ static int ggml_cuda_try_fuse_ssm_conv_hist(ggml_backend_cuda_context * cuda_ctx
     }
 
     // a thread reads the window of its channel before it stores, so the store may be the history itself
-    if (hist->data != store->data || hist->nb[1] != store->nb[1] || hist->nb[2] != store->nb[2]) {
+    if (hist->data != store->data || hist->nb[1] != store->nb[1] || (S > 1 && hist->nb[2] != store->nb[2])) {
         return 0;
     }
     for (const ggml_tensor * src : { hist, cols, x, w }) {
@@ -1601,7 +1602,8 @@ static int ggml_cuda_try_fuse_ssm_conv_state(ggml_backend_cuda_context * cuda_ct
     }
 
     // a thread reads the window of its channel before it stores, so the store may be the state itself
-    if (state->data != store->data || state->nb[1] != n_conv*sizeof(float) || state->nb[2] != store->nb[1]) {
+    // (the seq stride matters with several seqs only: the cells of a cache with a cell per seq are strided)
+    if (state->data != store->data || state->nb[1] != n_conv*sizeof(float) || (S > 1 && state->nb[2] != store->nb[1])) {
         return 0;
     }
     for (const ggml_tensor * src : { state, x, w }) {

@@ -5015,8 +5015,9 @@ ggml_tensor * llm_graph_context::build_rs(
     const bool in_place = inp->rs_in_place && !get_state_rows && !gathered;
 
     // the snapshot mode is fixed per context, so the graph shape is stable
-    // a cache with a cell per sequence (per_seq) has strided rows, its readers need the gathered (contiguous) states
-    const bool from_cache = !gathered && !kv_state->get_rs_snapshots() && ggml_is_contiguous(s);
+    // a cache with a cell per sequence (per_seq) has strided rows: the readers of several sequences need the gathered
+    // (contiguous) states, the single row of a one-sequence ubatch is contiguous, so it is read like -np 1 reads it
+    const bool from_cache = !gathered && !kv_state->get_rs_snapshots() && (ggml_is_contiguous(s) || n_seqs == 1);
     GGML_ASSERT(get_state_rows || !from_cache || s->type == GGML_TYPE_F32); // the states are read from the cache, the gather is F32
 
     // a custom getter reads the states of the ubatch straight from the cache, so the gather skips the first
