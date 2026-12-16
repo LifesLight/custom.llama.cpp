@@ -7,8 +7,8 @@
 #include <mutex>
 #include <vector>
 
-// event ring and expert counters behind the llama_monitor_* API. owned by llama_context. nothing is allocated
-// until a topic is set, and with no topic every emit site is one relaxed load
+// event ring and expert counters behind the llama_monitor_* API. owned by llama_context. the ring is allocated
+// with the first timeline topic, and with no topic every emit site is one relaxed load
 class llama_monitor {
 public:
     llama_monitor(int32_t n_layer, int32_t n_expert, int32_t n_expert_used);

@@ -10,19 +10,22 @@
 static constexpr size_t MONITOR_RING = 8192;
 
 llama_monitor::llama_monitor(int32_t n_layer, int32_t n_expert, int32_t n_expert_used)
-    : n_layer(n_layer), n_expert(n_expert), n_expert_used(n_expert_used) {}
+    : n_layer(n_layer), n_expert(n_expert), n_expert_used(n_expert_used) {
+    // allocated here, not with the first topic: the decode thread reads the pointers without the mutex (a few hundred
+    // KiB at most)
+    if (n_layer > 0) {
+        stat.reset(new layer_stat[n_layer]);
+    }
+    if (n_layer > 0 && n_expert > 0) {
+        heat    .reset(new std::atomic<uint32_t>[(size_t) n_layer*n_expert]());
+        heat_gen.reset(new std::atomic<uint32_t>[(size_t) n_layer*n_expert]());
+    }
+}
 
 void llama_monitor::set_topics(uint32_t t) {
     std::lock_guard<std::mutex> lk(mtx);
     if ((t & LLAMA_MONITOR_TOPIC_TIMELINE) && ring.empty()) {
         ring.resize(MONITOR_RING);
-    }
-    if (!stat && n_layer > 0) {
-        stat.reset(new layer_stat[n_layer]);
-    }
-    if ((t & LLAMA_MONITOR_TOPIC_EXPERTS) && !heat && n_layer > 0 && n_expert > 0) {
-        heat    .reset(new std::atomic<uint32_t>[(size_t) n_layer*n_expert]());
-        heat_gen.reset(new std::atomic<uint32_t>[(size_t) n_layer*n_expert]());
     }
     const uint32_t old = topics.load(std::memory_order_relaxed);
     if (t == 0) {
