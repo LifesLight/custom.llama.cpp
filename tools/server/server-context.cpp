@@ -5995,6 +5995,14 @@ private:
                     d.has_sys_ckpt   = std::any_of(slot.prompt.checkpoints.begin(), slot.prompt.checkpoints.end(),
                         [&](const auto & ckpt) { return ckpt->n_tokens == n_total - 1; });
                 }
+                // a recurrent model cuts 4 tokens before the end, as with one slot: a regenerate resumes there (the 4
+                // tokens run as a decode step), and the prompt splits as it does with -np 1
+                if (!is_dsv4_ced && ckpt_on && (has_sys_ckpt || first_user_pos <= sys_min || n_total <= first_user_pos) &&
+                        n_total - 4 > 16 && cached < n_total - 4) {
+                    d.first_user_pos = n_total - 4;
+                    d.has_sys_ckpt   = std::any_of(slot.prompt.checkpoints.begin(), slot.prompt.checkpoints.end(),
+                        [&](const auto & ckpt) { return ckpt->n_tokens == n_total - 4; });
+                }
                 d.can_split       = slot.can_split();
                 d.has_media       = input_tokens.has_mtmd;
                 d.dsv4_ced        = is_dsv4_ced;
@@ -6240,7 +6248,8 @@ private:
                 if (rs_ckpt && slot.task->params.cache_prompt && slot.can_split() && !slot.has_swa_replay() &&
                         slot.prompt.n_tokens() > 0 &&
                         (slot.prompt.checkpoints.empty() ||
-                         slot.prompt.n_tokens() > slot.prompt.checkpoints.back()->n_tokens + params_base.checkpoint_min_step)) {
+                         slot.prompt.n_tokens() > slot.prompt.checkpoints.back()->n_tokens + params_base.checkpoint_min_step ||
+                         slot.prompt.n_tokens() == slot.task->n_tokens() - 4)) {
                     const llama_pos pmin = llama_memory_seq_pos_min(llama_get_memory(ctx_tgt), slot.id);
                     const llama_pos pmax = llama_memory_seq_pos_max(llama_get_memory(ctx_tgt), slot.id);
                     if (pmin >= 0) {
