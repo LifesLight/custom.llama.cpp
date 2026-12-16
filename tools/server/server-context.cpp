@@ -1645,6 +1645,19 @@ private:
         queue_results.send(std::move(res));
     }
 
+    // tokens [from, to) hold media (a chunk that starts there, or one that started before and goes on): has_mtmd only
+    // says that the server has a projector
+    static bool tokens_have_media(const server_tokens & tokens, size_t from, size_t to) {
+        if (!tokens.has_mtmd || from >= to || from >= tokens.size()) {
+            return false;
+        }
+        if (tokens[from] == LLAMA_TOKEN_NULL) {
+            return true;
+        }
+        const auto next = tokens.find_next_media_chunk(from);
+        return next.first != nullptr && next.second < to;
+    }
+
     // a media chunk of the prompt of the slot is not processed yet, so it may need the projector
     static bool slot_has_media_ahead(const server_slot & slot) {
         if (slot.state == SLOT_STATE_IDLE || slot.state == SLOT_STATE_DONE_PROMPT || slot.state == SLOT_STATE_GENERATING ||
@@ -1815,7 +1828,8 @@ private:
             }
             if (slot.is_processing() && slot.task && slot.state != SLOT_STATE_GENERATING && slot.state != SLOT_STATE_DONE_PROMPT) {
                 n_pending += std::max<int64_t>(0, (int64_t) slot.task->n_tokens() - (int64_t) slot.prompt.n_tokens());
-                media     = media || slot.task->tokens.has_mtmd;
+                media     = media || (slot.has_swa_replay() ? slot.task->tokens.has_mtmd // the replay re-reads earlier tokens
+                                                                : tokens_have_media(slot.task->tokens, (size_t) slot.prompt.n_tokens(), slot.task->tokens.size()));
                 prompting = true;
             }
         }
@@ -6227,7 +6241,9 @@ private:
                 bool step_media = false;
                 for (size_t j = 0; j < bslots.size(); ++j) {
                     max_per = std::max(max_per, step.n_tokens_per[j]);
-                    if (bslots[j]->task->tokens.has_mtmd) {
+                    const size_t from = (size_t) bslots[j]->prompt.n_tokens();
+                    if (bslots[j]->has_swa_replay() ? bslots[j]->task->tokens.has_mtmd
+                                                    : tokens_have_media(bslots[j]->task->tokens, from, from + (size_t) step.n_tokens_per[j])) {
                         step_media = true;
                     }
                 }
