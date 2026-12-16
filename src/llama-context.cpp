@@ -1775,8 +1775,10 @@ bool llama_context::sched_reserve_for_batch(uint32_t n_tokens, bool media, bool 
             }
         }
 
-        // the transfers of the tier run in the background, between batches only their results are published
-        if (moe_hot && moe_stream->cpu_batch(n_tokens)) {
+        // the transfers of the tier run in the background, between batches only their results are published. none
+        // starts in a prompt: the tier is not the observer of its batches, whose CPU path would cache the experts that
+        // a transfer is moving out of the tier
+        if (moe_hot && moe_hot_graph && moe_stream->cpu_batch(n_tokens)) {
             synchronize();
             try {
                 if (moe_hot->update_due()) {
