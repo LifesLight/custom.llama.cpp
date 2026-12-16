@@ -11,6 +11,7 @@
 #include <iterator>
 #include <stdexcept>
 #include <type_traits>
+#include <unordered_set>
 
 //
 // llama_memory_hybrid_idx
@@ -430,7 +431,7 @@ struct llama_memory_hybrid_idx::kpool_layout {
 // Which pools of the layout the current ubatch must re-pool, in the layout's pool order.
 struct llama_memory_hybrid_idx_context::kpool_state {
     std::vector<uint32_t> is_new;
-    std::vector<uint32_t> rep_gen; // per global cell, the generation that last marked a pool with that rep
+    std::unordered_set<size_t> reps; // the reps (global cells) of the pools the ubatch marked
     uint32_t generation = 0;
 
     uint32_t n_pool_real = 0;
@@ -783,20 +784,20 @@ void llama_memory_hybrid_idx_context::kpool_build_state(const llama_ubatch & uba
     st.n_pool_real = n_pool_real;
     st.n_new       = 0;
     if (++st.generation == 0) {
-        std::fill(st.is_new.begin(),  st.is_new.end(),  0);
-        std::fill(st.rep_gen.begin(), st.rep_gen.end(), 0);
+        std::fill(st.is_new.begin(), st.is_new.end(), 0);
         st.generation = 1;
     }
     st.is_new.resize(n_pool_real, 0);
-    st.rep_gen.resize((size_t) kv_size*n_stream_kv, 0);
+    // a set, not a per-cell array: the context lives for one llama_decode, and an array over every cell of
+    // every stream (32 MB at -np 8 -c 1M) was allocated and zeroed each time
+    st.reps.clear();
 
     // a pool is marked once per rep: sequences sharing cells (a seq_cp, or tokens decoded for several sequences)
     // share their pools, whose single pooled row they all read through pool_cells, so the scatter rows stay unique
     auto mark = [&](llama_seq_id s, size_t k) {
         const auto & sq  = lay.seqs[s];
         const size_t rep = (size_t) sq.strm*kv_size + sq.cells[sq.pools[k] + kpool - 1].second;
-        if (st.rep_gen[rep] != st.generation) {
-            st.rep_gen[rep] = st.generation;
+        if (st.reps.insert(rep).second) {
             st.is_new[pool_start[s] + k] = st.generation;
             ++st.n_new;
         }
