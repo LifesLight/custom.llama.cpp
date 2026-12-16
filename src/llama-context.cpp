@@ -1177,11 +1177,15 @@ int32_t llama_context::ubatch_measure(uint32_t n_cells, uint32_t n_ubatch, ggml_
 
 uint32_t llama_context::ubatch_prepare(uint32_t n_tokens, bool media) {
     const uint32_t ns = n_seqs_reserve();
-    // a batch of the decode workspace has no prompt ubatch, and must not count as a small batch of the GPU tier
+    // a batch of the decode workspace has no prompt ubatch, and must not count as a small batch of the GPU tier; nor
+    // has a short batch, which runs in the decode workspace with the tier (short_batch)
     if (!ubatch_auto || cparams.training || n_tokens == 0 || (sched_decode_workspace > 0 && n_tokens <= sched_decode_workspace * ns)) {
         return 0;
     }
     n_tokens = std::min(n_tokens, cparams.n_batch);
+    if (short_batch(n_tokens, media)) {
+        return 0;
+    }
     struct probe_scope {
         bool & probe;
         probe_scope(bool & probe) : probe(probe) { probe = true; }
@@ -1582,8 +1586,12 @@ bool llama_context::sched_reserve_for_batch(uint32_t n_tokens, bool media, bool 
     const uint32_t n_grow = n_tokens_grow == UINT32_MAX ? n_tokens : n_tokens_grow;
     const uint32_t ns_eff = std::max(1u, n_seqs);
     const uint32_t eff_seq_tok = max_seq_tok > 0 ? max_seq_tok : (n_tokens + ns_eff - 1) / ns_eff;
-    const bool small = !force_large && !startup_probe && sched_decode_workspace > 0 && !cparams.training &&
+    const bool small_ws = !force_large && !startup_probe && sched_decode_workspace > 0 && !cparams.training &&
         n_tokens <= sched_decode_workspace*ns_eff && eff_seq_tok <= sched_decode_workspace;
+    // a short batch beyond it, on the CPU path of the stream with a kept tier, runs there too (the workspace grows)
+    const uint32_t short_rows = std::max(n_tokens, ns_eff*eff_seq_tok);
+    const bool short_b = !small_ws && !force_large && !startup_probe && short_batch(short_rows, media);
+    const bool small = small_ws || short_b;
     const bool probe_maps = startup_probe && !get_kv_dsv4() && memory && cparams.n_seq_max > 1 &&
         (kv_grow_step > 0 || kv_lead) && memory->seq_stream(0) >= 0;
     if (!startup_probe || probe_maps) {
@@ -1641,6 +1649,9 @@ bool llama_context::sched_reserve_for_batch(uint32_t n_tokens, bool media, bool 
         ubatch_query_cache.clear();
         if (small) {
             sched_small_seqs = std::min(cparams.n_seq_max, std::max(1u, n_seqs));
+            if (short_b) {
+                sched_small_tokens = std::max(sched_small_tokens, GGML_PAD(short_rows, 64u));
+            }
         } else if (ubatch_seqs.empty() && !get_kv_dsv4()) {
             const uint32_t new_large = std::min(cparams.n_seq_max, std::max(1u, n_seqs));
             if (new_large > sched_large_seqs) {
@@ -1649,6 +1660,9 @@ bool llama_context::sched_reserve_for_batch(uint32_t n_tokens, bool media, bool 
         }
     } else if (small) {
         small_seqs_grow(n_seqs);
+        if (short_b) {
+            small_tokens_grow(short_rows);
+        }
     } else if (sched_decode_workspace > 0 && ubatch_seqs.empty() && !get_kv_dsv4()) {
         const uint32_t new_large = std::min(cparams.n_seq_max, std::max(1u, n_seqs));
         if (new_large > sched_large_seqs) {
@@ -1865,6 +1879,29 @@ bool llama_context::small_seqs_grow(uint32_t n_seqs) {
     return true;
 }
 
+bool llama_context::short_batch(uint32_t n_rows, bool media) const {
+    return n_rows > 0 && !media && sched_decode_workspace > 0 && !cparams.training && moe_hot && moe_hot_params.shrinkable &&
+        loras->empty() && moe_stream && moe_stream->cpu_batch(n_rows);
+}
+
+uint32_t llama_context::small_tokens(uint32_t n_seqs) const {
+    const uint32_t ns = std::max(1u, n_seqs);
+    return std::max(sched_decode_workspace*ns, (sched_small_tokens + ns - 1)/ns*ns);
+}
+
+bool llama_context::small_tokens_grow(uint32_t n_rows) {
+    const uint32_t cur = small_tokens(n_seqs_reserve());
+    if (sched_decode_workspace == 0 || !sched_workspace_small || n_rows <= cur) {
+        return false;
+    }
+    // in steps of 64 tokens: a conversation of short prompts grows it a few times only
+    sched_small_tokens = GGML_PAD(n_rows, 64u);
+    LLAMA_LOG_INFO("workspace_switch: the decode workspace grows from %u to %u tokens for a short batch\n", cur, small_tokens(n_seqs_reserve()));
+    sched_workspace_recreate = true;
+    sched_need_reserve = true;
+    return true;
+}
+
 void llama_context::workspace_shrink() {
     moe_hot_attempted = false;
     moe_hot_n_small = 0;
@@ -1886,6 +1923,7 @@ void llama_context::workspace_shrink() {
         sched_workspace_small = true;
     }
     sched_small_seqs = 1;
+    sched_small_tokens = 0;
     sched_large_seqs = 1;
     sched_workspace_recreate = true;
     sched_need_reserve = true;
@@ -1929,7 +1967,7 @@ void llama_context::sched_reserve() {
     const bool ub_sel = ubatch_auto && !sched_workspace_small && !cparams.training;
 
     uint32_t n_tokens = std::min(cparams.n_ctx,
-            sched_workspace_small && !cparams.training ? sched_decode_workspace*n_seqs : (ub_sel ? ubatch_max : cparams.n_ubatch));
+            sched_workspace_small && !cparams.training ? small_tokens(n_seqs) : (ub_sel ? ubatch_max : cparams.n_ubatch));
 
     const bool switching = sched_workspace_recreate;
     std::vector<size_t> old_sizes;
@@ -2038,6 +2076,24 @@ void llama_context::sched_reserve() {
     const int n_outputs = n_seqs;
 
     resolve_fused_ops(mctx.get(), n_seqs);
+
+    // a small workspace grown for short batches, reserved anew: the kept tier gives back what its buffers need
+    if (switching && sched_workspace_small && moe_hot && moe_hot_graph && moe_hot_params.shrinkable && memory &&
+            n_tokens > sched_decode_workspace*n_seqs) {
+        std::vector<size_t> need;
+        ubatch_sizes(mctx.get(), n_seqs, n_tokens, need);
+        if (ced_use_split_reserve()) {
+            auto mctx_dec = get_kv_dsv4()->init_full_dec_only();
+            std::vector<size_t> dec_need(backend_ptrs.size(), 0);
+            if (mctx_dec) {
+                ubatch_add_cuda_scratch(graph_reserve(n_tokens, n_seqs, n_seqs, mctx_dec.get(), true, dec_need.data()), dec_need);
+            }
+            for (size_t i = 0; i < need.size(); ++i) {
+                need[i] = std::max(need[i], dec_need[i]);
+            }
+        }
+        moe_hot_fit(need, (uint32_t) std::min<uint64_t>(cparams.n_ctx_seq, cells_used(true) + n_tokens));
+    }
 
     // debug: the compute buffer sizes of a grid of cells and ubatches, once (LLAMA_UBATCH_AUTO_PROBE=c1,c2,..:u1,u2,..)
     static bool probed = false;
@@ -3580,8 +3636,14 @@ int llama_context::ced_flush_decoder_run(const std::vector<ced_flush_req> & reqs
         if (want_li && total_li_rows > cparams.n_batch) {
             want_li = false;
         }
-        if (sched_need_reserve || (sched_workspace_small && sched_decode_workspace > 0 && max_flush > sched_decode_workspace)) {
-            if (!sched_reserve_for_batch(0, false, false, true)) {
+        // a short flush runs in the small workspace, grown for its rows, with the tier (short_batch); a longer one in
+        // the large workspace
+        const uint32_t n_flush_rows = max_flush*(uint32_t) reqs.size();
+        const bool flush_short = short_batch(n_flush_rows, false);
+        if (sched_need_reserve || (sched_workspace_small && sched_decode_workspace > 0 && max_flush > sched_decode_workspace &&
+                (!flush_short || n_flush_rows > small_tokens(n_seqs_reserve())))) {
+            if (!(flush_short ? sched_reserve_for_batch(n_flush_rows, false, false, false, (uint32_t) reqs.size(), 0, max_flush)
+                              : sched_reserve_for_batch(0, false, false, true))) {
                 return -2;
             }
         } else if (small_seqs_grow((uint32_t) reqs.size())) {
@@ -6101,7 +6163,9 @@ int llama_context::decode(const llama_batch_ext & batch_inp, bool startup_probe)
 
     // Branch 1: CED ENC_ONLY deferred prefill (no outputs requested in this batch)
     if (ced_eligible && n_outputs_all == 0) {
-        if (!sched_reserve_for_batch(n_tokens_all, batch_inp.n_embd > 0, startup_probe, true, n_seqs_all, n_new_tokens_all)) {
+        // on the prompt workspace, unless it is a short batch that runs with the tier (short_batch)
+        const bool enc_large = any_seq_replay || !short_batch(n_tokens_all, batch_inp.n_embd > 0);
+        if (!sched_reserve_for_batch(n_tokens_all, batch_inp.n_embd > 0, startup_probe, enc_large, n_seqs_all, n_new_tokens_all)) {
             return -2;
         }
         if (t_compute_start_us == 0) {
@@ -6155,7 +6219,9 @@ int llama_context::decode(const llama_batch_ext & batch_inp, bool startup_probe)
                 }
             }
         }
-        const bool force_large = any_seq_replay || (sched_decode_workspace > 0 && n_flush_max > sched_decode_workspace);
+        // a short flush runs in the small workspace with the tier (short_batch), a longer one in the large workspace
+        const bool force_large = any_seq_replay || (sched_decode_workspace > 0 && n_flush_max > sched_decode_workspace &&
+            !short_batch(n_flush_max*std::max(1u, n_seqs_all), batch_inp.n_embd > 0));
         if (!sched_reserve_for_batch(n_tokens_all, batch_inp.n_embd > 0, startup_probe, force_large, n_seqs_all, n_new_tokens_all)) {
             return -2;
         }
@@ -7267,7 +7333,7 @@ void llama_context::moe_hot_fit(const std::vector<size_t> & need, uint32_t n_cel
     if (!log.empty()) {
         // the complete layers of a tier in the graphs of the target may have changed
         hc->sched_need_reserve = hc->sched_need_reserve || hc != this;
-        LLAMA_LOG_INFO("moe_hot: the %s workspace takes%s of the tier\n", hc == this ? "prompt" : log_name(), log.c_str());
+        LLAMA_LOG_INFO("moe_hot: the %s workspace takes%s of the tier\n", hc != this ? log_name() : sched_workspace_small ? "decode" : "prompt", log.c_str());
     }
 }
 

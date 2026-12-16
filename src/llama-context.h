@@ -357,6 +357,17 @@ private:
     uint32_t sched_large_seqs = 1;
     // grow the small workspace to n_seqs sequences, true if it needs a reservation (the GPU tier is rebuilt)
     bool small_seqs_grow(uint32_t n_seqs);
+    // a batch of n_rows that the MoE stream computes on its CPU path while a kept GPU tier is in place
+    // (LLAMA_MOE_HOT_PREFILL): it runs in the small workspace, grown for it, and computes with the tier as decode does
+    // (a short prompt, a short CED decoder flush)
+    bool short_batch(uint32_t n_rows, bool media) const;
+    // the tokens the small workspace holds for short batches, beyond LLAMA_DECODE_WORKSPACE per sequence: grown on
+    // demand, back to 0 at workspace_shrink
+    uint32_t sched_small_tokens = 0;
+    // the tokens of the small workspace for n_seqs sequences
+    uint32_t small_tokens(uint32_t n_seqs) const;
+    // grow the small workspace to n_rows tokens, true if it needs a reservation (the tier gives back what it needs)
+    bool small_tokens_grow(uint32_t n_rows);
 
     // ubatch_auto: the largest ubatch from n_min to ubatch_max whose compute buffers fit in the free device memory,
     // for the graphs of mctx (see ubatch_cells); n_min if none fits
