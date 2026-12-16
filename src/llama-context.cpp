@@ -1968,6 +1968,8 @@ void llama_context::sched_reserve() {
                     std::lock_guard<std::mutex> lk(mon_hot_mtx);
                     moe_hot.reset();
                 }
+                ubatch_cache_epoch++;
+                ubatch_query_cache.clear();
                 LLAMA_LOG_INFO("moe_hot: released\n");
             }
             moe_hot_drop = false;
@@ -7334,6 +7336,9 @@ void llama_context::moe_hot_free(const char * why) {
         std::lock_guard<std::mutex> lk(mon_hot_mtx);
         moe_hot.reset();
     }
+    // the ubatch sizes the server was told were measured with the tier in place
+    ubatch_cache_epoch++;
+    ubatch_query_cache.clear();
     LLAMA_LOG_INFO("moe_hot: released: %s\n", why);
 }
 
