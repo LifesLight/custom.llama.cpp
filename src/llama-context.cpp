@@ -7208,6 +7208,27 @@ void llama_context::ubatch_sizes(const llama_memory_context_i * mctx, uint32_t n
     ubatch_add_cuda_scratch(gf, sizes);
 }
 
+const std::vector<size_t> & llama_context::follower_workspace(uint32_t n_cells) {
+    const uint32_t n_seqs = n_seqs_reserve();
+    const uint32_t n_ub   = std::min(cparams.n_ctx, cparams.n_ubatch);
+    const uint64_t key    = ((uint64_t) n_ub << 40) ^ ((uint64_t) n_seqs << 32) ^ n_cells;
+    auto it = follower_ws_cache.find(key);
+    if (it == follower_ws_cache.end()) {
+        std::vector<size_t> sz(backend_ptrs.size(), 0);
+        if (memory && sched) {
+            llama_measure_guard guard(sched, backend_ptrs, sched_need_reserve);
+            llama_memory_reserve_streams_scope streams_scope(n_seqs < cparams.n_seq_max ? n_seqs : 0);
+            llama_memory_reserve_scope scope(n_cells);
+            const auto mctx = memory->init_full();
+            if (mctx) {
+                ubatch_sizes(mctx.get(), n_seqs, n_ub, sz);
+            }
+        }
+        it = follower_ws_cache.emplace(key, std::move(sz)).first;
+    }
+    return it->second;
+}
+
 void llama_context::moe_hot_fit(const std::vector<size_t> & need, uint32_t n_cells) {
     ubatch_hot_free = false;
     llama_context * hc = hot_ctx();
@@ -7465,6 +7486,7 @@ std::vector<int64_t> llama_context::ubatch_budget(uint32_t n_cells, uint32_t n_s
     if (kv_grow_step > 0 && memory) {
         const uint64_t cap = memory->get_cap();
         std::map<ggml_backend_buffer_type_t, int64_t> kv;
+        uint64_t plan_cells = 0; // the cells per stream mapped for the batch
         if (cparams.n_seq_max > 1 && memory->seq_stream(0) >= 0) {
             // the streams outside the batch get the caps kv_grow() sets before the reservation: the cells they use, an
             // empty one is unmapped with its recurrent state (the idle slots just moved to the disk cache: their memory
@@ -7486,6 +7508,7 @@ std::vector<int64_t> llama_context::ubatch_budget(uint32_t n_cells, uint32_t n_s
                 d_seqs  += (int64_t) (want > 0) - (int64_t) (cur > 0);
             }
             d_cells += (int64_t) std::max<uint64_t>(per*ns, cap_in) - (int64_t) cap_in;
+            plan_cells = per;
             std::map<ggml_backend_buffer_type_t, size_t> cell_bytes;
             memory->get_cell_bytes(cell_bytes);
             for (const auto * follower : kv_followers) {
@@ -7502,12 +7525,33 @@ std::vector<int64_t> llama_context::ubatch_budget(uint32_t n_cells, uint32_t n_s
         } else {
             const uint64_t need = std::min<uint64_t>(cparams.n_ctx_seq, GGML_PAD((uint64_t) n_cells + kv_grow_ahead, (uint64_t) kv_grow_step));
             kv = kv_bytes(cap, need);
+            plan_cells = need;
         }
         for (size_t i = 0; i < backend_ptrs.size(); ++i) {
             const auto it = kv.find(ggml_backend_dev_buffer_type(ggml_backend_get_device(backend_ptrs[i])));
             if (it != kv.end() && budget[i] != INT64_MAX) {
                 // with the chunks that the tensors start and end in
                 budget[i] -= it->second + 32*1024*1024;
+            }
+        }
+        // a follower's graphs attend to all its mapped cells (the MTP draft of GLM: +16.6 MiB per 8192 cells), it
+        // reserves them again once the cells are mapped: its growth over what it holds now
+        for (auto * follower : kv_followers) {
+            if (follower->sched_res_cap == 0 || plan_cells <= follower->sched_res_cap || !follower->sched) {
+                continue;
+            }
+            std::vector<size_t> held;
+            for (auto * b : follower->backend_ptrs) {
+                held.push_back(ggml_backend_sched_get_buffer_size(follower->sched.get(), b));
+            }
+            const std::vector<size_t> & ws = follower->follower_workspace((uint32_t) plan_cells);
+            for (size_t j = 0; j < follower->backend_ptrs.size() && j < ws.size(); ++j) {
+                ggml_backend_dev_t dev = ggml_backend_get_device(follower->backend_ptrs[j]);
+                for (size_t i = 0; i < backend_ptrs.size(); ++i) {
+                    if (ggml_backend_get_device(backend_ptrs[i]) == dev && budget[i] != INT64_MAX && ws[j] > held[j]) {
+                        budget[i] -= (int64_t) (ws[j] - held[j]);
+                    }
+                }
             }
         }
     }

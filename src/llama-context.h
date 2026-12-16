@@ -372,6 +372,10 @@ private:
     // ubatch_auto: compute buffer sizes per backend of the prompt graph of n_ubatch tokens, without allocating them
     void ubatch_sizes(const llama_memory_context_i * mctx, uint32_t n_seqs, uint32_t n_ubatch, std::vector<size_t> & sizes);
     void ubatch_add_cuda_scratch(ggml_cgraph * gf, std::vector<size_t> & out_sizes) const;
+    // a kv follower: the compute buffers per backend of its graphs attending to n_cells mapped cells (a size-only
+    // measurement, cached per cell count): the lead counts their growth over what the follower holds in its budget
+    const std::vector<size_t> & follower_workspace(uint32_t n_cells);
+    std::map<uint64_t, std::vector<size_t>> follower_ws_cache;
     // a prompt keeps the GPU tier: the tier gives back what the compute buffers of the selected ubatch (need, per
     // backend) take beyond the budget without it, with the KV cells of n_cells (the cells mapped later take memory of
     // the tier then, moe_hot_room); released if it cannot
