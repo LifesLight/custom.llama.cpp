@@ -919,6 +919,7 @@ struct llm_graph_params {
     const llama_moe_cache        * moe_cache;
     const llama_moe_stream       * moe_stream;
     const llama_moe_hot          * moe_hot;
+    bool                           moe_hot_prompt; // a prompt keeps the tier: it computes only the complete layers
 
     ggml_tensor * layer_inp_dev = nullptr; // own layer input device buffer (write)
     ggml_tensor * layer_inp_src = nullptr; // ctx_other's layer input device buffer (read)
@@ -1209,6 +1210,7 @@ struct llm_graph_context {
     const llama_moe_cache        * moe_cache;
     const llama_moe_stream       * moe_stream;
     const llama_moe_hot          * moe_hot;
+    const bool                     moe_hot_prompt;
 
     const llama_hadamard * hdmd;
 

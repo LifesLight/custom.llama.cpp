@@ -3,6 +3,7 @@
 #include "llama-model.h"
 #include "llama-impl.h"
 
+#include "ggml-alloc.h"
 #include "ggml-cpp.h"
 
 #include <algorithm>
@@ -15,6 +16,7 @@
 #include <deque>
 #include <map>
 #include <mutex>
+#include <set>
 #include <stdexcept>
 #include <string>
 #include <thread>
@@ -37,6 +39,7 @@ struct llama_moe_hot::impl {
         std::vector<const ggml_tensor *> refs; // the tensors of the first layer with the layout, per bank
         std::vector<ggml_tensor *>       banks;
         int32_t n_slots = 0;
+        int32_t n_live  = 0; // the slots [0, n_live) are mapped (shrink gives back the others of a sparse buffer)
 
         std::vector<std::pair<int32_t, int32_t>> owner; // [n_slots] (il, expert), il = -1 if empty
         std::vector<uint8_t>                     busy;  // [n_slots] a transfer uses the slot
@@ -58,6 +61,7 @@ struct llama_moe_hot::impl {
         int32_t  vil = -1, ve = -1; // the expert in the slot, admitted to RAM before the slot is written
         size_t   bytes = 0;       // of the experts moved, for the window of the transfers in progress
         bool     seed  = false;
+        bool     regrow = false;
         stage    st    = PENDING;
 
         llama_moe_stream::hold_t                   hold;   // the RAM slot the upload reads from
@@ -78,6 +82,7 @@ struct llama_moe_hot::impl {
 
         ggml_context_ptr        ctx;
         ggml_backend_buffer_ptr buffer;
+        bool                    sparse = false; // the buffer maps the live slots only (shrinkable)
 
         std::unordered_map<const ggml_tensor *, ggml_tensor *> bindings; // expert tensor of the model -> bank
 
@@ -111,6 +116,7 @@ struct llama_moe_hot::impl {
         std::vector<uint8_t> branch;   // [n_devices] the graph has a GPU branch for the layer on the device
         std::vector<group *> group_of; // [n_devices] the group of its layout, nullptr if none
         bool                 full = false; // all the experts are in the tier
+        bool                 was_full = false; // complete before a shrink took experts: regrow completes it first
 
         // the slots of the device for its experts (-1 for the others) on the device, for the complete layers:
         // [1, n_expert] I32, nullptr without a group. written from the compute stream when they change
@@ -151,6 +157,9 @@ struct llama_moe_hot::impl {
     // seeding
     size_t  n_seed = 0, n_seeded = 0, seed_file_bytes = 0;
     int64_t t_seed_start = 0;
+    bool    shrinkable = false;
+    size_t  n_regrow = 0, n_regrown = 0;
+    int64_t t_regrow_start = 0;
 
     // statistics: cumulative, at the last report, at the start of the batch
     uint64_t tokens = 0, routes = 0, bytes = 0, ram_hits = 0;
@@ -209,6 +218,7 @@ struct llama_moe_hot::impl {
         stream(stream), layers(model.layers.size()), update_interval(params.update_interval), update_bytes(params.update_bytes),
         inflight_cap(params.inflight_bytes), verify(params.verify), spill(params.spill), whole_layers(params.layers) {
         t_seed_start = ggml_time_us();
+        shrinkable   = params.shrinkable;
 
         for (ggml_backend_t backend : backends) {
             ggml_backend_dev_t dev = ggml_backend_get_device(backend);
@@ -453,7 +463,15 @@ struct llama_moe_hot::impl {
                     l.map[id] = ggml_new_tensor_2d(d.ctx.get(), GGML_TYPE_I32, 1, (int64_t) l.owner.size());
                 }
             }
-            d.buffer.reset(ggml_backend_alloc_ctx_tensors_from_buft(d.ctx.get(), ggml_backend_get_default_buffer_type(d.backend)));
+            for (auto & [key, g] : d.groups) {
+                g.n_live = g.n_slots;
+            }
+            if (shrinkable) {
+                alloc_sparse(d);
+            }
+            if (!d.buffer) {
+                d.buffer.reset(ggml_backend_alloc_ctx_tensors_from_buft(d.ctx.get(), ggml_backend_get_default_buffer_type(d.backend)));
+            }
             if (!d.buffer) {
                 throw std::runtime_error("moe_hot: device allocation failed");
             }
@@ -462,7 +480,9 @@ struct llama_moe_hot::impl {
                 throw std::runtime_error("moe_hot: allocation exceeded the budget");
             }
             ggml_backend_buffer_set_usage(d.buffer.get(), GGML_BACKEND_BUFFER_USAGE_WEIGHTS);
-            ggml_backend_buffer_clear(d.buffer.get(), 0);
+            if (!d.sparse) {
+                ggml_backend_buffer_clear(d.buffer.get(), 0); // mapping zeroes a sparse buffer
+            }
             for (auto & l : layers) {
                 if (!l.map.empty() && l.map[id]) {
                     ggml_backend_tensor_memset(l.map[id], 0xFF, 0, ggml_nbytes(l.map[id])); // -1: no expert
@@ -548,6 +568,301 @@ struct llama_moe_hot::impl {
         }
         LLAMA_LOG_INFO("moe_hot: seeding %zu experts in the background (%.0f MiB from the model file), %d complete layers, planned in %.0f ms\n",
                 n_seed, seed_file_bytes/MiB, n_whole, (ggml_time_us() - t_seed_start)/1000.0);
+    }
+
+    //
+    // sparse banks (shrink, regrow)
+    //
+
+    static void * sparse_fn(ggml_backend_buffer_type_t buft, const char * name) {
+        ggml_backend_dev_t dev = ggml_backend_buft_get_device(buft);
+        ggml_backend_reg_t reg = dev ? ggml_backend_dev_backend_reg(dev) : nullptr;
+        return reg ? ggml_backend_reg_get_proc_address(reg, name) : nullptr;
+    }
+
+    // the tensors of the device in a sparse buffer, all mapped; d.buffer stays empty if the backend has none
+    void alloc_sparse(device & d) {
+        ggml_backend_buffer_type_t buft = ggml_backend_get_default_buffer_type(d.backend);
+        auto alloc = (ggml_backend_cuda_buffer_sparse_alloc_t) sparse_fn(buft, "ggml_backend_cuda_buffer_sparse_alloc");
+        if (!alloc) {
+            return;
+        }
+        const size_t size = ggml_backend_alloc_ctx_tensors_from_buft_size(d.ctx.get(), buft);
+        ggml_backend_buffer_ptr buf(size > 0 ? alloc(buft, size) : nullptr);
+        if (!buf) {
+            return;
+        }
+        ggml_tallocr talloc = ggml_tallocr_new(buf.get());
+        for (ggml_tensor * t = ggml_get_first_tensor(d.ctx.get()); t != nullptr; t = ggml_get_next_tensor(d.ctx.get(), t)) {
+            if (ggml_tallocr_alloc(&talloc, t) != GGML_STATUS_SUCCESS) {
+                throw std::runtime_error("moe_hot: sparse allocation failed");
+            }
+        }
+        d.buffer = std::move(buf);
+        d.sparse = true;
+        if (!commit(d)) {
+            d.buffer.reset();
+            d.sparse = false;
+            for (ggml_tensor * t = ggml_get_first_tensor(d.ctx.get()); t != nullptr; t = ggml_get_next_tensor(d.ctx.get(), t)) {
+                t->data   = nullptr;
+                t->buffer = nullptr;
+            }
+        }
+    }
+
+    // map the live slots of the banks (and the padding expert after the last slot), the maps of the layers
+    bool commit(device & d) {
+        if (!d.sparse) {
+            return true;
+        }
+        auto fn = (ggml_backend_cuda_buffer_sparse_commit_t) sparse_fn(ggml_backend_buffer_get_type(d.buffer.get()),
+                "ggml_backend_cuda_buffer_sparse_commit");
+        if (!fn) {
+            return false;
+        }
+        const char * base = (const char *) ggml_backend_buffer_get_base(d.buffer.get());
+        std::vector<size_t> ranges;
+        std::set<const ggml_tensor *> banks;
+        for (const auto & [key, g] : d.groups) {
+            for (const ggml_tensor * b : g.banks) {
+                const size_t off = (const char *) b->data - base;
+                const size_t pad = (size_t) g.n_slots*b->nb[2];
+                ranges.push_back(off);
+                ranges.push_back((size_t) g.n_live*b->nb[2]);
+                ranges.push_back(off + pad);
+                ranges.push_back(ggml_nbytes(b) - pad);
+                banks.insert(b);
+            }
+        }
+        for (ggml_tensor * t = ggml_get_first_tensor(d.ctx.get()); t != nullptr; t = ggml_get_next_tensor(d.ctx.get(), t)) {
+            if (!banks.count(t)) {
+                ranges.push_back((const char *) t->data - base);
+                ranges.push_back(ggml_nbytes(t));
+            }
+        }
+        return fn(d.buffer.get(), ranges.data(), ranges.size()/2);
+    }
+
+    static size_t committed(const device & d) {
+        if (!d.buffer) {
+            return 0;
+        }
+        if (!d.sparse) {
+            return ggml_backend_buffer_get_size(d.buffer.get());
+        }
+        auto fn = (ggml_backend_cuda_buffer_sparse_committed_t) sparse_fn(ggml_backend_buffer_get_type(d.buffer.get()),
+                "ggml_backend_cuda_buffer_sparse_committed");
+        return fn ? fn(d.buffer.get()) : ggml_backend_buffer_get_size(d.buffer.get());
+    }
+
+    static size_t slot_bytes(const group & g) {
+        size_t n = 0;
+        for (const ggml_tensor * b : g.banks) {
+            n += b->nb[2];
+        }
+        return n;
+    }
+
+    // give back at least want bytes of the device: the last live slot of the group whose last slot is worth the
+    // least goes first (empty, then by usage, the experts of complete layers last), until the unmapped chunks add up
+    size_t shrink(ggml_backend_dev_t dev, size_t want) {
+        drain();
+        size_t freed = 0;
+        bool   any   = false;
+        for (size_t id = 0; id < devices.size(); ++id) {
+            auto & d = devices[id];
+            if (d.dev != dev || !d.sparse || want == 0) {
+                continue;
+            }
+            std::vector<std::vector<double>> usage(layers.size());
+            for (size_t il = 0; il < layers.size(); ++il) {
+                if (!layers[il].owner.empty()) {
+                    usage[il] = stream.usage((int) il);
+                    usage[il].resize(layers[il].owner.size(), 0.0);
+                }
+            }
+            auto value = [&](const group & g) -> std::pair<int, double> {
+                const auto [il, e] = g.owner[g.n_live - 1];
+                if (il < 0) {
+                    return { -1, 0.0 };
+                }
+                return { layers[il].full ? 1 : 0, usage[il][e] };
+            };
+            const size_t before = committed(d);
+            size_t slack = 0;
+            for (const auto & [key, g] : d.groups) {
+                slack += g.banks.size()*2*1024*1024; // a partly live chunk at the end of each bank stays mapped
+            }
+            while (freed < want) {
+                size_t cut = 0;
+                const size_t target = want - freed + slack;
+                while (cut < target) {
+                    group * best = nullptr;
+                    std::pair<int, double> best_v;
+                    for (auto & [key, g] : d.groups) {
+                        if (g.n_live > 0) {
+                            const auto v = value(g);
+                            if (best == nullptr || v < best_v) {
+                                best   = &g;
+                                best_v = v;
+                            }
+                        }
+                    }
+                    if (best == nullptr) {
+                        break;
+                    }
+                    const int32_t s = --best->n_live;
+                    const int32_t il = best->owner[s].first;
+                    if (il >= 0) {
+                        const int32_t e = best->owner[s].second;
+                        layers[il].was_full = layers[il].was_full || layers[il].full;
+                        remove((int) id, *best, s);
+                        stream.hot_changed(il, e);
+                        any = true;
+                    }
+                    cut += slot_bytes(*best);
+                }
+                if (cut == 0) {
+                    break;
+                }
+                if (!commit(d)) {
+                    GGML_ABORT("moe_hot: unmapping the banks failed"); // unmapping cannot fail for lack of memory
+                }
+                freed = before - committed(d);
+            }
+            d.used = committed(d);
+        }
+        if (any) {
+            stream.hot_changed();
+        }
+        return freed;
+    }
+
+    // the device takes back up to budget bytes: every group gets the same share of its shrunk slots, the free slots
+    // are then seeded, the missing experts of the layers that were complete first, then by usage
+    size_t regrow(ggml_backend_dev_t dev, size_t budget) {
+        size_t taken = 0;
+        for (size_t id = 0; id < devices.size(); ++id) {
+            auto & d = devices[id];
+            if (d.dev != dev || !d.sparse) {
+                continue;
+            }
+            size_t missing = 0;
+            for (const auto & [key, g] : d.groups) {
+                missing += (size_t) (g.n_slots - g.n_live)*slot_bytes(g);
+            }
+            if (missing == 0) {
+                continue;
+            }
+            const size_t before = committed(d);
+            std::map<group *, int32_t> old_live;
+            for (auto & [key, g] : d.groups) {
+                old_live[&g] = g.n_live;
+            }
+            bool ok = false;
+            for (double f = std::min(1.0, (double) budget/missing); f > 0.01 && !ok; f /= 2) {
+                for (auto & [key, g] : d.groups) {
+                    g.n_live = old_live[&g] + (int32_t) (f*(g.n_slots - old_live[&g]));
+                }
+                ok = commit(d);
+                if (!ok) {
+                    for (auto & [key, g] : d.groups) {
+                        g.n_live = old_live[&g];
+                    }
+                }
+            }
+            if (!ok) {
+                continue;
+            }
+            d.used = committed(d);
+            taken += d.used - before;
+            seed_free(id);
+        }
+        return taken;
+    }
+
+    // transfers into the empty live slots of the device
+    void seed_free(size_t id) {
+        auto & d = devices[id];
+        std::vector<std::vector<double>> usage(layers.size());
+        for (size_t il = 0; il < layers.size(); ++il) {
+            if (!layers[il].owner.empty()) {
+                usage[il] = stream.usage((int) il);
+                usage[il].resize(layers[il].owner.size(), 0.0);
+            }
+        }
+        struct cand {
+            int     rank; // 1: a layer that was complete
+            double  usage;
+            int32_t il;
+            int32_t e;
+        };
+        std::vector<cand> cands;
+        for (size_t il = 0; il < layers.size(); ++il) {
+            auto & l = layers[il];
+            if (l.key.empty() || l.group_of[id] == nullptr || (!spill && l.home_dev != (int) id)) {
+                continue;
+            }
+            for (size_t e = 0; e < l.owner.size(); ++e) {
+                if (l.owner[e] < 0 && !l.moving[e] && (l.was_full || usage[il][e] > 0.0 || stream.cached((int) il, (int) e))) {
+                    cands.push_back({ l.was_full ? 1 : 0, usage[il][e], (int32_t) il, (int32_t) e });
+                }
+            }
+            l.was_full = false;
+        }
+        std::stable_sort(cands.begin(), cands.end(), [](const cand & a, const cand & b) {
+            return a.rank != b.rank ? a.rank > b.rank : a.usage > b.usage;
+        });
+        std::map<group *, std::vector<int32_t>> free_slots;
+        for (auto & [key, g] : d.groups) {
+            auto & v = free_slots[&g];
+            for (int32_t s = g.n_live - 1; s >= 0; --s) {
+                if (g.owner[s].first < 0 && !g.busy[s]) {
+                    v.push_back(s); // taken from the back: the lowest slots first
+                }
+            }
+        }
+        size_t n = 0;
+        for (const auto & c : cands) {
+            auto & l = layers[c.il];
+            group * g = l.group_of[id];
+            auto & v = free_slots[g];
+            if (v.empty()) {
+                continue;
+            }
+            auto * t = new transfer;
+            t->device = (int) id;
+            t->g      = g;
+            t->slot   = v.back();
+            t->il     = c.il;
+            t->e      = c.e;
+            t->bytes  = l.bytes;
+            t->regrow = true;
+            v.pop_back();
+            g->busy[t->slot] = 1;
+            l.moving[c.e] = 1;
+            pending.push_back(t);
+            n++;
+        }
+        if (n > 0) {
+            if (n_regrown == n_regrow) {
+                n_regrow = n_regrown = 0;
+                t_regrow_start = ggml_time_us();
+            }
+            n_regrow += n;
+        }
+    }
+
+    size_t shrunk_bytes(ggml_backend_dev_t dev) const {
+        size_t n = 0;
+        for (const auto & d : devices) {
+            if (d.dev == dev && d.sparse) {
+                for (const auto & [key, g] : d.groups) {
+                    n += (size_t) (g.n_slots - g.n_live)*slot_bytes(g);
+                }
+            }
+        }
+        return n;
     }
 
     void stop_threads() {
@@ -878,8 +1193,12 @@ struct llama_moe_hot::impl {
                 case UPLOADED: {
                     changed |= insert(t->device, *t->g, t->slot, t->il, t->e);
                     stream.hot_changed(t->il, t->e);
-                    promotions += !t->seed;
+                    promotions += !t->seed && !t->regrow;
                     n_seeded   += t->seed;
+                    n_regrown  += t->regrow;
+                    if (t->regrow && n_regrown == n_regrow) {
+                        LLAMA_LOG_INFO("moe_hot: regrew %zu experts in %.0f ms\n", n_regrow, (ggml_time_us() - t_regrow_start)/1000.0);
+                    }
                     published = true;
                     if (t->seed && n_seeded == n_seed) {
                         LLAMA_LOG_INFO("moe_hot: seeded %zu experts in %.0f ms\n", n_seed, (ggml_time_us() - t_seed_start)/1000.0);
@@ -960,6 +1279,7 @@ struct llama_moe_hot::impl {
         for (auto * t : pending) {
             t->g->busy[t->slot] = 0;
             layers[t->il].moving[t->e] = 0;
+            n_regrow -= t->regrow;
             delete t;
         }
         pending.clear();
@@ -1023,7 +1343,7 @@ struct llama_moe_hot::impl {
             for (auto & [key, g] : d.groups) {
                 g.victims.clear();
                 g.next = 0;
-                for (int32_t s = 0; s < g.n_slots; ++s) {
+                for (int32_t s = 0; s < g.n_live; ++s) {
                     if (g.busy[s]) {
                         continue;
                     }
@@ -1251,11 +1571,51 @@ void llama_moe_hot::totals(uint64_t (&v)[7]) const {
 size_t llama_moe_hot::device_bytes(ggml_backend_dev_t dev) const {
     size_t total = 0;
     for (const auto & d : pimpl->devices) {
-        if (d.dev == dev && d.buffer) {
-            total += ggml_backend_buffer_get_size(d.buffer.get());
+        if (d.dev == dev) {
+            total += impl::committed(d);
         }
     }
     return total;
+}
+
+size_t llama_moe_hot::shrink(ggml_backend_dev_t dev, size_t bytes) {
+    return pimpl->shrink(dev, bytes);
+}
+
+size_t llama_moe_hot::regrow(ggml_backend_dev_t dev, size_t bytes) {
+    return pimpl->regrow(dev, bytes);
+}
+
+size_t llama_moe_hot::shrunk_bytes(ggml_backend_dev_t dev) const {
+    return pimpl->shrunk_bytes(dev);
+}
+
+bool llama_moe_hot::holds(int il, int64_t e, ggml_backend_dev_t dev) const {
+    const auto & p = *pimpl;
+    if (il < 0 || il >= (int) p.layers.size()) {
+        return false;
+    }
+    const auto & l = p.layers[il];
+    if (e < 0 || e >= (int64_t) l.owner.size() || l.owner[e] < 0 || l.moving[e] || p.devices[l.owner[e]].dev != dev) {
+        return false;
+    }
+    const impl::group * g = l.group_of[l.owner[e]];
+    return g != nullptr && l.slot[e] < g->n_live && !g->busy[l.slot[e]];
+}
+
+bool llama_moe_hot::source(const ggml_tensor * w, int il, int64_t e, ggml_backend_dev_t dev, ggml_tensor ** bank, size_t * offs) const {
+    if (!holds(il, e, dev)) {
+        return false;
+    }
+    const auto & l = pimpl->layers[il];
+    const auto & d = pimpl->devices[l.owner[e]];
+    const auto it = d.bindings.find(w);
+    if (it == d.bindings.end()) {
+        return false;
+    }
+    *bank = it->second;
+    *offs = (size_t) l.slot[e]*it->second->nb[2];
+    return true;
 }
 
 void llama_moe_hot::update(llama_moe_stream & stream) {

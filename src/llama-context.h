@@ -372,6 +372,18 @@ private:
     // ubatch_auto: compute buffer sizes per backend of the prompt graph of n_ubatch tokens, without allocating them
     void ubatch_sizes(const llama_memory_context_i * mctx, uint32_t n_seqs, uint32_t n_ubatch, std::vector<size_t> & sizes);
     void ubatch_add_cuda_scratch(ggml_cgraph * gf, std::vector<size_t> & out_sizes) const;
+    // a prompt keeps the GPU tier: the tier gives back what the compute buffers of the selected ubatch (need, per
+    // backend) take beyond the budget without it, with the KV cells of n_cells (the cells mapped later take memory of
+    // the tier then, moe_hot_room); released if it cannot
+    void moe_hot_fit(const std::vector<size_t> & need, uint32_t n_cells);
+    // the shrunk GPU tier takes back the free memory of its devices (above its headroom)
+    void moe_hot_regrow();
+    // the tier gives back the memory the cells about to be mapped need (kv, per buffer type) above the free memory
+    void moe_hot_room(const std::map<ggml_backend_buffer_type_t, int64_t> & kv);
+    void moe_hot_free(const char * why);
+    // the context whose shrinkable GPU tier the memory of this one may take: its own, or the one of the target that
+    // it follows (kv_lead, the MTP draft); nullptr if none
+    llama_context * hot_ctx();
     // ctx_parent if the scheduler can allocate its graphs in the compute buffers of the parent, see ggml_backend_sched_new_child
     llama_context * sched_shared_parent() const;
 
@@ -393,7 +405,8 @@ private:
     size_t state_read_data (llama_io_read_i  & io);
 
     size_t state_seq_write_data(llama_io_write_i & io, llama_seq_id seq_id, llama_state_seq_flags flags);
-    size_t state_seq_read_data (llama_io_read_i  & io, llama_seq_id seq_id, llama_state_seq_flags flags);
+    // n_state: the bytes of the state if known (a shrinkable GPU tier gives back the memory of its cells)
+    size_t state_seq_read_data (llama_io_read_i  & io, llama_seq_id seq_id, llama_state_seq_flags flags, size_t n_state = 0);
 
     //
     // members
@@ -440,6 +453,8 @@ private:
     bool moe_hot_enabled   = false;
     bool moe_hot_attempted = false; // in this phase: not rebuilt after a failure
     bool moe_hot_drop      = false; // released with the next workspace
+    bool moe_hot_graph     = false; // the graphs compute with the tier (else a prompt keeps it, LLAMA_MOE_HOT_PREFILL)
+    bool ubatch_hot_free   = false; // the ubatch of this reservation is selected as if the kept tier were released
     uint32_t moe_hot_n_small = 0;   // small batches in a row, up to 2
 
     // decode output (2-dimensional array: [n_outputs][n_vocab])

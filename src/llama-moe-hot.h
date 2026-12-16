@@ -19,6 +19,7 @@ struct llama_moe_hot_params {
     bool     spill;           // an expert can be on another GPU than its layer (else only on the GPU of its layer)
     bool     layers;          // whole layers first: a layer with all its experts in the tier runs without the CPU
     size_t   max_bytes;       // the most bytes of banks on a GPU, 0 = no limit
+    bool     shrinkable;      // the banks can give back memory (sparse device buffers): shrink, regrow
 };
 
 // a GPU tier for the experts of the MoE stream during decode: the most used streamed experts are executed from
@@ -87,6 +88,20 @@ public:
     // file to RAM, experts seeded, the part of the RAM to GPU bytes that the seeding moved
     void totals(uint64_t (&v)[7]) const;
     size_t device_bytes(ggml_backend_dev_t dev) const;
+
+    // a prompt keeps the tier: the banks give back at least bytes of the device (the least used slots, the complete
+    // layers last), drained first. returns the bytes given back, 0 if the banks cannot shrink. a change of the
+    // complete layers is reported by the next tick
+    size_t shrink(ggml_backend_dev_t dev, size_t bytes);
+    // the banks shrunk on the device take back up to bytes, the freed slots are seeded in the background (the layers
+    // that were complete first). returns the bytes taken
+    size_t regrow(ggml_backend_dev_t dev, size_t bytes);
+    // the bytes the banks gave back on the device
+    size_t shrunk_bytes(ggml_backend_dev_t dev) const;
+    // the bank and the offset of expert e of the expert tensor w of layer il, if the device holds it (between drains)
+    bool source(const ggml_tensor * w, int il, int64_t e, ggml_backend_dev_t dev, ggml_tensor ** bank, size_t * offs) const;
+    // the device holds expert e of layer il, source() finds it (between drains)
+    bool holds(int il, int64_t e, ggml_backend_dev_t dev) const;
 
 private:
     struct impl;

@@ -1990,6 +1990,7 @@ llm_graph_context::llm_graph_context(const llm_graph_params & params) :
     moe_cache        (params.moe_cache),
     moe_stream       (params.moe_stream),
     moe_hot          (params.moe_hot),
+    moe_hot_prompt   (params.moe_hot_prompt),
     hdmd             (model.hdmd.rot.empty() ? nullptr : &model.hdmd),
     layer_inp_dev    (params.layer_inp_dev),
     layer_inp_src    (params.layer_inp_src),
@@ -2897,8 +2898,10 @@ ggml_tensor * llm_graph_context::build_moe_ffn(
     // prefetch), its devices find the slots of the selected experts in their own maps
     // the experts of this call must be the ones of the tier: a layer can have other experts (e.g. the chunk experts of
     // grovemoe), which are not streamed
+    // a prompt that keeps the tier computes its complete layers from it, the others with the experts of the stream;
+    // a batch that the stream computes on the CPU stays there (the numerics of the prompt do not depend on the tier)
     bool hot_full = moe_stream != nullptr && moe_cache == nullptr && moe_hot != nullptr && moe_hot->complete(il) &&
-        moe_stream->cpu_path(il, n_tokens);
+        moe_hot_prompt != moe_stream->cpu_path(il, n_tokens);
     for (int device = 0; hot_full && device < moe_hot->n_devices(); ++device) {
         if (moe_hot->n_held(il, device) > 0) {
             for (ggml_tensor * w : { up_exps, gate_exps, down_exps, gate_up_exps }) {
@@ -2970,7 +2973,7 @@ ggml_tensor * llm_graph_context::build_moe_ffn(
 
     // the experts of the GPU tier are computed on their devices below, the slot op of the stream gives them zero
     // rows on the CPU
-    const bool hot = slots != nullptr && moe_cache == nullptr && moe_hot != nullptr && moe_hot->has_layer(il);
+    const bool hot = slots != nullptr && moe_cache == nullptr && moe_hot != nullptr && moe_hot->has_layer(il) && !moe_hot_prompt;
 
     cur = ggml_reshape_3d(ctx0, cur, n_embd, 1, n_tokens);
 
@@ -3287,9 +3290,11 @@ ggml_tensor * llm_graph_context::build_moe_ffn(
         ggml_tensor * routes = nullptr;
         if (hot_full) {
             routes = ggml_cont(ctx0, selected_experts);
-            ggml_set_output(routes);
+            if (!moe_hot_prompt) {
+                ggml_set_output(routes);
+                res->t_hot_routes.emplace_back(il, routes);
+            }
             ggml_build_forward_expand(gf, routes);
-            res->t_hot_routes.emplace_back(il, routes);
         }
         for (int device = 0; device < n_dev; ++device) {
             if (hot_full) {

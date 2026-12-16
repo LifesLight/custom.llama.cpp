@@ -330,6 +330,7 @@ struct llama_moe_stream::impl {
 
     // the GPU expert tier: its experts bypass the cache (the routing of the CPU path is still observed)
     llama_moe_hot *      hot_observer = nullptr;
+    llama_moe_hot *      hot_source   = nullptr; // a prompt keeps the tier: its batches on the GPU copy from it
     // [pool][slot] the slot is held: a GPU tier transfer uploads from it, it is not evicted. set between graphs,
     // cleared by the thread of the transfer
     std::vector<std::unique_ptr<std::atomic<uint8_t>[]>> holds;
@@ -487,6 +488,7 @@ struct llama_moe_stream::impl {
     size_t bytes_read_start = 0;
     size_t bytes_up_slot    = 0;
     size_t bytes_up_res     = 0;
+    size_t bytes_up_hot     = 0; // copied from the banks of the GPU tier
     double t_first   = -1.0;
     double t_stalled = 0.0;
     int    n_misses  = 0;
@@ -527,7 +529,7 @@ struct llama_moe_stream::impl {
         int64_t gpu_graphs = 0, gpu_tokens = 0, gpu_misses = 0, gpu_wasted = 0, gpu_noids = 0;
         int64_t gpu_pf_need = 0, gpu_pf_done = 0, gpu_pf_queue = 0;
         int64_t gpu_fc_sel = 0, gpu_fc_pred = 0, gpu_fc_tp = 0;
-        size_t  gpu_read = 0, gpu_up_slot = 0, gpu_up_res = 0, gpu_vain = 0;
+        size_t  gpu_read = 0, gpu_up_slot = 0, gpu_up_res = 0, gpu_up_hot = 0, gpu_vain = 0;
         double  gpu_time = 0.0, gpu_stalled = 0.0;
     };
     totals tot;  // since the start
@@ -2614,8 +2616,10 @@ struct llama_moe_stream::impl {
     // of this batch, the most predicted first, then the others most used first
     void ranked(const layer & l, std::vector<int32_t> & out) const {
         out.clear();
+        // the experts that the batches copy from the GPU tier are not read ahead
+        ggml_backend_dev_t hot_dev = hot_source ? ggml_backend_get_device(target_backend) : nullptr;
         for (int64_t e = 0; e < l.n_expert; ++e) {
-            if (l.slot_of[e] < 0) {
+            if (l.slot_of[e] < 0 && !(hot_dev && hot_source->holds(l.il, e, hot_dev))) {
                 out.push_back((int32_t) e);
             }
         }
@@ -4443,6 +4447,32 @@ struct llama_moe_stream::impl {
             }
         }
 
+        // the experts the GPU tier holds on the device of the batch are copied from its banks: not read, not uploaded
+        std::vector<std::pair<ggml_tensor *, size_t>> hot_src;
+        std::vector<int32_t> rd_counts;
+        if (hot_source) {
+            ggml_backend_dev_t dev = ggml_backend_get_device(backend);
+            hot_src.assign(ti.n_expert, { nullptr, 0 });
+            bool any = false;
+            for (int64_t e = 0; e < ti.n_expert; ++e) {
+                if (!counts || (*counts)[e] > 0) {
+                    any = hot_source->source(ti.t, l.il, e, dev, &hot_src[e].first, &hot_src[e].second) || any;
+                }
+            }
+            if (!any) {
+                hot_src.clear();
+            } else if (counts) {
+                rd_counts = *counts;
+                for (int64_t e = 0; e < ti.n_expert; ++e) {
+                    if (hot_src[e].first) {
+                        rd_counts[e] = 0;
+                    }
+                }
+            }
+        }
+        const std::vector<int32_t> * rd = rd_counts.empty() ? counts : &rd_counts;
+        auto is_hot = [&](int64_t e) { return !hot_src.empty() && hot_src[e].first != nullptr; };
+
         int s = -1;
         if (l.streamed()) {
             if (t_first < 0.0) {
@@ -4455,7 +4485,7 @@ struct llama_moe_stream::impl {
                 const int s0 = find_slot(t);
                 std::lock_guard<std::mutex> lk(mtx);
                 for (int64_t e = 0; e < l.n_expert; ++e) {
-                    if ((*counts)[e] > 0 && l.slot_of[e] < 0) {
+                    if ((*rd)[e] > 0 && l.slot_of[e] < 0) {
                         pf_need++;
                         if (mon_graph) {
                             (s0 < 0 || slots[s0].state[e] != EXP_PLACED ? mon_demand : mon_used) += es;
@@ -4473,11 +4503,11 @@ struct llama_moe_stream::impl {
 
             s = prepare(t);
 
-            if (counts) {
+            if (rd) {
                 // this tensor and the other tensors of the layer that already have a buffer
                 for (size_t o = 0; o < slots.size(); ++o) {
                     if (slots[o].tensor >= 0 && tensors[slots[o].tensor].layer == ti.layer) {
-                        fill((int) o, *counts);
+                        fill((int) o, *rd);
                     }
                 }
             } else {
@@ -4488,7 +4518,7 @@ struct llama_moe_stream::impl {
             const double t0 = t_now();
             bool ok = true;
             for (int64_t e = 0; e < l.n_expert; ++e) {
-                if (l.slot_of[e] >= 0 || (counts && (*counts)[e] == 0)) {
+                if (l.slot_of[e] >= 0 || (counts && (*counts)[e] == 0) || is_hot(e)) {
                     continue;
                 }
                 ok = wait(slots[s].wg[e]) && ok;
@@ -4505,6 +4535,27 @@ struct llama_moe_stream::impl {
         auto put = [&](size_t off, size_t size, bool padding) {
             while (size > 0) {
                 const int64_t e   = off / es;
+                if (is_hot(e)) {
+                    // the bank slot of the expert on the same device: a copy on the stream of the batch
+                    const size_t n = std::min(size, (e + 1)*es - off);
+                    ggml_tensor src_v = *hot_src[e].first;
+                    ggml_tensor dst_v = *dst;
+                    for (ggml_tensor * v : { &src_v, &dst_v }) {
+                        v->type = GGML_TYPE_I8;
+                        v->ne[0] = (int64_t) n; v->ne[1] = v->ne[2] = v->ne[3] = 1;
+                        v->nb[0] = 1; v->nb[1] = v->nb[2] = v->nb[3] = n;
+                        v->view_src = nullptr;
+                        v->view_offs = 0;
+                    }
+                    src_v.data = (char *) hot_src[e].first->data + hot_src[e].second + (off - e*es);
+                    dst_v.data = (char *) dst->data + off;
+                    dst_v.buffer = dst->view_src ? dst->view_src->buffer : dst->buffer;
+                    ggml_backend_tensor_copy_async(backend, backend, &src_v, &dst_v);
+                    bytes_up_hot += n;
+                    off  += n;
+                    size -= n;
+                    continue;
+                }
                 const bool    res = l.slot_of[e] >= 0;
 
                 // extend over the next cached experts that are in consecutive slots
@@ -4687,6 +4738,7 @@ struct llama_moe_stream::impl {
         }
         bytes_up_slot = 0;
         bytes_up_res  = 0;
+        bytes_up_hot  = 0;
     }
 
     // drop the queued reads into the staging buffers
@@ -5084,6 +5136,7 @@ struct llama_moe_stream::impl {
             a->gpu_read     += read;
             a->gpu_up_slot  += bytes_up_slot;
             a->gpu_up_res   += bytes_up_res;
+            a->gpu_up_hot   += bytes_up_hot;
             a->gpu_pf_need  += pf_need;
             a->gpu_pf_done  += pf_done;
             a->gpu_pf_queue += pf_queue;
@@ -5110,10 +5163,12 @@ struct llama_moe_stream::impl {
         }
         const double t = std::max(agg.gpu_time, 1e-6);
         LLAMA_LOG_INFO("moe_stream: prompt: %" PRId64 " tokens in %" PRId64 " ubatches, %.1f s (%.1f t/s), read %.2f GiB (%.2f GiB/s, %.2f GiB of it for experts not selected), stalled %.1f s,"
-                " read ahead %.0f%% (+%.0f%% in progress)%s\n",
+                " read ahead %.0f%% (+%.0f%% in progress)%s%s\n",
                 agg.gpu_tokens, agg.gpu_graphs, t, agg.gpu_tokens/t, agg.gpu_read/GiB, agg.gpu_read/GiB/t, agg.gpu_vain/GiB, agg.gpu_stalled,
                 100.0*agg.gpu_pf_done/std::max<int64_t>(agg.gpu_pf_need, 1), 100.0*agg.gpu_pf_queue/std::max<int64_t>(agg.gpu_pf_need, 1),
-                agg.gpu_misses + agg.gpu_wasted > 0 ? (", " + std::to_string(agg.gpu_misses) + " misses, " + std::to_string(agg.gpu_wasted) + " wasted").c_str() : "");
+                agg.gpu_misses + agg.gpu_wasted > 0 ? (", " + std::to_string(agg.gpu_misses) + " misses, " + std::to_string(agg.gpu_wasted) + " wasted").c_str() : "",
+                agg.gpu_up_hot > 0 ? format(", %.2f of %.2f GiB of experts copied from the GPU tier", agg.gpu_up_hot/GiB,
+                    (agg.gpu_up_slot + agg.gpu_up_res + agg.gpu_up_hot)/GiB).c_str() : "");
         if (agg.gpu_noids > 0) {
             LLAMA_LOG_WARN("moe_stream: prompt: %" PRId64 " expert tensors were read without the selection of the router (all their experts that are not cached)\n",
                     agg.gpu_noids);
@@ -5226,6 +5281,14 @@ std::vector<const ggml_tensor *> llama_moe_stream::layer_tensors(int il) const {
 void llama_moe_stream::set_hot_observer(llama_moe_hot * observer) {
     pimpl->hot_observer = observer;
     hot_changed();
+}
+
+void llama_moe_stream::set_hot_source(llama_moe_hot * tier) {
+    pimpl->hot_source = tier;
+}
+
+llama_moe_hot * llama_moe_stream::get_hot_observer() const {
+    return pimpl->hot_observer;
 }
 
 bool llama_moe_stream::cpu_batch(int64_t tokens) const {

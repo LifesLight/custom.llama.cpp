@@ -808,9 +808,12 @@ llama_context::llama_context(
                 moe_hot_params.spill           = llama_env_uint("LLAMA_MOE_HOT_SPILL",        1, 0, 1) != 0;
                 moe_hot_params.layers          = llama_env_uint("LLAMA_MOE_HOT_LAYERS",       0, 0, 1) != 0;
                 moe_hot_params.max_bytes       = llama_env_uint("LLAMA_MOE_HOT_MAX_MIB",      0, 0, SIZE_MAX/MiB)*MiB;
-                LLAMA_LOG_INFO("moe_hot: placement: %s, %s%s\n", moe_hot_params.layers ? "whole layers first" : "most used experts",
+                // a prompt keeps the tier beside its workspace and reads its experts from it (0: released per prompt)
+                moe_hot_params.shrinkable      = llama_env_uint("LLAMA_MOE_HOT_PREFILL",      1, 0, 1) != 0;
+                LLAMA_LOG_INFO("moe_hot: placement: %s, %s%s; prompts %s\n", moe_hot_params.layers ? "whole layers first" : "most used experts",
                         moe_hot_params.spill ? "any GPU" : "the GPU of the layer only",
-                        moe_hot_params.max_bytes ? format(", at most %zu MiB per GPU", moe_hot_params.max_bytes/MiB).c_str() : "");
+                        moe_hot_params.max_bytes ? format(", at most %zu MiB per GPU", moe_hot_params.max_bytes/MiB).c_str() : "",
+                        moe_hot_params.shrinkable ? "keep the tier" : "release the tier");
             }
         } else if (hot_requested) {
             LLAMA_LOG_WARN("moe_hot: disabled: requires decode workspace switching\n");
@@ -1353,7 +1356,21 @@ void llama_context::kv_grow(uint32_t n_tokens, bool small) {
             if (!need_grow) {
                 return;
             }
-            kv_lead->moe_hot_release();
+            if (hot_ctx()) {
+                std::map<ggml_backend_buffer_type_t, size_t> cell_bytes;
+                memory->get_cell_bytes(cell_bytes);
+                int64_t d_cells = 0;
+                for (uint32_t s = 0; s < n_seq; ++s) {
+                    d_cells += want[s] - cur_cap[s];
+                }
+                std::map<ggml_backend_buffer_type_t, int64_t> kv;
+                for (const auto & [buft, n] : cell_bytes) {
+                    kv[buft] = d_cells*(int64_t) n;
+                }
+                moe_hot_room(kv);
+            } else {
+                kv_lead->moe_hot_release();
+            }
             const int64_t t_start_us = ggml_time_us();
             const uint32_t cap = memory->get_cap();
             if (!memory->set_caps(want)) {
@@ -1387,10 +1404,35 @@ void llama_context::kv_grow(uint32_t n_tokens, bool small) {
         if (want == cur_cap) {
             return;
         }
-        // the GPU tier is rebuilt after the cells are mapped: they do not take its headroom
-        if ((grows && moe_hot) || (!kv_set_caps(want) && want_tot > cur_tot)) {
+        // a shrinkable GPU tier gives back what the new cells need, else it is rebuilt after the cells are mapped:
+        // they do not take its headroom
+        const bool keep = moe_hot && moe_hot_params.shrinkable;
+        if (grows && keep) {
+            std::map<ggml_backend_buffer_type_t, size_t> cell_bytes, seq_bytes;
+            memory->get_cell_bytes(cell_bytes);
+            for (const auto * follower : kv_followers) {
+                follower->memory->get_cell_bytes(cell_bytes);
+            }
+            memory->get_seq_bytes(seq_bytes);
+            int64_t d_cells = 0, d_seqs = 0;
+            for (uint32_t s = 0; s < n_seq; ++s) {
+                if (want[s] > cur_cap[s]) {
+                    d_cells += want[s] - cur_cap[s];
+                    d_seqs  += cur_cap[s] == 0;
+                }
+            }
+            std::map<ggml_backend_buffer_type_t, int64_t> kv;
+            for (const auto & [buft, n] : cell_bytes) {
+                kv[buft] += d_cells*(int64_t) n;
+            }
+            for (const auto & [buft, n] : seq_bytes) {
+                kv[buft] += d_seqs*(int64_t) n;
+            }
+            moe_hot_room(kv);
+        }
+        if ((grows && moe_hot && !keep) || (!kv_set_caps(want) && want_tot > cur_tot)) {
             kv_cap_pending_seqs = std::move(want);
-            if (moe_hot) {
+            if (moe_hot && !keep) {
                 moe_hot_drop = true;
             }
             sched_workspace_recreate = true;
@@ -1408,7 +1450,11 @@ void llama_context::kv_grow(uint32_t n_tokens, bool small) {
         }
         const uint32_t target = (uint32_t) std::min<uint64_t>(
                 cparams.n_ctx_seq, std::max<uint64_t>(step, GGML_PAD((uint64_t) used + n_tokens + ahead, (uint64_t) step)));
-        kv_lead->moe_hot_release();
+        if (hot_ctx()) {
+            moe_hot_room(kv_bytes(cap, target, false));
+        } else {
+            kv_lead->moe_hot_release();
+        }
         const int64_t t_start_us = ggml_time_us();
         if (!memory->set_cap(target)) {
             LLAMA_LOG_WARN("%s: kv_grow: cannot map %u cells of the %s context\n", __func__, target, log_name());
@@ -1427,10 +1473,15 @@ void llama_context::kv_grow(uint32_t n_tokens, bool small) {
     if (target == cap || (target < cap && (small || !fewer))) {
         return;
     }
-    // the workspace, and the GPU tier with it, make room: the tier is rebuilt after the cells are mapped
-    if ((target > cap && moe_hot) || (!kv_set_cap(target) && target > cap)) {
+    // the workspace, and the GPU tier with it, make room: a shrinkable tier gives back what the cells need, else it
+    // is rebuilt after the cells are mapped
+    const bool keep = moe_hot && moe_hot_params.shrinkable;
+    if (target > cap && keep) {
+        moe_hot_room(kv_bytes(cap, target));
+    }
+    if ((target > cap && moe_hot && !keep) || (!kv_set_cap(target) && target > cap)) {
         kv_cap_pending = target;
-        if (moe_hot) {
+        if (moe_hot && !keep) {
             moe_hot_drop = true;
         }
         sched_workspace_recreate = true;
@@ -1573,11 +1624,16 @@ bool llama_context::sched_reserve_for_batch(uint32_t n_tokens, bool media, bool 
         sched_workspace_recreate = true;
         sched_need_reserve = true;
     }
-    if (moe_hot && !hot) {
-        moe_hot_drop = true;
+    // a prompt keeps a shrinkable tier: it computes without it (its batches copy the experts the tier holds), and
+    // the tier gives back the memory of the prompt workspace (moe_hot_fit)
+    if (moe_hot && hot != moe_hot_graph) {
+        if (!hot && !moe_hot_params.shrinkable) {
+            moe_hot_drop = true;
+        }
         sched_workspace_recreate = true;
         sched_need_reserve = true;
     }
+    moe_hot_graph = hot;
     if (small != sched_workspace_small) {
         sched_workspace_small = small;
         sched_workspace_recreate = true;
@@ -1684,8 +1740,9 @@ bool llama_context::sched_reserve_for_batch(uint32_t n_tokens, bool media, bool 
         sched_reserve();
     };
 
-    // release leader GPU tier before a follower allocates or expands its workspace
-    if (kv_lead && sched_need_reserve) {
+    // release leader GPU tier before a follower allocates or expands its workspace (a shrinkable one gives back what
+    // the workspace needs, moe_hot_fit)
+    if (kv_lead && sched_need_reserve && !hot_ctx()) {
         kv_lead->moe_hot_release();
     }
 
@@ -1918,10 +1975,19 @@ void llama_context::sched_reserve() {
         sched_workspace_recreate = false;
     }
 
+    // a prompt keeps the GPU tier (LLAMA_MOE_HOT_PREFILL): its ubatch is selected as if the tier were released, the
+    // tier then gives back what the workspace of that ubatch needs (moe_hot_fit)
+    ubatch_hot_free = !model.no_alloc() && ((moe_hot && !moe_hot_graph) || (!moe_hot && hot_ctx()));
+    if (moe_hot && !moe_hot_graph) {
+        // no transfer of the tier runs during a prompt: they share the RAM cache of the stream with its batches
+        moe_hot->drain(*moe_stream);
+    }
+
+    // the cells that a kept tier could not make room for: the tier is released for them
     if (!kv_cap_pending_seqs.empty()) {
         auto caps = std::move(kv_cap_pending_seqs);
         kv_cap_pending_seqs.clear();
-        if (!kv_set_caps(caps)) {
+        if (!kv_set_caps(caps) && !(moe_hot && (moe_hot_free("the KV cells"), kv_set_caps(caps)))) {
             throw std::runtime_error("kv_grow: cannot map per-sequence cells of the KV cache");
         }
     }
@@ -1929,7 +1995,7 @@ void llama_context::sched_reserve() {
     if (kv_cap_pending > 0) {
         const uint32_t n_cells = kv_cap_pending;
         kv_cap_pending = 0;
-        if (!kv_set_cap(n_cells)) {
+        if (!kv_set_cap(n_cells) && !(moe_hot && (moe_hot_free("the KV cells"), kv_set_cap(n_cells)))) {
             throw std::runtime_error(format("kv_grow: cannot map %u cells of the KV cache", n_cells));
         }
     }
@@ -2365,6 +2431,22 @@ void llama_context::sched_reserve() {
                 }
             }
 
+            if (ubatch_hot_free) {
+                // the peak of the workspace, with the scratch of the matrix multiplications as the selection counted it:
+                // with the graphs of the selection and with the ones that compute the complete layers of the tier
+                std::vector<size_t> need(backend_ptrs.size(), 0);
+                for (int pass = 0; pass < 2; ++pass) {
+                    ubatch_hot_free = pass == 0;
+                    std::vector<size_t> enc_need, dec_need(backend_ptrs.size(), 0);
+                    ubatch_sizes(mctx.get(), n_seqs, n_tokens, enc_need);
+                    ubatch_add_cuda_scratch(graph_reserve(dec_ub, n_seqs, n_seqs, mctx_dec.get(), true, dec_need.data()), dec_need);
+                    for (size_t i = 0; i < need.size(); ++i) {
+                        need[i] = std::max({ need[i], enc_need[i], dec_need[i] });
+                    }
+                }
+                moe_hot_fit(need, ubatch_need > 0 ? ubatch_need : cparams.n_ctx_seq);
+            }
+
             // Phase 2: real buffer allocations only (no split_only probes).
             {
                 auto * gf = graph_reserve(n_tokens, n_seqs, 1, mctx_enc.get(), false);
@@ -2451,6 +2533,21 @@ void llama_context::sched_reserve() {
         const uint32_t dec_kv_cap = (kv_dsv4 && kv_dsv4->ced_enabled() && cparams.causal_attn) ? kv_dsv4->get_ced_dec_ubatch_cap() : 0;
         uint32_t n_tokens_pp = dec_kv_cap > 0 ? std::min(n_tokens, dec_kv_cap) : n_tokens;
         uint32_t n_outputs_pp = std::min(n_tokens_pp, cparams.n_outputs_max);
+
+        if (ubatch_hot_free) {
+            // with the graphs of the selection and with the ones that compute the complete layers of the tier
+            std::vector<size_t> need(backend_ptrs.size(), 0);
+            for (int pass = 0; pass < 2; ++pass) {
+                ubatch_hot_free = pass == 0;
+                std::vector<size_t> sz;
+                ubatch_sizes(mctx.get(), n_seqs, n_tokens_pp, sz);
+                for (size_t i = 0; i < need.size(); ++i) {
+                    need[i] = std::max(need[i], sz[i]);
+                }
+            }
+            ubatch_hot_free = true;
+            moe_hot_fit(need, ubatch_need > 0 ? ubatch_need : cparams.n_ctx_seq);
+        }
 
         // reserve pp (prompt processing) graph first so that buffers are only allocated once
         {
@@ -2629,6 +2726,20 @@ void llama_context::sched_reserve() {
                 val(n_splits_pp, n_splits_tg).c_str(),
                 val(n_inputs_pp, n_inputs_tg).c_str(),
                 val(n_input_tensors_pp, n_input_tensors_tg).c_str());
+    }
+
+    ubatch_hot_free = false;
+    if (moe_hot && moe_hot_graph) {
+        moe_hot_regrow();
+    }
+    if (moe_stream) {
+        // a prompt computes without the kept tier: the stream treats its experts as its own (the CPU path of a short
+        // batch computes them), the batches on the GPU copy the ones it holds on their device from its banks
+        llama_moe_hot * obs = moe_hot && moe_hot_graph ? moe_hot.get() : nullptr;
+        if (moe_stream->get_hot_observer() != obs) {
+            moe_stream->set_hot_observer(obs);
+        }
+        moe_stream->set_hot_source(moe_hot && !moe_hot_graph ? moe_hot.get() : nullptr);
     }
 
     const int64_t t_end_us = ggml_time_us();
@@ -7097,6 +7208,114 @@ void llama_context::ubatch_sizes(const llama_memory_context_i * mctx, uint32_t n
     ubatch_add_cuda_scratch(gf, sizes);
 }
 
+void llama_context::moe_hot_fit(const std::vector<size_t> & need, uint32_t n_cells) {
+    ubatch_hot_free = false;
+    llama_context * hc = hot_ctx();
+    if (!hc) {
+        return;
+    }
+    if (hc != this) {
+        hc->synchronize();
+    }
+    const std::vector<int64_t> budget = ubatch_budget(n_cells);
+    std::string log;
+    bool ok = true;
+    for (size_t i = 0; i < backend_ptrs.size() && i < need.size(); ++i) {
+        const int64_t over = budget[i] == INT64_MAX ? 0 : (int64_t) need[i] - budget[i];
+        if (over <= 0) {
+            continue;
+        }
+        const size_t got = hc->moe_hot->shrink(ggml_backend_get_device(backend_ptrs[i]), (size_t) over);
+        ok = ok && got >= (size_t) over;
+        log += format(" %s %.0f MiB", ggml_backend_name(backend_ptrs[i]), got/1048576.0);
+    }
+    if (!ok) {
+        if (hc == this) {
+            moe_hot_free("it cannot give back the prompt workspace");
+        } else {
+            hc->moe_hot_release();
+        }
+        return;
+    }
+    if (!log.empty()) {
+        // the complete layers of a tier in the graphs of the target may have changed
+        hc->sched_need_reserve = hc->sched_need_reserve || hc != this;
+        LLAMA_LOG_INFO("moe_hot: the %s workspace takes%s of the tier\n", hc == this ? "prompt" : log_name(), log.c_str());
+    }
+}
+
+llama_context * llama_context::hot_ctx() {
+    if (moe_hot) {
+        return moe_hot_params.shrinkable ? this : nullptr;
+    }
+    return kv_lead && kv_lead->moe_hot && kv_lead->moe_hot_params.shrinkable ? kv_lead : nullptr;
+}
+
+void llama_context::moe_hot_regrow() {
+    std::string log;
+    for (auto * backend : backend_ptrs) {
+        ggml_backend_dev_t dev = ggml_backend_get_device(backend);
+        if (moe_hot->shrunk_bytes(dev) == 0) {
+            continue;
+        }
+        size_t free = 0, total = 0;
+        ggml_backend_dev_memory(dev, &free, &total);
+        if (free <= moe_hot_params.headroom) {
+            continue;
+        }
+        const size_t got = moe_hot->regrow(dev, free - moe_hot_params.headroom);
+        if (got > 0) {
+            log += format(" %s %.0f MiB", ggml_backend_name(backend), got/1048576.0);
+        }
+    }
+    if (!log.empty()) {
+        LLAMA_LOG_INFO("moe_hot: the tier takes back%s\n", log.c_str());
+    }
+}
+
+void llama_context::moe_hot_room(const std::map<ggml_backend_buffer_type_t, int64_t> & kv) {
+    llama_context * hc = hot_ctx();
+    if (!hc) {
+        return;
+    }
+    bool shrunk = false;
+    for (auto * backend : backend_ptrs) {
+        ggml_backend_dev_t dev = ggml_backend_get_device(backend);
+        const auto it = kv.find(ggml_backend_dev_buffer_type(dev));
+        if (it == kv.end() || it->second <= 0) {
+            continue;
+        }
+        size_t free = 0, total = 0;
+        ggml_backend_dev_memory(dev, &free, &total);
+        // with the chunks that the tensors start and end in, as ubatch_budget
+        const int64_t over = it->second + 32*1024*1024 + (int64_t) hc->moe_hot_params.headroom - (int64_t) free;
+        if (over > 0) {
+            synchronize();
+            hc->synchronize();
+            shrunk = hc->moe_hot->shrink(dev, (size_t) over) > 0 || shrunk;
+        }
+    }
+    if (shrunk) {
+        // the complete layers may have changed
+        hc->sched_need_reserve = true;
+    }
+}
+
+void llama_context::moe_hot_free(const char * why) {
+    if (!moe_hot) {
+        return;
+    }
+    synchronize();
+    moe_stream->set_hot_observer(nullptr);
+    moe_stream->set_hot_source(nullptr);
+    monitor_hot();
+    {
+        std::lock_guard<std::mutex> lk(mon_hot_mtx);
+        moe_hot.reset();
+    }
+    LLAMA_LOG_INFO("moe_hot: released: %s\n", why);
+}
+
 void llama_context::release_workspace_for_kv() {
     synchronize();
     gf_res_prev_active = nullptr;
@@ -7235,7 +7454,8 @@ std::vector<int64_t> llama_context::ubatch_budget(uint32_t n_cells, uint32_t n_s
         ggml_backend_dev_memory(dev, &free, &total);
         const auto it = ubatch_dev_reserve.find(dev);
         const int64_t sched_bytes = sched ? (int64_t) ggml_backend_sched_get_buffer_size(sched.get(), backend_ptrs[i]) : 0;
-        const int64_t hot_bytes   = (include_moe_hot && moe_hot) ? (int64_t) moe_hot->device_bytes(dev) : 0;
+        llama_context * hc = include_moe_hot || ubatch_hot_free ? hot_ctx() : nullptr;
+        const int64_t hot_bytes   = hc ? (int64_t) hc->moe_hot->device_bytes(dev) : 0;
         budget[i] = (int64_t) free + sched_bytes + hot_bytes -
             (int64_t) ubatch_margin - (int64_t) (it != ubatch_dev_reserve.end() ? it->second : 0);
     }
@@ -7469,7 +7689,10 @@ llm_graph_params llama_context::graph_params(
         /*.cross       =*/ &cross,
         /*.moe_cache   =*/ moe_cache.get(),
         /*.moe_stream  =*/ moe_stream.get(),
-        /*.moe_hot     =*/ moe_hot.get(),
+        // a prompt that keeps the tier computes its complete layers from it, except while its ubatch is selected (as
+        // if the tier were released)
+        /*.moe_hot     =*/ moe_hot_graph || (moe_hot && !ubatch_hot_free) ? moe_hot.get() : nullptr,
+        /*.moe_hot_prompt =*/ !moe_hot_graph,
         /*.layer_inp_dev =*/ layer_inp_dev,
         /*.layer_inp_src =*/ supports_embd_row() ? cparams.ctx_other->get_layer_inp_dev() : nullptr,
         /*.h_nextn_dev   =*/ cparams.embeddings_nextn_dev ? h_nextn_dev : nullptr,
@@ -8339,7 +8562,7 @@ size_t llama_context::state_seq_set_data(llama_seq_id seq_id, const uint8_t * sr
         llama_seq_id seq_id_read;
         io->read(&seq_id_read, sizeof(seq_id_read));
 
-        return state_seq_read_data(*io, seq_id, flags);
+        return state_seq_read_data(*io, seq_id, flags, size);
     } catch (const std::exception & err) {
         LLAMA_LOG_ERROR("%s: error loading state: %s\n", __func__, err.what());
         io->discard();
@@ -8449,7 +8672,7 @@ size_t llama_context::state_seq_load_file(llama_seq_id seq_id, const char * file
     {
         const size_t state_size = file.size() - file.tell();
         llama_io_read_file io(&file);
-        const size_t nread = state_seq_read_data(io, seq_id, 0);
+        const size_t nread = state_seq_read_data(io, seq_id, 0, state_size);
         if (!nread) {
             LLAMA_LOG_ERROR("%s: failed to restore sequence state\n", __func__);
             return 0;
@@ -8610,13 +8833,28 @@ size_t llama_context::state_seq_write_data(llama_io_write_i & io, llama_seq_id s
     return io.n_bytes();
 }
 
-size_t llama_context::state_seq_read_data(llama_io_read_i & io, llama_seq_id seq_id, llama_state_seq_flags flags) {
+size_t llama_context::state_seq_read_data(llama_io_read_i & io, llama_seq_id seq_id, llama_state_seq_flags flags, size_t n_state) {
     if (memory) {
-        // a sparse KV cache maps the cells it restores: the GPU tier gives back its memory first (a prompt follows)
-        if (kv_grow_step > 0 && !(flags & LLAMA_STATE_SEQ_FLAGS_PARTIAL_ONLY)) {
-            moe_hot_release();
-        } else if (kv_lead && !(flags & LLAMA_STATE_SEQ_FLAGS_PARTIAL_ONLY)) {
-            kv_lead->moe_hot_release();
+        // a sparse KV cache maps the cells it restores: the GPU tier gives back its memory first (a prompt follows), a
+        // shrinkable one the share of the state that the cells of each device hold
+        if ((kv_grow_step > 0 || kv_lead) && !(flags & LLAMA_STATE_SEQ_FLAGS_PARTIAL_ONLY)) {
+            if (hot_ctx() && n_state > 0) {
+                std::map<ggml_backend_buffer_type_t, size_t> cell_bytes;
+                memory->get_cell_bytes(cell_bytes);
+                size_t total = 0;
+                for (const auto & [buft, n] : cell_bytes) {
+                    total += n;
+                }
+                std::map<ggml_backend_buffer_type_t, int64_t> kv;
+                for (const auto & [buft, n] : cell_bytes) {
+                    kv[buft] = total > 0 ? (int64_t) ((double) n_state*n/total) : 0;
+                }
+                moe_hot_room(kv);
+            } else if (kv_grow_step > 0) {
+                moe_hot_release();
+            } else {
+                kv_lead->moe_hot_release();
+            }
         }
         const uint32_t cap = memory->get_cap();
         memory->state_read(io, seq_id, flags);

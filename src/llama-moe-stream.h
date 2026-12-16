@@ -69,6 +69,10 @@ public:
     // the tier observes the routing of the CPU path, its experts bypass the RAM cache and its prefetches, and their
     // RAM copies are the first victims of its misses
     void set_hot_observer(llama_moe_hot * observer);
+    llama_moe_hot * get_hot_observer() const;
+    // a prompt keeps the tier (not the observer then): the batches on the GPU copy the experts that it holds on their
+    // device from its banks, instead of reading and uploading them
+    void set_hot_source(llama_moe_hot * tier);
     // all the layers compute a batch of that many tokens on the CPU
     bool cpu_batch(int64_t tokens) const;
     // the CPU path takes batches of up to that many tokens, if the cache allows, true if it changed
