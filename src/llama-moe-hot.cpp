@@ -160,6 +160,7 @@ struct llama_moe_hot::impl {
     bool    shrinkable = false;
     size_t  n_regrow = 0, n_regrown = 0;
     int64_t t_regrow_start = 0;
+    size_t  n_warming = 0;
 
     // statistics: cumulative, at the last report, at the start of the batch
     uint64_t tokens = 0, routes = 0, bytes = 0, ram_hits = 0;
@@ -546,6 +547,7 @@ struct llama_moe_hot::impl {
             pending.push_back(t);
         }
         n_seed = plan.size();
+        n_warming += n_seed;
 
         ops.resize(layers.size());
         for (size_t il = 0; il < layers.size(); ++il) {
@@ -852,6 +854,7 @@ struct llama_moe_hot::impl {
                 t_regrow_start = ggml_time_us();
             }
             n_regrow += n;
+            n_warming += n;
         }
     }
 
@@ -1156,6 +1159,9 @@ struct llama_moe_hot::impl {
         t->g->busy[t->slot] = 0;
         layers[t->il].moving[t->e] = 0;
         inflight -= t->bytes;
+        if (t->seed || t->regrow) {
+            n_warming--;
+        }
         delete t;
     }
 
@@ -1282,6 +1288,9 @@ struct llama_moe_hot::impl {
             t->g->busy[t->slot] = 0;
             layers[t->il].moving[t->e] = 0;
             n_regrow -= t->regrow;
+            if (t->seed || t->regrow) {
+                n_warming--;
+            }
             delete t;
         }
         pending.clear();
@@ -1433,6 +1442,10 @@ llama_moe_hot::~llama_moe_hot() {
 
 bool llama_moe_hot::empty() const {
     return pimpl->n_seed == 0 && pimpl->n_cached == 0;
+}
+
+bool llama_moe_hot::warming() const {
+    return pimpl->n_warming > 0;
 }
 
 int llama_moe_hot::n_devices() const {

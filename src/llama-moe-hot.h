@@ -41,6 +41,7 @@ public:
     ~llama_moe_hot();
 
     bool empty() const;
+    bool warming() const;
     int  n_devices() const;
     ggml_backend_t backend(int device) const;
     // the GPU backend that owns layer il, nullptr if the layer is not on a GPU in the tier

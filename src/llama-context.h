@@ -71,6 +71,7 @@ struct llama_context {
     size_t moe_stream_grow();
     size_t moe_stream_fill(size_t bytes);
     bool moe_hot_is_enabled() const { return moe_hot_enabled; }
+    bool moe_hot_is_warming() const;
 
     const llama_model   & get_model()   const;
     const llama_cparams & get_cparams() const;

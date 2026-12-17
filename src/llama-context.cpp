@@ -1838,6 +1838,16 @@ void llama_context::moe_hot_release() {
     }
 }
 
+bool llama_context::moe_hot_is_warming() const {
+    if (!moe_hot_enabled) {
+        return false;
+    }
+    if (!moe_hot) {
+        return !moe_hot_attempted;
+    }
+    return moe_hot->warming();
+}
+
 bool llama_context::small_seqs_grow(uint32_t n_seqs) {
     n_seqs = std::min(cparams.n_seq_max, std::max(1u, n_seqs));
     if (sched_decode_workspace == 0 || !sched_workspace_small || n_seqs <= sched_small_seqs) {
@@ -9787,6 +9797,10 @@ size_t llama_moe_stream_fill(llama_context * ctx, size_t bytes) {
 
 bool llama_moe_hot_enabled(const llama_context * ctx) {
     return ctx->moe_hot_is_enabled();
+}
+
+bool llama_moe_hot_warming(const llama_context * ctx) {
+    return ctx ? ctx->moe_hot_is_warming() : false;
 }
 
 float * llama_get_logits(llama_context * ctx) {

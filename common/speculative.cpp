@@ -1803,7 +1803,8 @@ public:
 
         if (adaptive) {
             if (!active_seqs.empty()) {
-                auto runs = ad.start_batch(active_seqs, active_pos0, active_temp, ggml_time_us());
+                const bool warming = params.ctx_tgt && llama_moe_hot_warming(params.ctx_tgt);
+                auto runs = ad.start_batch(active_seqs, active_pos0, active_temp, ggml_time_us(), warming);
                 for (size_t i = 0; i < active_seqs.size(); ++i) {
                     ad_run[active_seqs[i]] = runs[i];
                 }
@@ -2663,7 +2664,8 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
 
         const int64_t t_draft_start_us = ggml_time_us();
         if (adaptive && !active_seqs.empty()) {
-            const auto runs = ad.start_batch(active_seqs, active_pos0s, active_temps, t_draft_start_us);
+            const bool warming = params.ctx_tgt && llama_moe_hot_warming(params.ctx_tgt);
+            const auto runs = ad.start_batch(active_seqs, active_pos0s, active_temps, t_draft_start_us, warming);
             for (size_t k = 0; k < active_seqs.size(); ++k) {
                 ad_run[active_seqs[k]] = runs[k];
             }

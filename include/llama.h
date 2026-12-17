@@ -1245,6 +1245,9 @@ extern "C" {
     // The GPU expert tier is enabled (LLAMA_MOE_HOT=1): VRAM freed during decode is used by it
     LLAMA_API bool llama_moe_hot_enabled(const struct llama_context * ctx);
 
+    // True while the MoE GPU expert tier is still seeding or regrowing after a prompt
+    LLAMA_API bool llama_moe_hot_warming(const struct llama_context * ctx);
+
     // Token logits obtained from the last call to llama_decode()
     // The logits for which llama_batch.logits[i] != 0 are stored contiguously
     // in the order they have appeared in the batch.
