@@ -2647,9 +2647,18 @@ void ggml_backend_sched_reserve_size(ggml_backend_sched_t sched, struct ggml_cgr
     // ggml_backend_sched_set_tensor_backend(). no reset after: the caller can read the backends of the nodes
     ggml_backend_sched_synchronize(sched);
 
+    const int prev_graph_size = sched->prev_graph_size;
+    const int graph_size      = sched->graph_size;
+
     ggml_backend_sched_split_graph(sched, measure_graph);
 
     ggml_gallocr_reserve_n_size(sched->galloc, &sched->graph, sched->node_backend_ids, sched->leaf_backend_ids, sizes);
+
+    // restore the previous real graph's backend IDs and sizes so the next alloc_splits compares against galloc->node_allocs
+    std::swap(sched->node_backend_ids, sched->prev_node_backend_ids);
+    std::swap(sched->leaf_backend_ids, sched->prev_leaf_backend_ids);
+    sched->prev_graph_size = prev_graph_size;
+    sched->graph_size      = graph_size;
 }
 
 bool ggml_backend_sched_reserve(ggml_backend_sched_t sched, struct ggml_cgraph * measure_graph) {

@@ -1104,30 +1104,6 @@ void llama_context::sched_sync_family() {
     }
 }
 
-// a size-only measurement (graph_reserve with sizes) frees the compute buffers that it outgrows, but keeps the old
-// assignments: a later batch that fits them would run on the freed buffers. reserve again if a buffer went away
-struct llama_measure_guard {
-    const ggml_backend_sched_ptr & sched;
-    const std::vector<ggml_backend_t> & backends;
-    bool & need_reserve;
-    std::vector<size_t> sizes;
-
-    llama_measure_guard(const ggml_backend_sched_ptr & sched, const std::vector<ggml_backend_t> & backends, bool & need_reserve)
-        : sched(sched), backends(backends), need_reserve(need_reserve) {
-        for (auto * b : backends) {
-            sizes.push_back(sched ? ggml_backend_sched_get_buffer_size(sched.get(), b) : 0);
-        }
-    }
-
-    ~llama_measure_guard() {
-        for (size_t i = 0; sched && i < backends.size(); ++i) {
-            if (sizes[i] > 0 && ggml_backend_sched_get_buffer_size(sched.get(), backends[i]) == 0) {
-                need_reserve = true;
-            }
-        }
-    }
-};
-
 int32_t llama_context::ubatch_measure(uint32_t n_cells, uint32_t n_ubatch, ggml_backend_dev_t * devs, size_t * sizes, int32_t n_max) {
     if (!memory || !sched) {
         return -1;
@@ -1135,7 +1111,6 @@ int32_t llama_context::ubatch_measure(uint32_t n_cells, uint32_t n_ubatch, ggml_
     const uint32_t n_ub = std::max<uint32_t>(1, std::min(n_ubatch, cparams.n_ctx));
     std::vector<size_t> sz;
     {
-        llama_measure_guard guard(sched, backend_ptrs, sched_need_reserve);
         llama_memory_reserve_scope scope(n_cells >= cparams.n_ctx ? 0 : n_cells);
         llama_memory_reserve_streams_scope streams_scope(sched_decode_workspace > 0 && cparams.n_seq_max > 1 ? 1 : 0);
         const auto mctx = memory->init_full();
@@ -1724,7 +1699,7 @@ bool llama_context::sched_reserve_for_batch(uint32_t n_tokens, bool media, bool 
         const bool covered = ubatch_res_valid && used >= ubatch_res_used && !tail && ubatch_res_seqs == n_seqs_reserve() &&
             (ubatch_res_cells == 0 || (need > 0 && need <= ubatch_res_cells)) &&
             cparams.n_ubatch >= std::min(need_min, ubatch_max) &&
-            (!ubatch_res_short || rows_left(used) <= cparams.n_ubatch);
+            (!ubatch_res_short || std::max<uint64_t>(rows_left(used), n_tokens) <= cparams.n_ubatch);
         if (sched_need_reserve || !covered) {
             if (!sched_need_reserve) {
                 LLAMA_LOG_DEBUG("%s: ubatch_auto: the prompt needs %s cells (reserved: %s), reserving again\n", __func__,
@@ -1739,8 +1714,8 @@ bool llama_context::sched_reserve_for_batch(uint32_t n_tokens, bool media, bool 
             ubatch_need_min  = need_min;
             ubatch_need_plan = !ubatch_res_valid || used < ubatch_res_used;
             ubatch_need_used = used;
-            // a reservation without a batch (the CED decoder flush) does not know what it will run
-            ubatch_need_left = memory && n_tokens > 0 ? rows_left(used) : 0;
+            // at least n_tokens (e.g. CED decoder flush or SWA replay whose tokens are already counted in used)
+            ubatch_need_left = memory && n_tokens > 0 ? std::max<uint64_t>(rows_left(used), n_tokens) : 0;
         }
     }
 
@@ -2354,8 +2329,10 @@ void llama_context::sched_reserve() {
         uint64_t dec_cap            = ub_sel
             ? std::min<uint64_t>({ dec_tail_tot, dec_kv_tot, (uint64_t) cparams.n_ctx })
             : std::min<uint64_t>({ dec_want, dec_tail_tot, dec_kv_tot, std::max(n_tokens, ubatch_max) });
-        if (ub_sel && ub_short && dec_pending == 0) {
-            dec_cap = std::min<uint64_t>(dec_cap, std::max<uint64_t>(n_seqs, GGML_PAD((uint64_t) ub_max, (uint64_t) n_seqs)));
+        if (ub_sel && ub_short) {
+            const uint64_t dec_rem   = ubatch_need_tok > ubatch_need_used ? rows_left(ubatch_need_used) : 0;
+            const uint64_t dec_short = std::max<uint64_t>(ub_max, dec_rem + (uint64_t) dec_pending * n_seqs);
+            dec_cap = std::min<uint64_t>(dec_cap, std::max<uint64_t>(n_seqs, GGML_PAD(dec_short, (uint64_t) n_seqs)));
         }
         const uint32_t dec_max      = std::max<uint32_t>(n_seqs, (uint32_t) (std::min<uint64_t>(dec_cap, UINT32_MAX) / n_seqs) * n_seqs);
         const uint32_t dec_min      = std::max<uint32_t>(n_seqs, (std::min(dec_max, std::max(n_seqs, 256u)) / n_seqs) * n_seqs);
@@ -2396,8 +2373,7 @@ void llama_context::sched_reserve() {
             ced_dec_n_ubatch  = dec_max;
             ced_full_n_ubatch = ub_sel ? std::min(ubatch_max, dec_max) : dec_max;
         } else {
-            // Phase 1: run ALL split_only size probes before any real allocation
-            // (ggml_gallocr_reserve_n_size frees galloc->buffers on growth).
+            // Phase 1: run all split_only size probes before any real allocation.
             std::vector<size_t> enc_sizes(backend_ptrs.size(), 0);
             if (!graph_reserve(n_tokens, n_seqs, 1, mctx_enc.get(), true, enc_sizes.data())) {
                 throw std::runtime_error("failed to measure CED encoder graph");
@@ -2460,11 +2436,12 @@ void llama_context::sched_reserve() {
                 ? std::min(ubatch_max, std::max(n_seqs, (dec_ub / n_seqs) * n_seqs))
                 : std::max(n_seqs, (dec_ub / n_seqs) * n_seqs);
             uint32_t full_ub = full_max;
+            std::vector<size_t> full_sizes(backend_ptrs.size(), 0);
             if (full_max > n_seqs) {
                 // measured with one output, as the enc and dec workspaces: the logit rows of a batch that wants them
                 // all are memory of their own (the real reservation below includes them), not workspace to fit
                 // into the split peak, where the output device holds almost nothing
-                auto full_fits = [&](uint32_t u) -> bool {
+                auto full_fits = [&](uint32_t u, std::vector<size_t> & out_sz) -> bool {
                     std::vector<size_t> full_sz(backend_ptrs.size(), 0);
                     ggml_cgraph * gf_f = graph_reserve(u, n_seqs, 1, mctx.get(), true, full_sz.data());
                     if (!gf_f) {
@@ -2475,36 +2452,50 @@ void llama_context::sched_reserve() {
                             return false;
                         }
                     }
+                    out_sz = std::move(full_sz);
                     return true;
                 };
 
-                if (!full_fits(full_max)) {
+                if (!full_fits(full_max, full_sizes)) {
                     const uint32_t step_f = GGML_PAD(256u, n_seqs);
                     uint32_t lo = 1;
                     uint32_t hi = full_max > step_f ? (full_max - 1)/step_f : 0;
                     uint32_t best = 0;
+                    std::vector<size_t> best_full_sz;
                     while (lo <= hi) {
                         const uint32_t mid = (lo + hi)/2;
-                        if (full_fits(mid * step_f)) {
-                            best = mid * step_f;
-                            lo   = mid + 1;
+                        std::vector<size_t> cur_sz;
+                        if (full_fits(mid * step_f, cur_sz)) {
+                            best         = mid * step_f;
+                            best_full_sz = std::move(cur_sz);
+                            lo           = mid + 1;
                         } else {
                             hi = mid - 1;
                         }
                     }
                     if (best > 0) {
-                        full_ub = best;
+                        full_ub    = best;
+                        full_sizes = std::move(best_full_sz);
                     } else {
                         full_ub = n_seqs;
                         for (uint32_t u = (std::min(full_max, step_f)/2/n_seqs)*n_seqs; u > n_seqs; u = (u/2/n_seqs)*n_seqs) {
-                            if (full_fits(u)) {
-                                full_ub = u;
+                            std::vector<size_t> cur_sz;
+                            if (full_fits(u, cur_sz)) {
+                                full_ub    = u;
+                                full_sizes = std::move(cur_sz);
                                 break;
                             }
                         }
                     }
                     // not below the trailing n_rs_seq + 1 tokens of the sequences, which stay in one ubatch
-                    full_ub = std::max(full_ub, std::min(full_max, ub_rs_min));
+                    const uint32_t clamped_full = std::max(full_ub, std::min(full_max, ub_rs_min));
+                    if (clamped_full != full_ub) {
+                        full_ub = clamped_full;
+                        if (full_ub > n_seqs) {
+                            full_sizes.assign(backend_ptrs.size(), 0);
+                            graph_reserve(full_ub, n_seqs, 1, mctx.get(), true, full_sizes.data());
+                        }
+                    }
                 }
             }
 
@@ -2525,7 +2516,18 @@ void llama_context::sched_reserve() {
             }
 
             // Phase 2: real buffer allocations only (no split_only probes).
-            {
+            // Allocate the graph with the largest host buffer first so pinned host memory is allocated once.
+            auto host_bytes = [&](const std::vector<size_t> & sz) -> size_t {
+                size_t total = 0;
+                for (size_t i = 0; i < backend_buft.size() && i < sz.size(); ++i) {
+                    if (ggml_backend_buft_is_host(backend_buft[i])) {
+                        total += sz[i];
+                    }
+                }
+                return total;
+            };
+
+            auto reserve_enc = [&]() {
                 auto * gf = graph_reserve(n_tokens, n_seqs, 1, mctx_enc.get(), false);
                 while (!gf && ub_sel && n_tokens > ub_min) {
                     const uint32_t n_prev = n_tokens;
@@ -2554,9 +2556,9 @@ void llama_context::sched_reserve() {
                 n_nodes_pp         = ggml_graph_n_nodes(gf);
                 n_inputs_pp        = get_gf_res_reserve()->inputs.size();
                 n_input_tensors_pp = this->n_input_tensors;
-            }
+            };
 
-            {
+            auto reserve_tg = [&]() {
                 auto * gf_tg = graph_reserve(n_seqs, n_seqs, n_seqs, mctx.get(), false);
                 if (!gf_tg) {
                     throw std::runtime_error("failed to allocate compute tg buffers");
@@ -2566,9 +2568,9 @@ void llama_context::sched_reserve() {
                 n_inputs_tg        = get_gf_res_reserve()->inputs.size();
                 n_input_tensors_tg = this->n_input_tensors;
                 graph_has_logits   = get_gf_res_reserve()->get_logits() != nullptr;
-            }
+            };
 
-            {
+            auto reserve_dec = [&]() {
                 const uint32_t step_d = GGML_PAD(256u, n_seqs);
                 dec_ub = std::max<uint32_t>(n_seqs, (std::min(dec_ub, dec_max) / n_seqs) * n_seqs);
                 ggml_cgraph * gf_dec = graph_reserve(dec_ub, n_seqs, n_seqs, mctx_dec.get(), false);
@@ -2580,9 +2582,9 @@ void llama_context::sched_reserve() {
                     throw std::runtime_error("failed to allocate compute dec_only buffers");
                 }
                 ced_dec_n_ubatch = dec_ub;
-            }
+            };
 
-            {
+            auto reserve_full = [&]() {
                 const uint32_t step_f = GGML_PAD(256u, n_seqs);
                 full_ub = std::min(full_ub, dec_ub);
                 full_ub = std::max(n_seqs, (full_ub / n_seqs) * n_seqs);
@@ -2596,10 +2598,31 @@ void llama_context::sched_reserve() {
                     }
                 }
                 ced_full_n_ubatch = full_ub;
-            }
+            };
 
-            if (!graph_reserve(n_tokens, n_seqs, 1, mctx_enc.get(), false)) {
-                throw std::runtime_error("failed to allocate compute enc_only buffers");
+            const size_t host_enc  = host_bytes(enc_sizes);
+            const size_t host_dec  = host_bytes(dec_sizes);
+            const size_t host_full = full_ub > n_seqs ? host_bytes(full_sizes) : 0;
+
+            if (!cparams.pipeline_parallel && host_full >= host_enc && host_full >= host_dec && full_ub > n_seqs) {
+                reserve_full();
+                reserve_tg();
+                reserve_dec();
+                ced_full_n_ubatch = std::min(ced_full_n_ubatch, ced_dec_n_ubatch);
+                reserve_enc();
+            } else if (!cparams.pipeline_parallel && host_dec > host_enc) {
+                reserve_dec();
+                reserve_tg();
+                reserve_full();
+                reserve_enc();
+            } else {
+                reserve_enc();
+                reserve_tg();
+                reserve_dec();
+                reserve_full();
+                if (!graph_reserve(n_tokens, n_seqs, 1, mctx_enc.get(), false)) {
+                    throw std::runtime_error("failed to allocate compute enc_only buffers");
+                }
             }
         }
 
@@ -3663,8 +3686,8 @@ int llama_context::ced_flush_decoder_run(const std::vector<ced_flush_req> & reqs
         const bool flush_short = short_batch(n_flush_rows, false);
         if (sched_need_reserve || (sched_workspace_small && sched_decode_workspace > 0 && max_flush > sched_decode_workspace &&
                 (!flush_short || n_flush_rows > small_tokens(n_seqs_reserve())))) {
-            if (!(flush_short ? sched_reserve_for_batch(n_flush_rows, false, false, false, (uint32_t) reqs.size(), 0, max_flush)
-                              : sched_reserve_for_batch(0, false, false, true))) {
+            const bool flush_large = !sched_workspace_small || (max_flush > sched_decode_workspace && !flush_short);
+            if (!sched_reserve_for_batch(n_flush_rows, false, false, flush_large, (uint32_t) reqs.size(), 0, max_flush)) {
                 return -2;
             }
         } else if (small_seqs_grow((uint32_t) reqs.size())) {
@@ -3752,9 +3775,7 @@ int llama_context::ced_flush_decoder_run(const std::vector<ced_flush_req> & reqs
         // the chunks are pruned, each a graph of its own shape, and the allocator lays each out on its own: a chunk must
         // fit what the prompt workspace may take (the dec_ub of the reservation is measured on one unpruned shape; DS4.1
         // at 176k cells: a 1536-row chunk needed 9.2 GB with 6.9 GB reserved). measured at the cells of the reservation,
-        // as the chunks are laid out below; a chunk that does not fit lowers the chunk size by 256 rows. the budget is
-        // taken before the first measurement: a measurement larger than a buffer frees it (the allocator lays the next
-        // graph out again), so the buffer sizes read after one are 0
+        // as the chunks are laid out below; a chunk that does not fit lowers the chunk size by 256 rows.
         std::vector<int64_t> fit_budget;
         const auto chunks_fit = [&]() -> bool {
             if (!ubatch_res_valid || sched_workspace_small) {
@@ -7309,7 +7330,6 @@ const std::vector<size_t> & llama_context::follower_workspace(uint32_t n_cells) 
     if (it == follower_ws_cache.end()) {
         std::vector<size_t> sz(backend_ptrs.size(), 0);
         if (memory && sched) {
-            llama_measure_guard guard(sched, backend_ptrs, sched_need_reserve);
             llama_memory_reserve_streams_scope streams_scope(n_seqs < cparams.n_seq_max ? n_seqs : 0);
             llama_memory_reserve_scope scope(n_cells);
             const auto mctx = memory->init_full();
@@ -7483,7 +7503,6 @@ int32_t llama_context::ubatch_query(uint32_t n_seqs, uint32_t n_cells_end, bool 
 
     uint32_t enc_ub = 0;
     uint32_t dec_ub = 0;
-    llama_measure_guard guard(sched, backend_ptrs, sched_need_reserve);
     llama_memory_reserve_streams_scope streams_scope(ns < cparams.n_seq_max ? ns : 0);
 
     if (ubatch_auto && !cparams.training) {

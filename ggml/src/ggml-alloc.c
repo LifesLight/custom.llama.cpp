@@ -389,7 +389,7 @@ static void ggml_dyn_tallocr_reset(struct ggml_dyn_tallocr * alloc) {
 #endif
 }
 
-static struct ggml_dyn_tallocr * ggml_dyn_tallocr_new(size_t alignment, size_t max_buffer_size) {
+static struct ggml_dyn_tallocr * ggml_dyn_tallocr_new(size_t alignment, size_t max_buffer_size, bool separate_big) {
     struct ggml_dyn_tallocr * alloc = (struct ggml_dyn_tallocr *)malloc(sizeof(struct ggml_dyn_tallocr));
 
     *alloc = (struct ggml_dyn_tallocr) {
@@ -403,7 +403,7 @@ static struct ggml_dyn_tallocr * ggml_dyn_tallocr_new(size_t alignment, size_t m
 #endif
     };
 
-    {
+    if (separate_big) {
         // default 1 GiB; GGML_ALLOC_BIG_MIB=0 disables the separate chunk
         const char * e = getenv("GGML_ALLOC_BIG_MIB");
         const long long mib = e ? atoll(e) : 1024;
@@ -613,7 +613,7 @@ ggml_gallocr_t ggml_gallocr_new_n(ggml_backend_buffer_type_t * bufts, int n_bufs
         if (galloc->buf_tallocs[i] == NULL) {
             size_t alignment = ggml_backend_buft_get_alignment(bufts[i]);
             size_t max_size = ggml_backend_buft_get_max_size(bufts[i]);
-            galloc->buf_tallocs[i] = ggml_dyn_tallocr_new(alignment, max_size);
+            galloc->buf_tallocs[i] = ggml_dyn_tallocr_new(alignment, max_size, !ggml_backend_buft_is_host(bufts[i]));
         }
     }
     galloc->n_buffers = n_bufs;
@@ -945,6 +945,11 @@ static bool ggml_gallocr_reserve_n_impl(
     // allocate in hash table
     ggml_gallocr_alloc_graph_impl(galloc, graph, node_buffer_ids, leaf_buffer_ids);
 
+    if (no_alloc) {
+        // size-only measurement: keep existing buffers and node/leaf assignments intact
+        return true;
+    }
+
     // set the node_allocs from the hash table
     if (galloc->n_nodes < graph->n_nodes) {
         free(galloc->node_allocs);
@@ -1021,10 +1026,6 @@ static bool ggml_gallocr_reserve_n_impl(
             }
         }
         const bool shared = ggml_gallocr_buf_pool_shared(galloc);
-        if (realloc && shared && no_alloc) {
-            // only measuring, keep the buffer of the other allocators
-            realloc = false;
-        }
         if (realloc) {
 #ifndef NDEBUG
             {
@@ -1047,12 +1048,10 @@ static bool ggml_gallocr_reserve_n_impl(
             galloc->buffers[i] = NULL;
             // the tensors allocated in the old buffer are no longer valid
             galloc->pool->gen++;
-            if (!no_alloc) {
-                galloc->buffers[i] = ggml_vbuffer_alloc(galloc->bufts[i], galloc->buf_tallocs[i], shared ? prev_sizes : NULL, GGML_BACKEND_BUFFER_USAGE_COMPUTE);
-                if (galloc->buffers[i] == NULL) {
-                    GGML_LOG_ERROR("%s: failed to allocate %s buffer of size %zu\n", __func__, ggml_backend_buft_name(galloc->bufts[i]), new_size);
-                    return false;
-                }
+            galloc->buffers[i] = ggml_vbuffer_alloc(galloc->bufts[i], galloc->buf_tallocs[i], shared ? prev_sizes : NULL, GGML_BACKEND_BUFFER_USAGE_COMPUTE);
+            if (galloc->buffers[i] == NULL) {
+                GGML_LOG_ERROR("%s: failed to allocate %s buffer of size %zu\n", __func__, ggml_backend_buft_name(galloc->bufts[i]), new_size);
+                return false;
             }
         }
     }
