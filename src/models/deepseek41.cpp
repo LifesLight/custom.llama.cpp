@@ -638,7 +638,11 @@ void llama_model_deepseek41::graph::build_comp_kv_write(
         comp = rope(comp, ci.state_write_pos, n_embd_head_nope);
 
         ggml_tensor * row = ggml_concat(ctx0, comp, ik, 0);
-        ggml_build_forward_expand(gf, comp_ctx->cpy_k(ctx0, row, ci.state_write_idxs, il));
+        ggml_tensor * k_set = comp_ctx->cpy_k(ctx0, row, ci.state_write_idxs, il);
+        if (k_set->type == GGML_TYPE_NVFP4) {
+            ggml_set_rows_nvfp4_e8m0_from(k_set, (int32_t) n_embd_head);
+        }
+        ggml_build_forward_expand(gf, k_set);
         comp_row_of[il] = row;
     }
 
@@ -669,7 +673,11 @@ void llama_model_deepseek41::graph::build_comp_kv_mirrors(
         const int64_t r = hparams.dsv4_compress_ratios[j];
         const auto & cj = r == 2 ? inp_dsv4->get_csa() : inp_dsv4->get_hca();
         const auto * cc = r == 2 ? inp_dsv4->mctx->get_csa() : inp_dsv4->mctx->get_hca();
-        ggml_build_forward_expand(gf, cc->cpy_k(ctx0, comp_row_of[il_src], cj.state_write_idxs, j));
+        ggml_tensor * k_set = cc->cpy_k(ctx0, comp_row_of[il_src], cj.state_write_idxs, j);
+        if (k_set->type == GGML_TYPE_NVFP4) {
+            ggml_set_rows_nvfp4_e8m0_from(k_set, (int32_t) hparams.n_embd_head_k());
+        }
+        ggml_build_forward_expand(gf, k_set);
     }
 }
 
@@ -731,7 +739,11 @@ ggml_tensor * llama_model_deepseek41::graph::build_attention41(
 
         if (rd == il && hparams.dsv41_kv_src[il] != il && comp_row_of[hparams.dsv41_kv_src[il]]) {
             // first consumer on this device: append the source's new rows to the local mirror
-            ggml_build_forward_expand(gf, comp_ctx->cpy_k(ctx0, comp_row_of[hparams.dsv41_kv_src[il]], ci.state_write_idxs, il));
+            ggml_tensor * k_set = comp_ctx->cpy_k(ctx0, comp_row_of[hparams.dsv41_kv_src[il]], ci.state_write_idxs, il);
+            if (k_set->type == GGML_TYPE_NVFP4) {
+                ggml_set_rows_nvfp4_e8m0_from(k_set, (int32_t) n_embd_head);
+            }
+            ggml_build_forward_expand(gf, k_set);
         }
     }
 
@@ -801,6 +813,7 @@ ggml_tensor * llama_model_deepseek41::graph::build_attention41(
                         top_k->nb[1], top_k->nb[2], top_k->nb[3], (size_t) diff * top_k->nb[1]));
         }
         if (topk_src == il) {
+            const bool idx_nvfp4 = comp_all->type == GGML_TYPE_NVFP4;
             ggml_tensor * ik = ggml_view_4d(ctx0, comp_all, n_idx_embd, 1, n_comp, n_stream,
                     comp_all->nb[1], comp_all->nb[2], comp_all->nb[3], ggml_row_size(comp_all->type, n_embd_head));
             // the fused indexer reads the strided view in place, the unfused path needs it contiguous; CUDA has no same-type copy of quantized views, so dequantize them
@@ -815,6 +828,11 @@ ggml_tensor * llama_model_deepseek41::graph::build_attention41(
 
             ggml_tensor * iq = ggml_reshape_3d(ctx0, build_lora_mm(layer.indexer_attn_q_b, qr), n_idx_embd, n_idx_head, nt);
             iq = rope(iq, pos_o, n_idx_embd - n_embd_head_rope);
+            if (idx_nvfp4) {
+                ggml_tensor * args[] = { iq };
+                iq = ggml_custom_4d(ctx0, GGML_TYPE_F32, iq->ne[0], iq->ne[1], iq->ne[2], iq->ne[3],
+                        args, 1, nullptr, GGML_N_TASKS_MAX, const_cast<char *>("ggml_internal_fp4_e8m0"));
+            }
             iq = ggml_view_4d(ctx0, iq, iq->ne[0], iq->ne[1], nt/n_stream, n_stream, iq->nb[1], iq->nb[2], iq->nb[2]*(nt/n_stream), 0);
 
             ggml_tensor * iw = build_lora_mm(layer.indexer_proj, cur_o);

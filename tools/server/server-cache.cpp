@@ -365,6 +365,10 @@ std::string server_cache_model_key(const common_params & params, llama_context *
         {"swa_full", params.swa_full}, {"attention", params.attention_type},
         {"control_layers", json::array({params.control_vector_layer_start, params.control_vector_layer_end})},
     };
+    if (params.cache_type_k == GGML_TYPE_MXFP8) {
+        // bump when DeepSeek-V4.1's reference KV encoding changes (window MXFP8 + compressed NVFP4/E8M0)
+        data["dsv4_kv_fmt"] = 2;
+    }
     data["speculative"] = json::array();
     for (const auto type : params.speculative.types) {
         data["speculative"].push_back(type);

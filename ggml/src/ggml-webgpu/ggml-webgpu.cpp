@@ -5226,7 +5226,8 @@ static bool ggml_backend_webgpu_device_supports_op(ggml_backend_dev_t dev, const
                           (op->type == GGML_TYPE_F32 || op->type == GGML_TYPE_I32);
             break;
         case GGML_OP_SET_ROWS:
-            supports_op = ((op->type == GGML_TYPE_F16 || op->type == GGML_TYPE_F32 || op->type == GGML_TYPE_Q8_0 ||
+            supports_op = (ggml_get_op_params_i32(op, 0) == 0 &&
+                           (op->type == GGML_TYPE_F16 || op->type == GGML_TYPE_F32 || op->type == GGML_TYPE_Q8_0 ||
                             op->type == GGML_TYPE_Q4_0) &&
                            (src0->type == GGML_TYPE_F32 || src0->type == GGML_TYPE_F16) &&
                            (src1->type == GGML_TYPE_I64 || src1->type == GGML_TYPE_I32));

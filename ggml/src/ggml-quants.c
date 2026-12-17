@@ -429,6 +429,64 @@ void quantize_row_nvfp4_ref(const float * GGML_RESTRICT x, block_nvfp4 * GGML_RE
     }
 }
 
+void quantize_row_nvfp4_e8m0_ref(const float * GGML_RESTRICT x, block_nvfp4 * GGML_RESTRICT y, int64_t k) {
+    static const int qk = QK_NVFP4;
+    static const int qk_sub = QK_NVFP4_SUB;
+    static const int qk_grp = 32;
+
+    assert(k % qk == 0);
+
+    const int64_t nb = k / qk;
+
+    for (int64_t i = 0; i < nb; i++) {
+        for (int g = 0; g < qk / qk_grp; g++) {
+            const float * xg = x + i*qk + g*qk_grp;
+
+            float amax = 6.0f / 512.0f;
+            int has_nan = 0;
+            for (int j = 0; j < qk_grp; j++) {
+                if (isnan(xg[j])) {
+                    has_nan = 1;
+                } else if (amax < fabsf(xg[j])) {
+                    amax = fabsf(xg[j]);
+                }
+            }
+            if (has_nan) {
+                y[i].d[2*g + 0] = 0x7F;
+                y[i].d[2*g + 1] = 0x7F;
+                for (int j = 0; j < qk_grp/2; ++j) {
+                    y[i].qs[g*(qk_grp/2) + j] = 0;
+                }
+                continue;
+            }
+
+            const float t = amax * (1.0f / 6.0f);
+            uint32_t bits;
+            memcpy(&bits, &t, sizeof(bits));
+            int e = (int) ((bits >> 23) & 0xFF) - 127 + ((bits & 0x7FFFFF) != 0);
+            if (e > 8) {
+                e = 8; // cap scale at 256
+            }
+
+            const uint8_t sc = e < -6 ? (uint8_t) (1u << (e + 9)) : (uint8_t) ((e + 7) << 3);
+            const float   inv = ldexpf(1.0f, -e);
+
+            y[i].d[2*g + 0] = sc;
+            y[i].d[2*g + 1] = sc;
+
+            for (int h = 0; h < 2; h++) {
+                const float * xh = xg + h*qk_sub;
+                const int qs_off = (2*g + h)*(qk_sub/2);
+                for (int j = 0; j < qk_sub/2; ++j) {
+                    const uint8_t x0 = ggml_fp32_to_e2m1_rne(xh[0        + j] * inv);
+                    const uint8_t x1 = ggml_fp32_to_e2m1_rne(xh[qk_sub/2 + j] * inv);
+                    y[i].qs[qs_off + j] = x0 | (x1 << 4);
+                }
+            }
+        }
+    }
+}
+
 void quantize_row_f8_e4m3_ref(const float * GGML_RESTRICT x, ggml_fp8_e4m3_t * GGML_RESTRICT y, int64_t k) {
     for (int64_t i = 0; i < k; ++i) {
         y[i].bits = ggml_fp32_to_f8_e4m3(x[i]);

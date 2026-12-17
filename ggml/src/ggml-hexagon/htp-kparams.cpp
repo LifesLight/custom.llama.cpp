@@ -2242,6 +2242,10 @@ static bool htp_kparams_solve_set_rows(
 ) {
     memset(kparams, 0, sizeof(*kparams));
 
+    if (ggml_get_op_params_i32(op, 0) != 0) {
+        return false;
+    }
+
     const struct ggml_tensor * src0 = op->src[0];
     const struct ggml_tensor * src1 = op->src[1];
     const struct ggml_tensor * dst  = op->src[2] ? op->src[2] : op;

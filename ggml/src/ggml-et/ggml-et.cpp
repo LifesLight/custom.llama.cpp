@@ -1528,7 +1528,8 @@ static bool ggml_backend_et_device_supports_op(ggml_backend_dev_t dev, const ggm
             break;
         case GGML_OP_SET_ROWS:
             // Support F32 data with I64 indices -> F16/F32 output (scatter operation)
-            if (op->src[0] && op->src[0]->type == GGML_TYPE_F32 && op->src[1] && op->src[1]->type == GGML_TYPE_I64 &&
+            if (ggml_get_op_params_i32(op, 0) == 0 &&
+                op->src[0] && op->src[0]->type == GGML_TYPE_F32 && op->src[1] && op->src[1]->type == GGML_TYPE_I64 &&
                 (op->type == GGML_TYPE_F32 || op->type == GGML_TYPE_F16) && ggml_is_contiguous_rows(op) &&
                 ggml_is_contiguous_rows(op->src[0]) && ggml_is_contiguous(op->src[1])) {
                 // Validate dimension constraints from ggml implementation

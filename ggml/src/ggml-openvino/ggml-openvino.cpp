@@ -2630,6 +2630,9 @@ static ggml_openvino_op_support is_op_supported_case(const ggml_tensor * op) {
     }
     case GGML_OP_GET_ROWS:
     case GGML_OP_SET_ROWS: {
+        if (op->op == GGML_OP_SET_ROWS && ggml_get_op_params_i32(op, 0) != 0) {
+            return {false, "SET_ROWS NVFP4 E8M0 param is not supported"};
+        }
         if (GgmlOvDecoder::is_conv_state_snapshot_writeback(op) && ggml_openvino_is_static()) {
             return {false, "convolution snapshots require dynamic execution"};
         }

@@ -2,6 +2,7 @@
 
 #include "ggml-cpu.h"
 #include "ggml-impl.h"
+#include "ggml-quants.h"
 #include "binary-ops.h"
 #include "simd-gemm.h"
 #include "ggml.h"
@@ -5697,6 +5698,24 @@ static void ggml_compute_forward_set_rows_impl(
     const size_t rs = ggml_row_size(src0->type, nc);
 
     ggml_from_float_t const from_float = ggml_get_type_traits_cpu(dst->type)->from_float;
+    const int32_t e8m0_param = ggml_get_op_params_i32(dst, 0);
+    const int64_t e8m0_col   = e8m0_param > 0 ? (int64_t) (e8m0_param - 1) : nc;
+
+    const auto write_row = [&](const float * src_row, char * dst_row) {
+        if (e8m0_col < nc) {
+            GGML_ASSERT(dst->type == GGML_TYPE_NVFP4);
+            GGML_ASSERT(e8m0_col >= 0 && e8m0_col % QK_NVFP4 == 0);
+            if (e8m0_col > 0) {
+                from_float(src_row, dst_row, e8m0_col);
+            }
+            quantize_row_nvfp4_e8m0_ref(
+                    src_row + e8m0_col,
+                    (block_nvfp4 *) (dst_row + ggml_row_size(GGML_TYPE_NVFP4, e8m0_col)),
+                    nc - e8m0_col);
+        } else {
+            from_float(src_row, dst_row, nc);
+        }
+    };
 
     for (int64_t i03 = 0; i03 < ne03; ++i03) {
         for (int64_t i02 = 0; i02 < ne02; ++i02) {
@@ -5710,9 +5729,9 @@ static void ggml_compute_forward_set_rows_impl(
                 GGML_ASSERT(i1 >= 0 && i1 < ne1);
 
                 if constexpr (std::is_same_v<src_t, float>) {
-                    from_float(
+                    write_row(
                             (const float *) ((char *) src0->data +  i*nb01 + i02*nb02 + i03*nb03),
-                                            ((char *)  dst->data + i1*nb1  + i02*nb2  + i03*nb3), nc);
+                                            ((char *)  dst->data + i1*nb1  + i02*nb2  + i03*nb3));
                 } else if constexpr (std::is_same_v<src_t, ggml_fp16_t>) {
                     if (dst->type == GGML_TYPE_F16) {
                         memcpy(
@@ -5724,8 +5743,7 @@ static void ggml_compute_forward_set_rows_impl(
                         ggml_fp16_to_fp32_row(
                                 (const ggml_fp16_t *) ((char *) src0->data + i*nb01 + i02*nb02 + i03*nb03),
                                 wdata, nc);
-                        from_float(wdata,
-                                ((char *) dst->data + i1*nb1 + i02*nb2 + i03*nb3), nc);
+                        write_row(wdata, ((char *) dst->data + i1*nb1 + i02*nb2 + i03*nb3));
                     }
                 } else if constexpr (std::is_same_v<src_t, ggml_bf16_t>) {
                     if (dst->type == GGML_TYPE_BF16) {
@@ -5738,8 +5756,7 @@ static void ggml_compute_forward_set_rows_impl(
                         ggml_bf16_to_fp32_row(
                                 (const ggml_bf16_t *) ((char *) src0->data + i*nb01 + i02*nb02 + i03*nb03),
                                 wdata, nc);
-                        from_float(wdata,
-                                ((char *) dst->data + i1*nb1 + i02*nb2 + i03*nb3), nc);
+                        write_row(wdata, ((char *) dst->data + i1*nb1 + i02*nb2 + i03*nb3));
                     }
                 } else {
                     GGML_ABORT("src0->type = %d (%s) not supported", src0->type, ggml_type_name(src0->type));
@@ -12468,6 +12485,77 @@ static void ggml_compute_forward_internal_saxpy(
     }
 }
 
+// round F32 groups of 32 along ne[0] using DeepSeek-V4.1's FP4 E2M1 + power-of-2 scale rule
+static void ggml_compute_forward_internal_fp4_e8m0(
+        const ggml_compute_params * params,
+        ggml_tensor * dst) {
+    const ggml_tensor * src = dst->src[0];
+
+    GGML_ASSERT(src != nullptr);
+    GGML_ASSERT(src->type == GGML_TYPE_F32 && dst->type == GGML_TYPE_F32);
+    GGML_ASSERT(ggml_are_same_shape(src, dst));
+    GGML_ASSERT(ggml_is_contiguous(src) && ggml_is_contiguous(dst));
+    GGML_ASSERT(dst->ne[0] % 32 == 0);
+
+    static const float e2m1_val[16] = {
+         0.0f,  0.5f,  1.0f,  1.5f,  2.0f,  3.0f,  4.0f,  6.0f,
+         0.0f, -0.5f, -1.0f, -1.5f, -2.0f, -3.0f, -4.0f, -6.0f,
+    };
+
+    const float * src_d = (const float *) src->data;
+    float       * dst_d = (float *) dst->data;
+
+    const int64_t ng = ggml_nelements(dst) / 32;
+    const int64_t g0 = ng * params->ith / params->nth;
+    const int64_t g1 = ng * (params->ith + 1) / params->nth;
+
+    for (int64_t g = g0; g < g1; ++g) {
+        const float * xg = src_d + g * 32;
+        float       * yg = dst_d + g * 32;
+
+        float amax = 6.0f * FLT_MIN;
+        bool has_nan = false;
+        for (int j = 0; j < 32; ++j) {
+            if (std::isnan(xg[j])) {
+                has_nan = true;
+            } else {
+                const float ax = fabsf(xg[j]);
+                if (amax < ax) {
+                    amax = ax;
+                }
+            }
+        }
+        if (has_nan) {
+            for (int j = 0; j < 32; ++j) {
+                yg[j] = NAN;
+            }
+            continue;
+        }
+
+        const float t = amax * (1.0f / 6.0f);
+        uint32_t bits;
+        memcpy(&bits, &t, sizeof(bits));
+        const int e = (int) ((bits >> 23) & 0xFF) - 127 + ((bits & 0x7FFFFF) != 0);
+        if (e > 126) {
+            for (int j = 0; j < 32; ++j) {
+                yg[j] = NAN;
+            }
+            continue;
+        }
+
+        const float scale = ldexpf(1.0f, e);
+        const float inv   = ldexpf(1.0f, -e);
+
+        for (int j = 0; j < 32; ++j) {
+            const float v = xg[j] * inv;
+            const float a = fabsf(v);
+            const uint8_t q = (a > 0.25f) + (a >= 0.75f) + (a > 1.25f) + (a >= 1.75f) + (a > 2.5f) + (a >= 3.5f) + (a > 5.0f);
+            const uint8_t code = (uint8_t) (q | (v < 0.0f ? 0x8 : 0x0));
+            yg[j] = e2m1_val[code] * scale;
+        }
+    }
+}
+
 typedef void (*ggml_internal_op_fun)(const ggml_compute_params * params, ggml_tensor * dst);
 
 static const struct {
@@ -12476,6 +12564,7 @@ static const struct {
 } ggml_internal_ops[] = {
     { "ggml_internal_saxpy",      ggml_compute_forward_internal_saxpy },
     { "ggml_internal_top_k_rows", ggml_compute_forward_top_k_rows     },
+    { "ggml_internal_fp4_e8m0",   ggml_compute_forward_internal_fp4_e8m0 },
 };
 
 static ggml_internal_op_fun ggml_internal_op_find(const char * id) {

@@ -2522,8 +2522,8 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
         string_format(
             "KV cache data type for K\n"
             "allowed values: %s, deepseek\n"
-            "(deepseek: DeepSeek-V4.1 only, its reference KV formats: the window in MXFP8, the compressed rows in\n"
-            "NVFP4; sets the V type too, the cache has no V)\n"
+            "(deepseek: DeepSeek-V4.1 only, its reference formats: MXFP8 window, NVFP4 compressed latent, and\n"
+            "FP4 (block-32 power-of-2 scales) indexer K/Q; sets the V type too, the cache has no V)\n"
             "(default: %s)",
             get_all_kv_cache_types().c_str(),
             ggml_type_name(params.cache_type_k)

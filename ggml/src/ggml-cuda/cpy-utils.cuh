@@ -213,6 +213,72 @@ static __device__ void quantize_f32_nvfp4_block(const float * __restrict__ x, bl
     }
 }
 
+// IEEE-754 F32 multiply without FTZ even under -use_fast_math (--ftz=true)
+static __device__ __forceinline__ float ggml_cuda_fmul_rn_noftz(const float a, const float b) {
+#if defined(__CUDA_ARCH__)
+    float out;
+    asm("mul.rn.f32 %0, %1, %2;" : "=f"(out) : "f"(a), "f"(b));
+    return out;
+#else
+    return a * b;
+#endif
+}
+
+// bit-exact sign test under -use_fast_math (--ftz=true): avoids flushing negative subnormals to -0.0f
+static __device__ __forceinline__ uint8_t ggml_cuda_fp32_to_e2m1_rne_exact(const float x) {
+    const float a = fabsf(x);
+    const uint8_t q = (a > 0.25f) + (a >= 0.75f) + (a > 1.25f) + (a >= 1.75f) + (a > 2.5f) + (a >= 3.5f) + (a > 5.0f);
+    return q | (__float_as_uint(x) > 0x80000000u ? 0x8 : 0x0);
+}
+
+// DeepSeek-V4.1 indexer keys in NVFP4 storage: 32-value groups, power-of-2 scale stored identically as UE4M3 in both halves
+static __device__ void quantize_f32_nvfp4_e8m0_block(const float * __restrict__ x, block_nvfp4 * __restrict__ y) {
+    constexpr int qk_grp = 32;
+    for (int g = 0; g < QK_NVFP4 / qk_grp; ++g) {
+        const float * xg = x + g * qk_grp;
+
+        float amax = 6.0f / 512.0f;
+        bool has_nan = false;
+        for (int j = 0; j < qk_grp; ++j) {
+            if (isnan(xg[j])) {
+                has_nan = true;
+            } else {
+                amax = fmaxf(amax, fabsf(xg[j]));
+            }
+        }
+        if (has_nan) {
+            y->d[2*g + 0] = 0x7F;
+            y->d[2*g + 1] = 0x7F;
+            for (int j = 0; j < qk_grp / 2; ++j) {
+                y->qs[g * (qk_grp / 2) + j] = 0;
+            }
+            continue;
+        }
+
+        const uint32_t bits = __float_as_uint(ggml_cuda_fmul_rn_noftz(amax, 1.0f / 6.0f));
+        int e = (int) ((bits >> 23) & 0xFF) - 127 + ((bits & 0x7FFFFF) != 0);
+        if (e > 8) {
+            e = 8; // cap scale at 256
+        }
+
+        const uint8_t sc = e < -6 ? (uint8_t) (1u << (e + 9)) : (uint8_t) ((e + 7) << 3);
+        const float inv = __uint_as_float((uint32_t) (127 - e) << 23);
+
+        y->d[2*g + 0] = sc;
+        y->d[2*g + 1] = sc;
+
+        for (int h = 0; h < 2; ++h) {
+            const float * xh = xg + h * QK_NVFP4_SUB;
+            const int qs_off = (2*g + h) * (QK_NVFP4_SUB / 2);
+            for (int j = 0; j < QK_NVFP4_SUB / 2; ++j) {
+                const uint8_t q0 = ggml_cuda_fp32_to_e2m1_rne_exact(ggml_cuda_fmul_rn_noftz(xh[0 + j],                inv));
+                const uint8_t q1 = ggml_cuda_fp32_to_e2m1_rne_exact(ggml_cuda_fmul_rn_noftz(xh[QK_NVFP4_SUB / 2 + j], inv));
+                y->qs[qs_off + j] = q0 | (q1 << 4);
+            }
+        }
+    }
+}
+
 static __device__ void quantize_f32_iq4_nl_block(const float * __restrict__ x, block_iq4_nl * __restrict__ y) {
     float amax = 0.0f;
     float vmax = 0.0f;

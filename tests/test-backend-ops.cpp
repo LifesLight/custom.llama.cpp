@@ -2787,9 +2787,14 @@ struct test_set_rows : public test_case {
     const std::array<int, 2> nr23; // broadcast only dims 2 and 3
     const int r; // rows to set
     const bool v; // view (non-contiguous src1)
+    const int32_t nvfp4_e8m0_col; // >= 0 enables ggml_set_rows_nvfp4_e8m0_from
 
     std::string vars() override {
-        return VARS_TO_STR7(type_src, type_dst, type_idx, ne, nr23, r, v);
+        std::string s = VARS_TO_STR7(type_src, type_dst, type_idx, ne, nr23, r, v);
+        if (nvfp4_e8m0_col >= 0) {
+            s += "," + VAR_TO_STR(nvfp4_e8m0_col);
+        }
+        return s;
     }
 
     test_set_rows(ggml_type type_src,
@@ -2797,8 +2802,8 @@ struct test_set_rows : public test_case {
             ggml_type type_idx,
             std::array<int64_t, 4> ne,
             std::array<int, 2> nr23,
-            int r, bool v = false)
-        : type_src(type_src), type_dst(type_dst), type_idx(type_idx), ne(ne), nr23(nr23), r(r), v(v) {}
+            int r, bool v = false, int32_t nvfp4_e8m0_col = -1)
+        : type_src(type_src), type_dst(type_dst), type_idx(type_idx), ne(ne), nr23(nr23), r(r), v(v), nvfp4_e8m0_col(nvfp4_e8m0_col) {}
 
     ggml_tensor * build_graph(ggml_context * ctx) override {
         ggml_tensor * dst = ggml_new_tensor_4d(ctx, type_dst, ne[0], ne[1], ne[2]*nr23[0], ne[3]*nr23[1]);
@@ -2817,6 +2822,9 @@ struct test_set_rows : public test_case {
         }
 
         ggml_tensor * out = ggml_set_rows(ctx, dst, src, row_idxs);
+        if (nvfp4_e8m0_col >= 0) {
+            ggml_set_rows_nvfp4_e8m0_from(out, nvfp4_e8m0_col);
+        }
         ggml_set_name(out, "out");
 
         return out;
@@ -12068,6 +12076,28 @@ struct test_internal_saxpy : public test_case {
     }
 };
 
+struct test_internal_fp4_e8m0 : public test_case {
+    const std::array<int64_t, 4> ne;
+
+    std::string vars() override { return VARS_TO_STR1(ne); }
+
+    double max_nmse_err() override { return 0.0; }
+
+    test_internal_fp4_e8m0(std::array<int64_t, 4> ne = { 128, 32, 4, 1 })
+        : ne(ne) {}
+
+    ggml_tensor * build_graph(ggml_context * ctx) override {
+        ggml_tensor * x = ggml_new_tensor_4d(ctx, GGML_TYPE_F32, ne[0], ne[1], ne[2], ne[3]);
+        ggml_set_name(x, "x");
+
+        ggml_tensor * args[] = { x };
+        ggml_tensor * out = ggml_custom_4d(ctx, GGML_TYPE_F32, ne[0], ne[1], ne[2], ne[3], args, 1, nullptr, GGML_N_TASKS_MAX, const_cast<char *>("ggml_internal_fp4_e8m0"));
+        ggml_set_name(out, "out");
+
+        return out;
+    }
+};
+
 // GGML_OP_SOLVE_TRI
 struct test_solve_tri : public test_case {
     const ggml_type              type;
@@ -13555,6 +13585,15 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
         for (ggml_type type_dst : {GGML_TYPE_F32, GGML_TYPE_F16}) {
             test_cases.emplace_back(new test_cpy(type, type_dst, {640, 4, 4, 4}));
             test_cases.emplace_back(new test_cpy(type, type_dst, {640, 2, 3, 4}, {-1,-1,-1,-1}, {0, 2, 1, 3}));
+        }
+    }
+    // DeepSeek-V4.1 indexer keys in NVFP4 with E8M0 block-32 tail (col 512 in real model, 64 in tiny test, or 0 for full row)
+    for (int b : {1, 7}) {
+        for (bool v : {false, true}) {
+            test_cases.emplace_back(new test_set_rows(GGML_TYPE_F32, GGML_TYPE_NVFP4, GGML_TYPE_I64, { 640, 5, b, 3 }, { 1, 1, }, 4, v, 512));
+            test_cases.emplace_back(new test_set_rows(GGML_TYPE_F32, GGML_TYPE_NVFP4, GGML_TYPE_I32, { 640, 11, 1, b }, { 2, 3, }, 7, v, 512));
+            test_cases.emplace_back(new test_set_rows(GGML_TYPE_F32, GGML_TYPE_NVFP4, GGML_TYPE_I64, { 192, 5, b, 1 }, { 1, 1, }, 3, v, 64));
+            test_cases.emplace_back(new test_set_rows(GGML_TYPE_F32, GGML_TYPE_NVFP4, GGML_TYPE_I64, { 128, 5, 1, b }, { 1, 1, }, 3, v, 0));
         }
     }
     test_cases.emplace_back(new test_set_rows(GGML_TYPE_F16, GGML_TYPE_F16, GGML_TYPE_I64, { 1, 8, 1, 3 }, { 1, 1 }, 2, false));
@@ -16353,6 +16392,10 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
 
     test_cases.emplace_back(new test_internal_saxpy());
     test_cases.emplace_back(new test_internal_saxpy({ 1000, 3, 1, 1 }, -0.5f));
+
+    test_cases.emplace_back(new test_internal_fp4_e8m0({ 128, 32, 4, 1 }));
+    test_cases.emplace_back(new test_internal_fp4_e8m0({ 128, 16, 1, 3 }));
+    test_cases.emplace_back(new test_internal_fp4_e8m0({ 32,  7,  2, 2 }));
 
     test_cases.emplace_back(new test_sleep(0));
     test_cases.emplace_back(new test_sleep(10, GGML_TYPE_F16, { 128, 4, 2, 2 }));

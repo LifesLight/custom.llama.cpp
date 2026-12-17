@@ -1637,6 +1637,12 @@ extern "C" {
             struct ggml_tensor  * b,  // source
             struct ggml_tensor  * c); // row indices
 
+    // for NVFP4 destinations: write columns [col, ne[0]) with 32-value power-of-2 scales (DeepSeek-V4.1 indexer keys)
+    // col < 0 or col == a->ne[0] disables it (default); otherwise col must be a multiple of 64 (QK_NVFP4)
+    GGML_API struct ggml_tensor * ggml_set_rows_nvfp4_e8m0_from(
+            struct ggml_tensor * a,
+            int32_t              col);
+
     GGML_API struct ggml_tensor * ggml_diag(
         struct ggml_context     * ctx,
         struct ggml_tensor      * a);

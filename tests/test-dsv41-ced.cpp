@@ -11,6 +11,7 @@
 #include "../src/llama-arch.h"
 
 #include <algorithm>
+#include <cfloat>
 #include <cmath>
 #include <cstdint>
 #include <cstdio>
@@ -630,6 +631,27 @@ static void run_suite_for_device(ggml_backend_dev_t dev, const char * dev_name, 
                 auto ctx_restored = make_ctx(model.get(), true, 32, 256);
                 const size_t nr = llama_state_seq_set_data_ext(ctx_restored.get(), buf.data(), buf.size(), 0, flags);
                 GGML_ASSERT(nr == nw);
+
+                if (const char * tk = getenv("TEST_DSV41_TYPE_K"); tk && std::string(tk) == "deepseek") {
+                    // Old NVFP4 saved states (version <= 2) must be rejected now that indexer keys use E8M0
+                    std::vector<uint8_t> buf_old = buf;
+                    const uint32_t pat[4] = { 3u, 1u, 2u, (uint32_t) GGML_TYPE_NVFP4 };
+                    bool patched = false;
+                    for (size_t off = 0; off + 28 <= buf_old.size(); off += 4) {
+                        uint32_t w[7];
+                        memcpy(w, buf_old.data() + off, sizeof(w));
+                        if (w[0] == pat[0] && w[1] > 0 && w[2] == pat[1] && w[3] == pat[1] &&
+                                w[4] == pat[2] && w[5] == pat[3] && w[6] == 192u) {
+                            const uint32_t old_ver = 2u;
+                            memcpy(buf_old.data() + off, &old_ver, sizeof(old_ver));
+                            patched = true;
+                            break;
+                        }
+                    }
+                    GGML_ASSERT(patched);
+                    auto ctx_bad = make_ctx(model.get(), true, 32, 256);
+                    GGML_ASSERT(llama_state_seq_set_data_ext(ctx_bad.get(), buf_old.data(), buf_old.size(), 0, flags) == 0);
+                }
 
                 std::vector<llama_token> suf(toks.begin() + 180, toks.end());
                 feed_tokens_split(ctx_restored.get(), suf, 180, 0, { 20 }, true, l_ced, n_vocab);
@@ -2376,6 +2398,258 @@ static void run_suite_for_device(ggml_backend_dev_t dev, const char * dev_name, 
     printf("  [%s summary] worst max_abs=%.3e, worst NMSE=%.3e\n", dev_name, g_worst_abs, g_worst_nmse);
 }
 
+static uint8_t scalar_e2m1_rne(float x) {
+    const float c = std::fmin(std::fmax(x, -6.0f), 6.0f);
+    const float a = std::fabs(c);
+    static const float vals[8] = { 0.0f, 0.5f, 1.0f, 1.5f, 2.0f, 3.0f, 4.0f, 6.0f };
+    int best = 0;
+    float best_d = std::fabs(a - vals[0]);
+    for (int k = 1; k < 8; ++k) {
+        const float d = std::fabs(a - vals[k]);
+        if (d < best_d || (d == best_d && (k & 1) == 0)) {
+            best_d = d;
+            best = k;
+        }
+    }
+    return (uint8_t) (best | (x < 0.0f ? 0x8 : 0x0));
+}
+
+static void scalar_nvfp4_e8m0_encode(const float * src, uint8_t * dst_bytes, int64_t n) {
+    GGML_ASSERT(n % 64 == 0);
+    for (int64_t b = 0; b < n / 64; ++b) {
+        uint8_t * blk = dst_bytes + b * 36;
+        for (int g = 0; g < 2; ++g) {
+            const float * xg = src + b * 64 + g * 32;
+            float amax = 6.0f / 512.0f;
+            bool has_nan = false;
+            for (int j = 0; j < 32; ++j) {
+                if (std::isnan(xg[j])) {
+                    has_nan = true;
+                } else {
+                    amax = std::fmax(amax, std::fabs(xg[j]));
+                }
+            }
+            if (has_nan) {
+                blk[2*g + 0] = 0x7F;
+                blk[2*g + 1] = 0x7F;
+                memset(blk + 4 + g * 16, 0, 16);
+                continue;
+            }
+            const float t = amax * (1.0f / 6.0f);
+            int e = std::isinf(t) ? 8 : (int) std::ceil(std::log2((double) t));
+            if (e > 8) {
+                e = 8;
+            }
+            const uint8_t sc = e < -6 ? (uint8_t) (1u << (e + 9)) : (uint8_t) ((e + 7) << 3);
+            const float inv = std::ldexp(1.0f, -e);
+            blk[2*g + 0] = sc;
+            blk[2*g + 1] = sc;
+            for (int h = 0; h < 2; ++h) {
+                const float * xh = xg + h * 16;
+                for (int j = 0; j < 8; ++j) {
+                    const uint8_t q0 = scalar_e2m1_rne(xh[j] * inv);
+                    const uint8_t q1 = scalar_e2m1_rne(xh[j + 8] * inv);
+                    blk[4 + (2*g + h) * 8 + j] = (uint8_t) (q0 | (q1 << 4));
+                }
+            }
+        }
+    }
+}
+
+static void scalar_fp4_e8m0_round(const float * src, float * dst, int64_t n) {
+    GGML_ASSERT(n % 32 == 0);
+    static const float vals[8] = { 0.0f, 0.5f, 1.0f, 1.5f, 2.0f, 3.0f, 4.0f, 6.0f };
+    for (int64_t g = 0; g < n / 32; ++g) {
+        const float * xg = src + g * 32;
+        float       * yg = dst + g * 32;
+        float amax = 6.0f * FLT_MIN;
+        bool has_nan = false;
+        for (int j = 0; j < 32; ++j) {
+            if (std::isnan(xg[j])) {
+                has_nan = true;
+            } else {
+                amax = std::fmax(amax, std::fabs(xg[j]));
+            }
+        }
+        if (has_nan) {
+            for (int j = 0; j < 32; ++j) {
+                yg[j] = NAN;
+            }
+            continue;
+        }
+        const float t = amax * (1.0f / 6.0f);
+        if (std::isinf(t)) {
+            for (int j = 0; j < 32; ++j) {
+                yg[j] = NAN;
+            }
+            continue;
+        }
+        const int e = (int) std::ceil(std::log2((double) t));
+        const float scale = std::ldexp(1.0f, e);
+        const float inv   = std::ldexp(1.0f, -e);
+        for (int j = 0; j < 32; ++j) {
+            const uint8_t c = scalar_e2m1_rne(xg[j] * inv);
+            const uint8_t q = c & 0x7;
+            const float mag = vals[q];
+            const float sq = (q != 0 && (c & 0x8) != 0) ? -mag : mag;
+            yg[j] = sq * scale;
+        }
+    }
+}
+
+static void test_fp4_e8m0_reference_ops(const std::vector<std::pair<ggml_backend_dev_t, std::string>> & devs) {
+    constexpr int64_t n_col  = 640;
+    constexpr int64_t k_col  = 512;
+    constexpr int64_t n_rows = 16;
+
+    std::vector<float> src_data(n_rows * n_col, 0.0f);
+    std::mt19937 rng(12345);
+    std::uniform_real_distribution<float> dist(-2.0f, 2.0f);
+    for (float & v : src_data) {
+        v = dist(rng);
+    }
+
+    const auto set_group = [&](int row, int col_off, float val) {
+        for (int j = 0; j < 32; ++j) {
+            src_data[row * n_col + col_off + j] = val;
+        }
+    };
+    // Row 0 tail [512..543]: prompt example (one 3.9 + 31x 0.3 -> scale 1.0, 3.9->4.0, 0.3->0.5)
+    set_group(0, 512, 0.3f);
+    src_data[0 * n_col + 512] = 3.9f;
+    // Row 1 tail [512..575]: exact E2M1 ties (+ and -), zeros, subnormals
+    {
+        const float ties[16] = {
+             0.25f, -0.25f, 0.75f, -0.75f, 1.25f, -1.25f, 1.75f, -1.75f,
+             2.5f,  -2.5f,  3.5f,  -3.5f,  5.0f,  -5.0f,  0.0f,  -0.0f,
+        };
+        for (int j = 0; j < 16; ++j) {
+            src_data[1 * n_col + 512 + j] = ties[j];
+            src_data[1 * n_col + 512 + 16 + j] = 6.0f * (j == 0 ? 1.0f : 0.0f);
+        }
+        // Scaled ties (scale = 0.25)
+        for (int j = 0; j < 16; ++j) {
+            src_data[1 * n_col + 544 + j] = ties[j] * 0.25f;
+            src_data[1 * n_col + 544 + 16 + j] = 1.5f * (j == 0 ? 1.0f : 0.0f);
+        }
+    }
+    // Row 2 tail: key floor 6/512, tiny subnormal, negative subnormal, key cap > 256*6, +Inf/-Inf
+    set_group(2, 512, 1e-42f);
+    src_data[2 * n_col + 512 + 1] = -1e-42f;
+    set_group(2, 544, 5000.0f);
+    src_data[2 * n_col + 544 + 1] = -INFINITY;
+    src_data[2 * n_col + 544 + 2] =  INFINITY;
+    // Row 3 tail: query floor 6*2^-126, huge finite 1e37, subnormal 2^-127
+    set_group(3, 512, std::ldexp(1.0f, -127));
+    set_group(3, 544, 1e37f);
+    // Row 4 tail: NaN propagation
+    set_group(4, 512, 1.0f);
+    src_data[4 * n_col + 512 + 7] = NAN;
+
+    std::vector<uint8_t> ref_tail_nvfp4(n_rows * ggml_row_size(GGML_TYPE_NVFP4, n_col - k_col));
+    for (int64_t r = 0; r < n_rows; ++r) {
+        scalar_nvfp4_e8m0_encode(
+            src_data.data() + r * n_col + k_col,
+            ref_tail_nvfp4.data() + r * ggml_row_size(GGML_TYPE_NVFP4, n_col - k_col),
+            n_col - k_col);
+    }
+
+    // Verify prompt example bytes in ref_tail_nvfp4: row 0 group 0 scale == 0x38 (1.0f), qs[0] lo == 0x6 (4.0), rest 0x1 (0.5)
+    GGML_ASSERT(ref_tail_nvfp4[0] == 0x38 && ref_tail_nvfp4[1] == 0x38);
+    GGML_ASSERT((ref_tail_nvfp4[4] & 0x0F) == 0x6 && (ref_tail_nvfp4[4] >> 4) == 0x1);
+
+    std::vector<float> ref_iq(n_rows * n_col);
+    scalar_fp4_e8m0_round(src_data.data(), ref_iq.data(), n_rows * n_col);
+    // Verify prompt example in ref_iq: 3.9 -> 4.0, 0.3 -> 0.5
+    GGML_ASSERT(ref_iq[0 * n_col + 512] == 4.0f && ref_iq[0 * n_col + 513] == 0.5f);
+
+    std::vector<uint8_t> cpu_kv_bytes;
+    std::vector<uint8_t> cpu_iq_bytes;
+
+    for (const auto & [dev, name] : devs) {
+        ggml_backend_ptr backend(ggml_backend_dev_init(dev, nullptr));
+        GGML_ASSERT(backend);
+
+        const size_t ctx_size = ggml_tensor_overhead() * 16 + ggml_graph_overhead();
+        ggml_init_params gp = { ctx_size, nullptr, true };
+        ggml_context_ptr ctx(ggml_init(gp));
+
+        ggml_tensor * src  = ggml_new_tensor_2d(ctx.get(), GGML_TYPE_F32,   n_col, n_rows);
+        ggml_tensor * idx  = ggml_new_tensor_1d(ctx.get(), GGML_TYPE_I64,   n_rows);
+        ggml_tensor * dst0 = ggml_new_tensor_2d(ctx.get(), GGML_TYPE_NVFP4, n_col, n_rows);
+        ggml_tensor * dst1 = ggml_new_tensor_2d(ctx.get(), GGML_TYPE_NVFP4, n_col, n_rows);
+
+        ggml_tensor * out0 = ggml_set_rows(ctx.get(), dst0, src, idx);
+        ggml_tensor * out1 = ggml_set_rows_nvfp4_e8m0_from(ggml_set_rows(ctx.get(), dst1, src, idx), k_col);
+        ggml_tensor * args[] = { src };
+        ggml_tensor * outq = ggml_custom_4d(ctx.get(), GGML_TYPE_F32, n_col, n_rows, 1, 1,
+                args, 1, nullptr, GGML_N_TASKS_MAX, const_cast<char *>("ggml_internal_fp4_e8m0"));
+
+        ggml_cgraph * gf = ggml_new_graph(ctx.get());
+        ggml_build_forward_expand(gf, out0);
+        ggml_build_forward_expand(gf, out1);
+        ggml_build_forward_expand(gf, outq);
+
+        ggml_backend_buffer_ptr buf(ggml_backend_alloc_ctx_tensors(ctx.get(), backend.get()));
+        GGML_ASSERT(buf);
+
+        std::vector<int64_t> idxs(n_rows);
+        for (int64_t r = 0; r < n_rows; ++r) {
+            idxs[r] = r;
+        }
+        ggml_backend_tensor_set(src, src_data.data(), 0, ggml_nbytes(src));
+        ggml_backend_tensor_set(idx, idxs.data(), 0, ggml_nbytes(idx));
+        GGML_ASSERT(ggml_backend_graph_compute(backend.get(), gf) == GGML_STATUS_SUCCESS);
+
+        std::vector<uint8_t> b0(ggml_nbytes(dst0));
+        std::vector<uint8_t> b1(ggml_nbytes(dst1));
+        std::vector<uint8_t> bq(ggml_nbytes(outq));
+        ggml_backend_tensor_get(dst0, b0.data(), 0, b0.size());
+        ggml_backend_tensor_get(dst1, b1.data(), 0, b1.size());
+        ggml_backend_tensor_get(outq, bq.data(), 0, bq.size());
+
+        const size_t row_bytes  = ggml_row_size(GGML_TYPE_NVFP4, n_col);
+        const size_t head_bytes = ggml_row_size(GGML_TYPE_NVFP4, k_col);
+        const size_t tail_bytes = ggml_row_size(GGML_TYPE_NVFP4, n_col - k_col);
+        for (int64_t r = 0; r < n_rows; ++r) {
+            // First 512 columns must be byte-identical to default NVFP4 set_rows
+            GGML_ASSERT(memcmp(b0.data() + r * row_bytes, b1.data() + r * row_bytes, head_bytes) == 0);
+            // Tail [512..639] must match scalar reference byte-for-byte
+            GGML_ASSERT(memcmp(b1.data() + r * row_bytes + head_bytes, ref_tail_nvfp4.data() + r * tail_bytes, tail_bytes) == 0);
+        }
+
+        // Verify query rounding against scalar reference (including NaN positions and exact bits elsewhere)
+        const float * qf = (const float *) bq.data();
+        for (size_t i = 0; i < ref_iq.size(); ++i) {
+            if (std::isnan(ref_iq[i])) {
+                GGML_ASSERT(std::isnan(qf[i]));
+            } else {
+                uint32_t u0, u1;
+                memcpy(&u0, &ref_iq[i], 4);
+                memcpy(&u1, &qf[i], 4);
+                GGML_ASSERT(u0 == u1);
+            }
+        }
+
+        if (cpu_kv_bytes.empty()) {
+            cpu_kv_bytes = std::move(b1);
+            cpu_iq_bytes = std::move(bq);
+        } else {
+            // CUDA must be byte-identical to CPU
+            GGML_ASSERT(cpu_kv_bytes == b1);
+            const float * q_cpu = (const float *) cpu_iq_bytes.data();
+            for (size_t i = 0; i < ref_iq.size(); ++i) {
+                if (std::isnan(q_cpu[i])) {
+                    GGML_ASSERT(std::isnan(qf[i]));
+                } else {
+                    GGML_ASSERT(memcmp(&q_cpu[i], &qf[i], 4) == 0);
+                }
+            }
+        }
+        printf("[PASS] FP4 E8M0 key/query scalar reference & byte-identity (%s)\n", name.c_str());
+    }
+}
+
 int main(int argc, char ** argv) {
     GGML_UNUSED(argc);
     GGML_UNUSED(argv);
@@ -2394,6 +2668,9 @@ int main(int argc, char ** argv) {
             devs.emplace_back(dev, ggml_backend_dev_description(dev));
         }
     }
+
+    // Verify standalone FP4 E8M0 key/query ops against scalar reference and CPU/GPU byte identity
+    test_fp4_e8m0_reference_ops(devs);
 
     // Run CPU first, plus CUDA/GPU if present
     for (const auto & [dev, name] : devs) {

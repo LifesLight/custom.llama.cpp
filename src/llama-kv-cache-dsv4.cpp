@@ -24,8 +24,9 @@ static constexpr uint32_t DSV4_STATE_VERSION       = 1;
 static constexpr uint32_t DSV4_STATE_VERSION_CED   = 2;
 static constexpr uint32_t DSV4_STATE_MODE_FULL     = 0;
 static constexpr uint32_t DSV4_STATE_MODE_PARTIAL  = 1;
-static constexpr uint32_t DSV4_K_CACHE_STATE_VER   = 2;
-static constexpr uint32_t DSV4_COMP_STATE_VER      = 1;
+static constexpr uint32_t DSV4_K_CACHE_STATE_VER       = 2;
+static constexpr uint32_t DSV4_K_CACHE_STATE_VER_NVFP4 = 3;
+static constexpr uint32_t DSV4_COMP_STATE_VER          = 1;
 
 bool llama_dsv41_ced_env_enabled() {
     const char * v = getenv("LLAMA_DSV41_CED");
@@ -506,10 +507,11 @@ static void dsv4_state_write_k_cache(
         }
     }
 
-    const uint32_t version = DSV4_K_CACHE_STATE_VER;
-    const uint32_t kv_size = kv->get_size();
     // mirrors are never serialized, so the state format does not depend on the split
     const auto layer_ids = dsv4_k_cache_state_layers(kv, kv_src);
+    const bool is_nvfp4 = !layer_ids.empty() && kv->get_k_storage(layer_ids[0])->type == GGML_TYPE_NVFP4;
+    const uint32_t version = is_nvfp4 ? DSV4_K_CACHE_STATE_VER_NVFP4 : DSV4_K_CACHE_STATE_VER;
+    const uint32_t kv_size = kv->get_size();
     const uint32_t n_layer = layer_ids.size();
 
     if (n_rows > kv_size) {
@@ -546,7 +548,9 @@ static void dsv4_state_read_k_cache(
     io.read(&ns,          sizeof(ns));
     io.read(&n_layer_ref, sizeof(n_layer_ref));
 
-    if (version != 1 && version != DSV4_K_CACHE_STATE_VER) {
+    const auto layer_ids = dsv4_k_cache_state_layers(kv, kv_src);
+    const bool is_nvfp4 = !layer_ids.empty() && kv->get_k_storage(layer_ids[0])->type == GGML_TYPE_NVFP4;
+    if (is_nvfp4 ? version != DSV4_K_CACHE_STATE_VER_NVFP4 : (version != 1 && version != DSV4_K_CACHE_STATE_VER)) {
         throw std::runtime_error("DSV4 K-cache state version mismatch");
     }
 
@@ -576,7 +580,6 @@ static void dsv4_state_read_k_cache(
         }
     }
 
-    const auto layer_ids = dsv4_k_cache_state_layers(kv, kv_src);
     if (n_layer_ref != layer_ids.size()) {
         throw std::runtime_error("DSV4 K-cache layer count mismatch");
     }

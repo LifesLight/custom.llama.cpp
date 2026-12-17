@@ -4169,6 +4169,12 @@ static bool ggml_backend_cuda_device_supports_op(ggml_backend_dev_t dev, const g
             return op->type == GGML_TYPE_F32 && op->src[0]->type == GGML_TYPE_F32 && op->ne[2] == 1 && op->ne[3] == 1;
         case GGML_OP_SET_ROWS:
             {
+                if (ggml_get_op_params_i32(op, 0) != 0) {
+                    const int32_t col = ggml_get_op_params_i32(op, 0) - 1;
+                    if (op->type != GGML_TYPE_NVFP4 || col < 0 || col >= op->ne[0] || col % QK_NVFP4 != 0) {
+                        return false;
+                    }
+                }
                 return (
                            (
                                (op->type == GGML_TYPE_F32 || op->type == GGML_TYPE_F16 || op->type == GGML_TYPE_BF16 || op->type == GGML_TYPE_F8_E4M3 ||

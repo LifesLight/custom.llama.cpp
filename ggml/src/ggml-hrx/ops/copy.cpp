@@ -66,6 +66,9 @@ bool ggml_hrx_op_cpy(ggml_backend_hrx_context * ctx,
 
 bool ggml_hrx_supports_set_rows(const ggml_hrx_device_context * dev, const ggml_tensor * op) {
     GGML_UNUSED(dev);
+    if (ggml_get_op_params_i32(op, 0) != 0) {
+        return false;
+    }
     const ggml_tensor * src = op->src[0];
     const ggml_tensor * ids = op->src[1];
     if (src->type != GGML_TYPE_F32 || ggml_hrx_cpy_dst_code(op->type) < 0 || ids->type != GGML_TYPE_I64) {

@@ -1,9 +1,11 @@
 #include "common-context.cuh"
 #include "common-launch.cuh"
+#include "common-reduce.cuh"
 #include "internal-ops.cuh"
 #include "top-k-mask.cuh"
 
 #include <algorithm>
+#include <cfloat>
 
 #define CUDA_SAXPY_BLOCK_SIZE 256
 
@@ -38,6 +40,83 @@ static void ggml_cuda_internal_saxpy(ggml_backend_cuda_context & ctx, ggml_tenso
 
     saxpy_f32<<<num_blocks, CUDA_SAXPY_BLOCK_SIZE, 0, ctx.stream()>>>(
         (const float *) x->data, (const float *) y->data, (float *) dst->data, a, n);
+}
+
+#define CUDA_FP4_E8M0_BLOCK_SIZE 256
+
+static __device__ __forceinline__ float ggml_cuda_fmul_rn_noftz(const float a, const float b) {
+#if defined(__CUDA_ARCH__)
+    float out;
+    asm("mul.rn.f32 %0, %1, %2;" : "=f"(out) : "f"(a), "f"(b));
+    return out;
+#else
+    return a * b;
+#endif
+}
+
+static __global__ void fp4_e8m0_f32(const float * __restrict__ src, float * __restrict__ dst, const int64_t n) {
+    const int64_t i = (int64_t) blockDim.x * blockIdx.x + threadIdx.x;
+    if (i >= n) {
+        return;
+    }
+
+    const float x = src[i];
+    const int has_nan = warp_reduce_any<32>(isnan(x));
+    const float amax  = warp_reduce_max<32>(fmaxf(6.0f * FLT_MIN, isnan(x) ? 0.0f : fabsf(x)));
+
+    if (has_nan) {
+        dst[i] = NAN;
+        return;
+    }
+
+    const uint32_t bits = __float_as_uint(ggml_cuda_fmul_rn_noftz(amax, 1.0f / 6.0f));
+    const int e = (int) ((bits >> 23) & 0xFF) - 127 + ((bits & 0x7FFFFF) != 0);
+    if (e > 126) {
+        dst[i] = NAN;
+        return;
+    }
+
+    const float scale = __uint_as_float((uint32_t) (127 + e) << 23);
+    const float inv   = __uint_as_float((uint32_t) (127 - e) << 23);
+
+    const float v = ggml_cuda_fmul_rn_noftz(x, inv);
+    const float a = fabsf(v);
+    const uint8_t q = (a > 0.25f) + (a >= 0.75f) + (a > 1.25f) + (a >= 1.75f) + (a > 2.5f) + (a >= 3.5f) + (a > 5.0f);
+
+    float mag = 0.0f;
+    switch (q) {
+        case 1: mag = 0.5f; break;
+        case 2: mag = 1.0f; break;
+        case 3: mag = 1.5f; break;
+        case 4: mag = 2.0f; break;
+        case 5: mag = 3.0f; break;
+        case 6: mag = 4.0f; break;
+        case 7: mag = 6.0f; break;
+        default: mag = 0.0f; break;
+    }
+
+    const float sq = (q != 0 && (__float_as_uint(v) > 0x80000000u)) ? -mag : mag;
+    dst[i] = ggml_cuda_fmul_rn_noftz(sq, scale);
+}
+
+static bool ggml_cuda_internal_fp4_e8m0_supported(const ggml_tensor * op) {
+    const ggml_tensor * src = op->src[0];
+    return src != nullptr &&
+        src->type == GGML_TYPE_F32 && op->type == GGML_TYPE_F32 &&
+        ggml_are_same_shape(src, op) &&
+        ggml_is_contiguous(src) && ggml_is_contiguous(op) &&
+        op->ne[0] % 32 == 0;
+}
+
+static void ggml_cuda_internal_fp4_e8m0(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {
+    const ggml_tensor * src = dst->src[0];
+    const int64_t n = ggml_nelements(dst);
+    if (n == 0) {
+        return;
+    }
+    const int64_t num_blocks = (n + CUDA_FP4_E8M0_BLOCK_SIZE - 1) / CUDA_FP4_E8M0_BLOCK_SIZE;
+    fp4_e8m0_f32<<<num_blocks, CUDA_FP4_E8M0_BLOCK_SIZE, 0, ctx.stream()>>>(
+        (const float *) src->data, (float *) dst->data, n);
 }
 
 // the MoE expert cache: the experts of a group of layers share its slots, with one LRU list per frequency class
@@ -665,6 +744,7 @@ struct ggml_cuda_internal_op {
 static const ggml_cuda_internal_op ggml_cuda_internal_ops[] = {
     { "ggml_internal_saxpy",        ggml_cuda_internal_saxpy_supported,        ggml_cuda_internal_saxpy        },
     { "ggml_internal_top_k_rows",   ggml_cuda_internal_top_k_rows_supported,   ggml_cuda_op_top_k_rows         },
+    { "ggml_internal_fp4_e8m0",     ggml_cuda_internal_fp4_e8m0_supported,     ggml_cuda_internal_fp4_e8m0     },
 #ifdef GGML_CUDA_INTERNAL_CACHE_OPS
     { "ggml_internal_cache_assign", ggml_cuda_internal_cache_assign_supported, ggml_cuda_internal_cache_assign },
     { "ggml_internal_cache_book",   ggml_cuda_internal_cache_book_supported,   ggml_cuda_internal_cache_book   },

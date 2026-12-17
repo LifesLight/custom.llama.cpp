@@ -2516,6 +2516,9 @@ static bool ggml_backend_cann_supports_op(ggml_backend_dev_t dev, const ggml_ten
             break;
         case GGML_OP_SET_ROWS:
             {
+                if (ggml_get_op_params_i32(op, 0) != 0) {
+                    return false;
+                }
                 if (op->src[0]->type == GGML_TYPE_BF16) {
                     return false;
                 }

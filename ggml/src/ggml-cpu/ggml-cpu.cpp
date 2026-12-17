@@ -448,8 +448,14 @@ static bool ggml_backend_cpu_device_supports_op(ggml_backend_dev_t dev, const st
             const char * id = ggml_internal_op_id(op);
             return id == NULL || ggml_cpu_internal_op_supported(id);
         }
-        case GGML_OP_CPY:
         case GGML_OP_SET_ROWS:
+            if (ggml_get_op_params_i32(op, 0) != 0) {
+                const int32_t col = ggml_get_op_params_i32(op, 0) - 1;
+                return op->type == GGML_TYPE_NVFP4 && col >= 0 && col < op->ne[0] &&
+                       col % ggml_blck_size(GGML_TYPE_NVFP4) == 0;
+            }
+            // fall through
+        case GGML_OP_CPY:
             return
                 op->type != GGML_TYPE_IQ3_XXS &&
                 op->type != GGML_TYPE_IQ3_S   &&

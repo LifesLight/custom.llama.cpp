@@ -4217,6 +4217,22 @@ struct ggml_tensor * ggml_set_rows(
     return result;
 }
 
+struct ggml_tensor * ggml_set_rows_nvfp4_e8m0_from(
+        struct ggml_tensor * a,
+        int32_t              col) {
+    GGML_ASSERT(a->op == GGML_OP_SET_ROWS);
+    GGML_ASSERT(a->type == GGML_TYPE_NVFP4);
+
+    if (col < 0 || col == a->ne[0]) {
+        ggml_set_op_params_i32(a, 0, 0);
+        return a;
+    }
+
+    GGML_ASSERT(col >= 0 && col < a->ne[0] && col % QK_NVFP4 == 0);
+    ggml_set_op_params_i32(a, 0, col + 1);
+    return a;
+}
+
 // ggml_diag
 
 struct ggml_tensor * ggml_diag(
