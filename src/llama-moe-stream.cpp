@@ -459,6 +459,7 @@ struct llama_moe_stream::impl {
     std::vector<std::pair<int, int32_t>> pf_pending; // (pool, slot) of the selected experts whose prefetch is not done
     std::vector<int32_t>               pf_cnt;      // [max n_expert]
     std::vector<int32_t>               pf_order;
+    std::vector<int32_t>               pf_all;
 
     // prefetch statistics, since the last report
     int64_t pf_issued    = 0; // experts
@@ -3068,33 +3069,28 @@ struct llama_moe_stream::impl {
         auto & l = layers[li];
         auto & p = pools[l.pool];
 
-        // the predicted experts, the most selected first (for one token, in the order of the router)
+        // the predicted experts, the most selected first (router rank outer so ties favor higher-confidence positions)
         const int64_t k = ids->ne[0];
         const int64_t n = ids->ne[1];
+        pf_all.clear();
         pf_order.clear();
-        for (int64_t i1 = 0; i1 < n; ++i1) {
-            if (pad_row(i1, n)) {
-                continue; // a copy of a row of the ubatch: its experts are predicted by its twin
-            }
-            for (int64_t i0 = 0; i0 < k; ++i0) {
+        for (int64_t i0 = 0; i0 < k; ++i0) {
+            for (int64_t i1 = 0; i1 < n; ++i1) {
+                if (pad_row(i1, n)) {
+                    continue; // a copy of a row of the ubatch: its experts are predicted by its twin
+                }
                 const int32_t e = *(const int32_t *) ((const char *) ids->data + i0*ids->nb[0] + i1*ids->nb[1]);
                 if (e < 0 || e >= l.n_expert || (hot_observer && hot_observer->contains(l.il, e))) {
                     continue;
                 }
                 if (pf_cnt[e]++ == 0) {
-                    pf_order.push_back(e);
+                    pf_all.push_back(e);
                 }
             }
         }
-        std::stable_sort(pf_order.begin(), pf_order.end(), [&](int32_t a, int32_t b) { return pf_cnt[a] > pf_cnt[b]; });
-        for (int32_t e : pf_order) {
-            pf_cnt[e] = 0;
-        }
-        if ((int) pf_order.size() > pf_k) {
-            pf_order.resize(pf_k);
-        }
-        // the predicted experts are not victims of the others (pf_cnt as a flag until the end)
-        for (int32_t e : pf_order) {
+        std::stable_sort(pf_all.begin(), pf_all.end(), [&](int32_t a, int32_t b) { return pf_cnt[a] > pf_cnt[b]; });
+        // every predicted expert (including RAM-cached ones) is protected from eviction (pf_cnt as a flag until the end)
+        for (int32_t e : pf_all) {
             pf_cnt[e] = 1;
         }
         struct clear_flags {
@@ -3105,25 +3101,31 @@ struct llama_moe_stream::impl {
                     cnt[e] = 0;
                 }
             }
-        } clear { pf_cnt, pf_order };
+        } clear { pf_cnt, pf_all };
 
         // leftovers of an earlier prediction of this layer (normally consumed by its batch)
         if (!l.pf_slots.empty() || !l.pf_pred.empty()) {
             consume_prefetch(li, false);
         }
-        l.pf_pred = pf_order;
-
         refresh_busy();
+
+        l.pf_pred = pf_all;
+        const int64_t cap = std::max<int64_t>(pf_k, l.n_cached / 2);
+        for (int32_t e : pf_all) {
+            if (l.slot_of[e] < 0) {
+                pf_order.push_back(e);
+                if ((int64_t) pf_order.size() >= cap) {
+                    break;
+                }
+            }
+        }
 
         // the victims, in the eviction order of the pool when the layers share it, or of the layer
         const bool steal = shared(l) && order.empty();
         if (steal && !p.order_valid) {
             build_order(p);
         }
-        size_t n_want = 0;
-        for (int32_t e : pf_order) {
-            n_want += l.slot_of[e] < 0;
-        }
+        const size_t n_want = pf_order.size();
         if (n_want == 0) {
             return;
         }
@@ -3225,14 +3227,20 @@ struct llama_moe_stream::impl {
         p.pf_started[s] = 0;
         for (int idx : l.tensors) {
             const auto & ti = tensors[idx];
-            const size_t offs = ti.file_offs + e*ti.expert_size;
-            uint8_t *    dst  = ti.bank_data + s*ti.expert_size;
-            for (size_t o = 0; o < ti.expert_size; o += BOUNCE_CHUNK) {
+            const size_t a   = files[ti.file].dio_off;
+            const size_t beg = ti.file_offs + e*ti.expert_size;
+            const size_t end = beg + ti.expert_size;
+            uint8_t *    dst = ti.bank_data + s*ti.expert_size;
+            for (size_t o = beg; o < end; ) {
+                size_t e_end = std::min(end, o + BOUNCE_CHUNK);
+                if (e_end < end && align_down(e_end, a) > o) {
+                    e_end = align_down(e_end, a);
+                }
                 job j;
                 j.file     = ti.file;
-                j.offs     = offs + o;
-                j.len      = std::min(BOUNCE_CHUNK, ti.expert_size - o);
-                j.dst      = dst + o;
+                j.offs     = o;
+                j.len      = e_end - o;
+                j.dst      = dst + (o - beg);
                 j.wg       = &p.slot_wg[s];
                 j.aligned  = false;
                 j.prefetch = true;
@@ -3240,6 +3248,7 @@ struct llama_moe_stream::impl {
                 j.pslot    = s;
                 pf_jobs.push_back(j);
                 p.slot_wg[s].pending++;
+                o = e_end;
             }
         }
         cv_jobs.notify_all();
@@ -3856,9 +3865,10 @@ struct llama_moe_stream::impl {
         if (!wait(pend_wg)) {
             GGML_ABORT("moe_stream: failed to read the experts of layer %d", layers[li].il);
         }
-        mon_stall_us += mon_graph ? (int64_t) ((t_now() - t0)*1e6) : 0;
         wait_pf_pending();
-        cpu_t_read += t_now() - t0;
+        const double waited = t_now() - t0;
+        mon_stall_us += mon_graph ? (int64_t) (waited*1e6) : 0;
+        cpu_t_read += waited;
         cpu_bytes  += bytes_read - pend_read_start;
 
         const size_t kn = pend_all.size();
