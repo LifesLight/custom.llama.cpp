@@ -2,6 +2,7 @@
 
 #include <algorithm>
 #include <ctime>
+#include <cmath>
 #include <cstdio>
 #include <cstdlib>
 #include <limits>
@@ -1065,11 +1066,75 @@ static void test_glm5_planner_features() {
 
 } // namespace
 
+static void test_measured_costs() {
+    std::printf("Running measured pass cost tests (timing fit, short passes first)...\n");
+
+    // 1. the fit recovers fixed + per row from passes of different sizes; an unmeasured kind takes the closest one
+    {
+        server_prefill_timing tm;
+        CHECK_COND(tm.costs(32, false).full.fixed_us == SERVER_PREFILL_PASS_US_UNKNOWN);
+        for (int64_t rows : { 100, 400, 800, 1600, 200, 1200 }) {
+            tm.add(rows, false, false, 2000000 + 3000*rows);
+        }
+        for (int64_t rows : { 8, 16, 32, 12 }) {
+            tm.add(rows, true, false, 100000 + 2000*rows);
+        }
+        const auto c = tm.costs(32, false);
+        CHECK_COND(std::abs(c.full.fixed_us - 2000000) < 20000);
+        CHECK_COND(std::abs(c.full.row_us - 3000.0) < 30.0);
+        CHECK_COND(std::abs(c.short_pass.fixed_us - 100000) < 2000);
+        CHECK_COND(c.short_late.fixed_us == c.short_pass.fixed_us); // not measured: as before a full pass
+        CHECK_COND(c.short_rows == 32);
+    }
+
+    // 2. three cached chats with a 4-token turn and a new 208-token prompt: one padded pass (832 rows) without
+    //    measurements; with them, a short pass of the turns first (on the GPU tier), then the prompt alone
+    auto oracle = [](int32_t k, int32_t /*cells_end*/, bool /*media*/) -> server_prefill_cap {
+        const int32_t eu = std::max(k, (2048 / k) * k);
+        return { eu, eu };
+    };
+    server_prefill_plan_input in;
+    in.n_batch_max = 2048;
+    in.slots = { make_slot(0, 1004, 1000), make_slot(1, 1004, 1000), make_slot(2, 208), make_slot(3, 1004, 1000) };
+    {
+        const auto plan = server_prefill_plan_solve(in, oracle);
+        verify_plan_invariants(in, plan, oracle);
+        CHECK_COND(plan.cost.total_passes == 1);
+        CHECK_COND(plan.cost.est_us == SERVER_PREFILL_PASS_US_UNKNOWN);
+    }
+    {
+        in.costs.full       = { 20000000, 20000.0 };
+        in.costs.short_pass = {   300000,  5000.0 };
+        in.costs.short_late = {  1500000,  8000.0 };
+        in.costs.short_rows = 32;
+        const auto plan = server_prefill_plan_solve(in, oracle);
+        verify_plan_invariants(in, plan, oracle);
+        CHECK_COND(plan.cost.total_passes == 2);
+        CHECK_COND(plan.full_seen);
+        const auto & st = plan.steps.front();
+        CHECK_COND(st.type == SERVER_PREFILL_STEP_BATCH);
+        // the new prompt puts 4 of its tokens in the short pass too (4 x 4 rows, no padding)
+        CHECK_COND(st.slot_idxs == std::vector<int32_t>({ 0, 1, 2, 3 }));
+        CHECK_COND(st.n_tokens_per == std::vector<int32_t>({ 4, 4, 4, 4 }));
+        CHECK_COND(plan.cost.est_us == 300000 + 5000*16 + 20000000 + 20000*204);
+    }
+    // 3. after a full pass of these prompts (the tier gave its memory to it) a short pass costs more: padded again
+    {
+        in.costs.full_seen  = true;
+        in.costs.short_late = { 15000000, 8000.0 }; // 15.1 + 24.1 s vs 20 + 16.6 s padded
+        const auto plan = server_prefill_plan_solve(in, oracle);
+        verify_plan_invariants(in, plan, oracle);
+        CHECK_COND(plan.cost.total_passes == 1);
+    }
+    std::printf("  [PASS] measured pass cost tests\n");
+}
+
 int main() {
     test_brute_force_small_cases();
     test_dsv41_planner_features();
     test_ced_sync_and_regressions();
     test_glm5_planner_features();
+    test_measured_costs();
     std::printf("ALL server-prefill-plan tests passed.\n");
     return 0;
 }

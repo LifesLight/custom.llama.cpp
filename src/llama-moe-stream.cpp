@@ -5337,6 +5337,22 @@ bool llama_moe_stream::cpu_batch(int64_t tokens) const {
 #endif
 }
 
+int64_t llama_moe_stream::cpu_batch_max() const {
+#ifdef __linux__
+    if (!active() || pimpl->layers.empty()) {
+        return 0;
+    }
+    int64_t n = INT64_MAX;
+    for (const auto & l : pimpl->layers) {
+        // cpu_path() takes from 1 to cpu_limit() tokens, if all the tensors of the layer have a bank
+        n = std::min(n, pimpl->cpu_path(l.il, 1) ? pimpl->cpu_limit(l) : 0);
+    }
+    return n;
+#else
+    return 0;
+#endif
+}
+
 bool llama_moe_stream::set_hot_cpu_max(int64_t tokens) {
     if (pimpl->hot_cpu_max == tokens) {
         return false;

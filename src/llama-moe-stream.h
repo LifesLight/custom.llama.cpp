@@ -75,6 +75,8 @@ public:
     void set_hot_source(llama_moe_hot * tier);
     // all the layers compute a batch of that many tokens on the CPU
     bool cpu_batch(int64_t tokens) const;
+    // the most tokens of such a batch, 0 if none
+    int64_t cpu_batch_max() const;
     // the CPU path takes batches of up to that many tokens, if the cache allows, true if it changed
     bool set_hot_cpu_max(int64_t tokens);
 

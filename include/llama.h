@@ -1257,6 +1257,10 @@ extern "C" {
     // True while the MoE GPU expert tier is still seeding or regrowing after a prompt
     LLAMA_API bool llama_moe_hot_warming(const struct llama_context * ctx);
 
+    // The most rows (sequences x their longest part) of a prompt batch without media that runs in the decode workspace
+    // with the GPU expert tier, much faster than a prompt pass that streams the experts; 0 if there is none now
+    LLAMA_API uint32_t llama_short_batch_max(const struct llama_context * ctx);
+
     // Token logits obtained from the last call to llama_decode()
     // The logits for which llama_batch.logits[i] != 0 are stored contiguously
     // in the order they have appeared in the batch.

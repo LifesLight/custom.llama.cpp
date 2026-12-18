@@ -1821,6 +1821,17 @@ private:
         return (int64_t) (e ? atoi(e) : 200) * 1000;
     }();
 
+    // the planned prompt passes (add_planned_prefill_step) are timed: the planner estimates the next ones from them.
+    // prefill_full_seen: a full pass ran since the prompts started (a short pass after it has a smaller GPU tier)
+    server_prefill_timing prefill_timing;
+    bool prefill_full_seen = false;
+    struct {
+        int64_t t_start_us = -1; // -1: the batch is not a timed pass
+        int32_t rows       = 0;
+        bool    is_short   = false;
+        bool    late       = false;
+    } prefill_pass;
+
     // the slots with a prompt to process (new or in progress), in the order of their ids
     std::vector<server_slot *> prompt_slots() {
         std::vector<server_slot *> res;
@@ -5655,13 +5666,20 @@ private:
 
                     // on successful decode, restore the original batch size
                     n_batch = llama_n_batch(ctx_tgt);
+
+                    if (off_next >= batch.size()) {
+                        prefill_pass_done(true);
+                    }
                 } else if (status == DECODE_ABORTED) {
+                    prefill_pass_done(false);
                     break;
                 } else {
                     // try again with the updated n_batch
+                    prefill_pass_done(false);
                     continue;
                 }
             } catch (const std::exception & e) {
+                prefill_pass_done(false);
                 SRV_ERR("decode() failed: %s\n", e.what());
                 abort_all_slots("decode() failed: " + std::string(e.what()));
                 break; // stop any further processing
@@ -5678,6 +5696,22 @@ private:
 
             monitor_slots(t_mon, off, n_tokens);
         }
+    }
+
+    // the decode of a planned prompt pass is over: its time is a sample of its kind (ok = it ran in one decode)
+    void prefill_pass_done(bool ok) {
+        if (prefill_pass.t_start_us < 0) {
+            return;
+        }
+        if (ok) {
+            llama_synchronize(ctx_tgt);
+            const int64_t us = ggml_time_us() - prefill_pass.t_start_us;
+            prefill_timing.add(prefill_pass.rows, prefill_pass.is_short, prefill_pass.late, us);
+            SRV_INF("prompt pass of %d rows (%s) took %.3f s: %s\n", prefill_pass.rows,
+                    !prefill_pass.is_short ? "full" : prefill_pass.late ? "short, after a full pass" : "short",
+                    us/1e6, prefill_timing.describe().c_str());
+        }
+        prefill_pass.t_start_us = -1;
     }
 
     // the monitor: a part of each slot in the sub-batch [off, off + n_tokens)
@@ -6425,6 +6459,9 @@ private:
 
             update_ubatch_hints_for(active);
 
+            const int32_t short_rows = (int32_t) llama_short_batch_max(ctx_tgt);
+            pin.costs = prefill_timing.costs(short_rows, prefill_full_seen);
+
             const auto oracle = [&](int32_t n_seqs, int32_t n_cells_end, bool media) -> server_prefill_cap {
                 if (params_base.ubatch_auto) {
                     uint32_t enc_u = 0;
@@ -6569,6 +6606,7 @@ private:
                         s0.stats.n_prompt_processed += n_tok_out;
                         s0.stats.update_prompt_last();
                         s0.prompt.tokens.push_back_placeholder(itok.find_chunk(cidx).get());
+                        prefill_full_seen = true;
                         return true;
                     }
                 }
@@ -6583,19 +6621,26 @@ private:
             }
             update_ubatch_hints_for(bslots);
 
+            int32_t max_per = 0;
+            bool step_media = false;
+            for (size_t j = 0; j < bslots.size(); ++j) {
+                max_per = std::max(max_per, step.n_tokens_per[j]);
+                const size_t from = (size_t) bslots[j]->prompt.n_tokens();
+                if (bslots[j]->has_swa_replay() ? bslots[j]->task->tokens.has_mtmd
+                                                : tokens_have_media(bslots[j]->task->tokens, from, from + (size_t) step.n_tokens_per[j])) {
+                    step_media = true;
+                }
+            }
+
+            // the pass is timed from here to the end of its decode (update_slots), with the change of the workspace
+            const int64_t t_pass     = ggml_time_us();
+            const int32_t pass_rows  = (int32_t) bslots.size() * max_per;
+            const bool    pass_short = short_rows > 0 && !step_media && pass_rows <= short_rows;
+            bool          pass_ced   = false; // it ends a CED prompt, so it also runs the decoder: not a sample
+
             uint32_t n_ubatch_prepared = 0;
             if (params_base.ubatch_auto) {
-                int32_t max_per = 0;
-                bool step_media = false;
-                for (size_t j = 0; j < bslots.size(); ++j) {
-                    max_per = std::max(max_per, step.n_tokens_per[j]);
-                    const size_t from = (size_t) bslots[j]->prompt.n_tokens();
-                    if (bslots[j]->has_swa_replay() ? bslots[j]->task->tokens.has_mtmd
-                                                    : tokens_have_media(bslots[j]->task->tokens, from, from + (size_t) step.n_tokens_per[j])) {
-                        step_media = true;
-                    }
-                }
-                const uint32_t ub_req = (uint32_t) ((int32_t) bslots.size() * max_per);
+                const uint32_t ub_req = (uint32_t) pass_rows;
                 if (ub_req > 0) {
                     n_ubatch_prepared = llama_ubatch_prepare(ctx_tgt, std::min<uint32_t>(ub_req, (uint32_t) n_batch_max), step_media);
                 }
@@ -6673,8 +6718,13 @@ private:
                     slot.stats.n_gen = 0;
                     slot.i_batch     = batch.size() - 1;
                     slot.init_sampler();
+                    pass_ced = pass_ced || is_dsv4_ced;
                 }
             }
+            if (!pass_ced) {
+                prefill_pass = { t_pass, pass_rows, pass_short, prefill_full_seen };
+            }
+            prefill_full_seen = prefill_full_seen || !pass_short;
             return true;
         }
         return false;
@@ -6789,6 +6839,8 @@ private:
 
         if (prompt_pending) {
             flush_idle_slots();
+        } else {
+            prefill_full_seen = false;
         }
 
         // the paused slots: their next step does not count the prompt in the time of the adaptive drafts

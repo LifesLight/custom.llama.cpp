@@ -1943,6 +1943,13 @@ bool llama_context::short_batch(uint32_t n_rows, bool media) const {
         loras->empty() && moe_stream && moe_stream->cpu_batch(n_rows);
 }
 
+uint32_t llama_context::short_batch_max() const {
+    if (!short_batch(1, false)) {
+        return 0;
+    }
+    return (uint32_t) std::min<int64_t>(moe_stream->cpu_batch_max(), cparams.n_batch);
+}
+
 uint32_t llama_context::small_tokens(uint32_t n_seqs) const {
     const uint32_t ns = std::max(1u, n_seqs);
     return std::max(sched_decode_workspace*ns, (sched_small_tokens + ns - 1)/ns*ns);
@@ -10037,6 +10044,10 @@ bool llama_moe_hot_enabled(const llama_context * ctx) {
 
 bool llama_moe_hot_warming(const llama_context * ctx) {
     return ctx ? ctx->moe_hot_is_warming() : false;
+}
+
+uint32_t llama_short_batch_max(const llama_context * ctx) {
+    return ctx ? ctx->short_batch_max() : 0;
 }
 
 float * llama_get_logits(llama_context * ctx) {

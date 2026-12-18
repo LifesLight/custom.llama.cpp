@@ -2,6 +2,7 @@
 
 #include <cstdint>
 #include <functional>
+#include <string>
 #include <vector>
 
 struct server_prefill_media_span {
@@ -46,13 +47,60 @@ struct server_prefill_cap {
 
 using server_prefill_oracle_fn = std::function<server_prefill_cap(int32_t n_seqs, int32_t n_cells_end, bool media)>;
 
+// what a prompt pass takes, in microseconds: fixed + per row (padding included). Nothing measured yet: a pass costs
+// PASS_US_UNKNOWN whatever it is, so plans compare as (passes, real tokens, reservations, padded rows)
+static constexpr int64_t SERVER_PREFILL_PASS_US_UNKNOWN = INT64_C(1000000000000);
+
+struct server_prefill_pass_cost {
+    int64_t fixed_us = SERVER_PREFILL_PASS_US_UNKNOWN;
+    double  row_us   = 0.0;
+
+    int64_t at(int64_t rows) const { return fixed_us + (int64_t) (row_us * (double) rows); }
+};
+
+struct server_prefill_costs {
+    server_prefill_pass_cost full;       // a pass that streams the experts
+    server_prefill_pass_cost short_pass; // a short pass (no media, up to short_rows rows): on the GPU tier like a decode step
+    server_prefill_pass_cost short_late; // the same after a full pass of these prompts (the tier was released for it)
+    int32_t short_rows = 0;     // 0: no short passes
+    bool    full_seen  = false; // a full pass of these prompts already ran
+};
+
+// the pass times the server measured, one fit per kind of pass (full, short, short after a full pass): least squares
+// of fixed + per row, the recent passes weigh more (the RAM expert cache and the tier change)
+struct server_prefill_timing {
+    struct fit {
+        double w = 0, sx = 0, sy = 0, sxx = 0, sxy = 0; // decayed sums of rows (x) and us (y)
+        double row_us = 0.0;                            // kept until passes of different sizes give a new one
+        bool   any    = false;
+
+        void add(int64_t rows, int64_t us);
+        server_prefill_pass_cost cost() const;
+    };
+
+    fit full;
+    fit short_pass[2]; // before, after the first full pass of the prompts
+
+    void add(int64_t rows, bool is_short, bool late, int64_t us) {
+        (is_short ? short_pass[late ? 1 : 0] : full).add(rows, us);
+    }
+
+    // a kind not measured yet: a short pass as after/before the first full pass, else as a full pass
+    server_prefill_costs costs(int32_t short_rows, bool full_seen) const;
+    std::string describe() const;
+};
+
 struct server_prefill_cost {
+    int64_t est_us            = 0; // the estimated time, see server_prefill_costs
     int64_t total_passes      = 0;
     int64_t total_real_tokens = 0;
     int64_t n_reservations    = 0;
     int64_t total_padded_rows = 0;
 
     bool operator<(const server_prefill_cost & other) const {
+        if (est_us != other.est_us) {
+            return est_us < other.est_us;
+        }
         if (total_passes != other.total_passes) {
             return total_passes < other.total_passes;
         }
@@ -66,13 +114,15 @@ struct server_prefill_cost {
     }
 
     bool operator==(const server_prefill_cost & other) const {
-        return total_passes      == other.total_passes &&
+        return est_us            == other.est_us &&
+               total_passes      == other.total_passes &&
                total_real_tokens == other.total_real_tokens &&
                n_reservations    == other.n_reservations &&
                total_padded_rows == other.total_padded_rows;
     }
 
     server_prefill_cost & operator+=(const server_prefill_cost & other) {
+        est_us            += other.est_us;
         total_passes      += other.total_passes;
         total_real_tokens += other.total_real_tokens;
         n_reservations    += other.n_reservations;
@@ -108,6 +158,7 @@ struct server_prefill_plan {
     std::vector<server_prefill_step> steps;
     server_prefill_cost cost;
     bool used_dedup = false;
+    bool full_seen  = false; // a full pass ran by the end of the plan (or before it)
 };
 
 struct server_prefill_plan_input {
@@ -116,9 +167,10 @@ struct server_prefill_plan_input {
     std::vector<std::vector<int32_t>> shared_prefix;
     int32_t n_batch_max = 0;
     int32_t ced_tail_cap = 0;
+    server_prefill_costs costs;
 };
 
-// Solve lexicographically for minimal (total_passes, total_real_tokens, n_reservations, total_padded_rows).
+// Solve for the least estimated time, then (total_passes, total_real_tokens, n_reservations, total_padded_rows).
 server_prefill_plan server_prefill_plan_solve(
         const server_prefill_plan_input & input,
         const server_prefill_oracle_fn  & oracle);
