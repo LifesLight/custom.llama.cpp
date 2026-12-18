@@ -2111,6 +2111,7 @@ function drawInspectorHeat(c, heat) {
 
 // ---- Layers View ----
 const LY_HDR = 16;
+const streamedLayers = (L) => L.layers.map((l, il) => l && l[0] ? il : -1).filter((il) => il >= 0);
 // where the experts of a layer came from, only of the phase the context is in now
 function sourceOf(il) {
   const st = S.lstat[il], phase = S.st ? S.st[2] : 0;
@@ -2141,8 +2142,9 @@ function drawLayers() {
   setText($("ly-summary"), placed[0] + placed[1] + placed[2] ? `held: GPU ${placed[2]} · RAM ${placed[1]} · file only ${placed[0]}` : "");
   setText($("ly-source"), tot ? `${S.st[2] === 1 ? "prompt" : "generation"} read from: GPU tier ${pct(src[0], tot)} · RAM ${pct(src[1], tot)} · file ${pct(src[2], tot)}` : "");
 
-  // every layer fits the pane
-  const nl = Math.max(L.n_layer, 1), RH = Math.max(1, (h - LY_HDR - 2) / nl);
+  // every streamed layer fits the pane, the layers without streamed experts are left out
+  const rows = streamedLayers(L);
+  const nl = Math.max(rows.length, 1), RH = Math.max(1, (h - LY_HDR - 2) / nl);
   const c = $("lyc"), g = sizeCanvas(c, w, h);
   c.style.width = w + "px";
   g.fillStyle = css("--bg"); g.fillRect(0, 0, w, h);
@@ -2158,15 +2160,11 @@ function drawLayers() {
   const strip = RH >= 6 ? 2 : RH >= 3 ? 1 : 0, gapPx = RH >= 4 ? 1 : 0;
   const cw = sw / Math.max(ne, 1);
 
-  for (let il = 0; il < L.n_layer; il++) {
-    const y = LY_HDR + il * RH, row = S.heat[il];
-    if (il % every === 0 || il === S.selLayer) {
+  for (let r = 0; r < rows.length; r++) {
+    const il = rows[r], y = LY_HDR + r * RH, row = S.heat[il];
+    if (r % every === 0 || il === S.selLayer) {
       g.fillStyle = css(il === S.selLayer ? "--fg-hi" : "--dim");
       g.fillText(String(il), 6, y + Math.max(RH, 8) / 2);
-    }
-    const lay = L.layers[il];
-    if (!lay || !lay[0]) {
-      g.fillStyle = css("--rule"); g.fillRect(x0, y + RH / 2, sw, 1); continue;
     }
     const barH = Math.max(1, RH - gapPx - strip);
     g.fillStyle = heatCol(0); g.fillRect(x0, y, sw, barH);
@@ -2193,14 +2191,14 @@ function drawLayers() {
       g.strokeStyle = css("--sel"); g.strokeRect(x0 - 0.5, y - 0.5, w - x0 - 4, Math.max(RH, 3));
     }
   }
-  c._meta = { RH, x0, sw, bx, barW, ne };
+  c._meta = { RH, x0, sw, bx, barW, ne, rows };
   drawLayerDetail();
 }
 
 function drawLayerDetail() {
   const L = S.layout;
   if (!L) return;
-  if (S.selLayer < 0) S.selLayer = L.layers.findIndex((l) => l && l[0]);
+  if (!(L.layers[S.selLayer] && L.layers[S.selLayer][0])) S.selLayer = L.layers.findIndex((l) => l && l[0]);
   const il = S.selLayer;
   const lay = il >= 0 ? L.layers[il] : null;
   setText($("lyd-title"), il >= 0 ? `Layer ${il}` : "");
@@ -2640,10 +2638,14 @@ bindSplitter("ly-vsplit", "split-ly");
 
 // ---- Layers Canvas Mouse Events ----
 const lyC = $("lyc"), lyG = $("lyg");
-const layerAt = (y) => lyC._meta ? Math.floor((y - LY_HDR) / lyC._meta.RH) : -1;
+const layerAt = (y) => {
+  const m = lyC._meta;
+  const r = m ? Math.floor((y - LY_HDR) / m.RH) : -1;
+  return r >= 0 && r < m.rows.length ? m.rows[r] : -1;
+};
 lyC.addEventListener("click", (e) => {
   const il = layerAt(e.offsetY);
-  if (S.layout && il >= 0 && il < S.layout.n_layer) {
+  if (il >= 0) {
     S.selLayer = il;
     updateHash();
     dirty = true;
@@ -2653,12 +2655,7 @@ lyC.addEventListener("mousemove", (e) => {
   const m = lyC._meta, L = S.layout;
   if (!m || !L) return;
   const il = layerAt(e.offsetY);
-  if (il < 0 || il >= L.n_layer) { hideTip(); return; }
-  const lay = L.layers[il];
-  if (!lay || !lay[0]) {
-    showTip(e.clientX, e.clientY, `<div class="th">Layer ${il}</div><div class="td">not a streamed MoE layer</div>`);
-    return;
-  }
+  if (il < 0) { hideTip(); return; }
   const s = sourceOf(il);
   const src = s ? `read from: GPU tier ${pct(s[0], s[3])} · RAM ${pct(s[1], s[3])} · file ${pct(s[2], s[3])}` : "not computed in this phase";
   if (e.offsetX >= m.x0 && e.offsetX <= m.x0 + m.sw) {
