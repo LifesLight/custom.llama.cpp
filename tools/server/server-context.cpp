@@ -6669,11 +6669,12 @@ private:
         std::vector<server_slot *> prompting = prompt_alone ? prompt_slots() : std::vector<server_slot *>();
         const bool prompt_pending = !prompting.empty();
 
-        // a new group (no prompt of it has started) waits for prompts sent with it, while a slot is free
+        // a new group (no prompt of it has started) waits for prompts sent with it, while a slot is free. a kv_append
+        // waits too: the next turn of its chat often comes with it and copies the chat from its slot in the same plan
         if (prompt_pending && group_wait_us > 0 && ggml_time_us() - t_prompt_started_us < group_wait_us) {
             bool fresh = true;
             for (const auto * p : prompting) {
-                fresh = fresh && p->state == SLOT_STATE_STARTED && p->task->params.kv_append.empty();
+                fresh = fresh && p->state == SLOT_STATE_STARTED;
             }
             bool free_slot = false;
             for (const auto & slot : slots) {
