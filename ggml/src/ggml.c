@@ -3507,9 +3507,11 @@ struct ggml_tensor * ggml_mul_mat_fp8_block(
     GGML_ASSERT(a->ne[0] == b->ne[0]);
     GGML_ASSERT(b->ne[2] == a->ne[2] && scale->ne[2] == a->ne[2]);
     GGML_ASSERT(scale->ne[0] > 0 && a->ne[0] % scale->ne[0] == 0);
-    const int64_t bs = a->ne[0] / scale->ne[0];
-    GGML_ASSERT(bs % 32 == 0 && bs <= GGML_FP8_BLOCK_SIZE);
-    GGML_ASSERT(scale->ne[1] * bs == a->ne[1]);
+    GGML_ASSERT(scale->ne[1] > 0 && a->ne[1] % scale->ne[1] == 0);
+    const int64_t bk = a->ne[0] / scale->ne[0];
+    const int64_t bn = a->ne[1] / scale->ne[1];
+    GGML_ASSERT(bk % 32 == 0 && bk <= GGML_FP8_BLOCK_SIZE);
+    GGML_ASSERT(bn <= GGML_FP8_BLOCK_SIZE);
 
     struct ggml_tensor * result = ggml_new_tensor_3d(ctx, GGML_TYPE_F32, a->ne[1], b->ne[1], a->ne[2]);
     result->op = GGML_OP_MUL_MAT_FP8_BLOCK;

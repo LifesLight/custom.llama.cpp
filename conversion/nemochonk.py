@@ -3,10 +3,11 @@ from __future__ import annotations
 import re
 from typing import Callable
 
+import numpy as np
 import torch
 from torch import Tensor
 
-from .base import TextModel, gguf
+from .base import LazyTorchTensor, TextModel, gguf, logger
 
 T = gguf.MODEL_TENSOR
 
@@ -104,10 +105,13 @@ class NemoChonkModel(TextModel):
             }
         block_ids = [bid for bid, block in enumerate(self.blocks) for _ in block]
         tensors = {}
+        fp8_scales = {}
         for name, load in self.model_tensors.items():
             if name.endswith(".qscale_weight"):
                 weight = self.model_tensors[name.removesuffix("qscale_weight") + "weight"]
                 if weight().dtype == torch.bfloat16:
+                    if self._mxfp8:
+                        fp8_scales[name.removesuffix("qscale_weight") + "weight"] = load
                     continue
             if name.startswith("mtp_layers.0."):
                 name = f"layers.{self.block_count - 1}." + name.removeprefix("mtp_layers.0.")
@@ -118,6 +122,23 @@ class NemoChonkModel(TextModel):
                 raise ValueError(f"Duplicate NemoChonk tensor: {name}")
             tensors[name] = load
         self.model_tensors = tensors
+
+        # the checkpoint's MXFP8 linears: BF16 weights that the reference quantizes at load with their qscale_weight
+        for src_name, scale_load in fp8_scales.items():
+            name = src_name
+            if name.startswith("mtp_layers.0."):
+                name = f"layers.{self.block_count - 1}." + name.removeprefix("mtp_layers.0.")
+            elif name.startswith("layers."):
+                _, idx, rest = name.split(".", 2)
+                name = f"layers.{block_ids[int(idx)]}.{rest}"
+            weight_load = tensors.pop(name, None)
+            if weight_load is None:
+                continue  # filtered out (--mtp / --no-mtp)
+            if name == "mtp_linear.weight":
+                new_name = self.format_tensor_name(T.NEXTN_EH_PROJ, self.block_count - 1)
+            else:
+                new_name = self.map_tensor_name(name)
+            self._add_mxfp8_linear(new_name, weight_load, scale_load)
 
         for bid, block in enumerate(self.blocks):
             if self.mtp_only and bid != self.block_count - 1:
@@ -137,6 +158,50 @@ class NemoChonkModel(TextModel):
                 self.gguf_writer.add_tensor(self.format_tensor_name(kind, bid), self._mxfp4_expert_tensor(loaders),
                                             raw_dtype=gguf.GGMLQuantizationType.MXFP4)
         super().prepare_tensors()
+
+    @property
+    def _mxfp8(self) -> bool:
+        # --outtype auto keeps the reference's MXFP8 linears (E4M3 + one power-of-two scale per 1x32 block),
+        # the other output types keep the BF16 weights the checkpoint stores
+        return self._preserve_fp8
+
+    @staticmethod
+    def quantize_mxfp8(weight: Tensor, scale: Tensor) -> tuple[Tensor, Tensor]:
+        """E4M3 codes of a BF16 weight and its F32 block scale [rows, cols/32], as the reference quantizes it at load
+        (vLLM quantize_weight_to_mxfp8: divide by the scale in F32, clamp to +-448, round to nearest even)."""
+        rows, cols = weight.shape
+        if cols % 32 != 0 or tuple(scale.shape) != (rows, cols // 32):
+            raise ValueError(f"MXFP8 scale shape {tuple(scale.shape)} does not match {(rows, cols // 32)}")
+        scale = scale.float()
+        mant, _ = torch.frexp(scale)
+        if not bool(((mant == 0.5) & (scale > 0)).all()):
+            raise ValueError("MXFP8 block scales must be positive powers of two (UE8M0)")
+        scaled = weight.float().reshape(rows, cols // 32, 32) / scale.unsqueeze(-1)
+        codes = scaled.clamp(-448.0, 448.0).to(torch.float8_e4m3fn).reshape(rows, cols)
+        return codes.view(torch.uint8), scale
+
+    def _add_mxfp8_linear(self, name: str, weight_load: Callable[[], Tensor], scale_load: Callable[[], Tensor]):
+        rows, cols = weight_load().shape
+
+        def codes(fns) -> np.ndarray:
+            w = LazyTorchTensor.to_eager(fns[0]())
+            s = LazyTorchTensor.to_eager(fns[1]())
+            if w.dtype != torch.bfloat16:
+                raise ValueError(f"{name}: expected a BF16 weight, got {w.dtype}")
+            return self.quantize_mxfp8(w, s)[0].numpy()
+
+        def scales(fns) -> np.ndarray:
+            s = LazyTorchTensor.to_eager(fns[1]())
+            if tuple(s.shape) != (rows, cols // 32):
+                raise ValueError(f"{name}: MXFP8 scale shape {tuple(s.shape)} does not match {(rows, cols // 32)}")
+            return s.float().numpy()  # powers of two, checked with the codes
+
+        fns = ((weight_load, scale_load),)
+        w_data = gguf.LazyNumpyTensor(meta=gguf.LazyNumpyTensor.meta_with_dtype_and_shape(np.uint8, (rows, cols)), args=fns, func=codes)
+        s_data = gguf.LazyNumpyTensor(meta=gguf.LazyNumpyTensor.meta_with_dtype_and_shape(np.float32, (rows, cols // 32)), args=fns, func=scales)
+        logger.info(f"{name}: MXFP8 -> F8_E4M3 {rows}x{cols} + .fp8_block_scale {rows}x{cols // 32}")
+        self.gguf_writer.add_tensor(name, w_data, raw_dtype=gguf.GGMLQuantizationType.F8_E4M3)
+        self.gguf_writer.add_tensor(name.removesuffix(".weight") + ".fp8_block_scale", s_data, raw_dtype=gguf.GGMLQuantizationType.F32)
 
     def modify_tensors(self, data_torch: Tensor, name: str, bid: int | None):
         if name.startswith("mtp_"):

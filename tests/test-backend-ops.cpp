@@ -10156,6 +10156,55 @@ struct test_mul_mat_src1_pow2 : public test_mul_mat {
     }
 };
 
+// GGML_OP_MUL_MAT_FP8_BLOCK: E4M3 weights [k, n, b] with one F32 scale per bn x bk block
+// bn == bk: GLM-5 / DeepSeek-V4.1 square blocks, bn == 1: the 1 x 32 blocks of NemoChonk's MXFP8 linears
+struct test_mul_mat_fp8_block : public test_case {
+    const int64_t k, n, t, b, bk, bn;
+
+    test_mul_mat_fp8_block(int64_t k, int64_t n, int64_t t, int64_t b, int64_t bk, int64_t bn)
+        : k(k), n(n), t(t), b(b), bk(bk), bn(bn) {}
+
+    std::string op_desc(ggml_tensor * t) override {
+        GGML_UNUSED(t);
+        return "MUL_MAT_FP8_BLOCK";
+    }
+
+    std::string vars() override {
+        return VARS_TO_STR6(k, n, t, b, bk, bn);
+    }
+
+    double max_nmse_err() override {
+        return 5e-4;
+    }
+
+    ggml_tensor * build_graph(ggml_context * ctx) override {
+        ggml_tensor * a = ggml_new_tensor_3d(ctx, GGML_TYPE_F8_E4M3, k, n, b);
+        ggml_set_name(a, "a");
+        ggml_tensor * x = ggml_new_tensor_3d(ctx, GGML_TYPE_F32, k, t, b);
+        ggml_set_name(x, "b");
+        ggml_tensor * s = ggml_new_tensor_3d(ctx, GGML_TYPE_F32, k/bk, n/bn, b);
+        ggml_set_name(s, "scale");
+        ggml_tensor * out = ggml_mul_mat_fp8_block(ctx, a, x, s);
+        ggml_set_name(out, "out");
+        return out;
+    }
+
+    void initialize_tensors(ggml_context * ctx) override {
+        for (ggml_tensor * t = ggml_get_first_tensor(ctx); t != nullptr; t = ggml_get_next_tensor(ctx, t)) {
+            if (std::string(ggml_get_name(t)) == "scale") {
+                // powers of two, as UE8M0 scales are, different per block
+                std::vector<float> data(ggml_nelements(t));
+                for (size_t i = 0; i < data.size(); ++i) {
+                    data[i] = ldexpf(1.0f, (int) (i % 7) - 3);
+                }
+                ggml_backend_tensor_set(t, data.data(), 0, ggml_nbytes(t));
+            } else {
+                init_tensor_uniform(t);
+            }
+        }
+    }
+};
+
 enum mul_mat_add_mode {
     MUL_MAT_ADD_MM_RES,     // mm + res
     MUL_MAT_ADD_RES_MM,     // res + mm
@@ -14020,6 +14069,12 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
     }
     // many rows of a wide table, as a per-layer embedding lookup does
     test_cases.emplace_back(new test_get_rows(GGML_TYPE_F8_E4M3, 160, 100000, 32768, 1, 1, false));
+    for (int64_t t : {1, 3, 8, 9, 33, 64}) {
+        test_cases.emplace_back(new test_mul_mat_fp8_block(256, 128, t, 1, 32, 32));
+        test_cases.emplace_back(new test_mul_mat_fp8_block(256, 256, t, 2, 128, 128));
+        test_cases.emplace_back(new test_mul_mat_fp8_block(256, 132, t, 1, 32, 1));
+        test_cases.emplace_back(new test_mul_mat_fp8_block(512, 64, t, 3, 64, 4));
+    }
     // past the fused dequant GEMM's column limit the reordered weight goes through the conversion kernels
     for (ggml_type type : {GGML_TYPE_IQ4_NL, GGML_TYPE_IQ4_XS}) {
         test_cases.emplace_back(new test_mul_mat_reorder_then_big_batch(type, 128));

@@ -1745,7 +1745,9 @@ class ModelBase:
                 # Keep in sync with needs_scale in ggml.c.
                 if tensor.dtype in (gguf.GGMLQuantizationType.F8_E4M3, gguf.GGMLQuantizationType.NVFP4):
                     scale_name = name.removesuffix(".weight") + ".scale"
-                    if scale_name not in tensor_names:
+                    # block-scaled FP8 (ggml_mul_mat_fp8_block) keeps its scales in .fp8_block_scale
+                    block_scale_name = name.removesuffix(".weight") + ".fp8_block_scale"
+                    if scale_name not in tensor_names and block_scale_name not in tensor_names:
                         raise ValueError(f"Cannot export {name!r} as {tensor.dtype.name}: required scale tensor {scale_name!r} is missing (implicit unit scales are not supported)")
 
     def set_type(self):

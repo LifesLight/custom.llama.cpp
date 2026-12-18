@@ -97,6 +97,31 @@ void llama_model_nemochonk::load_arch_tensors(llama_model_loader & ml) {
         hc_head_read = create_tensor(tn(LLM_TENSOR_HC_HEAD_READ, "weight"), {n_stream}, 0);
     }
 
+    // the checkpoint's MXFP8 linears (BF16 + qscale_weight, quantized like the reference at load) are stored as their
+    // E4M3 values with one F32 scale per block of bn rows x bk columns (1 x 32), computed by ggml_mul_mat_fp8_block
+    auto create_fp8 = [&](llm_tensor tid, int i, int64_t k, int64_t n, int flags) {
+        ggml_tensor * w = create_tensor(tn(tid, "weight", i), {k, n}, flags);
+        const auto scale_name = tn(tid, "fp8_block_scale", i);
+        const ggml_tensor * meta = ml.get_tensor_meta(scale_name.str().c_str());
+        if (!meta) {
+            return w;
+        }
+        if (split_mode() == LLAMA_SPLIT_MODE_ROW || split_mode() == LLAMA_SPLIT_MODE_TENSOR) {
+            throw std::runtime_error("NemoChonk block-scaled FP8 supports none and layer split modes");
+        }
+        const int64_t bk = meta->ne[0] > 0 && k % meta->ne[0] == 0 ? k / meta->ne[0] : 0;
+        const int64_t bn = meta->ne[1] > 0 && n % meta->ne[1] == 0 ? n / meta->ne[1] : 0;
+        if ((w && w->type != GGML_TYPE_F8_E4M3) || meta->type != GGML_TYPE_F32 ||
+            bk == 0 || bk % 32 != 0 || bk > GGML_FP8_BLOCK_SIZE || bn == 0 || bn > GGML_FP8_BLOCK_SIZE || n % 4 != 0) {
+            throw std::runtime_error(format("invalid NemoChonk block-scaled FP8 tensor %s", scale_name.str().c_str()));
+        }
+        ggml_tensor * scale = create_tensor(scale_name, {k/bk, n/bn}, flags);
+        if (w && scale) {
+            fp8_block_scales.emplace(w, scale);
+        }
+        return w;
+    };
+
     for (int i = nf.trunk ? n_layer : 0; i < n_layer_all; ++i) {
         auto & l = layers[i];
         const bool draft = i >= n_layer;
@@ -104,7 +129,7 @@ void llama_model_nemochonk::load_arch_tensors(llama_model_loader & ml) {
 
         l.attn_norm     = create_tensor(tn(LLM_TENSOR_ATTN_NORM,     "weight", i), {n_embd}, flags);
         if (draft) {
-            l.nextn.eh_proj          = create_tensor(tn(LLM_TENSOR_NEXTN_EH_PROJ,          "weight", i), {2*n_embd, n_embd}, flags);
+            l.nextn.eh_proj          = create_fp8(LLM_TENSOR_NEXTN_EH_PROJ, i, 2*n_embd, n_embd, flags);
             l.nextn.enorm            = create_tensor(tn(LLM_TENSOR_NEXTN_ENORM,            "weight", i), {n_embd}, flags);
             l.nextn.hnorm            = create_tensor(tn(LLM_TENSOR_NEXTN_HNORM,            "weight", i), {n_embd}, flags);
             l.nextn.shared_head_norm = create_tensor(tn(LLM_TENSOR_NEXTN_SHARED_HEAD_NORM, "weight", i), {n_embd}, flags);
@@ -136,16 +161,16 @@ void llama_model_nemochonk::load_arch_tensors(llama_model_loader & ml) {
             const int64_t h = hparams.indexer_n_head;
             const int64_t d = hparams.indexer_head_size;
 
-            l.wq = create_tensor(tn(LLM_TENSOR_ATTN_Q,   "weight", i), {n_embd, n_embd_head_k*n_head}, flags);
-            l.wk = create_tensor(tn(LLM_TENSOR_ATTN_K,   "weight", i), {n_embd, hparams.n_embd_k_gqa(i)}, flags);
-            l.wv = create_tensor(tn(LLM_TENSOR_ATTN_V,   "weight", i), {n_embd, hparams.n_embd_v_gqa(i)}, flags);
-            l.wo = create_tensor(tn(LLM_TENSOR_ATTN_OUT, "weight", i), {n_embd_head_v*n_head, n_embd}, flags);
+            l.wq = create_fp8(LLM_TENSOR_ATTN_Q,   i, n_embd, n_embd_head_k*n_head,     flags);
+            l.wk = create_fp8(LLM_TENSOR_ATTN_K,   i, n_embd, hparams.n_embd_k_gqa(i), flags);
+            l.wv = create_fp8(LLM_TENSOR_ATTN_V,   i, n_embd, hparams.n_embd_v_gqa(i), flags);
+            l.wo = create_fp8(LLM_TENSOR_ATTN_OUT, i, n_embd_head_v*n_head, n_embd,     flags);
 
             l.indexer_q_norm   = create_tensor(tn(LLM_TENSOR_INDEXER_Q_NORM,   "weight", i), {n_embd}, flags);
             l.indexer_q_norm_b = create_tensor(tn(LLM_TENSOR_INDEXER_Q_NORM,   "bias",   i), {n_embd}, flags);
             l.indexer_k_norm   = create_tensor(tn(LLM_TENSOR_INDEXER_K_NORM,   "weight", i), {d}, flags);
             l.indexer_k_norm_b = create_tensor(tn(LLM_TENSOR_INDEXER_K_NORM,   "bias",   i), {d}, flags);
-            l.indexer_attn_q_b = create_tensor(tn(LLM_TENSOR_INDEXER_ATTN_Q_B, "weight", i), {n_embd, d*h}, flags);
+            l.indexer_attn_q_b = create_fp8(LLM_TENSOR_INDEXER_ATTN_Q_B, i, n_embd, d*h, flags);
             l.indexer_attn_k   = create_tensor(tn(LLM_TENSOR_INDEXER_ATTN_K,   "weight", i), {n_embd, d}, flags);
             l.indexer_proj     = create_tensor(tn(LLM_TENSOR_INDEXER_PROJ,     "weight", i), {n_embd, h}, flags);
         }
@@ -162,8 +187,8 @@ void llama_model_nemochonk::load_arch_tensors(llama_model_loader & ml) {
         }
 
         if (!hparams.n_ff_exp(i)) {
-            l.ffn_up   = create_tensor(tn(LLM_TENSOR_FFN_UP,   "weight", i), {n_embd, hparams.n_ff(i)}, 0);
-            l.ffn_down = create_tensor(tn(LLM_TENSOR_FFN_DOWN, "weight", i), {hparams.n_ff(i), n_embd}, 0);
+            l.ffn_up   = create_fp8(LLM_TENSOR_FFN_UP,   i, n_embd, hparams.n_ff(i), 0);
+            l.ffn_down = create_fp8(LLM_TENSOR_FFN_DOWN, i, hparams.n_ff(i), n_embd, 0);
         } else {
             const int64_t d = hparams.moe_latent_size;
             const int64_t f = hparams.n_ff_exp(i);
@@ -179,8 +204,8 @@ void llama_model_nemochonk::load_arch_tensors(llama_model_loader & ml) {
             l.ffn_routed_norm  = create_tensor(tn(LLM_TENSOR_FFN_ROUTED_NORM,  "weight", i), {d}, flags);
             l.ffn_up_exps      = create_tensor(tn(LLM_TENSOR_FFN_UP_EXPS,      "weight", i), {d, f, n_expert}, flags);
             l.ffn_down_exps    = create_tensor(tn(LLM_TENSOR_FFN_DOWN_EXPS,    "weight", i), {f, d, n_expert}, flags);
-            l.ffn_up_shexp     = create_tensor(tn(LLM_TENSOR_FFN_UP_SHEXP,     "weight", i), {n_embd, f}, flags);
-            l.ffn_down_shexp   = create_tensor(tn(LLM_TENSOR_FFN_DOWN_SHEXP,   "weight", i), {f, n_embd}, flags);
+            l.ffn_up_shexp     = create_fp8(LLM_TENSOR_FFN_UP_SHEXP,   i, n_embd, f, flags);
+            l.ffn_down_shexp   = create_fp8(LLM_TENSOR_FFN_DOWN_SHEXP, i, f, n_embd, flags);
         }
     }
 }

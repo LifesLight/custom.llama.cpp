@@ -1317,7 +1317,8 @@ static void ggml_compute_forward_mul_mat_fp8_block(
     const int64_t tokens = input->ne[1];
     const int64_t blocks_k = scale->ne[0];
     const int64_t blocks_n = scale->ne[1];
-    const int64_t bs = k / blocks_k;
+    const int64_t bs = k / blocks_k; // columns per block
+    const int64_t bn = n / blocks_n; // rows per block
     const ggml_to_float_t to_float = ggml_get_type_traits(weight->type)->to_float;
 
     for (int64_t ir = params->ith; ir < n_batch*n; ir += params->nth) {
@@ -1325,7 +1326,7 @@ static void ggml_compute_forward_mul_mat_fp8_block(
         const int64_t row = ir % n;
         const uint8_t * weights = (const uint8_t *) weight->data + (b*n + row)*k;
         const float * inputs = (const float *) input->data + b*tokens*k;
-        const float * scales = (const float *) scale->data + (b*blocks_n + row/bs)*blocks_k;
+        const float * scales = (const float *) scale->data + (b*blocks_n + row/bn)*blocks_k;
         float * out = (float *) dst->data + b*tokens*n;
 
         for (int64_t t = 0; t < tokens; ++t) {
