@@ -71,6 +71,7 @@ public:
     uint32_t get_cells_end() const override;
     void     get_cell_bytes(std::map<ggml_backend_buffer_type_t, size_t> & out) const override;
     void     get_seq_bytes(std::map<ggml_backend_buffer_type_t, size_t> & out) const override;
+    bool     get_seq_mapped(llama_seq_id seq_id) const override;
 
     void clear(bool data) override;
 

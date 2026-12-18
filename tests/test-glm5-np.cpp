@@ -423,7 +423,7 @@ static void run_suite(ggml_backend_dev_t dev, const char * dev_name, bool is_gpu
     auto rs_mapped = [](llama_context * ctx, llama_seq_id s) {
         auto * hyb = dynamic_cast<llama_memory_hybrid *>(llama_get_memory(ctx));
         GGML_ASSERT(hyb);
-        return hyb->get_mem_recr()->seq_mapped(s);
+        return hyb->get_mem_recr()->get_seq_mapped(s);
     };
     auto rs_sparse = [](llama_context * ctx) {
         auto * hyb = dynamic_cast<llama_memory_hybrid *>(llama_get_memory(ctx));

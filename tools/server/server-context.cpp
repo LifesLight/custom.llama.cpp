@@ -4866,16 +4866,17 @@ private:
         }
 
         const int64_t t_start = ggml_time_us();
-        std::vector<uint8_t> spec_state;
-        if (spec) {
-            common_speculative_get_state(spec.get(), best->id, spec_state);
-        }
-        best->copy_prompt_to(slot);
-        slot.prompt.tokens.keep_first(n_mem_best);
-        if (spec && !spec_state.empty()) {
-            common_speculative_set_state(spec.get(), slot.id, spec_state);
-        }
         try {
+            // the copy makes room for what it maps (llama_seq_cp); without that memory the disk cache is looked up
+            best->copy_prompt_to(slot);
+            slot.prompt.tokens.keep_first(n_mem_best);
+            if (spec) {
+                std::vector<uint8_t> spec_state;
+                common_speculative_get_state(spec.get(), best->id, spec_state);
+                if (!spec_state.empty()) {
+                    common_speculative_set_state(spec.get(), slot.id, spec_state);
+                }
+            }
             // now: the prompt restores a checkpoint into the copy before its first batch
             llama_memory_flush(ctx_tgt);
             if (ctx_dft) {
@@ -6481,7 +6482,7 @@ private:
             const auto & step = plan.steps[0];
 
             if (step.type == SERVER_PREFILL_STEP_DEDUP_COPY) {
-                llama_moe_hot_release(ctx_tgt);
+                // each copy makes room for what it maps (llama_seq_cp: a shrinkable GPU tier gives it back)
                 server_slot & src = *active[step.src_slot_idx];
                 GGML_ASSERT(src.prompt.n_tokens() == step.copy_tokens);
                 std::vector<uint8_t> spec_state;

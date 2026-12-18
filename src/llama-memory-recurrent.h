@@ -74,7 +74,7 @@ public:
     // map the cells of the sequences in want (indexed by seq_id) and the cells in use, unmap the others.
     // false if out of memory (unchanged)
     bool    set_seqs_mapped(const std::vector<bool> & want);
-    bool    seq_mapped(llama_seq_id seq_id) const;
+    bool    get_seq_mapped(llama_seq_id seq_id) const override;
     // the device memory a mapped cell takes, by buffer type (none if not sparse)
     void    get_seq_bytes(std::map<ggml_backend_buffer_type_t, size_t> & out) const override;
     bool    is_sparse() const override { return !ctxs_bufs.sparse.empty(); }

@@ -1470,7 +1470,7 @@ void llama_context::kv_grow(uint32_t n_tokens, bool small) {
             for (uint32_t s = 0; s < n_seq; ++s) {
                 if (want[s] > cur_cap[s]) {
                     d_cells += want[s] - cur_cap[s];
-                    d_seqs  += cur_cap[s] == 0;
+                    d_seqs  += !memory->get_seq_mapped((llama_seq_id) s);
                 }
             }
             std::map<ggml_backend_buffer_type_t, int64_t> kv;
@@ -1956,42 +1956,82 @@ void llama_context::seq_stream_swap(llama_seq_id seq_id_a, llama_seq_id seq_id_b
     }
     // the rows move through host memory: the last decode must be done
     synchronize();
+    int64_t d_cells = 0;
     if (memory->is_sparse() && memory->seq_stream(seq_id_a) >= 0) {
         // at most each stream maps the cells in use of both (the swap copies the rows in use of the longer one)
         const uint32_t used = std::max(memory->get_seq_cells_end(seq_id_a), memory->get_seq_cells_end(seq_id_b));
         const int64_t  need = (int64_t) std::min<uint64_t>(cparams.n_ctx_seq, GGML_PAD((uint64_t) used, 256u));
-        int64_t d_cells = 0;
         for (const llama_seq_id s : { seq_id_a, seq_id_b }) {
             d_cells += std::max<int64_t>(0, need - (int64_t) memory->get_seq_cap(s));
         }
-        if (d_cells > 0) {
-            std::map<ggml_backend_buffer_type_t, size_t> cell_bytes;
-            memory->get_cell_bytes(cell_bytes);
-            std::map<ggml_backend_buffer_type_t, int64_t> kv;
-            for (const auto & [buft, n] : cell_bytes) {
-                kv[buft] = d_cells*(int64_t) n;
-            }
-            llama_context * owner = kv_lead ? kv_lead : this; // the context whose tier takes the memory
-            bool short_mem = !hot_ctx();
-            if (!short_mem) {
-                moe_hot_room(kv);
-                // a tier that cannot give back enough (other allocations): released, as without a shrinkable one
-                for (auto * backend : backend_ptrs) {
-                    ggml_backend_dev_t dev = ggml_backend_get_device(backend);
-                    const auto it = kv.find(ggml_backend_dev_buffer_type(dev));
-                    size_t free = 0, total = 0;
-                    ggml_backend_dev_memory(dev, &free, &total);
-                    short_mem = short_mem || (it != kv.end() && it->second + 32*1024*1024 > (int64_t) free);
-                }
-            }
-            LLAMA_LOG_INFO("%s: sequences %d and %d may map %" PRId64 " more cells of the %s context: %s\n", __func__,
-                    seq_id_a, seq_id_b, d_cells, log_name(), !owner->moe_hot ? "no GPU tier" : short_mem ? "the GPU tier is released" : "the GPU tier made room");
-            if (short_mem) {
-                owner->moe_hot_release();
-            }
+    }
+    // the states (recurrent cells) of both are mapped while their contents change places
+    int64_t d_seqs = 0;
+    if (memory->seq_pos_max(seq_id_a) >= 0 || memory->seq_pos_max(seq_id_b) >= 0) {
+        d_seqs = !memory->get_seq_mapped(seq_id_a) + !memory->get_seq_mapped(seq_id_b);
+    }
+    seq_map_room(__func__, seq_id_a, seq_id_b, d_cells, d_seqs);
+    memory->seq_stream_swap(seq_id_a, seq_id_b);
+}
+
+void llama_context::seq_cp(llama_seq_id seq_id_src, llama_seq_id seq_id_dst, llama_pos p0, llama_pos p1) {
+    if (!memory) {
+        return;
+    }
+    if (seq_id_src != seq_id_dst && memory->seq_pos_max(seq_id_src) >= 0) {
+        // a copy to another stream maps the cells in use of the source in the stream of the destination
+        int64_t d_cells = 0;
+        const int32_t strm_src = memory->seq_stream(seq_id_src);
+        const int32_t strm_dst = memory->seq_stream(seq_id_dst);
+        if (memory->is_sparse() && strm_src >= 0 && strm_dst >= 0 && strm_src != strm_dst) {
+            const int64_t need = (int64_t) std::min<uint64_t>(cparams.n_ctx_seq,
+                    GGML_PAD((uint64_t) memory->get_seq_cells_end(seq_id_src) + 1, 256u));
+            d_cells = std::max<int64_t>(0, need - (int64_t) memory->get_seq_cap(seq_id_dst));
+        }
+        // and the state of the destination (a recurrent cell per sequence)
+        const int64_t d_seqs = memory->get_seq_mapped(seq_id_dst) ? 0 : 1;
+        seq_map_room(__func__, seq_id_src, seq_id_dst, d_cells, d_seqs);
+    }
+    memory->seq_cp(seq_id_src, seq_id_dst, p0, p1);
+}
+
+void llama_context::seq_map_room(const char * op, llama_seq_id seq_id_a, llama_seq_id seq_id_b, int64_t d_cells, int64_t d_seqs) {
+    if (d_cells <= 0 && d_seqs <= 0) {
+        return;
+    }
+    std::map<ggml_backend_buffer_type_t, size_t> cell_bytes, seq_bytes;
+    memory->get_cell_bytes(cell_bytes);
+    memory->get_seq_bytes(seq_bytes);
+    std::map<ggml_backend_buffer_type_t, int64_t> kv;
+    int64_t total = 0;
+    for (const auto & [buft, n] : cell_bytes) {
+        kv[buft] += d_cells*(int64_t) n;
+        total    += d_cells*(int64_t) n;
+    }
+    for (const auto & [buft, n] : seq_bytes) {
+        kv[buft] += d_seqs*(int64_t) n;
+        total    += d_seqs*(int64_t) n;
+    }
+    llama_context * owner = kv_lead ? kv_lead : this; // the context whose tier takes the memory
+    bool short_mem = !hot_ctx();
+    if (!short_mem) {
+        moe_hot_room(kv);
+        // a tier that cannot give back enough (other allocations): released, as without a shrinkable one
+        for (auto * backend : backend_ptrs) {
+            ggml_backend_dev_t dev = ggml_backend_get_device(backend);
+            const auto it = kv.find(ggml_backend_dev_buffer_type(dev));
+            size_t free = 0, total_dev = 0;
+            ggml_backend_dev_memory(dev, &free, &total_dev);
+            short_mem = short_mem || (it != kv.end() && it->second > 0 && it->second + 32*1024*1024 > (int64_t) free);
         }
     }
-    memory->seq_stream_swap(seq_id_a, seq_id_b);
+    LLAMA_LOG_INFO("%s: sequences %d and %d may map %" PRId64 " more cells and %" PRId64 " recurrent state%s (%.0f MiB) of the %s context: %s\n",
+            op, seq_id_a, seq_id_b, d_cells, d_seqs, d_seqs == 1 ? "" : "s",
+            total/1048576.0, log_name(),
+            !owner->moe_hot ? "no GPU tier" : short_mem ? "the GPU tier is released" : "the GPU tier made room");
+    if (short_mem) {
+        owner->moe_hot_release();
+    }
 }
 
 uint32_t llama_context::small_tokens(uint32_t n_seqs) const {
@@ -7837,12 +7877,12 @@ std::vector<int64_t> llama_context::ubatch_budget(uint32_t n_cells, uint32_t n_s
                 const uint64_t cur = memory->get_seq_cap((llama_seq_id) s);
                 if (std::find(ubatch_seqs.begin(), ubatch_seqs.end(), (llama_seq_id) s) != ubatch_seqs.end()) {
                     cap_in += cur;
-                    d_seqs += cur == 0; // a sequence starting in a stream without memory maps its recurrent state too
+                    d_seqs += !memory->get_seq_mapped((llama_seq_id) s); // a sequence without its recurrent state maps it
                     continue;
                 }
                 const uint64_t want = GGML_PAD((uint64_t) memory->get_seq_cells_end((llama_seq_id) s), 256u);
                 d_cells += (int64_t) want - (int64_t) cur;
-                d_seqs  += (int64_t) (want > 0) - (int64_t) (cur > 0);
+                d_seqs  += (int64_t) (want > 0) - (int64_t) memory->get_seq_mapped((llama_seq_id) s);
             }
             d_cells += (int64_t) std::max<uint64_t>(per*ns, cap_in) - (int64_t) cap_in;
             plan_cells = per;
@@ -10470,6 +10510,17 @@ void llama_seq_stream_swap(
          llama_seq_id   seq_id_b) {
     if (ctx) {
         ctx->seq_stream_swap(seq_id_a, seq_id_b);
+    }
+}
+
+void llama_seq_cp(
+        llama_context * ctx,
+         llama_seq_id   seq_id_src,
+         llama_seq_id   seq_id_dst,
+            llama_pos   p0,
+            llama_pos   p1) {
+    if (ctx) {
+        ctx->seq_cp(seq_id_src, seq_id_dst, p0, p1);
     }
 }
 

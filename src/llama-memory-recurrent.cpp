@@ -410,7 +410,11 @@ bool llama_memory_recurrent::set_seqs_mapped(const std::vector<bool> & want) {
     return map_cells(cells_on);
 }
 
-bool llama_memory_recurrent::seq_mapped(llama_seq_id seq_id) const {
+bool llama_memory_recurrent::get_seq_mapped(llama_seq_id seq_id) const {
+    // the buffers are sparse only with a cell per sequence
+    if (ctxs_bufs.sparse.empty()) {
+        return true;
+    }
     return seq_id >= 0 && (size_t) seq_id < seq_to_cell.size() && cell_mapped[seq_to_cell[seq_id]];
 }
 

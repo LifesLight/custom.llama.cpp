@@ -197,6 +197,10 @@ void llama_memory_hybrid::get_seq_bytes(std::map<ggml_backend_buffer_type_t, siz
     mem_recr->get_seq_bytes(out);
 }
 
+bool llama_memory_hybrid::get_seq_mapped(llama_seq_id seq_id) const {
+    return mem_attn->get_seq_mapped(seq_id) && mem_recr->get_seq_mapped(seq_id);
+}
+
 bool llama_memory_hybrid::get_can_shift() const {
     // Shifting is trivially supported for recurrent
     return mem_attn->get_can_shift();

@@ -167,6 +167,8 @@ struct llama_memory_i {
     virtual void get_cell_bytes(std::map<ggml_backend_buffer_type_t, size_t> & out) const { GGML_UNUSED(out); }
     // the device memory a sequence maps besides its cells (a recurrent state), by buffer type
     virtual void get_seq_bytes(std::map<ggml_backend_buffer_type_t, size_t> & out) const { GGML_UNUSED(out); }
+    // whether that memory is mapped for the sequence (true if there is none): a copy to it or a swap with it maps it
+    virtual bool get_seq_mapped(llama_seq_id seq_id) const { GGML_UNUSED(seq_id); return true; }
 
     //
     // ops
