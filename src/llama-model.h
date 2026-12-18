@@ -641,6 +641,7 @@ struct llama_layer {
 
     // metis16 per-pass hyper-connection mixes, attention pass LoRA, expert route embeddings
     struct ggml_tensor * hc_attn_mix         = nullptr;
+    struct ggml_tensor * hc_moe_read         = nullptr;
     struct ggml_tensor * hc_attn_read        = nullptr;
     struct ggml_tensor * hc_attn_write       = nullptr;
     struct ggml_tensor * hc_ffn_mix          = nullptr;
@@ -840,6 +841,9 @@ struct llama_model {
     std::vector<std::string> classifier_labels;
     std::vector<std::string> decision_labels;
 
+    // "<arch>.decision.calibration.<name>" -> raw, calibrated, raw, calibrated, ...
+    std::map<std::string, std::vector<float>> decision_calibration;
+
     // deepseek41 Engram: token id -> id of its normalized form, hashed into the n-grams
     std::vector<int32_t> engram_token_map;
     // hy_v4_flash Engram: n_modules*ngram_size hash multipliers, more than hparams.ple_layer_multipliers holds
@@ -896,6 +900,7 @@ struct llama_model {
 
     // DeepSeek-V4
     struct ggml_tensor * hc_head_fn    = nullptr;
+    struct ggml_tensor * hc_head_read  = nullptr;
     struct ggml_tensor * hc_head_base  = nullptr;
     struct ggml_tensor * hc_head_scale = nullptr;
 
@@ -1046,6 +1051,8 @@ struct llama_model {
 
     // path of the model file and offset in it of the data of a tensor that is memory mapped from the file
     bool get_mapped_location(const ggml_tensor * t, std::string & path, size_t & offs) const;
+    // part of the host memory in memory_breakdown that is read on demand from the mapped file, whatever the load mode
+    size_t lazy_size() const;
 
     // total number of parameters in the model
     uint64_t n_elements() const;

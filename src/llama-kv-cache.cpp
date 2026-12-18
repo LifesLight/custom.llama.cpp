@@ -2714,6 +2714,13 @@ void llama_kv_cache::state_write(llama_io_write_i & io, llama_seq_id seq_id, lla
 
     io.write(&n_stream, sizeof(n_stream));
 
+    if (io.layout_only()) {
+        io.write(&n_swa, sizeof(n_swa));
+        io.write(&swa_type, sizeof(swa_type));
+        state_write_data(io, { 0, {} });
+        return;
+    }
+
     for (uint32_t seq = 0; seq < n_stream; ++seq) {
         // for full state writes (seq_id == -1), write in logical sequence order so state is swap-invariant
         const uint32_t s = (seq_id == -1 && n_stream > 1) ? seq_to_stream[seq] : seq;

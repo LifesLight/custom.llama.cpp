@@ -1273,7 +1273,7 @@ struct llm_graph_context {
               ggml_tensor * cur) const;
 
     // do mat_mul_id, while optionally apply lora and the weight scale
-    // if slots is set, the experts are selected by slots instead of ids, from the MoE cache if cached (see llama_moe_cache::build_lookup)
+    // if slots is set, the experts are selected by slots instead of ids, from the MoE cache of layer il if cached (see llama_moe_cache::build_lookup)
     ggml_tensor * build_lora_mm_id(
               ggml_tensor * w,   // ggml_tensor * as
               ggml_tensor * cur, // ggml_tensor * b
@@ -1281,16 +1281,22 @@ struct llm_graph_context {
               ggml_tensor * slots  = nullptr,
                      bool   cached = true,
       const llm_moe_split * split  = nullptr,
-                      int   hot_device = -1) const; // >= 0: from the bank of the GPU expert tier on that device, slots are its slots
+                      int   hot_device = -1, // >= 0: from the bank of the GPU expert tier on that device, slots are its slots
+                      int   il     = -1) const;
 
     // the mul_mat_id of the experts as of w, on the backend it belongs to, with the precision of w
+    // il: the layer, for the MoE cache banks of its device
     ggml_tensor * build_mm_id_experts(
               ggml_tensor * w,
               ggml_tensor * as,
               ggml_tensor * cur,
               ggml_tensor * ids,
                      bool   cached,
-           ggml_backend_t   backend = nullptr) const; // backend: forced (GPU expert tier)
+           ggml_backend_t   backend = nullptr, // backend: forced (GPU expert tier)
+                      int   il      = -1) const;
+
+    // set the precisions of a MUL_MAT_ID with the experts w
+    void set_prec_mm_id(ggml_tensor * res, const ggml_tensor * w) const;
 
     // rescale `cur` (the src1 of a matmul) by a power of two, computed from its maximum absolute
     // keep both individual values and Q8 activation block sums within F16 range
@@ -1477,7 +1483,8 @@ struct llm_graph_context {
             ggml_tensor * sinks, // [n_head_q]
             ggml_tensor * v_mla, // [n_embd_head_v_mla, n_embd_head_v, n_head_v] // TODO: remove
                   float   kq_scale,
-                    int   il) const;
+                    int   il,
+            ggml_tensor * mask = nullptr) const;
 
     llm_graph_input_attn_k  * build_attn_inp_k() const;
 

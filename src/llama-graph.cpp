@@ -2003,6 +2003,11 @@ llm_graph_context::llm_graph_context(const llm_graph_params & params) :
     ctx0             (res->get_ctx()),
     gf               (res->get_gf()) {
         res->set_params(params);
+
+        // the MoE cache banks in the compute buffer must be the first tensors of the graph
+        if (moe_cache) {
+            moe_cache->build_borrow(*this, params.gtype != LLM_GRAPH_TYPE_ENCODER);
+        }
     }
 
 void llm_graph_context::cb(ggml_tensor * cur, const char * name, int il) const {
@@ -2186,22 +2191,33 @@ llm_graph_amax_src1 llm_graph_context::build_amax_src1_f16(
     return result;
 }
 
+void llm_graph_context::set_prec_mm_id(ggml_tensor * res, const ggml_tensor * w) const {
+    if (w->type == GGML_TYPE_NVFP4) {
+        ggml_prec_set_acc(res, GGML_PREC_BF16);
+    }
+
+    // after the NVFP4 default, so that the policy can request a higher precision
+    prec_policy.apply(res, w);
+}
+
 ggml_tensor * llm_graph_context::build_mm_id_experts(
           ggml_tensor * w,
           ggml_tensor * as,
           ggml_tensor * cur,
           ggml_tensor * ids,
                  bool   cached,
-       ggml_backend_t   backend) const {
+       ggml_backend_t   backend,
+                  int   il) const {
     // the scales of w apply to its experts wherever they are: the MoE cache keeps copies of its own
     ggml_tensor * w_s = get_weight_scale(w);
     ggml_tensor * x_s = get_input_scale(w);
+    const bool from_moe_cache = moe_cache != nullptr && as != w && as == moe_cache->get_experts(w, il);
     if (as != w && (w_s || x_s)) {
-        if (moe_cache == nullptr || as != moe_cache->get_experts(w)) {
+        if (!from_moe_cache) {
             throw std::runtime_error(format("%s: the MoE stream and the GPU expert tier do not support scaled expert weights", w->name));
         }
-        w_s = w_s ? moe_cache->get_scales(w, LLAMA_MOE_CACHE_SCALE_WEIGHT) : nullptr;
-        x_s = x_s ? moe_cache->get_scales(w, LLAMA_MOE_CACHE_SCALE_INPUT)  : nullptr;
+        w_s = w_s ? moe_cache->get_scales(w, LLAMA_MOE_CACHE_SCALE_WEIGHT, il) : nullptr;
+        x_s = x_s ? moe_cache->get_scales(w, LLAMA_MOE_CACHE_SCALE_INPUT,  il) : nullptr;
     }
     ggml_tensor * res = ggml_mul_mat_id_ext(ctx0, as, cur, ids, w_s, x_s);
 
@@ -2211,6 +2227,9 @@ ggml_tensor * llm_graph_context::build_mm_id_experts(
             throw std::runtime_error(format("moe_hot: %s does not support the expert matmul", ggml_backend_name(backend)));
         }
         ggml_backend_sched_set_tensor_backend(sched, res, backend);
+    } else if (from_moe_cache) {
+        // the banks in a compute buffer do not keep the matmul on their device
+        moe_cache->set_matmul_backend(*this, res, w, il);
     } else if (moe_stream != nullptr && moe_cache == nullptr) {
         // the experts of the MoE stream are computed on the CPU from its cache, or offloaded, whatever the batch size
         if (cached) {
@@ -2222,12 +2241,7 @@ ggml_tensor * llm_graph_context::build_mm_id_experts(
         }
     }
 
-    if (w->type == GGML_TYPE_NVFP4) {
-        ggml_prec_set_acc(res, GGML_PREC_BF16);
-    }
-
-    // after the NVFP4 default, so that the policy can request a higher precision
-    prec_policy.apply(res, w);
+    set_prec_mm_id(res, w);
 
     return res;
 }
@@ -2239,7 +2253,8 @@ ggml_tensor * llm_graph_context::build_lora_mm_id(
           ggml_tensor * slots,
                  bool   cached,
   const llm_moe_split * split,
-                  int   hot_device) const {
+                  int   hot_device,
+                  int   il) const {
     // Folded weights read the transformed input; LoRA still reads cur.
     ggml_tensor * cur_mm = build_hadamard_input(w, cur);
 
@@ -2249,11 +2264,11 @@ ggml_tensor * llm_graph_context::build_lora_mm_id(
         GGML_ASSERT(moe_hot != nullptr && slots != nullptr);
         ggml_tensor * bank = moe_hot->bank(w, hot_device);
         GGML_ASSERT(bank != nullptr);
-        res = build_mm_id_experts(w, bank, cur_mm, slots, true, moe_hot->backend(hot_device));
+        res = build_mm_id_experts(w, bank, cur_mm, slots, true, moe_hot->backend(hot_device), il);
     } else if (split != nullptr) {
         ggml_tensor * bank = moe_stream->get_bank(w);
         if (w == split->down) {
-            res = build_mm_id_experts(w, bank, cur_mm, split->ids_all, true);
+            res = build_mm_id_experts(w, bank, cur_mm, split->ids_all, true, nullptr, il);
         } else {
             ggml_tensor * first = nullptr;
             for (const auto & [fw, t] : split->first) {
@@ -2263,18 +2278,18 @@ ggml_tensor * llm_graph_context::build_lora_mm_id(
             }
             GGML_ASSERT(first != nullptr);
             // the rows of the missing experts are zero in the first part, those of the cached experts in the second
-            res = ggml_add(ctx0, first, build_mm_id_experts(w, bank, cur_mm, split->ids_b, true));
+            res = ggml_add(ctx0, first, build_mm_id_experts(w, bank, cur_mm, split->ids_b, true, nullptr, il));
             ggml_backend_sched_set_tensor_backend(sched, res, backend_cpu);
         }
     } else if (slots != nullptr) {
         // the experts in the MoE cache are selected by their slots
         ggml_tensor * as = w;
         if (cached) {
-            as = moe_cache ? moe_cache->get_experts(w) : moe_stream->get_bank(w);
+            as = moe_cache ? moe_cache->get_experts(w, il) : moe_stream->get_bank(w);
         }
-        res = build_mm_id_experts(w, as, cur_mm, slots, cached);
+        res = build_mm_id_experts(w, as, cur_mm, slots, cached, nullptr, il);
     } else {
-        res = build_mm_id_experts(w, w, cur_mm, ids, false);
+        res = build_mm_id_experts(w, w, cur_mm, ids, false, nullptr, il);
     }
 
     for (const auto & lora : *loras) {
@@ -2465,6 +2480,13 @@ llm_graph_qkv llm_graph_context::build_qkv(
 }
 
 
+static ggml_tensor * build_relu_clamp(ggml_context * ctx, ggml_tensor * x, float limit) {
+    if (limit > 0) {
+        x = ggml_scale(ctx, ggml_tanh(ctx, ggml_scale(ctx, x, 1.0f/limit)), limit);
+    }
+    return ggml_relu(ctx, x);
+}
+
 ggml_tensor * llm_graph_context::build_ffn(
          ggml_tensor * cur,
          ggml_tensor * up,
@@ -2578,7 +2600,7 @@ ggml_tensor * llm_graph_context::build_ffn(
             } break;
         case LLM_FFN_RELU_SQR:
             {
-                cur = ggml_relu(ctx0, cur);
+                cur = build_relu_clamp(ctx0, cur, hparams.relu_clamp);
                 cb(cur, "ffn_relu", il);
 
                 cur = ggml_sqr(ctx0, cur);
@@ -2768,7 +2790,7 @@ ggml_tensor * llm_graph_context::build_moe_ffn(
     // leave probs unbiased as it's later used to get expert weights
     ggml_tensor * selection_probs = probs;
     if (exp_probs_b != nullptr) {
-        selection_probs = add_router_bias(probs, exp_probs_b, il);
+        selection_probs = add_router_bias(hparams.router_bias_on_logits ? logits : probs, exp_probs_b, il);
         cb(selection_probs, "ffn_moe_probs_biased", il);
     }
 
@@ -2937,7 +2959,7 @@ ggml_tensor * llm_graph_context::build_moe_ffn(
             default: break;
         }
         if (pf.exp_probs_b) {
-            pf_probs = add_router_bias(pf_probs, pf.exp_probs_b, il + 1);
+            pf_probs = add_router_bias(hparams.router_bias_on_logits ? pf_logits : pf_probs, pf.exp_probs_b, il + 1);
         }
         pf_ids = ggml_argsort_top_k(ctx0, pf_probs, pf.k); // [k, n_tokens]
         cb(pf_ids, "ffn_moe_prefetch_topk", il);
@@ -3065,7 +3087,7 @@ ggml_tensor * llm_graph_context::build_moe_ffn(
                     // TODO: add support for gated squared relu
                     GGML_ABORT("fatal error: gated squared relu not implemented");
                 } else {
-                    x = ggml_relu(ctx0, x);
+                    x = build_relu_clamp(ctx0, x, hparams.relu_clamp);
                     x = ggml_sqr(ctx0, x);
                     cb(x, "ffn_moe_relu_sqr", il);
                 } break;
@@ -3179,7 +3201,7 @@ ggml_tensor * llm_graph_context::build_moe_ffn(
 
         if (gate_up_exps) {
             // merged gate_up path: one mul_mat_id, then split into gate and up views
-            ggml_tensor * gate_up = build_lora_mm_id(gate_up_exps, cur, ids, mm_ids, cached, split, hot_device); // [n_ff*2, n_expert_used, n_tokens]
+            ggml_tensor * gate_up = build_lora_mm_id(gate_up_exps, cur, ids, mm_ids, cached, split, hot_device, il); // [n_ff*2, n_expert_used, n_tokens]
             cb(gate_up, "ffn_moe_gate_up", il);
 
             if (gate_up_exps_b) {
@@ -3194,7 +3216,7 @@ ggml_tensor * llm_graph_context::build_moe_ffn(
             cb(up, "ffn_moe_up", il);
         } else {
             // separate gate and up path
-            up = build_lora_mm_id(up_exps, cur, ids, mm_ids, cached, split, hot_device); // [n_ff, n_expert_used, n_tokens]
+            up = build_lora_mm_id(up_exps, cur, ids, mm_ids, cached, split, hot_device, il); // [n_ff, n_expert_used, n_tokens]
             cb(up, "ffn_moe_up", il);
 
             if (up_exps_b) {
@@ -3203,7 +3225,7 @@ ggml_tensor * llm_graph_context::build_moe_ffn(
             }
 
             if (gate_exps) {
-                cur = build_lora_mm_id(gate_exps, cur, ids, mm_ids, cached, split, hot_device); // [n_ff, n_expert_used, n_tokens]
+                cur = build_lora_mm_id(gate_exps, cur, ids, mm_ids, cached, split, hot_device, il); // [n_ff, n_expert_used, n_tokens]
                 cb(cur, "ffn_moe_gate", il);
             } else {
                 cur = up;
@@ -3228,7 +3250,7 @@ ggml_tensor * llm_graph_context::build_moe_ffn(
             cur = amax_src1.res;
         }
 
-        ggml_tensor * experts = build_lora_mm_id(down_exps, cur, ids, mm_ids, cached, split, hot_device); // [n_embd, n_expert_used, n_tokens]
+        ggml_tensor * experts = build_lora_mm_id(down_exps, cur, ids, mm_ids, cached, split, hot_device, il); // [n_embd, n_expert_used, n_tokens]
         //ggml_prec_set_src(experts, GGML_PREC_BF16, 1); // (see TODO above)
         cb(experts, "ffn_moe_down", il);
 
@@ -3551,6 +3573,9 @@ ggml_tensor * llm_graph_context::build_inp_embd(ggml_tensor * tok_embd, float to
         }
     }
 
+    // false if the token path has matmuls, which may run on another backend
+    bool tok_no_mm = true;
+
     // helper for extracting token embeddings with lora and padding
     // TODO: when lora is active, this is likely going to cause issues similar to https://github.com/ggml-org/llama.cpp/pull/30160
     //       need to add lora tests and refactor the logic to make the lora GET_ROWS go at the front of the graph
@@ -3558,6 +3583,7 @@ ggml_tensor * llm_graph_context::build_inp_embd(ggml_tensor * tok_embd, float to
         // a Hadamard-latent table stores rotated rows: restore the primal basis, h = s * (H z)
         if (hdmd) {
             if (const auto it = hdmd->inv.find(tok_embd); it != hdmd->inv.end()) {
+                tok_no_mm = false;
                 cur = llama_mul_mat_hadamard(ctx0, cur, it->second.rot);
                 if (it->second.signs) {
                     cur = ggml_mul(ctx0, cur, it->second.signs);
@@ -3571,6 +3597,8 @@ ggml_tensor * llm_graph_context::build_inp_embd(ggml_tensor * tok_embd, float to
             if (lw == nullptr) {
                 continue;
             }
+
+            tok_no_mm = false;
 
             const float adapter_scale = lora.second;
             const float scale = lw->get_scale(lora.first->alpha, adapter_scale);
@@ -3614,7 +3642,28 @@ ggml_tensor * llm_graph_context::build_inp_embd(ggml_tensor * tok_embd, float to
 
         // note: set_rows writes into its destination, so it gets a copy of the input
         ggml_tensor * embd_mixed = build_tok(embd2, inp->mixed_tokens);
-        inps[2] = ggml_set_rows(ctx0, ggml_dup(ctx0, inp->mixed_embd), embd_mixed, inp->mixed_slots);
+        ggml_tensor * embd_dup   = ggml_dup(ctx0, inp->mixed_embd);
+        inps[2] = ggml_set_rows(ctx0, embd_dup, embd_mixed, inp->mixed_slots);
+
+        // find the backend that runs the GET_ROWS, same rule as the scheduler
+        // note: is_host is not enough, device buffers can be host buffers too (ex: hexagon)
+        ggml_backend_t backend_tok = nullptr;
+        if (tok_embd->buffer) {
+            ggml_backend_buffer_type_t buft = ggml_backend_buffer_get_type(tok_embd->buffer);
+            for (int i = 0; i < ggml_backend_sched_get_n_backends(sched) && !backend_tok; ++i) {
+                ggml_backend_t backend = ggml_backend_sched_get_backend(sched, i);
+                if (ggml_backend_supports_buft(backend, buft) && ggml_backend_supports_op(backend, embd2)) {
+                    backend_tok = backend;
+                }
+            }
+        }
+
+        // if the token path runs on CPU, keep the mixed path there too
+        // otherwise the splits change with the selected path and the graph is reallocated
+        if (tok_no_mm && backend_cpu && backend_tok == backend_cpu) {
+            ggml_backend_sched_set_tensor_backend(sched, embd_dup, backend_cpu);
+            ggml_backend_sched_set_tensor_backend(sched, inps[2], backend_cpu);
+        }
 
         assert(ggml_are_same_shape (inps[0], inps[2]));
         assert(ggml_are_same_stride(inps[0], inps[2]));
@@ -4188,7 +4237,8 @@ ggml_tensor * llm_graph_context::build_attn(
         ggml_tensor * sinks,
         ggml_tensor * v_mla, // TODO: remove
             float     kq_scale,
-            int       il) const {
+            int       il,
+        ggml_tensor * mask) const {
     GGML_ASSERT(v_mla == nullptr);
 
     if (inp->self_k_rot[il]) {
@@ -4233,7 +4283,7 @@ ggml_tensor * llm_graph_context::build_attn(
         v = mctx_cur->get_v(ctx0, il);
     }
 
-    const auto & kq_mask = inp->self_attn_mask.raw;
+    auto * kq_mask = mask ? mask : inp->self_attn_mask.raw;
     const auto & kv_rows = inp->self_attn_mask.rows;
 
     ggml_tensor * cur = build_attn_mha(q, k, v, kq_mask, kv_rows, kq_b, nullptr, sinks, v_mla, 0, kq_scale, il,
