@@ -75,6 +75,8 @@ struct llama_context {
     bool moe_hot_is_warming() const;
     // the most rows of a short batch without media (short_batch), 0 if there is none
     uint32_t short_batch_max() const;
+    // memory->seq_stream_swap(), the GPU tier makes room for the cells it may map, see llama_seq_stream_swap
+    void seq_stream_swap(llama_seq_id seq_id_a, llama_seq_id seq_id_b);
 
     const llama_model   & get_model()   const;
     const llama_cparams & get_cparams() const;

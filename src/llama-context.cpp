@@ -1950,6 +1950,50 @@ uint32_t llama_context::short_batch_max() const {
     return (uint32_t) std::min<int64_t>(moe_stream->cpu_batch_max(), cparams.n_batch);
 }
 
+void llama_context::seq_stream_swap(llama_seq_id seq_id_a, llama_seq_id seq_id_b) {
+    if (!memory || seq_id_a == seq_id_b) {
+        return;
+    }
+    // the rows move through host memory: the last decode must be done
+    synchronize();
+    if (memory->is_sparse() && memory->seq_stream(seq_id_a) >= 0) {
+        // at most each stream maps the cells in use of both (the swap copies the rows in use of the longer one)
+        const uint32_t used = std::max(memory->get_seq_cells_end(seq_id_a), memory->get_seq_cells_end(seq_id_b));
+        const int64_t  need = (int64_t) std::min<uint64_t>(cparams.n_ctx_seq, GGML_PAD((uint64_t) used, 256u));
+        int64_t d_cells = 0;
+        for (const llama_seq_id s : { seq_id_a, seq_id_b }) {
+            d_cells += std::max<int64_t>(0, need - (int64_t) memory->get_seq_cap(s));
+        }
+        if (d_cells > 0) {
+            std::map<ggml_backend_buffer_type_t, size_t> cell_bytes;
+            memory->get_cell_bytes(cell_bytes);
+            std::map<ggml_backend_buffer_type_t, int64_t> kv;
+            for (const auto & [buft, n] : cell_bytes) {
+                kv[buft] = d_cells*(int64_t) n;
+            }
+            llama_context * owner = kv_lead ? kv_lead : this; // the context whose tier takes the memory
+            bool short_mem = !hot_ctx();
+            if (!short_mem) {
+                moe_hot_room(kv);
+                // a tier that cannot give back enough (other allocations): released, as without a shrinkable one
+                for (auto * backend : backend_ptrs) {
+                    ggml_backend_dev_t dev = ggml_backend_get_device(backend);
+                    const auto it = kv.find(ggml_backend_dev_buffer_type(dev));
+                    size_t free = 0, total = 0;
+                    ggml_backend_dev_memory(dev, &free, &total);
+                    short_mem = short_mem || (it != kv.end() && it->second + 32*1024*1024 > (int64_t) free);
+                }
+            }
+            LLAMA_LOG_INFO("%s: sequences %d and %d may map %" PRId64 " more cells of the %s context: %s\n", __func__,
+                    seq_id_a, seq_id_b, d_cells, log_name(), !owner->moe_hot ? "no GPU tier" : short_mem ? "the GPU tier is released" : "the GPU tier made room");
+            if (short_mem) {
+                owner->moe_hot_release();
+            }
+        }
+    }
+    memory->seq_stream_swap(seq_id_a, seq_id_b);
+}
+
 uint32_t llama_context::small_tokens(uint32_t n_seqs) const {
     const uint32_t ns = std::max(1u, n_seqs);
     return std::max(sched_decode_workspace*ns, (sched_small_tokens + ns - 1)/ns*ns);
@@ -10418,6 +10462,15 @@ void llama_memory_seq_stream_swap(
     }
 
     mem->seq_stream_swap(seq_id_a, seq_id_b);
+}
+
+void llama_seq_stream_swap(
+        llama_context * ctx,
+         llama_seq_id   seq_id_a,
+         llama_seq_id   seq_id_b) {
+    if (ctx) {
+        ctx->seq_stream_swap(seq_id_a, seq_id_b);
+    }
 }
 
 bool llama_memory_is_sparse(llama_memory_t mem) {

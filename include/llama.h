@@ -928,6 +928,14 @@ extern "C" {
               llama_seq_id seq_id_a,
               llama_seq_id seq_id_b);
 
+    // llama_memory_seq_stream_swap on the memory of the context. With a sparse KV cache the swap can map more cells (at
+    // most the cells in use of both, in each stream): a shrinkable GPU expert tier (of the context, or of the context it
+    // follows) gives that memory back, other tiers are released only if the swap maps more cells
+    LLAMA_API void llama_seq_stream_swap(
+            struct llama_context * ctx,
+                    llama_seq_id   seq_id_a,
+                    llama_seq_id   seq_id_b);
+
     // Whether the device memory is mapped for the cells in use only (LLAMA_KV_GROW): removing a sequence frees memory
     LLAMA_API bool llama_memory_is_sparse(llama_memory_t mem);
 

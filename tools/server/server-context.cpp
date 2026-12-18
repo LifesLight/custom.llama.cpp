@@ -1846,7 +1846,8 @@ private:
     }
 
     // move the sequences of gen (in increasing order) to the streams 0, 1, ..., the others take their streams
-    void compact_streams(llama_memory_t mem, const std::vector<server_slot *> & gen) {
+    void compact_streams(llama_context * ctx, const std::vector<server_slot *> & gen) {
+        llama_memory_t mem = ctx ? llama_get_memory(ctx) : nullptr;
         if (mem == nullptr || llama_memory_seq_stream(mem, gen[0]->id) < 0) {
             return;
         }
@@ -1856,9 +1857,6 @@ private:
         }
         if (consecutive) {
             return;
-        }
-        if (mem == llama_get_memory(ctx_tgt) || (ctx_dft && mem == llama_get_memory(ctx_dft))) {
-            llama_moe_hot_release(ctx_tgt);
         }
         // the swaps move the KV through host memory: the last decodes (e.g. a draft injection) must be done
         llama_synchronize(ctx_tgt);
@@ -1875,7 +1873,7 @@ private:
             const int32_t s = llama_memory_seq_stream(mem, gen[i]->id);
             if (s != (int32_t) i) {
                 const llama_seq_id other = seq_at[i];
-                llama_memory_seq_stream_swap(mem, gen[i]->id, other);
+                llama_seq_stream_swap(ctx, gen[i]->id, other); // a sparse KV may map more cells: the GPU tier makes room
                 seq_at[s] = other;
                 seq_at[i] = gen[i]->id;
             }
@@ -6523,9 +6521,9 @@ private:
                 }
                 if (is_dsv4_ced) {
                     if (flush_slots.size() > 1) {
-                        compact_streams(llama_get_memory(ctx_tgt), flush_slots);
+                        compact_streams(ctx_tgt, flush_slots);
                         if (ctx_dft) {
-                            compact_streams(llama_get_memory(ctx_dft), flush_slots);
+                            compact_streams(ctx_dft, flush_slots);
                         }
                     }
                     update_ubatch_hints_for(flush_slots);
@@ -6614,9 +6612,9 @@ private:
 
             batch.slot_batched = bslots[0];
             if (bslots.size() > 1) {
-                compact_streams(llama_get_memory(ctx_tgt), bslots);
+                compact_streams(ctx_tgt, bslots);
                 if (ctx_dft) {
-                    compact_streams(llama_get_memory(ctx_dft), bslots);
+                    compact_streams(ctx_dft, bslots);
                 }
             }
             update_ubatch_hints_for(bslots);
@@ -6854,9 +6852,9 @@ private:
 
         // the prompts of a batch share its ubatches from consecutive streams
         if (prompting.size() > 1) {
-            compact_streams(llama_get_memory(ctx_tgt), prompting);
+            compact_streams(ctx_tgt, prompting);
             if (ctx_dft) {
-                compact_streams(llama_get_memory(ctx_dft), prompting);
+                compact_streams(ctx_dft, prompting);
             }
         }
 
@@ -6948,9 +6946,9 @@ private:
         // a memory with a stream per sequence decodes several sequences in one ubatch only from consecutive streams:
         // the generating slots take the first ones, in the order of their ids
         if (generating.size() > 1) {
-            compact_streams(llama_get_memory(ctx_tgt), generating);
+            compact_streams(ctx_tgt, generating);
             if (ctx_dft) {
-                compact_streams(llama_get_memory(ctx_dft), generating);
+                compact_streams(ctx_dft, generating);
             }
         }
 
@@ -7051,9 +7049,9 @@ private:
                 finalize_pending_swa_replays(pending_swa_replays);
                 prompting = prompt_alone ? prompt_slots() : std::vector<server_slot *>();
                 if (prompting.size() > 1) {
-                    compact_streams(llama_get_memory(ctx_tgt), prompting);
+                    compact_streams(ctx_tgt, prompting);
                     if (ctx_dft) {
-                        compact_streams(llama_get_memory(ctx_dft), prompting);
+                        compact_streams(ctx_dft, prompting);
                     }
                 }
                 if (!(use_planned_prefill && !prompting.empty())) {
