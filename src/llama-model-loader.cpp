@@ -709,6 +709,20 @@ llama_model_loader::llama_model_loader(
             } else {
                 // an external PLE table replaces the one in the model, if any
                 allow_override_tensor = is_ple_only(ctx_gguf.get());
+                // a quantized overlay (convert_quant_overlay.py) replaces weights of the model by the same weights
+                // in another type, e.g. BF16 matrices by Q8_0
+                const int quant_overlay_key = gguf_find_key(ctx_gguf.get(), "general.quant_overlay");
+                if (quant_overlay_key >= 0 && gguf_get_kv_type(ctx_gguf.get(), quant_overlay_key) == GGUF_TYPE_BOOL &&
+                    gguf_get_val_bool(ctx_gguf.get(), quant_overlay_key)) {
+                    for (ggml_tensor * t = ggml_get_first_tensor(ctx); t; t = ggml_get_next_tensor(ctx, t)) {
+                        const auto base = weights_map.find(t->name);
+                        if (base == weights_map.end() || base->second.idx >= n_backbone_files ||
+                            !ggml_are_same_shape(t, base->second.tensor)) {
+                            throw std::runtime_error(format("invalid quantized overlay tensor '%s'", t->name));
+                        }
+                    }
+                    allow_override_tensor = true;
+                }
                 // an FP8 overlay replaces dense weights with the checkpoint's E4M3 weights and their block scales
                 // (convert_glm5_flash_fp8_overlay.py, convert_deepseek41_fp8_overlay.py); a DeepSeek-V4.1 overlay can
                 // also replace weights that are BF16 in the checkpoint with their BF16 originals
