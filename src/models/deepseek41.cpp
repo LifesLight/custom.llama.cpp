@@ -1377,6 +1377,13 @@ llama_model_deepseek41::graph::graph(const llm_graph_params & params) :
         if (!t || off <= 0) {
             return t;
         }
+        if (t->ne[3] == 1) {
+            // Single-stream row slice [0..ne0) x [off..off+L_s) is already contiguous.
+            // Set nb2/nb3 to L_s*nb1 so the view has canonical contiguous strides.
+            const size_t nb2 = (size_t) L_s * t->nb[1];
+            return ggml_view_4d(ctx0, t, t->ne[0], L_s, 1, 1,
+                    t->nb[1], nb2, nb2, (size_t) off * t->nb[1]);
+        }
         return ggml_cont(ctx0, ggml_view_4d(ctx0, t, t->ne[0], L_s, 1, t->ne[3],
                     t->nb[1], t->nb[2], t->nb[3], (size_t) off * t->nb[1]));
     };

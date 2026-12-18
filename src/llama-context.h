@@ -17,6 +17,7 @@
 
 #include <array>
 #include <map>
+#include <tuple>
 #include <vector>
 
 struct llama_model;
@@ -581,7 +582,7 @@ private:
     bool     ubatch_startup    = false; // the provisional reservation at load
     std::map<ggml_backend_dev_t, size_t> ubatch_dev_reserve; // llama_set_device_reserve
     uint32_t ubatch_cache_epoch = 0;
-    std::map<uint64_t, std::pair<uint32_t, uint32_t>> ubatch_query_cache;
+    std::map<std::tuple<uint32_t, uint32_t, uint32_t, bool>, std::pair<uint32_t, uint32_t>> ubatch_query_cache;
 
     // LLAMA_KV_GROW: the sparse KV cache maps the cells in use and those of the batch (with kv_grow_ahead more) in
     // steps of kv_grow_step cells, a new prompt gives back the others. 0 = off

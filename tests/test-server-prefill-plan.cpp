@@ -931,6 +931,45 @@ static void test_ced_sync_and_regressions() {
         CHECK_COND(pj2.cost.total_padded_rows == (3 * 1000 - 2100) + ref2.total_padded_rows);
     }
 
+    // K. Capped non-monotonic reservation oracle: prevents upward jump above reserved n_ubatch (no tiny slivers).
+    {
+        auto oracle_nonmono = [](int32_t /*k*/, int32_t cells_end, bool /*media*/) -> server_prefill_cap {
+            if (cells_end <= 118784) { return { 6144, 2552 }; }
+            if (cells_end <= 122880) { return { 5120, 2552 }; }
+            if (cells_end <= 131072) { return { 6144, 2552 }; }
+            if (cells_end <= 143360) { return { 5632, 2552 }; }
+            if (cells_end <= 155648) { return { 5888, 2552 }; }
+            if (cells_end <= 184320) { return { 6144, 2552 }; } // capped at active reservation (was 6400/6656 uncapped)
+            if (cells_end <= 192512) { return { 5888, 2552 }; }
+            if (cells_end <= 204800) { return { 5632, 2552 }; }
+            if (cells_end <= 217088) { return { 5376, 2552 }; }
+            if (cells_end <= 237568) { return { 5120, 2552 }; }
+            if (cells_end <= 245760) { return { 4864, 2552 }; }
+            if (cells_end <= 258048) { return { 4608, 2552 }; }
+            return { 4352, 2552 };
+        };
+        server_prefill_plan_input ink;
+        ink.n_batch_max = 8192;
+        ink.ced_tail_cap = 5094;
+        ink.slots = { make_slot(0, 271722, 105154, 0, 271721, false, true) };
+        const auto pk = server_prefill_plan_solve(ink, oracle_nonmono);
+        verify_plan_invariants(ink, pk, oracle_nonmono);
+        int32_t pos = 105154;
+        for (const auto & st : pk.steps) {
+            if (st.type != SERVER_PREFILL_STEP_BATCH) {
+                continue;
+            }
+            const int32_t t = st.n_tokens_per[0];
+            if (pos + t <= 184320) {
+                CHECK_COND(t <= 6144);
+            }
+            if (pos + t < 271721) {
+                CHECK_COND(t >= 1024);
+            }
+            pos += t;
+        }
+    }
+
     std::printf("  [PASS] CED sync & regression tests\n");
 }
 

@@ -1167,6 +1167,35 @@ static void run_suite_for_device(ggml_backend_dev_t dev, const char * dev_name, 
             assert_vec_close(l_ref.data(), l_ced.data(), n_vocab, tol, "14f back to causal");
         }
 
+        // 14g: llama_ubatch_query respects full active reservation without capping at short-prompt ubatches
+        {
+            const char * prev_dw = getenv("LLAMA_DECODE_WORKSPACE");
+            const std::string saved_dw = prev_dw ? prev_dw : "";
+            set_env_str("LLAMA_DECODE_WORKSPACE", "4");
+
+            auto ctx_q = make_ctx(model.get(), true, 128, 256, 1, 0, true);
+            const llama_seq_id seq0 = 0;
+
+            const uint32_t end_short = 32;
+            llama_set_prompt_hint(ctx_q.get(), &seq0, &end_short, 1, end_short);
+            const uint32_t ub_short = llama_ubatch_prepare(ctx_q.get(), end_short, false);
+            GGML_ASSERT(ub_short == 32 && llama_n_ubatch_cur(ctx_q.get()) == 32);
+
+            uint32_t enc_u = 0;
+            uint32_t dec_u = 0;
+            GGML_ASSERT(llama_ubatch_query(ctx_q.get(), 1, 200, false, &enc_u, &dec_u) == 0);
+            GGML_ASSERT(enc_u == 128 && dec_u > 0);
+
+            const uint32_t end_full = 200;
+            llama_set_prompt_hint(ctx_q.get(), &seq0, &end_full, 1, end_full);
+            const uint32_t ub_full = llama_ubatch_prepare(ctx_q.get(), 128, false);
+            GGML_ASSERT(ub_full > 32 && ub_full <= 128);
+            GGML_ASSERT(llama_ubatch_query(ctx_q.get(), 1, 128, false, &enc_u, &dec_u) == 0);
+            GGML_ASSERT(enc_u <= llama_n_ubatch_cur(ctx_q.get()) && dec_u > 0);
+
+            set_env_str("LLAMA_DECODE_WORKSPACE", prev_dw ? saved_dw.c_str() : nullptr);
+        }
+
         printf("[PASS] Scenario 14: Split CED reserve (enc_ub > dec_ub), fallbacks, non-causal toggle & ubatch_measure\n");
     }
 

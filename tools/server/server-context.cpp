@@ -6236,6 +6236,7 @@ private:
             }
             update_ubatch_hints_for(bslots);
 
+            uint32_t n_ubatch_prepared = 0;
             if (params_base.ubatch_auto) {
                 int32_t max_per = 0;
                 bool step_media = false;
@@ -6249,9 +6250,12 @@ private:
                 }
                 const uint32_t ub_req = (uint32_t) ((int32_t) bslots.size() * max_per);
                 if (ub_req > 0) {
-                    llama_ubatch_prepare(ctx_tgt, std::min<uint32_t>(ub_req, (uint32_t) n_batch_max), step_media);
+                    n_ubatch_prepared = llama_ubatch_prepare(ctx_tgt, std::min<uint32_t>(ub_req, (uint32_t) n_batch_max), step_media);
                 }
             }
+            const int32_t per_slot_cap = n_ubatch_prepared > 0
+                ? std::max<int32_t>(1, (int32_t) (n_ubatch_prepared / bslots.size()))
+                : 0;
 
             for (size_t j = 0; j < bslots.size(); ++j) {
                 server_slot & slot = *bslots[j];
@@ -6274,6 +6278,14 @@ private:
                 }
 
                 int32_t rem = step.n_tokens_per[j];
+                if (per_slot_cap > 0 && rem > per_slot_cap && slot.can_split()) {
+                    int32_t min_first = 1;
+                    const size_t first_idx = slot.has_swa_replay() ? (size_t) slot.swa_replay_idx : (size_t) slot.prompt.n_tokens();
+                    if (first_idx < input_tokens.size() && input_tokens[first_idx] == LLAMA_TOKEN_NULL) {
+                        min_first = (int32_t) mtmd_input_chunk_get_n_tokens(input_tokens.find_chunk(first_idx).get());
+                    }
+                    rem = std::min(rem, std::max(per_slot_cap, min_first));
+                }
                 if (!feed_swa_replay_tokens(slot, rem)) {
                     batch.truncate(prev_sz);
                     SLT_ERR(slot, "%s", "failed to process SWA replay mtmd chunk\n");

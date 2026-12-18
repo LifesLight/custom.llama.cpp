@@ -3793,6 +3793,12 @@ int llama_context::ced_flush_decoder_run(const std::vector<ced_flush_req> & reqs
             }
             if (fit_budget.empty()) {
                 fit_budget = ubatch_budget(ubatch_res_cells);
+                for (size_t i = 0; i < backend_ptrs.size() && i < fit_budget.size(); ++i) {
+                    if (fit_budget[i] != INT64_MAX && sched) {
+                        fit_budget[i] = std::max<int64_t>(fit_budget[i],
+                                (int64_t) ggml_backend_sched_get_buffer_size(sched.get(), backend_ptrs[i]));
+                    }
+                }
             }
             llama_memory_reserve_scope scope(ubatch_res_cells);
             for (size_t u = 0; u < ubatches.size(); ++u) {
@@ -4067,6 +4073,12 @@ int llama_context::ced_flush_decoder_run(const std::vector<ced_flush_req> & reqs
             }
             if (fit_budget.empty()) {
                 fit_budget = ubatch_budget(ubatch_res_cells);
+                for (size_t i = 0; i < backend_ptrs.size() && i < fit_budget.size(); ++i) {
+                    if (fit_budget[i] != INT64_MAX && sched) {
+                        fit_budget[i] = std::max<int64_t>(fit_budget[i],
+                                (int64_t) ggml_backend_sched_get_buffer_size(sched.get(), backend_ptrs[i]));
+                    }
+                }
             }
             llama_memory_reserve_scope scope(ubatch_res_cells);
             for (size_t u = 0; u < ubatches.size(); ++u) {
@@ -7503,12 +7515,32 @@ int32_t llama_context::ubatch_query(uint32_t n_seqs, uint32_t n_cells_end, bool 
     const uint32_t ns = std::max<uint32_t>(1u, std::min(n_seqs, cparams.n_seq_max));
     const uint32_t cb = (n_cells_end == 0 || n_cells_end >= cparams.n_ctx || GGML_PAD(n_cells_end, 4096u) >= cparams.n_ctx)
         ? cparams.n_ctx : GGML_PAD(n_cells_end, 4096u);
-    const uint64_t key = ((uint64_t) (media ? 1 : 0) << 48) | ((uint64_t) ns << 32) | (uint64_t) cb;
-    auto it = ubatch_query_cache.find(key);
-    if (it != ubatch_query_cache.end()) {
-        if (enc_ub_out) { *enc_ub_out = it->second.first;  }
-        if (dec_ub_out) { *dec_ub_out = it->second.second; }
+    // An active prompt reservation keeps the workspace locked up to ubatch_res_cells; cap queries within it
+    // at cparams.n_ubatch so non-monotonic allocator cliffs never raise planned batches above the active ubatch.
+    const bool res_covers = ubatch_auto && !cparams.training &&
+        ubatch_res_valid && !sched_workspace_small && !ubatch_res_short &&
+        ubatch_res_seqs == ns &&
+        cells_used(true) >= ubatch_res_used &&
+        cb >= ubatch_res_used &&
+        (ubatch_res_cells == 0 || cb <= ubatch_res_cells) &&
+        (!media || cparams.n_ubatch >= std::min(ubatch_min_embd, ubatch_max));
+    const uint32_t enc_cap     = res_covers ? std::min(ubatch_max, cparams.n_ubatch) : ubatch_max;
+    const uint32_t dec_cap_res = (res_covers && ced_dec_n_ubatch > 0) ? ced_dec_n_ubatch : 0u;
+
+    const auto key_uncapped = std::make_tuple(ns, cb, 0u, media);
+    if (auto it = ubatch_query_cache.find(key_uncapped);
+            it != ubatch_query_cache.end() && (!res_covers || it->second.first <= enc_cap)) {
+        if (enc_ub_out) { *enc_ub_out = it->second.first; }
+        if (dec_ub_out) { *dec_ub_out = dec_cap_res > 0 ? std::min(it->second.second, dec_cap_res) : it->second.second; }
         return 0;
+    }
+    if (res_covers) {
+        const auto key_capped = std::make_tuple(ns, cb, enc_cap, media);
+        if (auto it = ubatch_query_cache.find(key_capped); it != ubatch_query_cache.end()) {
+            if (enc_ub_out) { *enc_ub_out = it->second.first; }
+            if (dec_ub_out) { *dec_ub_out = dec_cap_res > 0 ? std::min(it->second.second, dec_cap_res) : it->second.second; }
+            return 0;
+        }
     }
 
     uint32_t enc_ub = 0;
@@ -7516,7 +7548,7 @@ int32_t llama_context::ubatch_query(uint32_t n_seqs, uint32_t n_cells_end, bool 
     llama_memory_reserve_streams_scope streams_scope(ns < cparams.n_seq_max ? ns : 0);
 
     if (ubatch_auto && !cparams.training) {
-        const uint32_t ub_max_a = std::max(ns, (std::min(ubatch_max, cparams.n_ctx) / ns) * ns);
+        const uint32_t ub_max_a = std::max(ns, (std::min(enc_cap, cparams.n_ctx) / ns) * ns);
         int tries = 0;
         enc_ub = ubatch_fit(ns, cb, ub_max_a, tries, ns, /*include_moe_hot=*/true);
         if (enc_ub == 0) {
@@ -7532,9 +7564,12 @@ int32_t llama_context::ubatch_query(uint32_t n_seqs, uint32_t n_cells_end, bool 
         const uint32_t dec_kv_cap   = kv_dsv4->get_ced_dec_ubatch_cap();
         const uint64_t dec_tail_tot = (uint64_t) kv_dsv4->get_ced_tail_cap() * ns;
         const uint64_t dec_kv_tot   = dec_kv_cap > 0 ? (uint64_t) dec_kv_cap * ns : UINT64_MAX;
-        const uint64_t dec_cap      = ubatch_auto
+        uint64_t dec_cap            = ubatch_auto
             ? std::min<uint64_t>({ dec_tail_tot, dec_kv_tot, (uint64_t) cparams.n_ctx })
             : std::min<uint64_t>({ dec_tail_tot, dec_kv_tot, (uint64_t) enc_ub });
+        if (dec_cap_res > 0) {
+            dec_cap = std::min<uint64_t>(dec_cap, (uint64_t) dec_cap_res);
+        }
         const uint32_t dec_max      = std::max<uint32_t>(ns, (uint32_t) (std::min<uint64_t>(dec_cap, UINT32_MAX) / ns) * ns);
         auto mctx_dec = kv_dsv4->init_full_dec_only();
         if (mctx_dec && ubatch_auto) {
@@ -7580,6 +7615,7 @@ int32_t llama_context::ubatch_query(uint32_t n_seqs, uint32_t n_cells_end, bool 
         dec_ub = enc_ub;
     }
 
+    const auto key = std::make_tuple(ns, cb, res_covers ? enc_cap : 0u, media);
     ubatch_query_cache.emplace(key, std::make_pair(enc_ub, dec_ub));
     if (enc_ub_out) { *enc_ub_out = enc_ub; }
     if (dec_ub_out) { *dec_ub_out = dec_ub; }
