@@ -3025,14 +3025,18 @@ private:
     // the idle slots to the disk cache and clears them, so their streams unmap and the VRAM goes to the workspace and
     // the GPU tier. every slot the disk cache can load again is saved (--cache-disk-min-reuse, not --cache-disk-min-loss:
     // the slot is cleared, so all of it would be lost). An unused kv_append handle goes along (keep_kv_handle_on_disk());
-    // a slot whose handle cannot, stays
-    void flush_idle_slots() {
+    // a slot whose handle cannot, stays. With a new prompt (and its slot, which stays): only the idle slots that share
+    // at least --cache-disk-min-reuse tokens with it, before it looks up the disk cache, see prepare_disk_cache()
+    void flush_idle_slots(const server_tokens * prompt = nullptr, int id_slot_keep = -1) {
         if (slots.size() < 2 || !llama_memory_is_sparse(llama_get_memory(ctx_tgt)) ||
                 llama_memory_seq_stream(llama_get_memory(ctx_tgt), 0) < 0) {
             return;
         }
         for (auto & slot : slots) {
-            if (slot.is_processing() || slot.prompt.n_tokens() == 0) {
+            if (slot.is_processing() || slot.prompt.n_tokens() == 0 || slot.id == id_slot_keep) {
+                continue;
+            }
+            if (prompt && slot.prompt.tokens.get_common_prefix(*prompt) < (size_t) std::max(1, params_base.cache_disk_min_reuse)) {
                 continue;
             }
             const int64_t t_start = ggml_time_us();
@@ -4825,6 +4829,9 @@ private:
         }
         slot.disk_cache_key = key;
         slot.lora = adapters;
+        // an idle slot with the same start (the system prompt of another chat) is flushed when the prompt group starts,
+        // which is after this lookup: flush it now, so its checkpoints are found here instead of cut again
+        flush_idle_slots(&task.tokens, slot.id);
         snap_wait();
         disk_cache->load(key, task.tokens, slot.n_ctx, mctx != nullptr, n_swa_reuse,
             params_base.cache_disk_min_reuse, n_live_eff, [&](const std::string & filepath, const server_prompt & meta) {
