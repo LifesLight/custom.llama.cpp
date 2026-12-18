@@ -3074,12 +3074,13 @@ private:
     }
 
     bool launch_slot_with_task(server_slot & slot, server_task && task) {
-        // another prompt takes the slot of an unused handle: the handle goes to the disk cache with the state. The
-        // next turn of the same chat (it continues the whole state) ends the handle, as any use of the state does
+        // another prompt takes the slot of an unused handle: the handle goes to the disk cache with the state. The next
+        // turn of the same chat continues the whole state and keeps it: the kv_append that comes with the turn (before
+        // or after it) copies the state from this slot, from the end checkpoint of the reply (copy_best_slot())
         if (!slot.kv_handle.id.empty() && task.tokens.get_common_prefix(slot.prompt.tokens) < slot.kv_handle.n_tokens) {
             keep_kv_handle_on_disk(slot);
+            slot.kv_handle = {};
         }
-        slot.kv_handle = {};
 
         if (disk_cache) {
             if (!task.tokens.validate(ctx_tgt)) {
@@ -4285,7 +4286,8 @@ private:
     // before it processes anything, so it can never run on another conversation or prefill a long prompt
     //
 
-    static uint64_t kv_state_hash(const server_tokens & tokens) {
+    // of the first n tokens
+    static uint64_t kv_state_hash(const server_tokens & tokens, size_t n = SIZE_MAX) {
         uint64_t h = 0xcbf29ce484222325ULL; // FNV-1a
         const auto mix = [&h](const void * data, size_t n) {
             const auto * p = (const uint8_t *) data;
@@ -4294,7 +4296,7 @@ private:
             }
         };
         // get_tokens() is only for servers without media: read token by token, a media chunk by its id
-        for (size_t i = 0; i < tokens.size(); i++) {
+        for (size_t i = 0; i < std::min(n, tokens.size()); i++) {
             const llama_token id = tokens[i];
             mix(&id, sizeof(id));
             if (id != LLAMA_TOKEN_NULL) {
@@ -4347,15 +4349,21 @@ private:
         return slot.kv_handle.id;
     }
 
-    // the slot of the handle, with its tokens put before the prompt of the task, or nullptr
+    // the handle of the slot holds: its state starts with the tokens of the handle (the next turn of the chat keeps it,
+    // see launch_slot_with_task())
+    bool kv_handle_valid(const server_slot & slot) const {
+        const auto & h = slot.kv_handle;
+        return !h.id.empty() && h.n_tokens <= slot.prompt.tokens.size() && h.hash == kv_state_hash(slot.prompt.tokens, h.n_tokens);
+    }
+
     // the slot state of an unused handle is saved to the disk cache and the handle moves to kv_handles_on_disk with
-    // the tokens of the state; true if it did (the slot can then be cleared)
+    // its tokens; true if it did (the slot can then be cleared)
     bool keep_kv_handle_on_disk(server_slot & slot) {
         const auto issued = slot.kv_handle;
         if (issued.id.empty()) {
             return false;
         }
-        if (issued.n_tokens != slot.prompt.tokens.size() || issued.hash != kv_state_hash(slot.prompt.tokens)) {
+        if (!kv_handle_valid(slot)) {
             slot.kv_handle = {}; // the state already moved on, the handle is gone
             return false;
         }
@@ -4364,7 +4372,9 @@ private:
             return false;
         }
         slot.kv_handle = {};
-        kv_handles_on_disk[issued.id] = slot.prompt.tokens.serialize();
+        server_tokens tokens = slot.prompt.tokens.clone();
+        tokens.keep_first(issued.n_tokens);
+        kv_handles_on_disk[issued.id] = tokens.serialize();
         kv_handles_on_disk_order.push_back(issued.id);
         while (kv_handles_on_disk_order.size() > 64) {
             kv_handles_on_disk.erase(kv_handles_on_disk_order.front());
@@ -4400,6 +4410,9 @@ private:
         return true;
     }
 
+    // the tokens of the handle are put before the prompt of the task (n_kv_append). It runs on the slot of the handle if
+    // that is idle with just the state of the handle (returned); else (the next turn of the chat came first and continues
+    // it there) as a prompt that copies it from that slot (copy_best_slot()). nullptr and n_kv_append == 0: no such slot
     server_slot * take_kv_handle(server_task & task) {
         server_slot * res = nullptr;
         for (auto & slot : slots) {
@@ -4411,18 +4424,24 @@ private:
             return nullptr;
         }
 
+        const bool valid = kv_handle_valid(*res);
         const auto issued = res->kv_handle;
         res->kv_handle = {};
-        if (res->is_processing() || issued.n_tokens != res->prompt.tokens.size() || issued.hash != kv_state_hash(res->prompt.tokens)) {
+        if (!valid) {
             SLT_WRN(*res, "%s", "kv_append: the slot state changed since the handle was issued\n");
             return nullptr;
         }
 
         server_tokens tokens = res->prompt.tokens.clone();
+        tokens.keep_first(issued.n_tokens);
         task.n_kv_append = (int32_t) tokens.size();
         tokens.push_back(task.tokens);
         task.tokens = std::move(tokens);
         task.params.message_spans = {};
+        if (res->is_processing() || issued.n_tokens != res->prompt.tokens.size()) {
+            SLT_INF(*res, "kv_append: the slot went on with the state of the handle (%zu tokens), the prompt copies it\n", issued.n_tokens);
+            return nullptr;
+        }
         task.id_slot = res->id;
         return res;
     }
@@ -4793,6 +4812,77 @@ private:
         }
     }
 
+    // the slot starts from a copy of another slot, idle or busy, that holds more of the prompt: the chat of a kv_append
+    // and its next turn (sent at about the same time, in any order), a system prompt. The prompt restores (or trims) the
+    // copy as a state of its own; of a busy slot only to a checkpoint or a cut before its end, which is what the slot
+    // itself would come back to. The copy maps the whole state: at least half of it is used. n_live: what the slot
+    // reuses of its own state, then of the copy
+    void copy_best_slot(server_slot & slot, const server_task & task, size_t & n_live) {
+        llama_memory_t  mem     = llama_get_memory(ctx_tgt);
+        const uint32_t  swa_win = llama_dsv4_swa_rollback_window(ctx_tgt);
+        server_slot *   best    = nullptr;
+        size_t          n_best  = std::max(n_live, (size_t) std::max(1, params_base.cache_disk_min_reuse) - 1);
+        size_t          n_mem_best = 0;
+        for (auto & src : slots) {
+            if (src.id == slot.id || src.prompt.n_tokens() == 0 || src.disk_cache_key != slot.disk_cache_key ||
+                    !are_lora_equal(src.prompt.lora, slot.lora)) {
+                continue;
+            }
+            // not started yet: the state the slot had at the end of its last task
+            const bool as_idle = src.state == SLOT_STATE_IDLE || src.state == SLOT_STATE_STARTED || src.state == SLOT_STATE_WAIT_OTHER;
+            if (!as_idle && swa_win > 0 && src.state == SLOT_STATE_PROCESSING_PROMPT) {
+                continue; // a CED prompt defers its decoder
+            }
+            // a generating slot has not decoded its last token yet
+            size_t n_mem = src.prompt.tokens.size();
+            const llama_pos pos_max = llama_memory_seq_pos_max(mem, src.id);
+            if (pos_max + 1 != src.prompt.tokens.pos_next()) {
+                if (as_idle || src.prompt.tokens[n_mem - 1] == LLAMA_TOKEN_NULL || src.prompt.tokens.pos_next(n_mem - 1) != pos_max + 1) {
+                    continue;
+                }
+                n_mem--;
+            }
+            if (!as_idle && src.prompt.tokens.get_common_prefix(task.tokens) >= n_mem) {
+                continue;
+            }
+            const size_t n = server_cache_effective_reuse(src.prompt, task.tokens, llama_memory_seq_pos_min(mem, src.id), n_swa_reuse, swa_win);
+            if (n > n_best && 2*n >= n_mem) {
+                best       = &src;
+                n_best     = n;
+                n_mem_best = n_mem;
+            }
+        }
+        if (best == nullptr) {
+            return;
+        }
+
+        const int64_t t_start = ggml_time_us();
+        std::vector<uint8_t> spec_state;
+        if (spec) {
+            common_speculative_get_state(spec.get(), best->id, spec_state);
+        }
+        best->copy_prompt_to(slot);
+        slot.prompt.tokens.keep_first(n_mem_best);
+        if (spec && !spec_state.empty()) {
+            common_speculative_set_state(spec.get(), slot.id, spec_state);
+        }
+        try {
+            // now: the prompt restores a checkpoint into the copy before its first batch
+            llama_memory_flush(ctx_tgt);
+            if (ctx_dft) {
+                llama_memory_flush(ctx_dft);
+            }
+        } catch (const std::exception & error) {
+            SLT_WRN(slot, "cannot copy the state of slot %d: %s\n", best->id, error.what());
+            slot.prompt_clear();
+            n_live = 0;
+            return;
+        }
+        n_live = n_best;
+        SLT_INF(slot, "copied the state of slot %d (%zu tokens, %s) to reuse %zu tokens, in %.1f ms\n", best->id, n_mem_best,
+                best->is_processing() ? "busy" : "idle", n_best, (ggml_time_us() - t_start)/1000.0);
+    }
+
     void prepare_disk_cache(server_slot & slot, const server_task & task) {
         const auto adapters = task.params.lora.empty() ? params_base.lora_adapters : construct_lora_list(task.params.lora);
         const bool eligible = task.params.cache_prompt &&
@@ -4829,6 +4919,10 @@ private:
         }
         slot.disk_cache_key = key;
         slot.lora = adapters;
+        // a copy in the same KV stream shares its cells, which cannot be shifted
+        if (task.n_tokens_shared == 0 && !params_base.ctx_shift && params_base.n_cache_reuse == 0) {
+            copy_best_slot(slot, task, n_live_eff);
+        }
         // an idle slot with the same start (the system prompt of another chat) is flushed when the prompt group starts,
         // which is after this lookup: flush it now, so its checkpoints are found here instead of cut again
         flush_idle_slots(&task.tokens, slot.id);
@@ -4940,9 +5034,9 @@ private:
                             }
                             break;
                         }
-                        bool on_disk = false;
+                        bool on_disk = task.n_kv_append > 0;
                         try {
-                            on_disk = take_kv_handle_on_disk(task);
+                            on_disk = on_disk || take_kv_handle_on_disk(task);
                         } catch (const std::exception & error) {
                             SRV_WRN("kv_append: cannot read the tokens of the handle: %s\n", error.what());
                         }
