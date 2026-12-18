@@ -136,9 +136,11 @@ llama_memory_recurrent::llama_memory_recurrent(
     // k [S_k, H_k, n_pend], v [S_v, H_v, n_pend], gb [g0, H_v, 2*n_pend]: separate rows, so that a split by heads
     // is one axis of each (-sm tensor). The gate is a scalar per head (g0 = 1), or per key dim for KDA (g0 = S_v)
     const bool    kda  = hparams.n_embd_head_kda != 0;
-    const int64_t n_k  = kda ? (int64_t) hparams.n_embd_head_kda*hparams.n_head() : (int64_t) hparams.ssm_d_state*hparams.ssm_n_group;
-    const int64_t n_v  = kda ? n_k : (int64_t) hparams.ssm_d_inner;
-    const int64_t n_gb = kda ? n_k : (int64_t) hparams.ssm_dt_rank;
+    // a delta product (ssm_householder_count) runs that many gdn steps per token, with v padded to the state size
+    const int64_t n_step = std::max<int64_t>(1, hparams.ssm_householder_count);
+    const int64_t n_k  = n_step*(kda ? (int64_t) hparams.n_embd_head_kda*hparams.n_head() : (int64_t) hparams.ssm_d_state*hparams.ssm_n_group);
+    const int64_t n_v  = kda ? n_k : n_step > 1 ? n_k : (int64_t) hparams.ssm_d_inner;
+    const int64_t n_gb = kda ? n_k : n_step*(int64_t) hparams.ssm_dt_rank;
 
     // the PLE history needs its own row: Meta must mirror it while the delta-net conv state next door stays split
     // rs_replay: [channels, window + n_pend], like r

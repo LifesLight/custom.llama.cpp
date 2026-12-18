@@ -1273,24 +1273,29 @@ static double check_draft_rollback(llama_model * model, const std::vector<llama_
 
     std::vector<float> logits;
     std::vector<float> ref;
-    for (uint32_t pos = n_tokens/2; pos < n_tokens; pos++) {
+    for (uint32_t pos = n_tokens/2; pos < n_tokens; ) {
         batch.clear();
         batch.add(tokens[pos], pos, 0, true);
-        const uint32_t n_draft = pos % (n_draft_max + 1);
+        const uint32_t n_draft = std::min<uint32_t>(pos % (n_draft_max + 1), n_tokens - 1 - pos);
         for (uint32_t i = 1; i <= n_draft; i++) {
-            batch.add((tokens[pos] + i) % n_vocab, pos + i, 0, true);
+            batch.add(tokens[pos + i], pos + i, 0, true);
         }
+        // accept a varying part of the true continuation, so that 1 to n_draft_max + 1 tokens are kept
+        const uint32_t n_acc = (pos/3) % (n_draft + 1);
         if (llama_process(lctx.get(), LLAMA_PROCESS_TYPE_DECODE, batch.get())) {
             throw std::runtime_error("failed to decode batch");
         }
 
-        const float * logits_ith = llama_get_logits_ith(lctx.get(), 0);
-        logits.insert(logits.end(), logits_ith, logits_ith + n_vocab);
-        ref.insert(ref.end(), logits_ref.begin() + (size_t) pos*n_vocab, logits_ref.begin() + (size_t) (pos + 1)*n_vocab);
+        for (uint32_t i = 0; i <= n_acc; i++) {
+            const float * logits_ith = llama_get_logits_ith(lctx.get(), i);
+            logits.insert(logits.end(), logits_ith, logits_ith + n_vocab);
+            ref.insert(ref.end(), logits_ref.begin() + (size_t) (pos + i)*n_vocab, logits_ref.begin() + (size_t) (pos + i + 1)*n_vocab);
+        }
 
-        if (!llama_memory_seq_rm(llama_get_memory(lctx.get()), 0, pos + 1, -1)) {
+        if (!llama_memory_seq_rm(llama_get_memory(lctx.get()), 0, pos + 1 + n_acc, -1)) {
             throw std::runtime_error("failed to reject the drafts");
         }
+        pos += 1 + n_acc;
     }
 
     return nmse(ref, logits);
@@ -1766,7 +1771,7 @@ static int test_backends(const std::string & arch_filter, const size_t seed, con
 
                         // the k-pool layout is updated in place when drafts are rejected
                         // TODO: the meta backend aborts with n_rs_seq > 0 (view of permuted tensor not implemented)
-                        if ((arch == LLM_ARCH_QWEN4EXP || arch == LLM_ARCH_GLM5_NEXT) && dc.split_mode != LLAMA_SPLIT_MODE_TENSOR) {
+                        if ((arch == LLM_ARCH_QWEN4EXP || arch == LLM_ARCH_GLM5_NEXT || arch == LLM_ARCH_NEMOCHONK) && dc.split_mode != LLAMA_SPLIT_MODE_TENSOR) {
                             const double nmse_rollback = check_draft_rollback(model_and_ctx_dev.first.get(), tokens, logits_dev);
                             if (!(nmse_rollback <= 1e-4)) {
                                 if (test_ok) {
