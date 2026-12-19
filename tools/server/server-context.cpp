@@ -6876,6 +6876,9 @@ private:
         } else {
             prefill_full_seen = false;
             prefill_timing_save();
+            // the decode steps that follow do not need what the workspace grew to for short prompt batches: the tier
+            // takes it back
+            llama_short_workspace_release(ctx_tgt);
         }
 
         // the paused slots: their next step does not count the prompt in the time of the adaptive drafts

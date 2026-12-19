@@ -2060,6 +2060,20 @@ bool llama_context::small_tokens_grow(uint32_t n_rows) {
     return true;
 }
 
+void llama_context::short_workspace_release() {
+    if (sched_small_tokens == 0) {
+        return;
+    }
+    // reserved again at the next decode, whose end gives the memory back to the tier (moe_hot_regrow)
+    LLAMA_LOG_INFO("workspace_switch: the decode workspace goes back from %u to %u tokens\n",
+            small_tokens(n_seqs_reserve()), sched_decode_workspace*std::max(1u, n_seqs_reserve()));
+    sched_small_tokens = 0;
+    if (sched_workspace_small) {
+        sched_workspace_recreate = true;
+        sched_need_reserve = true;
+    }
+}
+
 void llama_context::workspace_shrink() {
     moe_hot_attempted = false;
     moe_hot_n_small = 0;
@@ -10131,6 +10145,10 @@ void llama_moe_hot_release(llama_context * ctx) {
 
 void llama_workspace_shrink(llama_context * ctx) {
     ctx->workspace_shrink();
+}
+
+void llama_short_workspace_release(llama_context * ctx) {
+    ctx->short_workspace_release();
 }
 
 size_t llama_moe_stream_shrink(llama_context * ctx, size_t bytes) {

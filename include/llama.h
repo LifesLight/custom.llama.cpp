@@ -1257,6 +1257,11 @@ extern "C" {
     // the context (e.g. restoring an unloaded multimodal projector or suspending CUDA buffers).
     LLAMA_API void llama_workspace_shrink(struct llama_context * ctx);
 
+    // The prompts are done: the decode workspace goes back to the size of the decode steps, dropping what it grew to
+    // for short prompt batches; the GPU expert tier takes the memory back at its next reservation. No-op if it did
+    // not grow
+    LLAMA_API void llama_short_workspace_release(struct llama_context * ctx);
+
     // Release about bytes of the RAM expert cache of the MoE stream (its least used experts), e.g. while the GPUs are
     // suspended for another program. Returns the bytes released. Call between decodes, after llama_moe_hot_release
     LLAMA_API size_t llama_moe_stream_shrink(struct llama_context * ctx, size_t bytes);
