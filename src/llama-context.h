@@ -399,14 +399,34 @@ private:
     // ubatch_auto: the largest ubatch from n_min to ubatch_max whose compute buffers fit in the free device memory,
     // for the graphs of mctx (see ubatch_cells); n_min if none fits
     uint32_t ubatch_select(const llama_memory_context_i * mctx, uint32_t n_seqs, uint32_t n_min, uint32_t n_max);
+    // a planned prompt pass (llama_ubatch_query): the sequences of the prompt hint that it leaves out and the cells each
+    // of them holds then; the other sequences of the hint are in the pass
+    struct ubatch_pass_layout {
+        const llama_seq_id * seqs  = nullptr;
+        const uint32_t     * cells = nullptr;
+        int32_t              n     = 0;
+    };
+    // LLAMA_KV_GROW with a stream per sequence: the cells and recurrent states that a prompt pass of ns sequences
+    // attending to n_cells maps beyond those mapped now (negative: the cells kv_grow() gives back), per: the cells of
+    // each sequence of the pass. false (all 0) without per-sequence streams
+    bool kv_pass_growth(uint32_t n_cells, uint32_t ns, const ubatch_pass_layout * layout, int64_t & d_cells,
+            int64_t & d_seqs, uint64_t & per) const;
     // ubatch_auto: the memory the compute buffers may take per backend (INT64_MAX for the host), for graphs attending
-    // to n_cells: a sparse KV cache maps these cells as the prompt reaches them, their memory stays free
-    std::vector<int64_t> ubatch_budget(uint32_t n_cells, uint32_t n_seqs_override = 0, bool include_moe_hot = false);
+    // to n_cells: a sparse KV cache maps these cells as the prompt reaches them, their memory stays free. layout: of a
+    // planned pass (null: the sequences of the prompt hint are the batch, the others hold what they hold now)
+    std::vector<int64_t> ubatch_budget(uint32_t n_cells, uint32_t n_seqs_override = 0, bool include_moe_hot = false,
+            const ubatch_pass_layout * layout = nullptr);
     // ubatch_auto: the largest cell count from `from` up to `end` (0 = the full context) for which the graphs of
     // n_ubatch tokens still fit, so that one reservation covers the next batches of the prompt
     uint32_t ubatch_extend(uint32_t n_seqs, uint32_t n_ubatch, uint32_t from, uint32_t end);
-    // ubatch_auto: the largest ubatch up to n_max (multiples of 256) whose graphs attending to n_cells fit, 0 if none
-    uint32_t ubatch_fit(uint32_t n_seqs, uint32_t n_cells, uint32_t n_max, int & n_tries, uint32_t n_seqs_budget = 0, bool include_moe_hot = false);
+    // the compute buffer sizes the queries measured, by (sequences, cells, ubatch): a pass layout changes the budget only
+    using ubatch_sizes_map = std::map<std::tuple<uint32_t, uint32_t, uint32_t>, std::vector<size_t>>;
+    // ubatch_auto: the largest ubatch up to n_max (multiples of 256) whose graphs attending to n_cells fit, 0 if none.
+    // sizes_cache: measured sizes to reuse (and add to); rows_fit: whether n_rows fit (the ubatch of a reservation for
+    // the rows the prompts have left, ubatch_select), one more measurement when they are between two multiples of 256
+    uint32_t ubatch_fit(uint32_t n_seqs, uint32_t n_cells, uint32_t n_max, int & n_tries, uint32_t n_seqs_budget = 0, bool include_moe_hot = false,
+            const ubatch_pass_layout * layout = nullptr, ubatch_sizes_map * sizes_cache = nullptr, uint32_t n_rows = 0,
+            bool * rows_fit = nullptr);
     // ubatch_auto: compute buffer sizes per backend of the prompt graph of n_ubatch tokens, without allocating them
     void ubatch_sizes(const llama_memory_context_i * mctx, uint32_t n_seqs, uint32_t n_ubatch, std::vector<size_t> & sizes);
     void ubatch_add_cuda_scratch(ggml_cgraph * gf, std::vector<size_t> & out_sizes) const;
@@ -608,7 +628,20 @@ private:
     bool     ubatch_startup    = false; // the provisional reservation at load
     std::map<ggml_backend_dev_t, size_t> ubatch_dev_reserve; // llama_set_device_reserve
     uint32_t ubatch_cache_epoch = 0;
-    std::map<std::tuple<uint32_t, uint32_t, uint32_t, bool>, std::pair<uint32_t, uint32_t>> ubatch_query_cache;
+    // (sequences, cells, ubatch cap, media, cells and recurrent states the pass maps, rows asked): (encoder, encoder for
+    // the rows left, decoder) ubatch
+    std::map<std::tuple<uint32_t, uint32_t, uint32_t, bool, int64_t, int64_t, uint32_t>, std::tuple<uint32_t, uint32_t, uint32_t>> ubatch_query_cache;
+    ubatch_sizes_map ubatch_query_sizes;
+    // the memory or the workspace changed: the queries measure again
+    void ubatch_query_cache_clear() {
+        ubatch_query_cache.clear();
+        ubatch_query_sizes.clear();
+    }
+    // the KV cells mapped or the reserves changed: the budgets and so the ubatches change, not the graph sizes measured
+    // (by sequences, cells and ubatch)
+    void ubatch_query_budget_changed() {
+        ubatch_query_cache.clear();
+    }
 
     // LLAMA_KV_GROW: the sparse KV cache maps the cells in use and those of the batch (with kv_grow_ahead more) in
     // steps of kv_grow_step cells, a new prompt gives back the others. 0 = off
@@ -670,7 +703,7 @@ public:
         if (ubatch_dev_reserve[dev] != size) {
             ubatch_dev_reserve[dev] = size;
             ubatch_cache_epoch++;
-            ubatch_query_cache.clear();
+            ubatch_query_budget_changed();
         }
     }
     void set_n_ubatch_min_embd(uint32_t n) {
@@ -681,8 +714,11 @@ public:
     }
     uint32_t n_ubatch_max() const { return ubatch_auto ? ubatch_max : cparams.n_ubatch; }
     uint32_t ubatch_prepare(uint32_t n_tokens, bool media);
+    uint32_t ubatch_reserved(uint32_t * n_seqs) const;
     int32_t  ubatch_measure(uint32_t n_cells, uint32_t n_ubatch, ggml_backend_dev_t * devs, size_t * sizes, int32_t n_max);
-    int32_t  ubatch_query(uint32_t n_seqs, uint32_t n_cells_end, bool media, uint32_t * enc_ub_out, uint32_t * dec_ub_out);
+    int32_t  ubatch_query(uint32_t n_seqs, uint32_t n_cells_end, bool media, const llama_seq_id * other_seqs,
+            const uint32_t * other_cells, int32_t n_other, uint32_t n_rows, uint32_t * enc_ub_out, uint32_t * enc_left_out,
+            uint32_t * dec_ub_out);
     void     release_workspace_for_kv();
 
 private:

@@ -6384,6 +6384,11 @@ private:
 
             server_prefill_plan_input pin;
             pin.n_batch_max  = n_batch_max;
+            if (params_base.ubatch_auto) {
+                uint32_t res_seqs = 0;
+                pin.res_ubatch = (int32_t) llama_ubatch_reserved(ctx_tgt, &res_seqs);
+                pin.res_seqs   = (int32_t) res_seqs;
+            }
             pin.ced_tail_cap = is_dsv4_ced ? (int32_t) llama_dsv4_ced_tail_cap(ctx_tgt) : 0;
             const int K = (int) active.size();
             pin.slots.reserve(K);
@@ -6497,22 +6502,73 @@ private:
             const int32_t cpu_rows   = (int32_t) llama_cpu_batch_max(ctx_tgt);
             pin.costs = prefill_timing.costs(short_rows, cpu_rows, prefill_full_seen);
 
-            const auto oracle = [&](int32_t n_seqs, int32_t n_cells_end, bool media) -> server_prefill_cap {
+            // the prompt hint holds the sequences of all slots of the plan: the layout of a pass names those it leaves out
+            std::vector<llama_seq_id> other_seqs;
+            std::vector<uint32_t>     other_cells;
+            const auto query_cap = [&](int32_t n_seqs, int32_t n_cells_end, bool media, const std::vector<int32_t> & layout,
+                    int32_t n_rows) -> server_prefill_cap {
                 if (params_base.ubatch_auto) {
+                    other_seqs.clear();
+                    other_cells.clear();
+                    for (size_t i = 0; i < layout.size() && i < active.size(); ++i) {
+                        if (layout[i] >= 0) {
+                            other_seqs.push_back(active[i]->id);
+                            other_cells.push_back((uint32_t) layout[i]);
+                        }
+                    }
                     uint32_t enc_u = 0;
+                    uint32_t enc_l = 0;
                     uint32_t dec_u = 0;
-                    if (llama_ubatch_query(ctx_tgt, (uint32_t) std::max<int32_t>(1, n_seqs), (uint32_t) std::max<int32_t>(0, n_cells_end), media, &enc_u, &dec_u) == 0) {
-                        return { (int32_t) enc_u, (int32_t) dec_u };
+                    if (llama_ubatch_query(ctx_tgt, (uint32_t) std::max<int32_t>(1, n_seqs), (uint32_t) std::max<int32_t>(0, n_cells_end), media,
+                                other_seqs.data(), other_cells.data(), (int32_t) other_seqs.size(), (uint32_t) std::max<int32_t>(0, n_rows),
+                                &enc_u, &enc_l, &dec_u) == 0) {
+                        return { (int32_t) enc_u, (int32_t) dec_u, (int32_t) enc_l };
                     }
                 }
                 const int32_t ks = std::max<int32_t>(1, n_seqs);
                 const int32_t u = std::max<int32_t>(ks, (n_ubatch_fixed / ks) * ks);
                 return { u, u };
             };
+            // (the queries the planner makes and their time: the sizings of passes it has not seen yet)
+            int64_t n_query = 0;
+            int64_t t_query = 0;
+            const auto oracle = [&](int32_t n_seqs, int32_t n_cells_end, bool media, const std::vector<int32_t> & layout, int32_t n_rows) {
+                const int64_t t0 = ggml_time_us();
+                const server_prefill_cap cap = query_cap(n_seqs, n_cells_end, media, layout, n_rows);
+                n_query++;
+                t_query += ggml_time_us() - t0;
+                return cap;
+            };
 
+            const int64_t t_plan = ggml_time_us();
             const server_prefill_plan plan = server_prefill_plan_solve(pin, oracle);
             if (plan.steps.empty()) {
                 return false;
+            }
+            {
+                // the plan (solved again before every step): k x tokens per batch pass, the planned estimate
+                std::string desc;
+                int n_shown = 0;
+                for (const auto & st : plan.steps) {
+                    if (n_shown++ == 12) {
+                        desc += " ...";
+                        break;
+                    }
+                    if (st.type == SERVER_PREFILL_STEP_BATCH) {
+                        int32_t most = 0;
+                        for (int32_t t : st.n_tokens_per) {
+                            most = std::max(most, t);
+                        }
+                        desc += string_format(" %zux%d", st.slot_idxs.size(), most);
+                    } else {
+                        desc += st.type == SERVER_PREFILL_STEP_DEDUP_COPY ? " copy" : " ckpt";
+                    }
+                }
+                SRV_INF("prefill plan: %d prompts,%s, est %.1f s (%lld passes, %lld reservations), planned in %.0f ms "
+                        "(%lld states, %lld tries, %lld queries in %.0f ms)\n", K,
+                        desc.c_str(), plan.cost.est_us/1e6, (long long) plan.cost.total_passes,
+                        (long long) plan.cost.n_reservations, (ggml_time_us() - t_plan)/1000.0,
+                        (long long) plan.n_states, (long long) plan.n_tries, (long long) n_query, t_query/1000.0);
             }
 
             const auto & step = plan.steps[0];
@@ -6708,6 +6764,8 @@ private:
 
                 int32_t rem = step.n_tokens_per[j];
                 if (per_slot_cap > 0 && rem > per_slot_cap && slot.can_split()) {
+                    // the planner sized the pass for another reservation (llama_ubatch_query)
+                    SLT_WRN(slot, "planned %d tokens, the reserved ubatch %u takes %d per prompt\n", rem, n_ubatch_prepared, per_slot_cap);
                     int32_t min_first = 1;
                     const size_t first_idx = slot.has_swa_replay() ? (size_t) slot.swa_replay_idx : (size_t) slot.prompt.n_tokens();
                     if (first_idx < input_tokens.size() && input_tokens[first_idx] == LLAMA_TOKEN_NULL) {

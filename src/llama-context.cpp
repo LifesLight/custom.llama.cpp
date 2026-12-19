@@ -1245,6 +1245,15 @@ uint32_t llama_context::ubatch_prepare(uint32_t n_tokens, bool media) {
     return cparams.n_ubatch;
 }
 
+uint32_t llama_context::ubatch_reserved(uint32_t * n_seqs) const {
+    const bool held = ubatch_auto && !cparams.training && ubatch_res_valid && !ubatch_startup && !sched_workspace_small &&
+        !sched_need_reserve;
+    if (n_seqs) {
+        *n_seqs = held ? ubatch_res_seqs : 0;
+    }
+    return held ? cparams.n_ubatch : 0;
+}
+
 bool llama_context::kv_set_cap(uint32_t n_cells) {
     const int64_t t_start_us = ggml_time_us();
     const uint32_t cap = memory->get_cap();
@@ -1265,7 +1274,7 @@ bool llama_context::kv_set_cap(uint32_t n_cells) {
     }
     kv_log_cap(cap, res, t_start_us, true, "");
     ubatch_cache_epoch++;
-    ubatch_query_cache.clear();
+    ubatch_query_budget_changed();
     return true;
 }
 
@@ -1292,7 +1301,7 @@ bool llama_context::kv_set_caps(const std::vector<uint32_t> & seq_caps) {
     }
     kv_log_cap(cap, res, t_start_us, true, "");
     ubatch_cache_epoch++;
-    ubatch_query_cache.clear();
+    ubatch_query_budget_changed();
     return true;
 }
 
@@ -1694,7 +1703,7 @@ bool llama_context::sched_reserve_for_batch(uint32_t n_tokens, bool media, bool 
         sched_workspace_small = small;
         sched_workspace_recreate = true;
         sched_need_reserve = true;
-        ubatch_query_cache.clear();
+        ubatch_query_cache_clear();
         if (small) {
             sched_small_seqs = std::min(cparams.n_seq_max, std::max(1u, n_seqs));
             if (short_b) {
@@ -2181,7 +2190,7 @@ void llama_context::sched_reserve() {
                     moe_hot.reset();
                 }
                 ubatch_cache_epoch++;
-                ubatch_query_cache.clear();
+                ubatch_query_cache_clear();
                 LLAMA_LOG_INFO("moe_hot: released\n");
             }
             moe_hot_drop = false;
@@ -3934,7 +3943,7 @@ int llama_context::ced_flush_decoder_run(const std::vector<ced_flush_req> & reqs
                 ub = std::max(1u, ub);
                 return (n_flush_rows + ub - 1)/ub;
             };
-            res_fewer = ubatch_query((uint32_t) reqs.size(), n_cells, false, nullptr, &dec_ub) == 0 &&
+            res_fewer = ubatch_query((uint32_t) reqs.size(), n_cells, false, nullptr, nullptr, 0, 0, nullptr, nullptr, &dec_ub) == 0 &&
                 chunks(dec_ub) < chunks(ced_dec_n_ubatch);
         }
         if (sched_need_reserve || res_fewer || (sched_workspace_small && sched_decode_workspace > 0 && max_flush > sched_decode_workspace &&
@@ -7724,7 +7733,7 @@ void llama_context::moe_hot_free(const char * why) {
     }
     // the ubatch sizes the server was told were measured with the tier in place
     ubatch_cache_epoch++;
-    ubatch_query_cache.clear();
+    ubatch_query_cache_clear();
     LLAMA_LOG_INFO("moe_hot: released: %s\n", why);
 }
 
@@ -7750,10 +7759,12 @@ void llama_context::release_workspace_for_kv() {
     sched_need_reserve = true;
     ubatch_res_valid = false;
     ubatch_cache_epoch++;
-    ubatch_query_cache.clear();
+    ubatch_query_cache_clear();
 }
 
-int32_t llama_context::ubatch_query(uint32_t n_seqs, uint32_t n_cells_end, bool media, uint32_t * enc_ub_out, uint32_t * dec_ub_out) {
+int32_t llama_context::ubatch_query(uint32_t n_seqs, uint32_t n_cells_end, bool media, const llama_seq_id * other_seqs,
+        const uint32_t * other_cells, int32_t n_other, uint32_t n_rows, uint32_t * enc_ub_out, uint32_t * enc_left_out,
+        uint32_t * dec_ub_out) {
     if (!memory) {
         return -1;
     }
@@ -7780,30 +7791,49 @@ int32_t llama_context::ubatch_query(uint32_t n_seqs, uint32_t n_cells_end, bool 
     const uint32_t enc_cap     = res_covers ? std::min(ubatch_max, cparams.n_ubatch) : ubatch_max;
     const uint32_t dec_cap_res = (res_covers && ced_dec_n_ubatch > 0) ? ced_dec_n_ubatch : 0u;
 
-    const auto key_uncapped = std::make_tuple(ns, cb, 0u, media);
-    if (auto it = ubatch_query_cache.find(key_uncapped);
-            it != ubatch_query_cache.end() && (!res_covers || it->second.first <= enc_cap)) {
-        if (enc_ub_out) { *enc_ub_out = it->second.first; }
-        if (dec_ub_out) { *dec_ub_out = dec_cap_res > 0 ? std::min(it->second.second, dec_cap_res) : it->second.second; }
+    // the KV cells the pass maps (the others leave theirs, see kv_pass_growth): the budget, so a part of the key
+    ubatch_pass_layout layout;
+    if (other_seqs && other_cells && n_other > 0) {
+        layout = { other_seqs, other_cells, n_other };
+    }
+    int64_t  kv_d_cells = 0;
+    int64_t  kv_d_seqs  = 0;
+    uint64_t kv_per     = 0;
+    kv_pass_growth(cb, ns, &layout, kv_d_cells, kv_d_seqs, kv_per);
+
+    auto cached = [&](const std::tuple<uint32_t, uint32_t, uint32_t> & v) {
+        if (enc_ub_out)   { *enc_ub_out   = std::get<0>(v); }
+        if (enc_left_out) { *enc_left_out = std::get<1>(v); }
+        if (dec_ub_out)   { *dec_ub_out   = dec_cap_res > 0 ? std::min(std::get<2>(v), dec_cap_res) : std::get<2>(v); }
         return 0;
+    };
+    const auto key_uncapped = std::make_tuple(ns, cb, 0u, media, kv_d_cells, kv_d_seqs, n_rows);
+    if (auto it = ubatch_query_cache.find(key_uncapped);
+            it != ubatch_query_cache.end() && (!res_covers || std::get<1>(it->second) <= enc_cap)) {
+        return cached(it->second);
     }
     if (res_covers) {
-        const auto key_capped = std::make_tuple(ns, cb, enc_cap, media);
+        const auto key_capped = std::make_tuple(ns, cb, enc_cap, media, kv_d_cells, kv_d_seqs, n_rows);
         if (auto it = ubatch_query_cache.find(key_capped); it != ubatch_query_cache.end()) {
-            if (enc_ub_out) { *enc_ub_out = it->second.first; }
-            if (dec_ub_out) { *dec_ub_out = dec_cap_res > 0 ? std::min(it->second.second, dec_cap_res) : it->second.second; }
-            return 0;
+            return cached(it->second);
         }
     }
 
-    uint32_t enc_ub = 0;
-    uint32_t dec_ub = 0;
+    uint32_t enc_ub   = 0;
+    uint32_t enc_left = 0;
+    uint32_t dec_ub   = 0;
     llama_memory_reserve_streams_scope streams_scope(ns < cparams.n_seq_max ? ns : 0);
 
     if (ubatch_auto && !cparams.training) {
         const uint32_t ub_max_a = std::max(ns, (std::min(enc_cap, cparams.n_ctx) / ns) * ns);
         int tries = 0;
-        enc_ub = ubatch_fit(ns, cb, ub_max_a, tries, ns, /*include_moe_hot=*/true);
+        // a pass that takes all its prompts have left gets a reservation of those rows (the prompt workspace with
+        // workspace switching: ubatch_select), the others the multiples of 256
+        bool rows_fit = false;
+        const bool exact = sched_decode_workspace > 0 && n_rows > 0 && n_rows <= ub_max_a;
+        enc_ub = ubatch_fit(ns, cb, ub_max_a, tries, ns, /*include_moe_hot=*/true, &layout, &ubatch_query_sizes,
+                exact ? n_rows : 0, exact ? &rows_fit : nullptr);
+        enc_left = rows_fit ? n_rows : 0;
         if (enc_ub == 0) {
             const uint32_t ub_min = std::min(ub_max_a, std::max(ns, GGML_PAD(media ? std::max(256u, ubatch_min_embd) : 256u, ns)));
             enc_ub = ub_min;
@@ -7811,6 +7841,7 @@ int32_t llama_context::ubatch_query(uint32_t n_seqs, uint32_t n_cells_end, bool 
     } else {
         enc_ub = std::max(ns, (std::min(cparams.n_ubatch, cparams.n_ctx) / ns) * ns);
     }
+    enc_left = std::max(enc_left, enc_ub);
 
     auto * kv_dsv4 = get_kv_dsv4();
     if (kv_dsv4 && kv_dsv4->ced_enabled() && !cparams.training && cparams.causal_attn) {
@@ -7827,7 +7858,7 @@ int32_t llama_context::ubatch_query(uint32_t n_seqs, uint32_t n_cells_end, bool 
         auto mctx_dec = kv_dsv4->init_full_dec_only();
         if (mctx_dec && ubatch_auto) {
             llama_memory_reserve_scope scope_dec(cb >= cparams.n_ctx ? 0 : cb);
-            const std::vector<int64_t> budget_dec = ubatch_budget(cb, ns, /*include_moe_hot=*/true);
+            const std::vector<int64_t> budget_dec = ubatch_budget(cb, ns, /*include_moe_hot=*/true, &layout);
             auto dec_fits = [&](uint32_t u) -> bool {
                 std::vector<size_t> chk(backend_ptrs.size(), 0);
                 ggml_cgraph * gf_d = graph_reserve(u, ns, ns, mctx_dec.get(), true, chk.data());
@@ -7868,14 +7899,52 @@ int32_t llama_context::ubatch_query(uint32_t n_seqs, uint32_t n_cells_end, bool 
         dec_ub = enc_ub;
     }
 
-    const auto key = std::make_tuple(ns, cb, res_covers ? enc_cap : 0u, media);
-    ubatch_query_cache.emplace(key, std::make_pair(enc_ub, dec_ub));
-    if (enc_ub_out) { *enc_ub_out = enc_ub; }
-    if (dec_ub_out) { *dec_ub_out = dec_ub; }
+    const auto key = std::make_tuple(ns, cb, res_covers ? enc_cap : 0u, media, kv_d_cells, kv_d_seqs, n_rows);
+    ubatch_query_cache.emplace(key, std::make_tuple(enc_ub, enc_left, dec_ub));
+    if (enc_ub_out)   { *enc_ub_out   = enc_ub; }
+    if (enc_left_out) { *enc_left_out = enc_left; }
+    if (dec_ub_out)   { *dec_ub_out   = dec_ub; }
     return 0;
 }
 
-std::vector<int64_t> llama_context::ubatch_budget(uint32_t n_cells, uint32_t n_seqs_override, bool include_moe_hot) {
+bool llama_context::kv_pass_growth(uint32_t n_cells, uint32_t ns, const ubatch_pass_layout * layout, int64_t & d_cells,
+        int64_t & d_seqs, uint64_t & per) const {
+    d_cells = 0;
+    d_seqs  = 0;
+    per     = 0;
+    if (kv_grow_step == 0 || !memory || cparams.n_seq_max <= 1 || memory->seq_stream(0) < 0) {
+        return false;
+    }
+    // the streams outside the batch get the caps kv_grow() sets before the reservation: the cells they use (a sequence
+    // of the prompt hint that a planned pass leaves out: the cells it holds then), an empty one is unmapped with its
+    // recurrent state (the idle slots just moved to the disk cache: their memory goes to the prompt). the batch maps
+    // the cells of the plan for ns sequences, counted as growth only
+    per = std::min<uint64_t>(cparams.n_ctx_seq, GGML_PAD((uint64_t) n_cells + kv_grow_ahead, (uint64_t) kv_grow_step));
+    uint64_t cap_in = 0;
+    for (uint32_t s = 0; s < cparams.n_seq_max; ++s) {
+        const uint64_t cur = memory->get_seq_cap((llama_seq_id) s);
+        int64_t held = -1;
+        for (int32_t j = 0; layout && j < layout->n; ++j) {
+            if (layout->seqs[j] == (llama_seq_id) s) {
+                held = layout->cells[j];
+                break;
+            }
+        }
+        if (held < 0 && std::find(ubatch_seqs.begin(), ubatch_seqs.end(), (llama_seq_id) s) != ubatch_seqs.end()) {
+            cap_in += cur;
+            d_seqs += !memory->get_seq_mapped((llama_seq_id) s); // a sequence without its recurrent state maps it
+            continue;
+        }
+        const uint64_t want = GGML_PAD(held >= 0 ? (uint64_t) held : (uint64_t) memory->get_seq_cells_end((llama_seq_id) s), 256u);
+        d_cells += (int64_t) want - (int64_t) cur;
+        d_seqs  += (int64_t) (want > 0) - (int64_t) memory->get_seq_mapped((llama_seq_id) s);
+    }
+    d_cells += (int64_t) std::max<uint64_t>(per*ns, cap_in) - (int64_t) cap_in;
+    return true;
+}
+
+std::vector<int64_t> llama_context::ubatch_budget(uint32_t n_cells, uint32_t n_seqs_override, bool include_moe_hot,
+        const ubatch_pass_layout * layout) {
     // the memory the compute buffers may take on each device: what is free, plus the buffers of this scheduler
     // (replaced by the reservation), minus the margin and the memory reserved for others
     std::vector<int64_t> budget(backend_ptrs.size(), INT64_MAX);
@@ -7901,28 +7970,9 @@ std::vector<int64_t> llama_context::ubatch_budget(uint32_t n_cells, uint32_t n_s
         const uint64_t cap = memory->get_cap();
         std::map<ggml_backend_buffer_type_t, int64_t> kv;
         uint64_t plan_cells = 0; // the cells per stream mapped for the batch
-        if (cparams.n_seq_max > 1 && memory->seq_stream(0) >= 0) {
-            // the streams outside the batch get the caps kv_grow() sets before the reservation: the cells they use, an
-            // empty one is unmapped with its recurrent state (the idle slots just moved to the disk cache: their memory
-            // goes to the prompt). the batch maps the cells of the plan for ns sequences, counted as growth only
-            const uint32_t ns = n_seqs_override > 0 ? n_seqs_override : n_seqs_reserve();
-            const uint64_t per = std::min<uint64_t>(cparams.n_ctx_seq, GGML_PAD((uint64_t) n_cells + kv_grow_ahead, (uint64_t) kv_grow_step));
-            int64_t  d_cells = 0;
-            int64_t  d_seqs  = 0;
-            uint64_t cap_in  = 0;
-            for (uint32_t s = 0; s < cparams.n_seq_max; ++s) {
-                const uint64_t cur = memory->get_seq_cap((llama_seq_id) s);
-                if (std::find(ubatch_seqs.begin(), ubatch_seqs.end(), (llama_seq_id) s) != ubatch_seqs.end()) {
-                    cap_in += cur;
-                    d_seqs += !memory->get_seq_mapped((llama_seq_id) s); // a sequence without its recurrent state maps it
-                    continue;
-                }
-                const uint64_t want = GGML_PAD((uint64_t) memory->get_seq_cells_end((llama_seq_id) s), 256u);
-                d_cells += (int64_t) want - (int64_t) cur;
-                d_seqs  += (int64_t) (want > 0) - (int64_t) memory->get_seq_mapped((llama_seq_id) s);
-            }
-            d_cells += (int64_t) std::max<uint64_t>(per*ns, cap_in) - (int64_t) cap_in;
-            plan_cells = per;
+        int64_t d_cells = 0;
+        int64_t d_seqs  = 0;
+        if (kv_pass_growth(n_cells, n_seqs_override > 0 ? n_seqs_override : n_seqs_reserve(), layout, d_cells, d_seqs, plan_cells)) {
             std::map<ggml_backend_buffer_type_t, size_t> cell_bytes;
             memory->get_cell_bytes(cell_bytes);
             for (const auto * follower : kv_followers) {
@@ -7972,17 +8022,43 @@ std::vector<int64_t> llama_context::ubatch_budget(uint32_t n_cells, uint32_t n_s
     return budget;
 }
 
-uint32_t llama_context::ubatch_fit(uint32_t n_seqs, uint32_t n_cells, uint32_t n_max, int & n_tries, uint32_t n_seqs_budget, bool include_moe_hot) {
+uint32_t llama_context::ubatch_fit(uint32_t n_seqs, uint32_t n_cells, uint32_t n_max, int & n_tries, uint32_t n_seqs_budget, bool include_moe_hot,
+        const ubatch_pass_layout * layout, ubatch_sizes_map * sizes_cache, uint32_t n_rows, bool * rows_fit) {
     llama_memory_reserve_scope scope(n_cells >= cparams.n_ctx ? 0 : n_cells);
-    const auto mctx = memory->init_full();
-    if (!mctx) {
-        return 0;
+    // (the memory context of the measurements: made for the first size not measured yet)
+    llama_memory_context_ptr mctx;
+    if (!sizes_cache) {
+        mctx = memory->init_full();
+        if (!mctx) {
+            return 0;
+        }
     }
-    const std::vector<int64_t> budget = ubatch_budget(n_cells, n_seqs_budget, include_moe_hot);
+    const std::vector<int64_t> budget = ubatch_budget(n_cells, n_seqs_budget, include_moe_hot, layout);
     std::vector<size_t> sizes;
+    bool no_mctx = false;
     auto fits = [&](uint32_t n_ubatch) {
-        n_tries++;
-        ubatch_sizes(mctx.get(), n_seqs, n_ubatch, sizes);
+        const auto key = std::make_tuple(n_seqs, n_cells, n_ubatch);
+        const std::vector<size_t> * known = nullptr;
+        if (sizes_cache) {
+            const auto it = sizes_cache->find(key);
+            known = it != sizes_cache->end() ? &it->second : nullptr;
+        }
+        if (known) {
+            sizes = *known;
+        } else {
+            if (!mctx) {
+                mctx = memory->init_full();
+                if (!mctx) {
+                    no_mctx = true;
+                    return false;
+                }
+            }
+            n_tries++;
+            ubatch_sizes(mctx.get(), n_seqs, n_ubatch, sizes);
+            if (sizes_cache) {
+                sizes_cache->emplace(key, sizes);
+            }
+        }
         for (size_t i = 0; i < sizes.size(); ++i) {
             if ((int64_t) sizes[i] > budget[i]) {
                 return false;
@@ -7994,6 +8070,9 @@ uint32_t llama_context::ubatch_fit(uint32_t n_seqs, uint32_t n_cells, uint32_t n
     const uint32_t step = GGML_PAD(256u, ns);
     const uint32_t cap  = std::max(ns, (std::min(n_max, ubatch_max) / ns) * ns);
     if (fits(cap)) {
+        if (rows_fit) {
+            *rows_fit = n_rows <= cap;
+        }
         return cap;
     }
     uint32_t lo = 1;
@@ -8010,6 +8089,17 @@ uint32_t llama_context::ubatch_fit(uint32_t n_seqs, uint32_t n_cells, uint32_t n
     }
     if (res == 0 && fits(ns)) {
         res = ns;
+    }
+    // the rows: up to res they fit, from the next step on (or the cap) not, between them measured
+    if (rows_fit) {
+        const uint32_t next = std::min(cap, res < step ? step : res + step);
+        *rows_fit = n_rows <= res || (n_rows < next && fits(n_rows));
+    }
+    if (no_mctx) {
+        if (rows_fit) {
+            *rows_fit = false;
+        }
+        return 0;
     }
     return res;
 }
@@ -9935,6 +10025,10 @@ uint32_t llama_n_ubatch_cur(const llama_context * ctx) {
     return ctx->n_ubatch();
 }
 
+uint32_t llama_ubatch_reserved(const llama_context * ctx, uint32_t * n_seqs) {
+    return ctx->ubatch_reserved(n_seqs);
+}
+
 uint32_t llama_ubatch_prepare(llama_context * ctx, uint32_t n_tokens, bool media) {
     return ctx->ubatch_prepare(n_tokens, media);
 }
@@ -9943,8 +10037,11 @@ int32_t llama_ubatch_measure(llama_context * ctx, uint32_t n_cells, uint32_t n_u
     return ctx->ubatch_measure(n_cells, n_ubatch, devs, sizes, n_max);
 }
 
-int32_t llama_ubatch_query(llama_context * ctx, uint32_t n_seqs, uint32_t n_cells_end, bool media, uint32_t * enc_ub_out, uint32_t * dec_ub_out) {
-    return ctx ? ctx->ubatch_query(n_seqs, n_cells_end, media, enc_ub_out, dec_ub_out) : -1;
+int32_t llama_ubatch_query(llama_context * ctx, uint32_t n_seqs, uint32_t n_cells_end, bool media, const llama_seq_id * other_seqs,
+        const uint32_t * other_cells, int32_t n_other, uint32_t n_rows, uint32_t * enc_ub_out, uint32_t * enc_left_out,
+        uint32_t * dec_ub_out) {
+    return ctx ? ctx->ubatch_query(n_seqs, n_cells_end, media, other_seqs, other_cells, n_other, n_rows, enc_ub_out, enc_left_out,
+            dec_ub_out) : -1;
 }
 
 void llama_set_prompt_hint(llama_context * ctx, const llama_seq_id * seqs, const uint32_t * ends, int32_t n_seqs, uint32_t n_tokens) {

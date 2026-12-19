@@ -41,11 +41,16 @@ struct server_prefill_slot_desc {
 };
 
 struct server_prefill_cap {
-    int32_t enc_ub = 0;
-    int32_t dec_ub = 0;
+    int32_t enc_ub      = 0; // the ubatch of a reservation for slots that have more rows left (multiples of 256)
+    int32_t dec_ub      = 0;
+    int32_t enc_ub_left = 0; // at least n_rows when they fit (a reservation of exactly those rows), else enc_ub (or 0)
 };
 
-using server_prefill_oracle_fn = std::function<server_prefill_cap(int32_t n_seqs, int32_t n_cells_end, bool media)>;
+// the largest ubatches of a pass of n_seqs slots attending to n_cells_end. layout: the cells each slot of the input
+// (by slot_idx) holds when the pass runs, -1 for the slots of the pass; empty: not known (the caller's KV as it is).
+// n_rows (0: none): the rows of a pass that takes all its slots have left, asked when they are more than enc_ub
+using server_prefill_oracle_fn = std::function<server_prefill_cap(int32_t n_seqs, int32_t n_cells_end, bool media,
+        const std::vector<int32_t> & layout, int32_t n_rows)>;
 
 // what a prompt pass takes, in microseconds: fixed + per row (padding included). Nothing measured yet: a pass costs
 // PASS_US_UNKNOWN whatever it is, so plans compare as (passes, real tokens, reservations, padded rows)
@@ -177,6 +182,8 @@ struct server_prefill_plan {
     server_prefill_cost cost;
     bool used_dedup = false;
     bool full_seen  = false; // a full pass ran by the end of the plan (or before it)
+    int64_t n_states = 0;    // the search states the solve went through
+    int64_t n_tries  = 0;    // the passes its searches tried (what its time goes into)
 };
 
 struct server_prefill_plan_input {
@@ -186,6 +193,9 @@ struct server_prefill_plan_input {
     int32_t n_batch_max = 0;
     int32_t ced_tail_cap = 0;
     server_prefill_costs costs;
+    // the prompt workspace in place (llama_ubatch_reserved): its ubatch and the slots it is reserved for, 0: none
+    int32_t res_seqs   = 0;
+    int32_t res_ubatch = 0;
 };
 
 // Solve for the least estimated time, then (total_passes, total_real_tokens, n_reservations, total_padded_rows).

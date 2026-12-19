@@ -1183,14 +1183,14 @@ static void run_suite_for_device(ggml_backend_dev_t dev, const char * dev_name, 
 
             uint32_t enc_u = 0;
             uint32_t dec_u = 0;
-            GGML_ASSERT(llama_ubatch_query(ctx_q.get(), 1, 200, false, &enc_u, &dec_u) == 0);
+            GGML_ASSERT(llama_ubatch_query(ctx_q.get(), 1, 200, false, nullptr, nullptr, 0, 0, &enc_u, nullptr, &dec_u) == 0);
             GGML_ASSERT(enc_u == 128 && dec_u > 0);
 
             const uint32_t end_full = 200;
             llama_set_prompt_hint(ctx_q.get(), &seq0, &end_full, 1, end_full);
             const uint32_t ub_full = llama_ubatch_prepare(ctx_q.get(), 128, false);
             GGML_ASSERT(ub_full > 32 && ub_full <= 128);
-            GGML_ASSERT(llama_ubatch_query(ctx_q.get(), 1, 128, false, &enc_u, &dec_u) == 0);
+            GGML_ASSERT(llama_ubatch_query(ctx_q.get(), 1, 128, false, nullptr, nullptr, 0, 0, &enc_u, nullptr, &dec_u) == 0);
             GGML_ASSERT(enc_u <= llama_n_ubatch_cur(ctx_q.get()) && dec_u > 0);
 
             set_env_str("LLAMA_DECODE_WORKSPACE", prev_dw ? saved_dw.c_str() : nullptr);

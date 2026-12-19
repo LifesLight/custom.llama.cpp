@@ -635,20 +635,35 @@ extern "C" {
     // cut its batches at multiples of the ubatch (every ubatch costs a pass over the streamed experts)
     // returns the ubatch, or 0 when nothing was reserved (ubatch_auto off, or a batch of the decode workspace)
     LLAMA_API uint32_t llama_ubatch_prepare(struct llama_context * ctx, uint32_t n_tokens, bool media);
+    // ubatch_auto: the ubatch of the prompt workspace in place, 0 when there is none (the decode workspace is in use, or
+    // it is reserved again before the next prompt batch); n_seqs (may be NULL): the sequences it is reserved for. the
+    // next prompt batch of as many sequences runs in it while it covers that batch (llama_ubatch_prepare)
+    LLAMA_API uint32_t llama_ubatch_reserved(const struct llama_context * ctx, uint32_t * n_seqs);
     // the compute buffer sizes of the prompt workspace for a prompt of n_cells (0: the full context) at n_ubatch, from a
     // dry run (nothing is allocated, also with a no_alloc model). fills devs/sizes with up to n_max backend devices of
     // the context (the CPU included) and returns how many, or -1 without memory
     LLAMA_API int32_t llama_ubatch_measure(struct llama_context * ctx, uint32_t n_cells, uint32_t n_ubatch,
                                            ggml_backend_dev_t * devs, size_t * sizes, int32_t n_max);
     // Query cached maximum n_seqs-aligned encoder and decoder ubatch sizes for n_cells_end
-    // (0: full context) without reallocating the live compute workspace.
+    // (0: full context) without reallocating the live compute workspace. enc_ub_out: the ubatch the prompt workspace is
+    // reserved with for prompts that have more rows left (multiples of 256). n_rows (0: none): the rows of a pass that
+    // takes all its prompts have left (the reservation is then those rows): enc_left_out (may be NULL) is at least
+    // n_rows when they fit, else enc_ub_out.
+    // other_seqs/other_cells (n_other of them, may be 0): the sequences of the prompt hint (llama_set_prompt_hint) that
+    // the pass leaves out and the cells each holds when it runs (LLAMA_KV_GROW with a stream per sequence maps what
+    // they hold, the memory of the rest goes to the pass); the other sequences of the hint are in the pass.
     // Returns 0 on success, < 0 on error.
     LLAMA_API int32_t llama_ubatch_query(
             struct llama_context * ctx,
             uint32_t n_seqs,
             uint32_t n_cells_end,
             bool media,
+            const llama_seq_id * other_seqs,
+            const uint32_t * other_cells,
+            int32_t n_other,
+            uint32_t n_rows,
             uint32_t * enc_ub_out,
+            uint32_t * enc_left_out,
             uint32_t * dec_ub_out);
     LLAMA_API uint32_t llama_n_seq_max  (const struct llama_context * ctx);
     LLAMA_API uint32_t llama_n_rs_seq   (const struct llama_context * ctx);
