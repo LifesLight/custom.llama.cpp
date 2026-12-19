@@ -6397,7 +6397,10 @@ private:
                 const int32_t rp_len = slot.n_swa_replay_rem();
                 const int32_t first_user_pos = slot.task->params.message_spans.first_user_message_pos();
                 const bool ckpt_on = is_dsv4_ced ? (params_base.n_ctx_checkpoints > 0) : (rs_ckpt && slot.task->params.cache_prompt);
-                const bool has_sys_ckpt = !ckpt_on || (first_user_pos > sys_min && std::any_of(
+                // the checkpoint of the system prompt is made as the prompt passes it: past it (the oldest checkpoint
+                // is dropped first at --ctx-checkpoints) it cannot be made again, a step for it would make one where the
+                // prompt is, again before every pass
+                const bool has_sys_ckpt = !ckpt_on || cached > first_user_pos || (first_user_pos > sys_min && std::any_of(
                         slot.prompt.checkpoints.begin(), slot.prompt.checkpoints.end(),
                         [&](const auto & ckpt) { return ckpt->n_tokens == first_user_pos; }));
                 const bool mix_mtmd = mtmd_mixed_causal && input_tokens.has_mtmd && !slot.need_embd();
