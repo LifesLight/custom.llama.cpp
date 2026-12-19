@@ -3874,6 +3874,7 @@ int llama_context::ced_flush_decoder_run(const std::vector<ced_flush_req> & reqs
     if (!from_decode) {
         bool     any_deferred = false;
         uint32_t max_flush    = 0;
+        uint32_t n_cells      = 0;
         size_t   total_li_rows = 0;
         const uint32_t tail_cap = kv_dsv4->get_ced_tail_cap();
         for (const auto & req : reqs) {
@@ -3881,6 +3882,7 @@ int llama_context::ced_flush_decoder_run(const std::vector<ced_flush_req> & reqs
             const llama_pos p_dec = kv_dsv4->seq_dec_pos_max(req.seq_id);
             if (p_enc > p_dec) {
                 any_deferred = true;
+                n_cells = std::max(n_cells, (uint32_t) p_enc + 1);
                 const uint32_t diff = (uint32_t) (p_enc - p_dec);
                 max_flush = std::max(max_flush, std::min(diff, tail_cap)); // the rows start after the decoded ones
                 if (want_li) {
@@ -3900,7 +3902,21 @@ int llama_context::ced_flush_decoder_run(const std::vector<ced_flush_req> & reqs
         // the large workspace
         const uint32_t n_flush_rows = max_flush*(uint32_t) reqs.size();
         const bool flush_short = short_batch(n_flush_rows, false);
-        if (sched_need_reserve || (sched_workspace_small && sched_decode_workspace > 0 && max_flush > sched_decode_workspace &&
+        // the prompt workspace of a batch of fewer sequences (a planned step of some prompts of the group) holds the
+        // decoder rows of those: reserved again for the sequences of the flush when that takes fewer chunks, as the
+        // planner counted them (llama_ubatch_query)
+        bool res_fewer = false;
+        if (ubatch_auto && !sched_workspace_small && ubatch_res_valid && ubatch_res_seqs < (uint32_t) reqs.size() &&
+                ced_dec_n_ubatch < n_flush_rows) {
+            uint32_t dec_ub = 0;
+            const auto chunks = [&](uint32_t ub) {
+                ub = std::max(1u, ub);
+                return (n_flush_rows + ub - 1)/ub;
+            };
+            res_fewer = ubatch_query((uint32_t) reqs.size(), n_cells, false, nullptr, &dec_ub) == 0 &&
+                chunks(dec_ub) < chunks(ced_dec_n_ubatch);
+        }
+        if (sched_need_reserve || res_fewer || (sched_workspace_small && sched_decode_workspace > 0 && max_flush > sched_decode_workspace &&
                 (!flush_short || n_flush_rows > small_tokens(n_seqs_reserve())))) {
             const bool flush_large = !sched_workspace_small || (max_flush > sched_decode_workspace && !flush_short);
             if (!sched_reserve_for_batch(n_flush_rows, false, false, flush_large, (uint32_t) reqs.size(), 0, max_flush)) {
