@@ -75,6 +75,8 @@ struct llama_context {
     bool moe_hot_is_warming() const;
     // the most rows of a short batch without media (short_batch), 0 if there is none
     uint32_t short_batch_max() const;
+    // the most rows of a prompt batch computed on the CPU path of the MoE stream without the tier, 0 if there is none
+    uint32_t cpu_batch_max() const;
     // memory->seq_stream_swap() and seq_cp(), the GPU tier makes room for what they may map, see llama_seq_stream_swap
     void seq_stream_swap(llama_seq_id seq_id_a, llama_seq_id seq_id_b);
     void seq_cp(llama_seq_id seq_id_src, llama_seq_id seq_id_dst, llama_pos p0, llama_pos p1);

@@ -1279,6 +1279,10 @@ extern "C" {
     // with the GPU expert tier, much faster than a prompt pass that streams the experts; 0 if there is none now
     LLAMA_API uint32_t llama_short_batch_max(const struct llama_context * ctx);
 
+    // The most rows of a prompt batch that is not a short batch whose experts the MoE stream computes on the CPU from
+    // its RAM cache (no GPU tier yet, or a media batch), instead of streaming them to the GPU; 0 if there is none
+    LLAMA_API uint32_t llama_cpu_batch_max(const struct llama_context * ctx);
+
     // Token logits obtained from the last call to llama_decode()
     // The logits for which llama_batch.logits[i] != 0 are stored contiguously
     // in the order they have appeared in the batch.

@@ -1075,14 +1075,14 @@ static void test_measured_costs() {
     // 1. the fit recovers fixed + per row from passes of different sizes; an unmeasured kind takes the closest one
     {
         server_prefill_timing tm;
-        CHECK_COND(tm.costs(32, false).full.fixed_us == SERVER_PREFILL_PASS_US_UNKNOWN);
+        CHECK_COND(tm.costs(32, 32, false).full.fixed_us == SERVER_PREFILL_PASS_US_UNKNOWN);
         for (int64_t rows : { 100, 400, 800, 1600, 200, 1200 }) {
-            tm.add(rows, false, false, 2000000 + 3000*rows);
+            tm.add(rows, SERVER_PREFILL_PASS_FULL, false, 2000000 + 3000*rows);
         }
         for (int64_t rows : { 8, 16, 32, 12 }) {
-            tm.add(rows, true, false, 100000 + 2000*rows);
+            tm.add(rows, SERVER_PREFILL_PASS_SHORT, false, 100000 + 2000*rows);
         }
-        const auto c = tm.costs(32, false);
+        const auto c = tm.costs(32, 32, false);
         CHECK_COND(std::abs(c.full.fixed_us - 2000000) < 20000);
         CHECK_COND(std::abs(c.full.row_us - 3000.0) < 30.0);
         CHECK_COND(std::abs(c.short_pass.fixed_us - 100000) < 2000);
@@ -1129,6 +1129,33 @@ static void test_measured_costs() {
         verify_plan_invariants(in, plan, oracle);
         CHECK_COND(plan.cost.total_passes == 1);
     }
+    // 4. no tier (a fresh server): small passes run on the CPU path of the stream. Not measured yet (cpu_rows 0) they
+    //    cost a full pass: one padded pass; measured, the turns go first as a CPU path pass, then the prompt
+    {
+        in.costs.full_seen  = false;
+        in.costs.short_rows = 0;
+        in.costs.cpu_rows   = 0;
+        in.costs.cpu_pass   = { 2600000, 100000.0 };
+        auto plan = server_prefill_plan_solve(in, oracle);
+        verify_plan_invariants(in, plan, oracle);
+        CHECK_COND(plan.cost.total_passes == 1);
+        CHECK_COND(plan.cost.est_us == 20000000 + 20000*832);
+        in.costs.cpu_rows = 32;
+        plan = server_prefill_plan_solve(in, oracle);
+        verify_plan_invariants(in, plan, oracle);
+        CHECK_COND(plan.cost.total_passes == 2);
+        const auto & st = plan.steps.front();
+        CHECK_COND(st.type == SERVER_PREFILL_STEP_BATCH);
+        // a row costs more on the CPU path than in the full pass: the new prompt stays out of it (unlike case 2)
+        CHECK_COND(st.slot_idxs == std::vector<int32_t>({ 0, 1, 3 }));
+        CHECK_COND(st.n_tokens_per == std::vector<int32_t>({ 4, 4, 4 }));
+        CHECK_COND(plan.cost.est_us == 2600000 + 100000*12 + 20000000 + 20000*208);
+        // the CPU path is slow per row: padding wins again
+        in.costs.cpu_pass = { 2600000, 1500000.0 };
+        plan = server_prefill_plan_solve(in, oracle);
+        verify_plan_invariants(in, plan, oracle);
+        CHECK_COND(plan.cost.total_passes == 1);
+    }
     std::printf("  [PASS] measured pass cost tests\n");
 }
 
@@ -1145,7 +1172,8 @@ static void test_timing_file() {
         return a.w == b.w && a.sx == b.sx && a.sy == b.sy && a.sxx == b.sxx && a.sxy == b.sxy && a.row_us == b.row_us && a.any == b.any;
     };
     const auto same = [&](const server_prefill_timing & a, const server_prefill_timing & b) {
-        return same_fit(a.full, b.full) && same_fit(a.short_pass[0], b.short_pass[0]) && same_fit(a.short_pass[1], b.short_pass[1]);
+        return same_fit(a.full, b.full) && same_fit(a.short_pass[0], b.short_pass[0]) && same_fit(a.short_pass[1], b.short_pass[1]) &&
+            same_fit(a.cpu, b.cpu);
     };
 
     // 1. not a file of the fits (the empty temp file), or none: nothing restored
@@ -1155,9 +1183,10 @@ static void test_timing_file() {
 
     // 2. saved and restored exactly (doubles with all digits), the unmeasured kind stays unmeasured, the costs agree
     for (int64_t rows : { 4512, 907, 208 }) {
-        a.add(rows, false, false, 1000000 + 1840*rows + rows*rows/7);
+        a.add(rows, SERVER_PREFILL_PASS_FULL, false, 1000000 + 1840*rows + rows*rows/7);
     }
-    a.add(16, true, false, 120000);
+    a.add(16, SERVER_PREFILL_PASS_SHORT, false, 120000);
+    a.add(8, SERVER_PREFILL_PASS_CPU, false, 2650000);
     CHECK_COND(a.dirty);
     CHECK_COND(a.save(path));
     CHECK_COND(!a.dirty);
@@ -1167,11 +1196,12 @@ static void test_timing_file() {
         CHECK_COND(same(r, a));
         CHECK_COND(!r.short_pass[1].any);
         CHECK_COND(r.describe() == a.describe());
-        CHECK_COND(r.costs(32, true).short_late.fixed_us == a.costs(32, true).short_late.fixed_us);
+        CHECK_COND(r.costs(32, 256, true).short_late.fixed_us == a.costs(32, 256, true).short_late.fixed_us);
+        CHECK_COND(r.costs(32, 256, true).cpu_pass.fixed_us == 2650000 && r.costs(32, 256, true).cpu_rows == 256);
         // a restored fit goes on learning like the one that was saved
         server_prefill_timing a2 = a;
-        a2.add(3000, false, false, 7000000);
-        r.add(3000, false, false, 7000000);
+        a2.add(3000, SERVER_PREFILL_PASS_FULL, false, 7000000);
+        r.add(3000, SERVER_PREFILL_PASS_FULL, false, 7000000);
         CHECK_COND(same(r, a2));
         // a later save replaces the file
         CHECK_COND(a2.save(path));
@@ -1183,7 +1213,7 @@ static void test_timing_file() {
     {
         FILE * f = std::fopen(path.c_str(), "w");
         CHECK_COND(f);
-        std::fputs("prefill-timing 1\nfull 1 2 3\n", f);
+        std::fputs("prefill-timing 2\nfull 1 2 3\n", f);
         std::fclose(f);
         server_prefill_timing r;
         CHECK_COND(!r.load(path));
@@ -1192,7 +1222,14 @@ static void test_timing_file() {
         CHECK_COND(r.load(path) && same(r, a));
         f = std::fopen(path.c_str(), "w");
         CHECK_COND(f);
-        std::fputs("prefill-timing 1\nfull 1 2 3 4 5 nan\nshort 0 0 0 0 0 0\nlate 0 0 0 0 0 0\n", f);
+        std::fputs("prefill-timing 2\nfull 1 2 3 4 5 nan\nshort 0 0 0 0 0 0\nlate 0 0 0 0 0 0\ncpu 0 0 0 0 0 0\n", f);
+        std::fclose(f);
+        server_prefill_timing r4;
+        CHECK_COND(!r4.load(path));
+        // a file of version 1 (three fits, the CPU path passes counted as full passes) is not restored
+        f = std::fopen(path.c_str(), "w");
+        CHECK_COND(f);
+        std::fputs("prefill-timing 1\nfull 1 2 3 4 5 6\nshort 0 0 0 0 0 0\nlate 0 0 0 0 0 0\n", f);
         std::fclose(f);
         server_prefill_timing r3;
         CHECK_COND(!r3.load(path));

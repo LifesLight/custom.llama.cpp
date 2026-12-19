@@ -1830,7 +1830,7 @@ private:
     struct {
         int64_t t_start_us = -1; // -1: the batch is not a timed pass
         int32_t rows       = 0;
-        bool    is_short   = false;
+        server_prefill_pass_kind kind = SERVER_PREFILL_PASS_FULL;
         bool    late       = false;
     } prefill_pass;
 
@@ -5735,9 +5735,11 @@ private:
         if (ok) {
             llama_synchronize(ctx_tgt);
             const int64_t us = ggml_time_us() - prefill_pass.t_start_us;
-            prefill_timing.add(prefill_pass.rows, prefill_pass.is_short, prefill_pass.late, us);
+            prefill_timing.add(prefill_pass.rows, prefill_pass.kind, prefill_pass.late, us);
             SRV_INF("prompt pass of %d rows (%s) took %.3f s: %s\n", prefill_pass.rows,
-                    !prefill_pass.is_short ? "full" : prefill_pass.late ? "short, after a full pass" : "short",
+                    prefill_pass.kind == SERVER_PREFILL_PASS_FULL ? "full" :
+                    prefill_pass.kind == SERVER_PREFILL_PASS_CPU  ? "CPU path" :
+                    prefill_pass.late ? "short, after a full pass" : "short",
                     us/1e6, prefill_timing.describe().c_str());
         }
         prefill_pass.t_start_us = -1;
@@ -6489,7 +6491,8 @@ private:
             update_ubatch_hints_for(active);
 
             const int32_t short_rows = (int32_t) llama_short_batch_max(ctx_tgt);
-            pin.costs = prefill_timing.costs(short_rows, prefill_full_seen);
+            const int32_t cpu_rows   = (int32_t) llama_cpu_batch_max(ctx_tgt);
+            pin.costs = prefill_timing.costs(short_rows, cpu_rows, prefill_full_seen);
 
             const auto oracle = [&](int32_t n_seqs, int32_t n_cells_end, bool media) -> server_prefill_cap {
                 if (params_base.ubatch_auto) {
@@ -6665,6 +6668,8 @@ private:
             const int64_t t_pass     = ggml_time_us();
             const int32_t pass_rows  = (int32_t) bslots.size() * max_per;
             const bool    pass_short = short_rows > 0 && !step_media && pass_rows <= short_rows;
+            const server_prefill_pass_kind pass_kind = pass_short ? SERVER_PREFILL_PASS_SHORT :
+                cpu_rows > 0 && pass_rows <= cpu_rows ? SERVER_PREFILL_PASS_CPU : SERVER_PREFILL_PASS_FULL;
             bool          pass_ced   = false; // it ends a CED prompt, so it also runs the decoder: not a sample
 
             uint32_t n_ubatch_prepared = 0;
@@ -6751,7 +6756,7 @@ private:
                 }
             }
             if (!pass_ced) {
-                prefill_pass = { t_pass, pass_rows, pass_short, prefill_full_seen };
+                prefill_pass = { t_pass, pass_rows, pass_kind, prefill_full_seen };
             }
             prefill_full_seen = prefill_full_seen || !pass_short;
             return true;

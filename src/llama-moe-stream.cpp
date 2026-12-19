@@ -2391,9 +2391,9 @@ struct llama_moe_stream::impl {
         return true;
     }
 
-    // the largest batch of a layer computed on the CPU
-    int64_t cpu_limit(const layer & l) const {
-        const int64_t limit = std::max(cpu_max, hot_cpu_max);
+    // the largest batch of a layer computed on the CPU; hot: with the limit of the tier's graphs (set_hot_cpu_max)
+    int64_t cpu_limit(const layer & l, bool hot = true) const {
+        const int64_t limit = hot ? std::max(cpu_max, hot_cpu_max) : cpu_max;
         if (!l.streamed() || l.window) {
             return limit;
         }
@@ -5337,7 +5337,7 @@ bool llama_moe_stream::cpu_batch(int64_t tokens) const {
 #endif
 }
 
-int64_t llama_moe_stream::cpu_batch_max() const {
+int64_t llama_moe_stream::cpu_batch_max(bool prompt) const {
 #ifdef __linux__
     if (!active() || pimpl->layers.empty()) {
         return 0;
@@ -5345,10 +5345,11 @@ int64_t llama_moe_stream::cpu_batch_max() const {
     int64_t n = INT64_MAX;
     for (const auto & l : pimpl->layers) {
         // cpu_path() takes from 1 to cpu_limit() tokens, if all the tensors of the layer have a bank
-        n = std::min(n, pimpl->cpu_path(l.il, 1) ? pimpl->cpu_limit(l) : 0);
+        n = std::min(n, pimpl->cpu_path(l.il, 1) ? pimpl->cpu_limit(l, !prompt) : 0);
     }
     return n;
 #else
+    GGML_UNUSED(prompt);
     return 0;
 #endif
 }

@@ -62,12 +62,21 @@ struct server_prefill_costs {
     server_prefill_pass_cost full;       // a pass that streams the experts
     server_prefill_pass_cost short_pass; // a short pass (no media, up to short_rows rows): on the GPU tier like a decode step
     server_prefill_pass_cost short_late; // the same after a full pass of these prompts (the tier was released for it)
+    server_prefill_pass_cost cpu_pass;   // a pass of up to cpu_rows rows that is not short: the experts on the CPU
     int32_t short_rows = 0;     // 0: no short passes
+    int32_t cpu_rows   = 0;     // 0: none, or not measured yet (priced as a full pass)
     bool    full_seen  = false; // a full pass of these prompts already ran
 };
 
-// the pass times the server measured, one fit per kind of pass (full, short, short after a full pass): least squares
-// of fixed + per row, the recent passes weigh more (the RAM expert cache and the tier change)
+// where a prompt pass computes the experts, a kind of pass with a cost of its own
+enum server_prefill_pass_kind {
+    SERVER_PREFILL_PASS_FULL,  // streamed to the GPUs (more rows than the CPU path takes)
+    SERVER_PREFILL_PASS_SHORT, // on the GPU tier, in the decode workspace (a short batch)
+    SERVER_PREFILL_PASS_CPU,   // on the CPU path of the MoE stream without the tier (none yet, or a media batch)
+};
+
+// the pass times the server measured, one fit per kind of pass (full, short, short after a full pass, CPU path):
+// least squares of fixed + per row, the recent passes weigh more (the RAM expert cache and the tier change)
 struct server_prefill_timing {
     struct fit {
         double w = 0, sx = 0, sy = 0, sxx = 0, sxy = 0; // decayed sums of rows (x) and us (y)
@@ -80,16 +89,18 @@ struct server_prefill_timing {
 
     fit full;
     fit short_pass[2]; // before, after the first full pass of the prompts
+    fit cpu;
 
     bool dirty = false; // a pass was added since the last save
 
-    void add(int64_t rows, bool is_short, bool late, int64_t us) {
-        (is_short ? short_pass[late ? 1 : 0] : full).add(rows, us);
+    void add(int64_t rows, server_prefill_pass_kind kind, bool late, int64_t us) {
+        (kind == SERVER_PREFILL_PASS_SHORT ? short_pass[late ? 1 : 0] : kind == SERVER_PREFILL_PASS_CPU ? cpu : full).add(rows, us);
         dirty = true;
     }
 
-    // a kind not measured yet: a short pass as after/before the first full pass, else as a full pass
-    server_prefill_costs costs(int32_t short_rows, bool full_seen) const;
+    // a kind not measured yet: a short pass as after/before the first full pass, else as a full pass; a CPU path pass
+    // as a full pass (cpu_rows 0)
+    server_prefill_costs costs(int32_t short_rows, int32_t cpu_rows, bool full_seen) const;
     std::string describe() const;
 
     // the fits in a file (next to the model), so that a server started for one task plans its first prompts with them

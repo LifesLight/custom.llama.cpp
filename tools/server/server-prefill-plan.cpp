@@ -23,11 +23,15 @@ struct cached_oracle {
     server_prefill_costs costs;
     std::map<uint64_t, server_prefill_cap> cache;
 
-    // the estimated time of a batch pass of rows (padding included); full: it is not a short pass
+    // the estimated time of a batch pass of rows (padding included); full: it is not a short pass (it takes the
+    // prompt workspace, also on the CPU path)
     int64_t pass_us(int64_t rows, bool media, bool full_seen, bool & full) const {
         full = !(costs.short_rows > 0 && !media && rows <= costs.short_rows);
         if (!full) {
             return (full_seen ? costs.short_late : costs.short_pass).at(rows);
+        }
+        if (costs.cpu_rows > 0 && rows <= costs.cpu_rows) {
+            return costs.cpu_pass.at(rows);
         }
         return costs.full.at(rows);
     }
@@ -690,13 +694,21 @@ static server_prefill_plan solve_phase_optimal(
         lb.total_passes = enc_lb + dec_lb;
         lb.total_real_tokens = rem_sum + dec_real_lb;
 
-        // the time: at least one full pass and the other passes short, or all of it in short passes (their rows cost
-        // nothing extra); without short passes every token is a row of a full pass. The decoder chunks are full passes
+        // the time: at least one full pass and the other passes small (short or on the CPU path), or all of it in
+        // small passes (their rows cost nothing extra); without small passes every token is a row of a full pass. The
+        // decoder chunks are full passes
         const auto & cs = oracle.costs;
-        if (cs.short_rows > 0) {
-            const int64_t s_min = std::min({ cs.short_pass.fixed_us, cs.short_late.fixed_us, cs.full.fixed_us });
-            const int64_t n_short = std::max<int64_t>(enc_lb, (rem_sum + cs.short_rows - 1) / cs.short_rows);
-            lb.est_us = std::min(cs.full.fixed_us + (enc_lb - 1)*s_min, n_short*s_min);
+        const int32_t small_rows = std::max(cs.short_rows, cs.cpu_rows);
+        if (small_rows > 0) {
+            int64_t s_min = cs.full.fixed_us;
+            if (cs.short_rows > 0) {
+                s_min = std::min({ s_min, cs.short_pass.fixed_us, cs.short_late.fixed_us });
+            }
+            if (cs.cpu_rows > 0) {
+                s_min = std::min(s_min, cs.cpu_pass.fixed_us);
+            }
+            const int64_t n_small = std::max<int64_t>(enc_lb, (rem_sum + small_rows - 1) / small_rows);
+            lb.est_us = std::min(cs.full.fixed_us + (enc_lb - 1)*s_min, n_small*s_min);
         } else {
             lb.est_us = enc_lb*cs.full.fixed_us + (int64_t) (cs.full.row_us * (double) rem_sum);
         }
@@ -1861,7 +1873,7 @@ server_prefill_pass_cost server_prefill_timing::fit::cost() const {
     return c;
 }
 
-server_prefill_costs server_prefill_timing::costs(int32_t short_rows, bool full_seen) const {
+server_prefill_costs server_prefill_timing::costs(int32_t short_rows, int32_t cpu_rows, bool full_seen) const {
     server_prefill_costs c;
     c.short_rows = short_rows;
     c.full_seen  = full_seen;
@@ -1873,28 +1885,33 @@ server_prefill_costs server_prefill_timing::costs(int32_t short_rows, bool full_
     const fit & late  = short_pass[1].any ? short_pass[1] : short_pass[0];
     c.short_pass = early.any ? early.cost() : c.full;
     c.short_late = late.any  ? late.cost()  : c.full;
+    c.cpu_pass   = cpu.any   ? cpu.cost()   : c.full;
+    c.cpu_rows   = cpu.any   ? cpu_rows     : 0;
     return c;
 }
 
 std::string server_prefill_timing::describe() const {
-    if (!full.any) {
-        return "not measured yet";
-    }
-    const server_prefill_costs c = costs(0, false);
-    char buf[200];
-    snprintf(buf, sizeof(buf), "full pass %.2f s + %.2f ms/row, short pass %s%.2f s + %.2f ms/row, after a full pass %s%.2f s + %.2f ms/row",
-            c.full.fixed_us/1e6, c.full.row_us/1e3,
-            short_pass[0].any ? "" : "~", c.short_pass.fixed_us/1e6, c.short_pass.row_us/1e3,
-            short_pass[1].any ? "" : "~", c.short_late.fixed_us/1e6, c.short_late.row_us/1e3);
-    return buf;
+    const auto one = [](const fit & f) -> std::string {
+        if (!f.any) {
+            return "-";
+        }
+        const server_prefill_pass_cost c = f.cost();
+        char buf[64];
+        snprintf(buf, sizeof(buf), "%.2f s + %.2f ms/row", c.fixed_us/1e6, c.row_us/1e3);
+        return buf;
+    };
+    // the plans use them from the first full pass on (costs)
+    return "full pass " + one(full) + ", short pass " + one(short_pass[0]) + ", after a full pass " + one(short_pass[1]) +
+        ", CPU path " + one(cpu) + (full.any ? "" : " (used from the first full pass)");
 }
 
-// the file of the fits: a header, then the three fits (decayed sums and slope)
-static const char * const TIMING_HEADER   = "prefill-timing 1";
-static const char * const TIMING_KINDS[3] = { "full", "short", "late" };
+// the file of the fits: a header, then the four fits (decayed sums and slope)
+static const char * const TIMING_HEADER   = "prefill-timing 2";
+static const int          TIMING_N_KINDS  = 4;
+static const char * const TIMING_KINDS[TIMING_N_KINDS] = { "full", "short", "late", "cpu" };
 
 static server_prefill_timing::fit & timing_fit(server_prefill_timing & t, int kind) {
-    return kind == 0 ? t.full : t.short_pass[kind - 1];
+    return kind == 0 ? t.full : kind == 3 ? t.cpu : t.short_pass[kind - 1];
 }
 
 bool server_prefill_timing::load(const std::string & path) {
@@ -1904,7 +1921,7 @@ bool server_prefill_timing::load(const std::string & path) {
         return false;
     }
     server_prefill_timing t;
-    for (int kind = 0; kind < 3; ++kind) {
+    for (int kind = 0; kind < TIMING_N_KINDS; ++kind) {
         std::string tag;
         fit f;
         if (!std::getline(in, line)) {
@@ -1925,6 +1942,7 @@ bool server_prefill_timing::load(const std::string & path) {
     full          = t.full;
     short_pass[0] = t.short_pass[0];
     short_pass[1] = t.short_pass[1];
+    cpu           = t.cpu;
     dirty         = false;
     return true;
 }
@@ -1941,7 +1959,7 @@ bool server_prefill_timing::save(const std::string & path) {
         }
         out.precision(17);
         out << TIMING_HEADER << "\n";
-        for (int kind = 0; kind < 3; ++kind) {
+        for (int kind = 0; kind < TIMING_N_KINDS; ++kind) {
             const fit & f = timing_fit(*this, kind);
             out << TIMING_KINDS[kind] << " " << f.w << " " << f.sx << " " << f.sy << " " << f.sxx << " " << f.sxy << " " << f.row_us << "\n";
         }

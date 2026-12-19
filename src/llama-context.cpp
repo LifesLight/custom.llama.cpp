@@ -1950,6 +1950,13 @@ uint32_t llama_context::short_batch_max() const {
     return (uint32_t) std::min<int64_t>(moe_stream->cpu_batch_max(), cparams.n_batch);
 }
 
+uint32_t llama_context::cpu_batch_max() const {
+    if (!moe_stream || cparams.training) {
+        return 0;
+    }
+    return (uint32_t) std::min<int64_t>(moe_stream->cpu_batch_max(/*prompt=*/true), cparams.n_batch);
+}
+
 void llama_context::seq_stream_swap(llama_seq_id seq_id_a, llama_seq_id seq_id_b) {
     if (!memory || seq_id_a == seq_id_b) {
         return;
@@ -10148,6 +10155,10 @@ bool llama_moe_hot_warming(const llama_context * ctx) {
 
 uint32_t llama_short_batch_max(const llama_context * ctx) {
     return ctx ? ctx->short_batch_max() : 0;
+}
+
+uint32_t llama_cpu_batch_max(const llama_context * ctx) {
+    return ctx ? ctx->cpu_batch_max() : 0;
 }
 
 float * llama_get_logits(llama_context * ctx) {
