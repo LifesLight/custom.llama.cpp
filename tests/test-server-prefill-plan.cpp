@@ -7,8 +7,11 @@
 #include <cstdlib>
 #include <limits>
 #include <map>
+#include <string>
 #include <tuple>
 #include <vector>
+
+#include <unistd.h>
 
 #define CHECK_COND(cond)                                                               \
     do {                                                                               \
@@ -1129,12 +1132,83 @@ static void test_measured_costs() {
     std::printf("  [PASS] measured pass cost tests\n");
 }
 
+static void test_timing_file() {
+    std::printf("Running pass time file tests (save, restore)...\n");
+
+    char tmpl[] = "/tmp/test-prefill-timing-XXXXXX";
+    const int fd = mkstemp(tmpl);
+    CHECK_COND(fd >= 0);
+    close(fd);
+    const std::string path = tmpl;
+
+    const auto same_fit = [](const server_prefill_timing::fit & a, const server_prefill_timing::fit & b) {
+        return a.w == b.w && a.sx == b.sx && a.sy == b.sy && a.sxx == b.sxx && a.sxy == b.sxy && a.row_us == b.row_us && a.any == b.any;
+    };
+    const auto same = [&](const server_prefill_timing & a, const server_prefill_timing & b) {
+        return same_fit(a.full, b.full) && same_fit(a.short_pass[0], b.short_pass[0]) && same_fit(a.short_pass[1], b.short_pass[1]);
+    };
+
+    // 1. not a file of the fits (the empty temp file), or none: nothing restored
+    server_prefill_timing a;
+    CHECK_COND(!a.load(path));
+    CHECK_COND(!a.load(path + ".missing"));
+
+    // 2. saved and restored exactly (doubles with all digits), the unmeasured kind stays unmeasured, the costs agree
+    for (int64_t rows : { 4512, 907, 208 }) {
+        a.add(rows, false, false, 1000000 + 1840*rows + rows*rows/7);
+    }
+    a.add(16, true, false, 120000);
+    CHECK_COND(a.dirty);
+    CHECK_COND(a.save(path));
+    CHECK_COND(!a.dirty);
+    {
+        server_prefill_timing r;
+        CHECK_COND(r.load(path));
+        CHECK_COND(same(r, a));
+        CHECK_COND(!r.short_pass[1].any);
+        CHECK_COND(r.describe() == a.describe());
+        CHECK_COND(r.costs(32, true).short_late.fixed_us == a.costs(32, true).short_late.fixed_us);
+        // a restored fit goes on learning like the one that was saved
+        server_prefill_timing a2 = a;
+        a2.add(3000, false, false, 7000000);
+        r.add(3000, false, false, 7000000);
+        CHECK_COND(same(r, a2));
+        // a later save replaces the file
+        CHECK_COND(a2.save(path));
+        server_prefill_timing r2;
+        CHECK_COND(r2.load(path) && same(r2, a2));
+    }
+
+    // 3. a damaged file restores nothing (the fits stay as they were), and the next save replaces it
+    {
+        FILE * f = std::fopen(path.c_str(), "w");
+        CHECK_COND(f);
+        std::fputs("prefill-timing 1\nfull 1 2 3\n", f);
+        std::fclose(f);
+        server_prefill_timing r;
+        CHECK_COND(!r.load(path));
+        CHECK_COND(!r.full.any);
+        CHECK_COND(a.save(path));
+        CHECK_COND(r.load(path) && same(r, a));
+        f = std::fopen(path.c_str(), "w");
+        CHECK_COND(f);
+        std::fputs("prefill-timing 1\nfull 1 2 3 4 5 nan\nshort 0 0 0 0 0 0\nlate 0 0 0 0 0 0\n", f);
+        std::fclose(f);
+        server_prefill_timing r3;
+        CHECK_COND(!r3.load(path));
+    }
+
+    std::remove(path.c_str());
+    std::printf("  [PASS] pass time file tests\n");
+}
+
 int main() {
     test_brute_force_small_cases();
     test_dsv41_planner_features();
     test_ced_sync_and_regressions();
     test_glm5_planner_features();
     test_measured_costs();
+    test_timing_file();
     std::printf("ALL server-prefill-plan tests passed.\n");
     return 0;
 }

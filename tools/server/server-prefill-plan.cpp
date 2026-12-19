@@ -1,14 +1,17 @@
 #include "server-prefill-plan.h"
 
 #include <algorithm>
+#include <cmath>
 #include <cstdint>
+#include <cstdio>
+#include <fstream>
 #include <limits>
 #include <map>
+#include <sstream>
 #include <numeric>
 #include <queue>
 #include <tuple>
 #include <vector>
-#include <cstdio>
 
 namespace {
 
@@ -1884,4 +1887,72 @@ std::string server_prefill_timing::describe() const {
             short_pass[0].any ? "" : "~", c.short_pass.fixed_us/1e6, c.short_pass.row_us/1e3,
             short_pass[1].any ? "" : "~", c.short_late.fixed_us/1e6, c.short_late.row_us/1e3);
     return buf;
+}
+
+// the file of the fits: a header, then the three fits (decayed sums and slope)
+static const char * const TIMING_HEADER   = "prefill-timing 1";
+static const char * const TIMING_KINDS[3] = { "full", "short", "late" };
+
+static server_prefill_timing::fit & timing_fit(server_prefill_timing & t, int kind) {
+    return kind == 0 ? t.full : t.short_pass[kind - 1];
+}
+
+bool server_prefill_timing::load(const std::string & path) {
+    std::ifstream in(path);
+    std::string line;
+    if (path.empty() || !in || !std::getline(in, line) || line != TIMING_HEADER) {
+        return false;
+    }
+    server_prefill_timing t;
+    for (int kind = 0; kind < 3; ++kind) {
+        std::string tag;
+        fit f;
+        if (!std::getline(in, line)) {
+            return false;
+        }
+        std::istringstream ss(line);
+        if (!(ss >> tag >> f.w >> f.sx >> f.sy >> f.sxx >> f.sxy >> f.row_us) || tag != TIMING_KINDS[kind]) {
+            return false;
+        }
+        for (const double v : { f.w, f.sx, f.sy, f.sxx, f.sxy, f.row_us }) {
+            if (!std::isfinite(v) || v < 0.0) {
+                return false;
+            }
+        }
+        f.any = f.w > 0.0;
+        timing_fit(t, kind) = f;
+    }
+    full          = t.full;
+    short_pass[0] = t.short_pass[0];
+    short_pass[1] = t.short_pass[1];
+    dirty         = false;
+    return true;
+}
+
+bool server_prefill_timing::save(const std::string & path) {
+    if (path.empty()) {
+        return false;
+    }
+    const std::string tmp = path + ".tmp";
+    {
+        std::ofstream out(tmp);
+        if (!out) {
+            return false;
+        }
+        out.precision(17);
+        out << TIMING_HEADER << "\n";
+        for (int kind = 0; kind < 3; ++kind) {
+            const fit & f = timing_fit(*this, kind);
+            out << TIMING_KINDS[kind] << " " << f.w << " " << f.sx << " " << f.sy << " " << f.sxx << " " << f.sxy << " " << f.row_us << "\n";
+        }
+        if (!out.flush()) {
+            return false;
+        }
+    }
+    if (std::rename(tmp.c_str(), path.c_str()) != 0) {
+        std::remove(tmp.c_str());
+        return false;
+    }
+    dirty = false;
+    return true;
 }

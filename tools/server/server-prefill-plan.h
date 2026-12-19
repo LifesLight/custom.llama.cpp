@@ -81,13 +81,20 @@ struct server_prefill_timing {
     fit full;
     fit short_pass[2]; // before, after the first full pass of the prompts
 
+    bool dirty = false; // a pass was added since the last save
+
     void add(int64_t rows, bool is_short, bool late, int64_t us) {
         (is_short ? short_pass[late ? 1 : 0] : full).add(rows, us);
+        dirty = true;
     }
 
     // a kind not measured yet: a short pass as after/before the first full pass, else as a full pass
     server_prefill_costs costs(int32_t short_rows, bool full_seen) const;
     std::string describe() const;
+
+    // the fits in a file (next to the model), so that a server started for one task plans its first prompts with them
+    bool load(const std::string & path);
+    bool save(const std::string & path);
 };
 
 struct server_prefill_cost {

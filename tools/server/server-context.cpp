@@ -1825,6 +1825,8 @@ private:
     // prefill_full_seen: a full pass ran since the prompts started (a short pass after it has a smaller GPU tier)
     server_prefill_timing prefill_timing;
     bool prefill_full_seen = false;
+    // the file the pass times are saved to (--prefill-timing-state)
+    std::string prefill_timing_path;
     struct {
         int64_t t_start_us = -1; // -1: the batch is not a timed pass
         int32_t rows       = 0;
@@ -2634,6 +2636,10 @@ private:
                     params_base.n_ctx_checkpoints, params_base.checkpoint_min_step);
         } else {
             SRV_TRC("%s", "context checkpoints disabled\n");
+        }
+
+        if (!is_resume) {
+            prefill_timing_init();
         }
 
         model_name = server_get_model_name(params_base);
@@ -5697,6 +5703,30 @@ private:
         }
     }
 
+    void prefill_timing_init() {
+        const std::string & st = params_base.prefill_timing_state;
+        if (st == "none" || (st.empty() && params_base.model.path.empty())) {
+            return;
+        }
+        prefill_timing_path = st.empty() ? params_base.model.path + ".prefill-timing" : st;
+        if (prefill_timing.load(prefill_timing_path)) {
+            SRV_INF("prompt pass times restored from %s: %s\n", prefill_timing_path.c_str(), prefill_timing.describe().c_str());
+        } else {
+            SRV_INF("no saved prompt pass times in %s\n", prefill_timing_path.c_str());
+        }
+    }
+
+    // the prompts are done: the pass times they added are saved
+    void prefill_timing_save() {
+        if (prefill_timing_path.empty() || !prefill_timing.dirty) {
+            return;
+        }
+        if (!prefill_timing.save(prefill_timing_path)) {
+            SRV_WRN("cannot save the prompt pass times to %s\n", prefill_timing_path.c_str());
+            prefill_timing.dirty = false; // warned once per batch of prompts
+        }
+    }
+
     // the decode of a planned prompt pass is over: its time is a sample of its kind (ok = it ran in one decode)
     void prefill_pass_done(bool ok) {
         if (prefill_pass.t_start_us < 0) {
@@ -6840,6 +6870,7 @@ private:
             flush_idle_slots();
         } else {
             prefill_full_seen = false;
+            prefill_timing_save();
         }
 
         // the paused slots: their next step does not count the prompt in the time of the adaptive drafts
