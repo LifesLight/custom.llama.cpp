@@ -7652,6 +7652,13 @@ void llama_context::moe_hot_fit(const std::vector<size_t> & need, uint32_t n_cel
         hc->synchronize();
     }
     const std::vector<int64_t> budget = ubatch_budget(n_cells);
+    // the complete layers of the tier: the graphs of the target compute those from its banks (llm_graph_context
+    // build_moe_ffn hot_full), the other layers find the experts it holds when they run (llama_moe_stream)
+    const int n_layer = (int) hc->model.hparams.n_layer();
+    std::vector<bool> full(n_layer);
+    for (int il = 0; il < n_layer; ++il) {
+        full[il] = hc->moe_hot->complete(il);
+    }
     std::string log;
     bool ok = true;
     for (size_t i = 0; i < backend_ptrs.size() && i < need.size(); ++i) {
@@ -7672,8 +7679,14 @@ void llama_context::moe_hot_fit(const std::vector<size_t> & need, uint32_t n_cel
         return;
     }
     if (!log.empty()) {
-        // the complete layers of a tier in the graphs of the target may have changed
-        hc->sched_need_reserve = hc->sched_need_reserve || hc != this;
+        // the graphs of the target are stale when a complete layer gave up experts: reserved again at its next decode.
+        // Only then: a reservation of the target lets the tier take the memory back (moe_hot_regrow), which this
+        // context then takes again, every pass of a prompt (the MTP context after each one)
+        bool changed = false;
+        for (int il = 0; il < n_layer && !changed; ++il) {
+            changed = hc->moe_hot->complete(il) != full[il];
+        }
+        hc->sched_need_reserve = hc->sched_need_reserve || (hc != this && changed);
         LLAMA_LOG_INFO("moe_hot: the %s workspace takes%s of the tier\n", hc != this ? log_name() : sched_workspace_small ? "decode" : "prompt", log.c_str());
     }
 }
