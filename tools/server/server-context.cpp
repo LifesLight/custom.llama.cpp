@@ -1828,11 +1828,24 @@ private:
     bool prefill_ws_used = false;
     // the file the pass times are saved to (--prefill-timing-state)
     std::string prefill_timing_path;
+    // the monitor reads prefill_timing (prefill_timing_json): the loop changes it under this
+    std::mutex prefill_timing_mutex;
+    int64_t    prefill_tier_mib = 0; // the tier at the last pass, for the TIER fit the monitor shows
     struct {
-        int64_t t_start_us = -1; // -1: the batch is not a timed pass
+        int64_t t_start_us = -1; // -1: the batch is not a planned pass
         int64_t rows       = 0;
         server_prefill_pass_kind kind = SERVER_PREFILL_PASS_STREAM;
         int64_t tier_mib   = 0;
+        bool    media      = false; // media and CED ends are not samples
+        bool    ced_end    = false;
+        // for the monitor: the plan's step, the limits and ws_used before the pass, its reservation
+        server_prefill_pass_kind plan_kind = SERVER_PREFILL_PASS_STREAM;
+        int64_t plan_rows  = 0;
+        int64_t plan_us    = 0;
+        int32_t tier_rows  = 0;
+        int32_t cpu_rows   = 0;
+        bool    ws_used    = false;
+        int64_t reserve_us = 0;
     } prefill_pass;
 
     int64_t moe_hot_mib() const {
@@ -5714,6 +5727,7 @@ private:
             return;
         }
         prefill_timing_path = st.empty() ? params_base.model.path + ".prefill-timing" : st;
+        std::lock_guard<std::mutex> lock(prefill_timing_mutex);
         if (prefill_timing.load(prefill_timing_path)) {
             SRV_INF("prompt pass times restored from %s: %s\n", prefill_timing_path.c_str(), prefill_timing.describe(moe_hot_mib()).c_str());
         } else {
@@ -5732,18 +5746,67 @@ private:
         }
     }
 
+    // for the monitor (any thread): the samples of each kind with its fit, the reservations and R
+    std::string prefill_timing_json() {
+        std::lock_guard<std::mutex> lock(prefill_timing_mutex);
+        json kinds = json::array();
+        for (int k = 0; k < SERVER_PREFILL_PASS_KINDS; ++k) {
+            const auto kind = (server_prefill_pass_kind) k;
+            const server_prefill_fit f = prefill_timing.fit(kind, prefill_tier_mib);
+            json samples = json::array();
+            for (const auto & sm : prefill_timing.passes[k]) {
+                samples.push_back(json::array({ sm.rows, sm.us, sm.tier_mib }));
+            }
+            kinds.push_back({
+                { "name",     server_prefill_pass_kind_name(kind) },
+                { "samples",  samples },
+                { "fixed_us", f.cost.fixed_us },
+                { "row_us",   f.cost.row_us },
+                { "ready",    f.ready },
+            });
+        }
+        return json {
+            { "kinds",      kinds },
+            { "reserves",   prefill_timing.reserves_us },
+            { "reserve_us", prefill_timing.reserve_us() },
+            { "tier_mib",   prefill_tier_mib },
+        }.dump();
+    }
+
     // the decode of a planned prompt pass is over: its time is a sample of the kind it ran as (ok = it ran in one decode)
     void prefill_pass_done(bool ok) {
-        if (prefill_pass.t_start_us < 0) {
+        const auto & p = prefill_pass;
+        if (p.t_start_us < 0) {
             return;
         }
         if (ok) {
             llama_synchronize(ctx_tgt);
-            const int64_t us = ggml_time_us() - prefill_pass.t_start_us;
-            prefill_timing.add_pass(prefill_pass.kind, prefill_pass.rows, us, prefill_pass.tier_mib);
-            SRV_INF("prompt pass of %lld rows (%s, tier %lld MiB) took %.3f s: %s\n", (long long) prefill_pass.rows,
-                    server_prefill_pass_kind_name(prefill_pass.kind), (long long) prefill_pass.tier_mib, us/1e6,
-                    prefill_timing.describe(moe_hot_mib()).c_str());
+            const int64_t us = ggml_time_us() - p.t_start_us;
+            if (!p.media && !p.ced_end) {
+                {
+                    std::lock_guard<std::mutex> lock(prefill_timing_mutex);
+                    prefill_timing.add_pass(p.kind, p.rows, us, p.tier_mib);
+                    prefill_tier_mib = p.tier_mib;
+                }
+                SRV_INF("prompt pass of %lld rows (%s, tier %lld MiB) took %.3f s: %s\n", (long long) p.rows,
+                        server_prefill_pass_kind_name(p.kind), (long long) p.tier_mib, us/1e6,
+                        prefill_timing.describe(moe_hot_mib()).c_str());
+            }
+
+            llama_monitor_event ev = {};
+            ev.type   = LLAMA_MONITOR_EV_PASS;
+            ev.kind   = (uint8_t) p.kind;
+            ev.flags  = (uint16_t) (p.plan_kind | p.ws_used << 2 | p.media << 3 | p.ced_end << 4);
+            ev.t_us   = p.t_start_us;
+            ev.dur_us = us;
+            ev.n[0]   = (int32_t) p.rows;
+            ev.n[1]   = (int32_t) p.plan_rows;
+            ev.n[2]   = p.tier_rows;
+            ev.n[3]   = p.cpu_rows;
+            ev.x[0]   = p.plan_us;
+            ev.x[1]   = p.tier_mib;
+            ev.x[2]   = p.reserve_us;
+            llama_monitor_emit(ctx_tgt, &ev);
         }
         prefill_pass.t_start_us = -1;
     }
@@ -6739,13 +6802,16 @@ private:
             // the reservation of the prompt workspace for the pass, when it makes one, is a sample of its own (not a part
             // of the pass)
             uint32_t n_ubatch_prepared = 0;
+            int64_t  reserve_us        = 0;
             if (params_base.ubatch_auto) {
                 const uint32_t ub_req   = (uint32_t) bslots.size() * (uint32_t) max_per;
                 const uint32_t n_res    = llama_n_reserves(ctx_tgt);
                 const int64_t  t_res    = ggml_time_us();
                 n_ubatch_prepared = llama_ubatch_prepare(ctx_tgt, std::min<uint32_t>(ub_req, (uint32_t) n_batch_max), step_media);
                 if (n_ubatch_prepared > 0 && llama_n_reserves(ctx_tgt) != n_res) {
-                    prefill_timing.add_reserve(ggml_time_us() - t_res);
+                    reserve_us = ggml_time_us() - t_res;
+                    std::lock_guard<std::mutex> lock(prefill_timing_mutex);
+                    prefill_timing.add_reserve(reserve_us);
                 }
             }
             const int32_t per_slot_cap = n_ubatch_prepared > 0
@@ -6834,9 +6900,8 @@ private:
             // CED decoder (work that is not the pass)
             const int64_t pass_rows = server_prefill_pass_rows(is_dsv4_ced, (int32_t) bslots.size(), n_most, n_rows);
             const server_prefill_pass_kind pass_kind = server_prefill_pass_kind_of(pass_rows, step_media, pass_tier_rows, pass_cpu_rows);
-            if (!pass_ced && !step_media) {
-                prefill_pass = { ggml_time_us(), pass_rows, pass_kind, pass_tier_mib };
-            }
+            prefill_pass = { ggml_time_us(), pass_rows, pass_kind, pass_tier_mib, step_media, pass_ced,
+                             step.kind, step.rows, step.est_us, pass_tier_rows, pass_cpu_rows, prefill_ws_used, reserve_us };
             prefill_ws_used = prefill_ws_used || pass_kind != SERVER_PREFILL_PASS_TIER;
             return true;
         }
@@ -8403,6 +8468,10 @@ void server_context::terminate() {
 
 llama_context * server_context::get_llama_context() const {
     return impl->ctx_tgt;
+}
+
+std::string server_context::prefill_timing_json() {
+    return impl->prefill_timing_json();
 }
 
 bool server_context::with_llama_context(const std::function<void(llama_context *, uint64_t, bool)> & fn) {

@@ -5,6 +5,7 @@
 #include <cstdint>
 #include <functional>
 #include <memory>
+#include <string>
 
 struct common_params;
 
@@ -18,7 +19,10 @@ public:
     // runs fn on the context of the model, which cannot be destroyed meanwhile. false if there is none
     using with_ctx_fn = std::function<bool(const ctx_fn & fn)>;
 
-    server_monitor(const common_params & params, with_ctx_fn with_ctx);
+    // the prompt pass times of the planner (GET /api/prefill), JSON
+    using prefill_fn  = std::function<std::string()>;
+
+    server_monitor(const common_params & params, with_ctx_fn with_ctx, prefill_fn prefill);
     ~server_monitor();
 
     bool start();

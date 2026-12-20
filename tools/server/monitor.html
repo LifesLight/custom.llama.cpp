@@ -180,6 +180,10 @@ canvas { display: block; }
 .xs-tbl td:first-child i { display: inline-block; width: 8px; height: 8px; margin-right: 6px; }
 .xs-tbl tr.ref td { color: var(--dim); border-top: 1px solid var(--rule); }
 #xs-empty { color: var(--dim); padding: 20px; }
+#pl-bar { flex: 0 0 30px; display: flex; align-items: center; padding: 0 8px; background: var(--bg-alt); border-bottom: 1px solid var(--rule); font: 11px var(--mono); color: var(--dim); white-space: nowrap; overflow: hidden; }
+#pl-body { flex: 1; min-height: 0; overflow-y: auto; padding: 8px; display: flex; flex-direction: column; gap: 8px; }
+#pl-fits > .xs-card { flex: 1 1 300px; min-width: 0; }
+#pl-tbl td i { display: inline-block; width: 8px; height: 8px; margin-right: 6px; }
 </style>
 </head>
 <body>
@@ -188,7 +192,7 @@ canvas { display: block; }
   <span class="brand"><span id="conn-dot" class="dot"></span><span id="hdr-arch">llama monitor</span></span>
   <div id="hdr-metrics"></div>
   <div class="seg" title="Layout (1, 2, 3)" id="view-seg">
-    <button data-v="timeline">Timeline</button><button data-v="split">Split</button><button data-v="layers">Layers</button><button data-v="experts">Experts</button>
+    <button data-v="timeline">Timeline</button><button data-v="split">Split</button><button data-v="layers">Layers</button><button data-v="experts">Experts</button><button data-v="plan" title="5">Planner</button>
   </div>
   <button id="btn-insp" class="tbtn" title="I">Inspector</button>
   <button id="btn-clear" class="tbtn" title="Drop what this page holds">Clear</button>
@@ -273,6 +277,14 @@ canvas { display: block; }
         <div class="xs-card"><div class="xs-h"><span>Per layer</span></div><canvas id="xs-layer"></canvas></div>
       </div>
     </div>
+
+    <div id="p-plan" class="pane hidden" style="flex: 1 1 0">
+      <div id="pl-bar"><span id="pl-sum"></span></div>
+      <div id="pl-body">
+        <div class="xs-row" id="pl-fits"></div>
+        <div class="xs-card"><div class="xs-h"><span>Prompt passes since the page opened, the plan and what ran (on the timeline: the row "prefill plan", see Rows)</span></div><table class="xs-tbl" id="pl-tbl"></table></div>
+      </div>
+    </div>
   </div>
 
   <div id="insp-split" class="vsplit"></div>
@@ -298,7 +310,7 @@ canvas { display: block; }
     <tr><td>Double-click</td><td>zoom to a block; decode: its steps</td></tr>
     <tr><td>W S / A D</td><td>zoom / pan</td></tr>
     <tr><td>F L Space Z</td><td>all, live, hold, undo zoom</td></tr>
-    <tr><td>1 2 3 4 / I</td><td>layout / inspector</td></tr>
+    <tr><td>1 2 3 4 5 / I</td><td>layout / inspector</td></tr>
   </table>
 </div>
 
@@ -307,7 +319,7 @@ canvas { display: block; }
 // event types and kinds, see include/llama.h (llama_monitor_event); 99 is the server's, 100 the page's own
 const T = {
   UBATCH: 1, PREFILL: 2, WORKSPACE: 3, KV_GROW: 4, CED_DEC: 5,
-  MOE: 6, MEDIA: 7, STATE: 8, UPLOAD: 9, REQUEST: 10, HOT: 11, DRAFT: 12, SLOT: 13, OFF: 99, RUN: 100
+  MOE: 6, MEDIA: 7, STATE: 8, UPLOAD: 9, REQUEST: 10, HOT: 11, DRAFT: 12, SLOT: 13, PASS: 14, OFF: 99, RUN: 100
 };
 const TRIG = ["output needed", "state read (checkpoint/save)", "full-model batch"];
 const STK  = ["context checkpoint saved", "context checkpoint restored", "slot file saved", "slot file restored", "prompt cache saved"];
@@ -324,6 +336,7 @@ const esc = (s) => String(s).replace(/[&<>"]/g, (c) => ({ "&": "&amp;", "<": "&l
 // rows: the timeline lanes ("tracks") and the graphs below them, each can be resized and hidden
 const ROWS = [
   { key: "slots", name: "slots",      part: "tracks", h: 7,  color: "--c-slot" }, // h: of each slot
+  { key: "plan", name: "prefill plan", part: "tracks", h: 16, off: true }, // off: shown only when picked in Rows
   { key: "dec",  name: "decoder",     part: "tracks", h: 16, color: "--c-dec" },
   { key: "enc",  name: "encoder",     part: "tracks", h: 16, color: "--c-enc" },
   { key: "full", name: "full model",  part: "tracks", h: 16, color: "--c-full" },
@@ -345,7 +358,7 @@ try { CFG = Object.assign(CFG, JSON.parse(localStorage.getItem(STORE) || "{}"));
 const saveCfg = () => { try { localStorage.setItem(STORE, JSON.stringify(CFG)); } catch (e) {} };
 const rowCfg = (key) => CFG.rows[key] || (CFG.rows[key] = {});
 const rowH = (key) => rowCfg(key).h || ROW[key].h;
-const rowShown = (key) => !rowCfg(key).hidden;
+const rowShown = (key) => rowCfg(key).hidden === undefined ? !ROW[key].off : !rowCfg(key).hidden;
 
 const HEAT = ["#191b20", "#2b3d63", "#2c6f7c", "#6aa66a", "#d9cc63"].map((s) => [
   parseInt(s.slice(1, 3), 16), parseInt(s.slice(3, 5), 16), parseInt(s.slice(5, 7), 16)
@@ -373,7 +386,7 @@ const S = {
   now: 0, wall: null, mem: [], dropped: 0, tFirst: null,
   st: null,          // [graph start or -1, tokens, phase, kv used, kv mapped, suspended]
   ced: false, has: {}, lastG: null, lastUb: null, pendG: null, run: null, reqOpen: {}, nSlots: 0, slotIds: [],
-  acc: [], pendUb: [],
+  acc: [], pendUb: [], passes: [],
   heat: [], where: [], lstat: [], lkey: "", lyVer: 0, lyDrawn: "", runVer: 0,
   selLayer: -1, lyFilter: -1,
   view: "timeline", inspOpen: false, sel: null,
@@ -415,6 +428,7 @@ function laneOf(e) {
     case T.MEDIA:     return "img";
     case T.WORKSPACE: return "ws";
     case T.SLOT:      return "slots";
+    case T.PASS:      return "plan";
   }
   return null;
 }
@@ -428,8 +442,13 @@ function evSlot(e) {
   if (e.ty === T.MEDIA)  return e.fl || 0;
   return null;
 }
-const evColor = (e, key) => { const s = evSlot(e); return s !== null ? slotCol(s) : css(LANE_COLOR[key] || "--dim"); };
+const evColor = (e, key) => { if (e.ty === T.PASS) return css(PK_COL[e.k] || "--dim"); const s = evSlot(e); return s !== null ? slotCol(s) : css(LANE_COLOR[key] || "--dim"); };
 const REJ_SHADE = "rgba(15, 16, 19, 0.5)"; // over the rejected drafts of a decode step
+// the prompt pass kinds of the planner (notes/planner-v2.md), as server_prefill_pass_kind
+const PK = ["STREAM", "CPU", "TIER"];
+const PK_COL = ["--p-gpu", "--p-cpu", "--gpu"];
+const passPlanned = (e) => e.fl & 3;
+const passWhyNot = (e) => (e.fl & 8) ? "media" : (e.fl & 16) ? "ends a CED prompt (runs the decoder)" : "";
 const markColor = (e) => css(e.k === 1 || e.k === 3 ? "--mark-rest" : "--mark-save");
 // a mark is where the state was saved or is back: the end of the event (a DS4.1 save runs the decoder rows still
 // owed first, which can take seconds)
@@ -557,6 +576,9 @@ function onEvent(e) {
     }
     case T.PREFILL:
       return;
+    case T.PASS:
+      S.passes.push(e);
+      break;
   }
   S.ev.push(e);
   const key = laneOf(e);
@@ -612,7 +634,7 @@ function trim() {
 
 function clearData() {
   S.ev = []; S.gr = []; S.hot = []; S.marks = []; S.kv = []; S.kvSlot = {}; S.reqs = []; S.sel = null; S.has = {}; S.lastG = null; S.lastUb = null; S.run = null; S.reqOpen = {}; S.nSlots = 0; S.slotIds = [];
-  S.liveU1 = 0; S.pendUb = []; S.acc = []; S.tFirst = null; S.playheadT = null; S.zoomStack = []; S.dataVer++; S.lyVer++;
+  S.liveU1 = 0; S.pendUb = []; S.acc = []; S.passes = []; S.tFirst = null; S.playheadT = null; S.zoomStack = []; S.dataVer++; S.lyVer++;
   $("btn-zback").disabled = true;
 }
 
@@ -1056,6 +1078,10 @@ function labelOf(e, short) {
       return short ? `${q.n[2]} tok` : `${q.n[2]} tok` + (tps ? ` · ${tps.toFixed(1)} tok/s` : "");
     }
     case T.WORKSPACE: return `${e.k ? "prefill" : "decode"} ${e.n[0]}`;
+    case T.PASS: {
+      const pk = passPlanned(e), kn = pk !== e.k ? `${PK[pk]}→${PK[e.k]}` : PK[e.k];
+      return short ? `${PK[e.k][0]} ${e.n[0]}` : `${kn} ${e.n[0]} · ` + (e.x[0] > 0 ? `${fmtMs(e.x[0] / 1000)} planned` : "not priced");
+    }
   }
   return "";
 }
@@ -1474,6 +1500,10 @@ function drawTracks(W, tk, w, evs) {
               }
             }
           }
+        }
+        if (e.ty === T.PASS && e.x[0] > 0) { // where the plan expected the pass to end
+          g.fillStyle = css("--fg");
+          g.fillRect(Math.round(tk.xOfT(e.t + e.x[0] / 1000)) - 1, by0, 2, bh);
         }
         // the experts of the graph: layers computed on the CPU, layers uploaded to the GPU
         if (e.ty === T.UBATCH && e.g && e.g.cpuL + e.g.gpuL > 0) {
@@ -1923,6 +1953,7 @@ function blockTitle(e, parentRun) {
     case T.KV_GROW:   return e.k ? "KV cells unmapped" : "KV cells mapped";
     case T.MEDIA:     return (["Image", "Video", "Audio"][e.k] || "Media") + " encoded";
     case T.SLOT:      return `Slot ${e.fl} · ` + (e.k ? "decode" : "prompt");
+    case T.PASS:      return "Prompt pass";
   }
   return "Event";
 }
@@ -1935,6 +1966,9 @@ function inspectEvent(e, parentRun = null) {
   const rows = [["at", clock(e.t, 2)], ["took", fmtMs(d)]];
 
   switch (e.ty) {
+    case T.PASS:
+      rows.push(...passLines(e));
+      break;
     case T.UBATCH: {
       const pad = e.x[2] || 0;
       const slots = ubSlots(e);
@@ -2271,6 +2305,20 @@ function hitTrack(x, y) {
   return null;
 }
 
+// a prompt pass: the plan's step, what ran, the limits it ran with
+function passLines(e) {
+  const pk = passPlanned(e), why = passWhyNot(e);
+  const rows = [
+    ["planned", `${PK[pk]} ${e.n[1]} rows · ` + (e.x[0] > 0 ? fmtMs(e.x[0] / 1000) : "not priced")],
+    ["ran", `${PK[e.k]} ${e.n[0]} rows · ${fmtMs(dur(e))}`],
+    ["tier", (e.n[2] > 0 ? `${e.n[2]} rows, ${e.x[1]} MiB` : "none") + ((e.fl & 4) ? " · not trusted (ws_used)" : "")],
+    ["CPU path", `${e.n[3]} rows`],
+  ];
+  if (e.x[2] > 0) rows.push(["reservation", fmtMs(e.x[2] / 1000)]);
+  if (why) rows.push(["not a sample", why]);
+  return rows;
+}
+
 function formatBlockTip(e, parentRun) {
   const d = dur(e);
   let head = blockTitle(e, parentRun);
@@ -2306,6 +2354,9 @@ function formatBlockTip(e, parentRun) {
     lines.push(`batch ${e.n[0]} tok`);
   } else if (e.ty === T.KV_GROW) {
     lines.push(`${e.n[0]} → ${e.n[1]} cells`);
+  } else if (e.ty === T.PASS) {
+    head += ` · ${PK[e.k]} ${e.n[0]} rows`;
+    lines.push(...passLines(e).map(([k, v]) => `${k}: ${v}`));
   } else if (e.ty === T.SLOT) {
     head += e.k ? ` · ${e.n[1]} tok generated` : ` · prompt ${e.n[2]} tok` + (e.n[3] > 0 ? `, ${e.n[2] - e.n[3]} new` : "");
     lines.push((e.k ? `${e.n[0]} tok in ${e.parts || 1} batches` : `${e.n[0]} tok processed in ${e.parts || 1} batches`) +
@@ -3042,18 +3093,98 @@ for (const b of $("xs-phase").children) b.onclick = () => { XS.phase = +b.datase
 for (const b of $("xs-form").children) b.onclick = () => { XS.form = b.dataset.f; dirty = true; };
 $("xs-reset").onclick = () => { fetch("/api/experts/reset", { method: "POST" }).finally(xsPoll); };
 document.addEventListener("visibilitychange", () => { if (!document.hidden && S.view === "experts") xsPoll(); });
+document.addEventListener("visibilitychange", () => { if (!document.hidden && S.view === "plan") plPoll(); });
 
 // ---- Toolbar & View Controls ----
+// ---- Planner: the prompt pass times the prefill planner learned (GET /api/prefill, notes/planner-v2.md) ----
+const PL = { d: null, timer: 0, drawn: "" };
+function plPoll() {
+  clearTimeout(PL.timer);
+  if (S.view !== "plan" || document.hidden) return;
+  fetch("/api/prefill").then((r) => r.json()).then((d) => { PL.d = d; dirty = true; })
+    .catch(() => {}).finally(() => { PL.timer = setTimeout(plPoll, 2000); });
+}
+
+// the samples of a kind (rows, s) with the fit line, dashed while it is not ready
+function drawPlanFit(c, k, tierMib) {
+  const w = c.parentElement.clientWidth - 16, h = 170, g = sizeCanvas(c, w, h);
+  c.style.width = w + "px";
+  g.clearRect(0, 0, w, h);
+  g.font = `10px ${css("--mono")}`;
+  if (!k.samples.length) {
+    g.fillStyle = css("--dim"); g.textAlign = "center"; g.textBaseline = "middle";
+    g.fillText("no passes of this kind yet", w / 2, h / 2);
+    return;
+  }
+  const P = { x0: 60, x1: w - 8, y0: 6, y1: h - 18 };
+  const xMax = Math.max(1, ...k.samples.map((s) => s[0])) * 1.05;
+  const yMax = Math.max(1e-3, ...k.samples.map((s) => s[1] / 1e6), (k.fixed_us + k.row_us * xMax) / 1e6) * 1.1;
+  const X = (r) => P.x0 + r / xMax * (P.x1 - P.x0), Y = (sec) => P.y1 - sec / yMax * (P.y1 - P.y0);
+  g.textBaseline = "middle"; g.textAlign = "right";
+  for (const f of [0, 0.25, 0.5, 0.75, 1]) {
+    const y = Y(f * yMax);
+    g.fillStyle = css("--rule"); g.fillRect(P.x0, Math.round(y), P.x1 - P.x0, 1);
+    g.fillStyle = css("--dim"); g.fillText(fmtMs(f * yMax * 1000), P.x0 - 4, y);
+  }
+  g.textAlign = "center"; g.textBaseline = "top";
+  for (const f of [0, 0.25, 0.5, 0.75, 1]) { g.textAlign = f < 1 ? "center" : "right"; g.fillText(fmtTok(f * xMax), X(f * xMax), P.y1 + 4); }
+  // the price of a pass of x rows
+  g.strokeStyle = css("--fg"); g.setLineDash(k.ready ? [] : [4, 4]); g.beginPath();
+  g.moveTo(X(0), Y(k.fixed_us / 1e6)); g.lineTo(X(xMax), Y((k.fixed_us + k.row_us * xMax) / 1e6)); g.stroke(); g.setLineDash([]);
+  const col = css(PK_COL[PK.indexOf(k.name)]);
+  for (const s of k.samples) {
+    // TIER: the samples of another tier size are only used when the near ones do not make a ready fit
+    g.globalAlpha = k.name !== "TIER" || 4 * Math.abs(s[2] - tierMib) <= tierMib ? 1 : 0.35;
+    g.fillStyle = col; g.beginPath(); g.arc(X(s[0]), Y(s[1] / 1e6), 3, 0, 2 * Math.PI); g.fill();
+  }
+  g.globalAlpha = 1;
+}
+
+function drawPlan() {
+  const d = PL.d, n = S.passes.length;
+  const key = [d ? JSON.stringify(d).length : -1, d ? d.reserves.length + ":" + d.reserve_us : "", n, $("pl-body").clientWidth].join();
+  if (key === PL.drawn) return;
+  PL.drawn = key;
+  if (!d) { setText($("pl-sum"), "No prompt pass times yet."); return; }
+  const stream = d.kinds[0];
+  setText($("pl-sum"), `R (a reservation of the prompt workspace) ${fmtMs(d.reserve_us / 1000)}, median of ${d.reserves.length}` +
+    ` · tier ${d.tier_mib} MiB at the last pass · ` +
+    (stream.ready ? "a kind that is not ready is priced like STREAM" : "nothing is priced until STREAM is ready: plans take the fewest STREAM, then CPU, then TIER passes"));
+  const box = $("pl-fits");
+  if (box.children.length !== d.kinds.length) {
+    box.innerHTML = d.kinds.map((k) => `<div class="xs-card"><div class="xs-h"></div><canvas></canvas></div>`).join("");
+  }
+  d.kinds.forEach((k, i) => {
+    const card = box.children[i];
+    setText(card.firstChild, `${k.name} · ` + (k.samples.length ? `${fmtMs(k.fixed_us / 1000)} + ${(k.row_us / 1000).toFixed(2)} ms/row · ` : "") +
+      `${k.samples.length} samples` + (k.ready ? "" : " · not ready"));
+    drawPlanFit(card.lastChild, k, d.tier_mib);
+  });
+
+  // the passes, the latest first
+  let html = `<tr><th>at</th><th>planned</th><th>rows</th><th>est</th><th>ran</th><th>rows</th><th>took</th><th>tier rows</th><th>MiB</th><th>CPU rows</th><th>ws_used</th><th>reservation</th><th></th></tr>`;
+  for (const e of S.passes.slice(-60).reverse()) {
+    const pk = passPlanned(e);
+    html += `<tr><td>${clock(e.t, 1)}</td><td>${PK[pk]}</td><td>${e.n[1]}</td><td>${e.x[0] > 0 ? fmtMs(e.x[0] / 1000) : "-"}</td>` +
+      `<td><i style="background:${css(PK_COL[e.k])}"></i>${PK[e.k]}</td><td>${e.n[0]}</td><td>${fmtMs(dur(e))}</td>` +
+      `<td>${e.n[2]}</td><td>${e.x[1]}</td><td>${e.n[3]}</td><td>${(e.fl & 4) ? "yes" : "no"}</td><td>${e.x[2] > 0 ? fmtMs(e.x[2] / 1000) : ""}</td>` +
+      `<td>${esc(passWhyNot(e) ? "not a sample: " + passWhyNot(e) : "")}</td></tr>`;
+  }
+  $("pl-tbl").innerHTML = html;
+}
+
 function updateHash() {
   history.replaceState(null, "", location.search + "#" + S.view + ((S.view === "split" || S.view === "layers") && S.selLayer >= 0 ? "/" + S.selLayer : ""));
 }
 function setView(v) {
   S.view = v;
   for (const b of $("view-seg").children) b.classList.toggle("on", b.dataset.v === v);
-  $("p-timeline").classList.toggle("hidden", v === "layers" || v === "experts");
-  $("p-layers").classList.toggle("hidden", v === "timeline" || v === "experts");
+  $("p-timeline").classList.toggle("hidden", v === "layers" || v === "experts" || v === "plan");
+  $("p-layers").classList.toggle("hidden", v === "timeline" || v === "experts" || v === "plan");
   $("p-experts").classList.toggle("hidden", v !== "experts");
+  $("p-plan").classList.toggle("hidden", v !== "plan");
   if (v === "experts") xsPoll();
+  if (v === "plan") plPoll();
   $("main-split").style.display = v === "split" ? "block" : "none";
   if (v === "timeline") $("p-timeline").style.flex = "1 1 0";
   else if (v === "layers") $("p-layers").style.flex = "1 1 0";
@@ -3107,7 +3238,7 @@ function togglePop(id) {
 
 for (const b of $("view-seg").children) b.onclick = () => setView(b.dataset.v);
 $("btn-insp").onclick = () => {
-  if (S.view === "layers" || S.view === "experts") setView("split");
+  if (S.view === "layers" || S.view === "experts" || S.view === "plan") setView("split");
   setInspectorOpen(!S.inspOpen);
 };
 $("insp-close").onclick = () => setInspectorOpen(false);
@@ -3168,11 +3299,12 @@ window.addEventListener("keydown", (e) => {
   else if (k === "l") setMode("follow");
   else if (k === " ") { e.preventDefault(); setMode(S.mode === "hold" ? "follow" : "hold"); }
   else if (k === "z" || k === "backspace") popZoom();
-  else if (k === "i") { if (S.view === "layers" || S.view === "experts") setView("split"); setInspectorOpen(!S.inspOpen); }
+  else if (k === "i") { if (S.view === "layers" || S.view === "experts" || S.view === "plan") setView("split"); setInspectorOpen(!S.inspOpen); }
   else if (k === "1") setView("timeline");
   else if (k === "2") setView("split");
   else if (k === "3") setView("layers");
   else if (k === "4") setView("experts");
+  else if (k === "5") setView("plan");
   else if (k === "?") togglePop("help-pop");
   else if (k === "escape") {
     $("help-pop").style.display = "none";
@@ -3195,6 +3327,7 @@ function frame() {
     if (S.view === "timeline" || S.view === "split") drawTimeline();
     if (S.view === "layers" || S.view === "split") drawLayers();
     if (S.view === "experts") drawExperts();
+    if (S.view === "plan") drawPlan();
   }
   requestAnimationFrame(frame);
 }
@@ -3215,7 +3348,7 @@ function fetchLayout() {
   }).catch(() => {});
 }
 
-const hash = location.hash.match(/^#(timeline|split|layers|experts)(?:\/(\d+))?/);
+const hash = location.hash.match(/^#(timeline|split|layers|experts|plan)(?:\/(\d+))?/);
 if (hash && hash[2]) S.selLayer = +hash[2];
 applyCfg();
 setView(hash ? hash[1] : "timeline");

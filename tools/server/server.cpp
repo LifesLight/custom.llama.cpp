@@ -937,6 +937,8 @@ static int server_run_instance(common_params & params, server_role & role, commo
     if (params.monitor_port > 0) {
         live_monitor = std::make_unique<server_monitor>(params, [&ctx_server](const server_monitor::ctx_fn & fn) {
             return ctx_server.with_llama_context(fn);
+        }, [&ctx_server]() {
+            return ctx_server.prefill_timing_json();
         });
         if (!live_monitor->start()) {
             live_monitor.reset();

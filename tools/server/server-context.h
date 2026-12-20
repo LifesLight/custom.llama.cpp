@@ -88,6 +88,9 @@ struct server_context {
     // the contexts, suspended: the GPU is released (--can-suspend). false if there is no context
     bool with_llama_context(const std::function<void(llama_context * ctx, uint64_t generation, bool suspended)> & fn);
 
+    // the prompt pass times the planner learned (JSON), for the monitor; any thread
+    std::string prefill_timing_json();
+
     // get a new response reader, used by CLI application
     server_response_reader get_response_reader();
 

@@ -78,6 +78,7 @@ struct server_monitor::impl {
 
     common_params params;
     with_ctx_fn   with_ctx;
+    server_monitor::prefill_fn prefill;
 
     httplib::Server svr;
     std::thread     t_listen, t_tick;
@@ -645,6 +646,9 @@ struct server_monitor::impl {
             res.set_content(experts_json(std::strtoull(req.get_param_value("since").c_str(), nullptr, 10),
                     (uint32_t) atoi(req.get_param_value("epoch").c_str())), "application/json");
         });
+        svr.Get("/api/prefill", [this](const httplib::Request &, httplib::Response & res) {
+            res.set_content(prefill(), "application/json");
+        });
         svr.Post("/api/experts/reset", [this](const httplib::Request &, httplib::Response & res) {
             {
                 std::lock_guard<std::mutex> lk(xmtx);
@@ -692,9 +696,10 @@ struct server_monitor::impl {
     }
 };
 
-server_monitor::server_monitor(const common_params & params, with_ctx_fn with_ctx) : pimpl(new impl) {
+server_monitor::server_monitor(const common_params & params, with_ctx_fn with_ctx, prefill_fn prefill) : pimpl(new impl) {
     pimpl->params   = params;
     pimpl->with_ctx = std::move(with_ctx);
+    pimpl->prefill  = std::move(prefill);
 }
 
 server_monitor::~server_monitor() {
