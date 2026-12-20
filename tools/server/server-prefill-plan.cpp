@@ -1785,6 +1785,7 @@ static server_prefill_plan solve_with_sys_ckpts(
                 def_lens[idx] = std::max<int32_t>(0, end_w[idx] - flushed_at[idx]);
                 c_ends[idx]   = views[idx].cells_at(end_w[idx]);
             }
+            st.n_tokens_per.push_back(oracle.ced_tail_cap > 0 ? std::min(def_lens[idx], oracle.ced_tail_cap) : def_lens[idx]);
         }
         server_prefill_cost c = eval_decoder_flush_cost(def_lens, c_ends, oracle, any_ced_ck, ws_used);
         st.dec_us = c.est_us;
@@ -2088,6 +2089,7 @@ static server_prefill_plan solve_input(const server_prefill_plan_input & input, 
                         ld_flushed[li] = ld_ck_w[li];
                         cluster_deferred[leader_cluster_idx[li]] = L_cut - leader_descs[li].first_user_pos;
                     }
+                    ck.n_tokens_per.push_back(oracle.ced_tail_cap > 0 ? std::min(defs[li], oracle.ced_tail_cap) : defs[li]);
                     cluster_ckpted[leader_cluster_idx[li]] = true;
                 }
                 plan_d.steps.push_back(std::move(ck));

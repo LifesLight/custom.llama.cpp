@@ -3142,8 +3142,10 @@ function drawPlanFit(c, k, tierMib) {
   g.globalAlpha = 1;
 }
 
-// a run (the prompts planned together): the passes as they ran (offset, time, kind, planned kind, rows, planned rows,
-// planned us, reservation us, flags) and the greedy plan's steps (type, kind, rows, est us, decoder us, prompts)
+// a run (the prompts planned together): its prompts (slot, tokens to compute, cached, media tokens and SWA replay rows
+// among those to compute), the passes as they ran (offset, time, kind, planned kind, rows, planned rows, planned us,
+// reservation us, flags, tier rows, tier MiB, CPU rows, [slot, tokens]...) and the steps of its plans (type, kind, rows,
+// est us, decoder us, [slot, tokens]...)
 const runEnd = (r) => Math.max(0, ...r.passes.map((p) => p[0] + p[1]));
 const runTok = (r) => r.prompts.reduce((a, p) => a + p[1], 0);
 const runAt = (r) => new Date(PL.t - r.age_us / 1000).toLocaleTimeString();
@@ -3151,38 +3153,95 @@ const runKind = (k) => k === 3 ? "ckpt" : PK[k];               // 3: a checkpoin
 const runCol = (k) => css(k === 3 ? "--dim" : PK_COL[k]);
 const estMs = (r, p) => r.priced ? fmtMs(p.est_us / 1000) : "-";
 
-// the run on two lanes of one time axis: what ran (filled: the time it took, outlined: the estimate when it ran) and
-// the greedy plan (its estimates back to back; grey: a checkpoint's decoder)
+// the run as two timelines of its prompts on one time axis, like the slots of the timeline: the greedy plan (its
+// estimates back to back) and what ran, with the estimate of each pass from where it started on the est lane. a pass is
+// a cell on each of its prompts, its rows filled and its padding hatched; grey: a CED decoder
 function drawPlanRun(c, r) {
-  const w = c.parentElement.clientWidth - 16, L = 20, h = 2 * L + 30, g = sizeCanvas(c, w, h);
+  const n = r.prompts.length, RH = 13, GW = 118, HH = 16, ES = 10;
+  const w = c.parentElement.clientWidth - 16, yG = HH, yE = yG + n * RH + 6 + HH, yR = yE + ES;
+  const h = yR + n * RH + 16, g = sizeCanvas(c, w, h);
   c.style.width = w + "px";
   g.clearRect(0, 0, w, h);
   g.font = `10px ${css("--mono")}`;
-  const greedy = r.greedy.steps.filter((st) => st[3] + st[4] > 0);
-  const tMax = Math.max(1, ...r.passes.map((p) => p[0] + Math.max(p[1], p[6])), greedy.reduce((a, st) => a + st[3] + st[4], 0)) * 1.02;
-  const x0 = 50, X = (us) => x0 + us / tMax * (w - 8 - x0), y0 = 4, y1 = y0 + L + 6;
-  const block = (t, d, y, col, label) => {
-    const xa = X(t), bw = Math.max(1, X(t + d) - xa - 1);
-    g.fillStyle = col; g.fillRect(xa, y, bw, L - 4);
-    if (g.measureText(label).width + 6 < bw) { g.fillStyle = css("--bg"); g.fillText(label, xa + 3, y + (L - 4) / 2); }
-  };
   g.textBaseline = "middle"; g.textAlign = "left";
-  g.fillStyle = css("--dim"); g.fillText("ran", 0, y0 + L / 2 - 2); g.fillText("greedy", 0, y1 + L / 2 - 2);
-  for (const p of r.passes) {
-    block(p[0], p[1], y0, runCol(p[2]), p[2] === 3 ? "ckpt" : `${PK[p[2]][0]} ${p[4]}`);
-    if (p[6] > 0) { g.strokeStyle = css("--fg-hi"); g.strokeRect(X(p[0]) + 0.5, y0 - 1.5, Math.max(1, X(p[0] + p[6]) - X(p[0]) - 1), L - 1); }
-  }
-  let t = 0;
-  for (const st of greedy) {
-    block(t, st[3] + st[4], y1, st[0] === 0 ? css(PK_COL[st[1]]) : css("--dim"), st[0] === 0 ? `${PK[st[1]][0]} ${st[2]}` : "ckpt");
-    t += st[3] + st[4];
-  }
-  if (!r.priced) { g.fillStyle = css("--dim"); g.fillText("not priced", x0, y1 + L / 2 - 2); }
-  g.textBaseline = "top";
+  const steps = r.greedy.steps.filter((st) => st[3] + st[4] > 0);
+  const gEnd = steps.reduce((a, st) => a + st[3] + st[4], 0);
+  const tMax = Math.max(1, runEnd(r), ...r.passes.map((p) => p[0] + p[6]), r.priced ? gEnd : 0) * 1.01;
+  const X = (us) => GW + us / tMax * (w - 4 - GW);
+  const row = new Map(r.prompts.map((p, i) => [p[0], i]));
   for (const f of [0, 0.25, 0.5, 0.75, 1]) {
+    g.fillStyle = css("--rule"); g.fillRect(Math.round(X(f * tMax)), yG, 1, yR + n * RH - yG);
     g.textAlign = f === 0 ? "left" : f < 1 ? "center" : "right";
-    g.fillStyle = css("--dim"); g.fillText(fmtMs(f * tMax / 1000), X(f * tMax), y1 + L + 6);
+    g.fillStyle = css("--dim"); g.fillText(fmtMs(f * tMax / 1000), X(f * tMax), h - 7);
   }
+  g.textAlign = "left";
+  const most = (sl) => Math.max(1, ...sl.map((x) => x[1]));
+  const label = (sl) => (sl.length > 1 ? `${sl.length}×` : "") + most(sl);  // a pass: its prompts × the rows of each
+  const decRows = (sl) => sl.reduce((a, x) => a + x[1], 0);                   // a decoder: its rows (no padding)
+  // the cells of a pass of t..t+d on its prompts (sl: [slot, tokens]); pad: the rows of each prompt in it (0: no padding)
+  const cells = (y0, t, d, sl, col, pad, txt) => {
+    const xa = X(t), bw = Math.max(1, X(t + d) - xa - 1);
+    let ly = -1, lt = -1; // the label goes on the prompt with the most rows (no padding there)
+    for (const [sid, tok] of sl) {
+      const i = row.get(sid);
+      if (i === undefined) continue;
+      const y = y0 + i * RH, hh = RH - 2, hr = pad > tok ? Math.max(2, hh * tok / pad) : hh;
+      g.fillStyle = col; g.fillRect(xa, y, bw, hr);
+      if (hr < hh) { g.fillStyle = getPadStripe(g, col); g.fillRect(xa, y + hr, bw, hh - hr); }
+      if (tok > lt) { lt = tok; ly = y; }
+    }
+    if (ly >= 0 && g.measureText(txt).width + 6 < bw) { g.fillStyle = css("--bg"); g.fillText(txt, xa + 3, ly + (RH - 2) / 2); }
+  };
+  // the prompts: slot, cached + to compute (img: media among them, rp: SWA replay)
+  for (const y0 of [yG, yR]) {
+    r.prompts.forEach((p, i) => {
+      g.fillStyle = css("--fg"); g.fillText(`s${p[0]}`, 0, y0 + i * RH + (RH - 2) / 2);
+      g.fillStyle = css("--dim");
+      g.fillText(`${fmtTok(p[2])}+${fmtTok(p[1])}${p[3] ? " img" : ""}${p[4] ? " rp" : ""}`, 26, y0 + i * RH + (RH - 2) / 2);
+    });
+  }
+  g.fillStyle = css("--fg-hi");
+  g.fillText("greedy", 0, yG - HH / 2);
+  g.fillText("ran", 0, yE - HH / 2);
+  g.fillStyle = css("--dim"); g.fillText("est", 26, yE + ES / 2 - 1);
+
+  // greedy: a pass ends the prompts that are done after it, the decoder of those runs after it (in the same decode)
+  if (!r.priced) g.fillText("not priced", GW, yG + (RH - 2) / 2);
+  else {
+    const done = new Map();
+    let t = 0;
+    for (const st of steps) {
+      const sl = st[5];
+      if (st[0] === 0) {
+        const k = sl.length, pad = st[2] >= k * most(sl) ? most(sl) : 0;
+        cells(yG, t, st[3], sl, css(PK_COL[st[1]]), pad, `${PK[st[1]][0]} ${label(sl)}`);
+        const ends = [];
+        for (const [sid, tok] of sl) {
+          done.set(sid, (done.get(sid) || 0) + tok);
+          const p = r.prompts[row.get(sid)];
+          if (p && done.get(sid) >= p[1]) ends.push([sid, 1]);
+        }
+        if (st[4] > 0) cells(yG, t + st[3], st[4], ends.length ? ends : sl, css("--dim"), 0, "dec");
+      } else {
+        cells(yG, t, st[4], sl, css("--dim"), 0, `dec ${decRows(sl)}`);
+      }
+      t += st[3] + st[4];
+    }
+  }
+
+  // ran: when and how long; on the est lane the estimate from where it started (alternating, so they do not touch)
+  r.passes.forEach((p, i) => {
+    const sl = p[12] || [];
+    if (p[2] === 3) cells(yR, p[0], p[1], sl, css("--dim"), 0, `dec ${decRows(sl)}`);
+    else {
+      const k = sl.length, pad = k && p[4] >= k * most(sl) ? most(sl) : 0;
+      cells(yR, p[0], p[1], sl, css(PK_COL[p[2]]), pad, `${PK[p[2]][0]} ${label(sl)}${(p[8] & 16) ? " +dec" : ""}`);
+    }
+    if (p[6] > 0) {
+      const xa = X(p[0]), xb = X(p[0] + p[6]), y = yE + (i % 2) * 4;
+      g.fillStyle = runCol(p[3]); g.fillRect(xa, y, Math.max(1, xb - xa - 1), 3);
+    }
+  });
 }
 
 function drawPlan() {
@@ -3219,11 +3278,13 @@ function drawPlan() {
     ` (${r.plan.n_res} reservations) · greedy ${estMs(r, r.greedy)} (${r.greedy.n_res}) · ran ${fmtMs(runEnd(r) / 1000)}` +
     (r.prompts.length > r.n_first ? ` · plans: the first ${r.n_first} prompts` : ""));
   drawPlanRun($("pl-run").querySelector("canvas"), r);
-  html = `<tr><th>at</th><th>planned</th><th>rows</th><th>est</th><th>ran</th><th>rows</th><th>took</th><th>reservation</th><th></th></tr>`;
+  html = `<tr><th>at</th><th>planned</th><th>rows</th><th>est</th><th>ran</th><th>rows</th><th>took</th><th>tier rows</th><th>MiB</th>` +
+    `<th>CPU rows</th><th>ws_used</th><th>reservation</th><th></th></tr>`;
   for (const p of r.passes) {
     const e = { fl: p[8] };
     html += `<tr><td>+${fmtMs(p[0] / 1000)}</td><td>${runKind(p[3])}</td><td>${p[3] === 3 ? "" : p[5]}</td><td>${p[6] > 0 ? fmtMs(p[6] / 1000) : "-"}</td>` +
       `<td><i style="background:${runCol(p[2])}"></i>${runKind(p[2])}</td><td>${p[2] === 3 ? "" : p[4]}</td><td>${fmtMs(p[1] / 1000)}</td>` +
+      (p[2] === 3 ? "<td></td><td></td><td></td><td></td>" : `<td>${p[9]}</td><td>${p[10]}</td><td>${p[11]}</td><td>${(p[8] & 4) ? "yes" : "no"}</td>`) +
       `<td>${p[7] > 0 ? fmtMs(p[7] / 1000) : ""}</td><td>${esc([(e.fl & 16) ? "decoder" : "", (e.fl & 8) ? "media" : "", passWhyNot(e) ? "no sample" : ""].filter(Boolean).join(" · "))}</td></tr>`;
   }
   $("pl-tbl").innerHTML = html;

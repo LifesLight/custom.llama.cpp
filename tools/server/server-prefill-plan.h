@@ -175,7 +175,7 @@ struct server_prefill_step {
     // For BATCH and CED_FLUSH_CKPT: active slot_idx values in ascending slot order.
     // For DEDUP_COPY: target follower slot_idx values.
     std::vector<int32_t> slot_idxs;
-    std::vector<int32_t> n_tokens_per;
+    std::vector<int32_t> n_tokens_per; // BATCH: the tokens of each slot; CED_FLUSH_CKPT: the decoder rows it flushes (ced_tail_cap)
 
     int32_t target_ubatch = 0;
     int32_t n_batch_cap   = 0;
