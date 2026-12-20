@@ -332,7 +332,7 @@ static void test_brute_force_small_cases() {
         const int64_t bf = brute_force_min_batch_passes(in, oracle_nl);
         const auto plan = server_prefill_plan_solve(in, oracle_nl);
         verify_plan_invariants(in, plan, oracle_nl);
-        CHECK_COND(plan.cost.total_passes == bf);
+        CHECK_COND(plan.cost.total_passes() == bf);
     }
 
     // 2. Cell-bucket cliff oracle: at cells > 4096, k=2 enc_ub drops from 16 to 8.
@@ -353,7 +353,7 @@ static void test_brute_force_small_cases() {
         const int64_t bf = brute_force_min_batch_passes(in, oracle_cliff);
         const auto plan = server_prefill_plan_solve(in, oracle_cliff);
         verify_plan_invariants(in, plan, oracle_cliff);
-        CHECK_COND(plan.cost.total_passes == bf);
+        CHECK_COND(plan.cost.total_passes() == bf);
     }
 
     // 3. Fused SWA replay + new tokens (replay doesn't increase cells_end past cached).
@@ -375,7 +375,7 @@ static void test_brute_force_small_cases() {
         const int64_t bf = brute_force_min_batch_passes(in, oracle_rp);
         const auto plan = server_prefill_plan_solve(in, oracle_rp);
         verify_plan_invariants(in, plan, oracle_rp);
-        CHECK_COND(plan.cost.total_passes == bf);
+        CHECK_COND(plan.cost.total_passes() == bf);
     }
 
     // 4. Mixed causal + non-causal media spans.
@@ -392,7 +392,7 @@ static void test_brute_force_small_cases() {
         const int64_t bf = brute_force_min_batch_passes(in, oracle_nl);
         const auto plan = server_prefill_plan_solve(in, oracle_nl);
         verify_plan_invariants(in, plan, oracle_nl);
-        CHECK_COND(plan.cost.total_passes == bf);
+        CHECK_COND(plan.cost.total_passes() == bf);
     }
 
     // 5. Exhaustive check on asymmetrical K=4 with oracle capacity drop-off.
@@ -409,7 +409,7 @@ static void test_brute_force_small_cases() {
         const int64_t bf = brute_force_min_batch_passes(in, oracle_k4);
         const auto plan = server_prefill_plan_solve(in, oracle_k4);
         verify_plan_invariants(in, plan, oracle_k4);
-        CHECK_COND(plan.cost.total_passes == bf);
+        CHECK_COND(plan.cost.total_passes() == bf);
     }
     std::printf("  [PASS] brute-force optimality tests\n");
 }
@@ -443,9 +443,9 @@ static void test_dsv41_planner_features() {
         in_nd.shared_prefix.clear();
         const auto plan_nd = server_prefill_plan_solve(in_nd, oracle_ds41);
         CHECK_COND(plan.cost.total_real_tokens < plan_nd.cost.total_real_tokens);
-        CHECK_COND(plan.cost.total_passes < plan_nd.cost.total_passes);
+        CHECK_COND(plan.cost.total_passes() < plan_nd.cost.total_passes());
         // 3 enc (leader 24000) + 1 enc (4*500) + ceil(24500 / 1024)=24 dec = 28 passes vs 12+24=36 without dedup.
-        CHECK_COND(plan.cost.total_passes == 28);
+        CHECK_COND(plan.cost.total_passes() == 28);
     }
 
     // B. Short shared prefix that fits alongside new tokens in ONE single ubatch: dedup MUST skip if it adds a pass!
@@ -462,7 +462,7 @@ static void test_dsv41_planner_features() {
         // Both fit in ONE combined 2400-token batch (1 enc + 1 dec = 2 passes),
         // whereas dedup would need leader(800 -> copy -> 2*400 = 2 enc passes + dec = 3 passes)!
         CHECK_COND(!plan.used_dedup);
-        CHECK_COND(plan.cost.total_passes == 2);
+        CHECK_COND(plan.cost.total_passes() == 2);
     }
 
     // C. Multi-turn continuation dedup: leader already cached 24000 tokens, follower starts at 0.
@@ -522,7 +522,7 @@ static void test_dsv41_planner_features() {
         const auto p = server_prefill_plan_solve(in, oracle_ds41);
         verify_plan_invariants(in, p, oracle_ds41);
         // 2 encoder passes (8192 + 1808) + 1 clamped decoder pass (2546 <= 4096) = 3 passes, 12546 real tokens.
-        CHECK_COND(p.cost.total_passes == 3);
+        CHECK_COND(p.cost.total_passes() == 3);
         CHECK_COND(p.cost.total_real_tokens == 12546);
     }
 
@@ -542,14 +542,14 @@ static void test_dsv41_planner_features() {
         const auto p = server_prefill_plan_solve(in, oracle_prod);
         verify_plan_invariants(in, p, oracle_prod);
         CHECK_COND(p.used_dedup);
-        CHECK_COND(p.cost.total_passes == 4);
+        CHECK_COND(p.cost.total_passes() == 4);
         CHECK_COND(p.cost.total_real_tokens == 5857);
 
         auto in_nd = in;
         in_nd.shared_prefix.clear();
         const auto p_nd = server_prefill_plan_solve(in_nd, oracle_prod);
         verify_plan_invariants(in_nd, p_nd, oracle_prod);
-        CHECK_COND(p_nd.cost.total_passes == 4);
+        CHECK_COND(p_nd.cost.total_passes() == 4);
         CHECK_COND(p_nd.cost.total_real_tokens == 11602);
     }
 
@@ -573,7 +573,7 @@ static void test_dsv41_planner_features() {
         verify_plan_invariants(in8, p8, oracle_ds41);
         CHECK_COND(dt_ms < 1000);
         std::printf("  [PASS] K=8 mixed SWA+replay+media+sys-ckpt solved in %lld ms (%lld passes)\n",
-                (long long) dt_ms, (long long) p8.cost.total_passes);
+                (long long) dt_ms, (long long) p8.cost.total_passes());
     }
 }
 
@@ -639,7 +639,7 @@ static server_prefill_cost ref_decoder_flush_cost(
             }
         }
     }
-    out.total_passes      = dp[L_tot].chunks;
+    out.n_passes[SERVER_PREFILL_PASS_STREAM] = dp[L_tot].chunks;
     out.total_real_tokens = real_sum;
     out.total_padded_rows = std::max<int64_t>(0, dp[L_tot].work - real_sum);
     return out;
@@ -746,7 +746,7 @@ static int64_t brute_force_min_ced_passes(
                         }
                         auto sub_res = dfs(nxt);
                         const std::pair<int64_t, int64_t> cand = {
-                            1 + dec_c.total_passes + sub_res.first,
+                            1 + dec_c.total_passes() + sub_res.first,
                             sum_t + dec_c.total_real_tokens + sub_res.second
                         };
                         if (cand < best) {
@@ -814,7 +814,7 @@ static void test_ced_sync_and_regressions() {
 
         const auto plan = server_prefill_plan_solve(in, oracle_log7);
         verify_plan_invariants(in, plan, oracle_log7);
-        CHECK_COND(plan.cost.total_passes == 3);
+        CHECK_COND(plan.cost.total_passes() == 3);
         CHECK_COND(plan.steps.size() == 2);
         CHECK_COND(!plan.steps[0].need_output);
         CHECK_COND(plan.steps[1].slot_idxs.size() == 7);
@@ -842,7 +842,7 @@ static void test_ced_sync_and_regressions() {
         }
         const auto plan2 = server_prefill_plan_solve(in2, oracle_log7);
         verify_plan_invariants(in2, plan2, oracle_log7);
-        CHECK_COND(plan2.cost.total_passes == 2);
+        CHECK_COND(plan2.cost.total_passes() == 2);
         CHECK_COND(plan2.steps.size() == 1);
         CHECK_COND(plan2.steps[0].slot_idxs.size() == 7);
     }
@@ -862,8 +862,8 @@ static void test_ced_sync_and_regressions() {
         const int64_t bf1 = brute_force_min_ced_passes(in1, oracle_ced_bigdec);
         const auto p1 = server_prefill_plan_solve(in1, oracle_ced_bigdec);
         verify_plan_invariants(in1, p1, oracle_ced_bigdec);
-        CHECK_COND(p1.cost.total_passes == bf1);
-        CHECK_COND(p1.cost.total_passes == 3); // 2 enc + 1 merged dec
+        CHECK_COND(p1.cost.total_passes() == bf1);
+        CHECK_COND(p1.cost.total_passes() == 3); // 2 enc + 1 merged dec
 
         auto oracle_ced_smalldec = [](int32_t k, int32_t /*c*/, bool /*m*/, const std::vector<int32_t> & /*layout*/, int32_t /*n_rows*/) -> server_prefill_cap {
             return { (12 / k) * k, (6 / k) * k };
@@ -878,7 +878,7 @@ static void test_ced_sync_and_regressions() {
         const int64_t bf2 = brute_force_min_ced_passes(in2, oracle_ced_smalldec);
         const auto p2 = server_prefill_plan_solve(in2, oracle_ced_smalldec);
         verify_plan_invariants(in2, p2, oracle_ced_smalldec);
-        CHECK_COND(p2.cost.total_passes == bf2);
+        CHECK_COND(p2.cost.total_passes() == bf2);
 
         // CED with causal + non-causal media and cell-bucket cliff.
         auto oracle_ced_cliff = [](int32_t k, int32_t cells_end, bool /*m*/, const std::vector<int32_t> & /*layout*/, int32_t /*n_rows*/) -> server_prefill_cap {
@@ -900,7 +900,7 @@ static void test_ced_sync_and_regressions() {
         const int64_t bf3 = brute_force_min_ced_passes(in3, oracle_ced_cliff);
         const auto p3 = server_prefill_plan_solve(in3, oracle_ced_cliff);
         verify_plan_invariants(in3, p3, oracle_ced_cliff);
-        CHECK_COND(p3.cost.total_passes == bf3);
+        CHECK_COND(p3.cost.total_passes() == bf3);
 
         // Asymmetric K=4 CED optimality.
         auto oracle_ced_k4 = [](int32_t k, int32_t /*c*/, bool /*m*/, const std::vector<int32_t> & /*layout*/, int32_t /*n_rows*/) -> server_prefill_cap {
@@ -920,7 +920,7 @@ static void test_ced_sync_and_regressions() {
         const int64_t bf4 = brute_force_min_ced_passes(in4, oracle_ced_k4);
         const auto p4 = server_prefill_plan_solve(in4, oracle_ced_k4);
         verify_plan_invariants(in4, p4, oracle_ced_k4);
-        CHECK_COND(p4.cost.total_passes == bf4);
+        CHECK_COND(p4.cost.total_passes() == bf4);
     }
 
     // J. Exact eval_decoder_flush_cost vs O(L_tot) reference DP (cross-breakpoint & non-contiguous span).
@@ -940,7 +940,7 @@ static void test_ced_sync_and_regressions() {
         verify_plan_invariants(inj1, pj1, oracle_j1);
         const auto ref1 = ref_decoder_flush_cost({ 1059, 681 }, { 1059, 681 }, 0, oracle_j1);
         CHECK_COND(pj1.steps.size() == 1);
-        CHECK_COND(pj1.cost.total_passes == 1 + ref1.total_passes);
+        CHECK_COND(pj1.cost.total_passes() == 1 + ref1.total_passes());
         CHECK_COND(pj1.cost.total_padded_rows == (2 * 1059 - (1059 + 681)) + ref1.total_padded_rows);
 
         // Non-contiguous active span [1000, 100, 1000]: stream 1 is padded even though middle stream has len 100.
@@ -958,7 +958,7 @@ static void test_ced_sync_and_regressions() {
         verify_plan_invariants(inj2, pj2, oracle_j2);
         const auto ref2 = ref_decoder_flush_cost({ 1000, 100, 1000 }, { 1000, 100, 1000 }, 0, oracle_j2);
         CHECK_COND(pj2.steps.size() == 1);
-        CHECK_COND(pj2.cost.total_passes == 1 + ref2.total_passes);
+        CHECK_COND(pj2.cost.total_passes() == 1 + ref2.total_passes());
         CHECK_COND(pj2.cost.total_padded_rows == (3 * 1000 - 2100) + ref2.total_padded_rows);
     }
 
@@ -1033,8 +1033,8 @@ static void test_glm5_planner_features() {
         }
         CHECK_COND(saw_ckpt);
         // Zero CED flush pass cost: total_passes equals pure encoder batch passes (1200 + 1300 = 2 passes at <=16384).
-        CHECK_COND(plan.cost.total_passes == batch_passes);
-        CHECK_COND(plan.cost.total_passes == 2);
+        CHECK_COND(plan.cost.total_passes() == batch_passes);
+        CHECK_COND(plan.cost.total_passes() == 2);
         CHECK_COND(plan.cost.total_real_tokens == 2500);
     }
 
@@ -1049,7 +1049,7 @@ static void test_glm5_planner_features() {
         };
         const auto plan = server_prefill_plan_solve(in, oracle_glm5);
         verify_plan_invariants(in, plan, oracle_glm5);
-        CHECK_COND(plan.cost.total_passes == 2);
+        CHECK_COND(plan.cost.total_passes() == 2);
         const auto & last = plan.steps.back();
         CHECK_COND(last.type == SERVER_PREFILL_STEP_BATCH);
         CHECK_COND(last.slot_idxs.size() == 2);
@@ -1065,7 +1065,7 @@ static void test_glm5_planner_features() {
         };
         const auto plan = server_prefill_plan_solve(in, oracle_glm5);
         verify_plan_invariants(in, plan, oracle_glm5);
-        CHECK_COND(plan.cost.total_passes == 1);
+        CHECK_COND(plan.cost.total_passes() == 1);
         CHECK_COND(plan.steps.size() == 1);
         CHECK_COND(plan.steps[0].slot_idxs.size() == 2);
         CHECK_COND(plan.steps[0].need_output);
@@ -1096,95 +1096,244 @@ static void test_glm5_planner_features() {
 
 } // namespace
 
-static void test_measured_costs() {
-    std::printf("Running measured pass cost tests (timing fit, short passes first)...\n");
+static std::vector<server_prefill_sample> line_samples(std::initializer_list<int64_t> rows, int64_t fixed_us, double row_us, int64_t mib = 0) {
+    std::vector<server_prefill_sample> res;
+    for (int64_t r : rows) {
+        res.push_back({ r, fixed_us + (int64_t) (row_us * (double) r), mib });
+    }
+    return res;
+}
 
-    // 1. the fit recovers fixed + per row from passes of different sizes; an unmeasured kind takes the closest one
+static void test_fit() {
+    std::printf("Running pass time fit tests (Theil-Sen, ready, last samples, tier size, prices)...\n");
+
+    // 1. passes on a line give it back exactly; ready from 4 passes whose rows span 2x
+    {
+        const auto f = server_prefill_fit_samples(line_samples({ 100, 400, 800, 1600, 200, 1200 }, 2000000, 3000.0));
+        CHECK_COND(f.ready && f.cost.fixed_us == 2000000 && f.cost.row_us == 3000.0);
+        CHECK_COND(!server_prefill_fit_samples({}).ready);
+        CHECK_COND(!server_prefill_fit_samples(line_samples({ 100, 400, 800 }, 2000000, 3000.0)).ready);
+        CHECK_COND(!server_prefill_fit_samples(line_samples({ 500, 600, 700, 999 }, 2000000, 3000.0)).ready);
+        CHECK_COND(server_prefill_fit_samples(line_samples({ 500, 600, 700, 1000 }, 2000000, 3000.0)).ready);
+        // passes of one size give no slope: the median time
+        const auto one = server_prefill_fit_samples(line_samples({ 4, 4, 4, 4, 4 }, 1420000, 0.0));
+        CHECK_COND(!one.ready && one.cost.row_us == 0.0 && one.cost.fixed_us == 1420000);
+        // the fit never goes negative
+        const auto neg = server_prefill_fit_samples(line_samples({ 100, 200, 400, 800 }, 100000, -50.0));
+        CHECK_COND(neg.cost.row_us == 0.0 && neg.cost.fixed_us >= 0);
+    }
+
+    // 2. a quarter of the passes slowed down 3x by something else moves the fit by a few percent
+    {
+        auto s = line_samples({ 300, 600, 900, 1200, 1500, 1800, 2100, 2400, 2700, 3000, 3300, 3600 }, 5410000, 2280.0);
+        for (int i : { 1, 6, 10 }) {
+            s[i].us *= 3;
+        }
+        const auto f = server_prefill_fit_samples(s);
+        CHECK_COND(f.ready);
+        CHECK_COND(std::abs(f.cost.row_us - 2280.0) < 0.1*2280.0);
+        CHECK_COND(std::llabs(f.cost.fixed_us - 5410000) < 0.1*5410000);
+    }
+
+    // 3. the last 32 passes of a kind (TIER 64) and 16 reservations: older ones drop out
     {
         server_prefill_timing tm;
-        CHECK_COND(tm.costs(32, 32, false).full.fixed_us == SERVER_PREFILL_PASS_US_UNKNOWN);
-        for (int64_t rows : { 100, 400, 800, 1600, 200, 1200 }) {
-            tm.add(rows, SERVER_PREFILL_PASS_FULL, false, 2000000 + 3000*rows);
+        for (int i = 0; i < 32; ++i) {
+            tm.add_pass(SERVER_PREFILL_PASS_STREAM, 1000 + 250*i, 30000000 + 9000*(1000 + 250*i), 0); // slow
         }
-        for (int64_t rows : { 8, 16, 32, 12 }) {
-            tm.add(rows, SERVER_PREFILL_PASS_SHORT, false, 100000 + 2000*rows);
+        for (int i = 0; i < 32; ++i) {
+            tm.add_pass(SERVER_PREFILL_PASS_STREAM, 1000 + 250*i, 5000000 + 2000*(1000 + 250*i), 0);
         }
-        const auto c = tm.costs(32, 32, false);
-        CHECK_COND(std::abs(c.full.fixed_us - 2000000) < 20000);
-        CHECK_COND(std::abs(c.full.row_us - 3000.0) < 30.0);
-        CHECK_COND(std::abs(c.short_pass.fixed_us - 100000) < 2000);
-        CHECK_COND(c.short_late.fixed_us == c.short_pass.fixed_us); // not measured: as before a full pass
-        CHECK_COND(c.short_rows == 32);
+        for (int i = 0; i < 70; ++i) {
+            tm.add_pass(SERVER_PREFILL_PASS_TIER, 10 + i, 100000 + 1000*(10 + i), 0);
+        }
+        CHECK_COND(tm.passes[SERVER_PREFILL_PASS_STREAM].size() == 32 && tm.passes[SERVER_PREFILL_PASS_TIER].size() == 64);
+        CHECK_COND(tm.passes[SERVER_PREFILL_PASS_TIER].front().rows == 16);
+        const auto f = tm.fit(SERVER_PREFILL_PASS_STREAM, 0);
+        CHECK_COND(f.ready && f.cost.fixed_us == 5000000 && f.cost.row_us == 2000.0);
+        for (int i = 0; i < 20; ++i) {
+            tm.add_reserve(i < 4 ? 9000000 : 200000 + 1000*i);
+        }
+        CHECK_COND(tm.reserves_us.size() == 16 && tm.reserve_us() == 200000 + 1000*12 - 500); // the median of 4..19
     }
 
-    // 2. three cached chats with a 4-token turn and a new 208-token prompt: one padded pass (832 rows) without
-    //    measurements; with them, a short pass of the turns first (on the GPU tier), then the prompt alone
+    // 4. TIER: the passes of a tier within 25 % of the tier now when they make a ready fit, else all of them
+    {
+        server_prefill_timing tm;
+        for (const auto & x : line_samples({ 20, 40, 80, 160, 320, 30 }, 900000, 30000.0, 1000)) {
+            tm.add_pass(SERVER_PREFILL_PASS_TIER, x.rows, x.us, x.tier_mib);
+        }
+        for (const auto & x : line_samples({ 20, 40, 80, 160, 320, 30 }, 900000, 10000.0, 4000)) {
+            tm.add_pass(SERVER_PREFILL_PASS_TIER, x.rows, x.us, x.tier_mib);
+        }
+        CHECK_COND(tm.fit(SERVER_PREFILL_PASS_TIER, 1100).cost.row_us == 30000.0);
+        CHECK_COND(tm.fit(SERVER_PREFILL_PASS_TIER, 4900).cost.row_us == 10000.0);
+        const double mixed = tm.fit(SERVER_PREFILL_PASS_TIER, 2000).cost.row_us; // none near: all of them
+        CHECK_COND(mixed > 10000.0 && mixed < 30000.0);
+        // 3 passes near the tier now are not a ready fit: all of them
+        server_prefill_timing t3 = tm;
+        for (const auto & x : line_samples({ 20, 40, 80 }, 900000, 50000.0, 2000)) {
+            t3.add_pass(SERVER_PREFILL_PASS_TIER, x.rows, x.us, x.tier_mib);
+        }
+        CHECK_COND(t3.fit(SERVER_PREFILL_PASS_TIER, 2000).cost.row_us < 50000.0);
+    }
+
+    // 5. the prices: none before STREAM is ready (plans compare by passes); then a kind not ready costs a STREAM pass
+    {
+        server_prefill_timing tm;
+        for (const auto & x : line_samples({ 4, 6 }, 1100000, 55000.0)) {
+            tm.add_pass(SERVER_PREFILL_PASS_CPU, x.rows, x.us, 0);
+        }
+        for (const auto & x : line_samples({ 2000, 8192, 8192 }, 19360000, 2600.0)) {
+            tm.add_pass(SERVER_PREFILL_PASS_STREAM, x.rows, x.us, 0);
+        }
+        tm.add_reserve(300000);
+        auto c = tm.costs(640, 384, 3000, true);
+        CHECK_COND(!c.priced && c.tier_rows == 640 && c.cpu_rows == 384 && c.ws_used && c.reserve_us == 0);
+        for (const auto & p : c.price) {
+            CHECK_COND(p.fixed_us == 0 && p.row_us == 0.0);
+        }
+        tm.add_pass(SERVER_PREFILL_PASS_STREAM, 1000, 19360000 + 2600000, 0);
+        c = tm.costs(640, 384, 3000, false);
+        CHECK_COND(c.priced && c.reserve_us == 300000);
+        CHECK_COND(c.price[SERVER_PREFILL_PASS_STREAM].fixed_us == 19360000 && c.price[SERVER_PREFILL_PASS_STREAM].row_us == 2600.0);
+        CHECK_COND(c.price[SERVER_PREFILL_PASS_CPU].fixed_us == 19360000 && c.price[SERVER_PREFILL_PASS_TIER].fixed_us == 19360000);
+        for (const auto & x : line_samples({ 10, 20 }, 1100000, 55000.0)) {
+            tm.add_pass(SERVER_PREFILL_PASS_CPU, x.rows, x.us, 0);
+        }
+        c = tm.costs(640, 384, 3000, false);
+        CHECK_COND(c.price[SERVER_PREFILL_PASS_CPU].fixed_us == 1100000 && c.price[SERVER_PREFILL_PASS_CPU].row_us == 55000.0);
+    }
+
+    // 6. the kind of a pass and its rows
+    {
+        CHECK_COND(server_prefill_pass_rows(true, 4, 702, 2000) == 2808);
+        CHECK_COND(server_prefill_pass_rows(false, 4, 702, 2000) == 2000);
+        CHECK_COND(server_prefill_pass_kind_of(306, false, 640, 640) == SERVER_PREFILL_PASS_TIER);
+        CHECK_COND(server_prefill_pass_kind_of(306, true, 640, 640) == SERVER_PREFILL_PASS_CPU);
+        CHECK_COND(server_prefill_pass_kind_of(306, false, 0, 640) == SERVER_PREFILL_PASS_CPU);
+        CHECK_COND(server_prefill_pass_kind_of(641, false, 640, 640) == SERVER_PREFILL_PASS_STREAM);
+        CHECK_COND(server_prefill_pass_kind_of(1, false, 0, 0) == SERVER_PREFILL_PASS_STREAM);
+    }
+    std::printf("  [PASS] pass time fit tests\n");
+}
+
+static server_prefill_costs priced(server_prefill_pass_cost stream, server_prefill_pass_cost cpu, server_prefill_pass_cost tier,
+        int32_t tier_rows, int32_t cpu_rows) {
+    server_prefill_costs c;
+    c.priced = true;
+    c.price[SERVER_PREFILL_PASS_STREAM] = stream;
+    c.price[SERVER_PREFILL_PASS_CPU]    = cpu;
+    c.price[SERVER_PREFILL_PASS_TIER]   = tier;
+    c.tier_rows = tier_rows;
+    c.cpu_rows  = cpu_rows;
+    return c;
+}
+
+// the batch passes of a plan as (kind, rows)
+static std::vector<std::pair<server_prefill_pass_kind, int64_t>> plan_passes(const server_prefill_plan & plan) {
+    std::vector<std::pair<server_prefill_pass_kind, int64_t>> res;
+    for (const auto & st : plan.steps) {
+        if (st.type == SERVER_PREFILL_STEP_BATCH) {
+            res.push_back({ st.kind, st.rows });
+        }
+    }
+    return res;
+}
+
+// the tier is trusted only until the first CPU or STREAM pass of the prompts (notes/planner-v2.md), the owner's logs
+static void test_tier_rule() {
+    std::printf("Running tier rule tests (the owner's GLM and DS logs)...\n");
     auto oracle = [](int32_t k, int32_t /*cells_end*/, bool /*media*/, const std::vector<int32_t> & /*layout*/, int32_t /*n_rows*/) -> server_prefill_cap {
-        const int32_t eu = std::max(k, (2048 / k) * k);
+        const int32_t eu = std::max(k, (8192 / k) * k);
         return { eu, eu };
     };
-    server_prefill_plan_input in;
-    in.n_batch_max = 2048;
-    in.slots = { make_slot(0, 1004, 1000), make_slot(1, 1004, 1000), make_slot(2, 208), make_slot(3, 1004, 1000) };
+    const auto S = SERVER_PREFILL_PASS_STREAM;
+    const auto C = SERVER_PREFILL_PASS_CPU;
+    const auto T = SERVER_PREFILL_PASS_TIER;
+
+    // 1. GLM, 16694 new tokens cut 4 before the end (16690 + 4), the tier takes up to 640 rows: the remainder that fits the
+    //    tier goes first (TIER 306, STREAM 8192, STREAM 8192, CPU 4: 90.9 s; the small pass last was 100.7 s, three
+    //    balanced STREAM passes 102.8 s; the run of the log took 105 s)
+    server_prefill_plan_input glm;
+    glm.n_batch_max = 8192;
+    auto s = make_slot(0, 16694, 0, 0, 16690, false, false);
+    s.free_ckpt = true;
+    glm.slots = { s };
+    glm.costs = priced({ 19360000, 2600.0 }, { 1120000, 55360.0 }, { 1040000, 23610.0 }, 640, 640);
     {
+        const auto plan = server_prefill_plan_solve(glm, oracle);
+        verify_plan_invariants(glm, plan, oracle);
+        const std::vector<std::pair<server_prefill_pass_kind, int64_t>> want = { { T, 306 }, { S, 8192 }, { S, 8192 }, { C, 4 } };
+        CHECK_COND(plan_passes(plan) == want);
+        CHECK_COND(std::llabs(plan.cost.est_us - 90900000) < 100000);
+        CHECK_COND(plan.ws_used && plan.steps[0].est_us == 1040000 + (int64_t) (23610.0*306));
+    }
+    // after a CPU or STREAM pass the tier is not trusted: the small pass is a CPU pass, wherever it goes
+    {
+        glm.costs.ws_used = true;
+        const auto plan = server_prefill_plan_solve(glm, oracle);
+        verify_plan_invariants(glm, plan, oracle);
+        CHECK_COND(plan.cost.n_passes[S] == 2 && plan.cost.n_passes[C] == 2 && plan.cost.n_passes[T] == 0);
+        CHECK_COND(std::llabs(plan.cost.est_us - 100700000) < 100000);
+        glm.costs.ws_used = false;
+    }
+    // nothing priced: the fewest STREAM passes, then CPU, then TIER passes: the same passes as priced
+    {
+        glm.costs = server_prefill_costs();
+        glm.costs.tier_rows = 640;
+        glm.costs.cpu_rows  = 640;
+        const auto plan = server_prefill_plan_solve(glm, oracle);
+        verify_plan_invariants(glm, plan, oracle);
+        const std::vector<std::pair<server_prefill_pass_kind, int64_t>> want = { { T, 306 }, { S, 8192 }, { S, 8192 }, { C, 4 } };
+        CHECK_COND(plan_passes(plan) == want && plan.cost.est_us == 0);
+    }
+
+    // 2. DS4.1, 4 prompts of 692 / 706 / 2087 / 702 new tokens, up to 7684 rows for 4 (padded), no tier: the long one
+    //    alone, then the 4 together (20.4 s) rather than its first 166 tokens on the CPU path and then 4 x 1921 padded
+    //    rows (29.4 s, what ran with one-sample fits). Not priced, that plan wins: fewer STREAM passes
+    server_prefill_plan_input ds;
+    ds.n_batch_max = 8192;
+    int i = 0;
+    for (int32_t n_new : { 692, 706, 2087, 702 }) {
+        ds.slots.push_back(make_slot(i, 3000 + i + n_new, 3000 + i, 0, -1, false, true));
+        i++;
+    }
+    auto oracle_ds = [](int32_t k, int32_t /*cells_end*/, bool /*media*/, const std::vector<int32_t> & /*layout*/, int32_t /*n_rows*/) -> server_prefill_cap {
+        const int32_t eu = std::max(k, std::min(7684, 8192 / k * k));
+        return { eu, eu };
+    };
+    ds.costs = priced({ 5410000, 2280.0 }, { 0, 39000.0 }, { 0, 0.0 }, 0, 384);
+    {
+        const auto plan = server_prefill_plan_solve(ds, oracle_ds);
+        verify_plan_invariants(ds, plan, oracle_ds);
+        const auto passes = plan_passes(plan);
+        CHECK_COND(passes.size() == 2 && passes[0].first == S && passes[1].first == S);
+        CHECK_COND(plan.cost.n_passes[C] == 0);
+        CHECK_COND(std::llabs((passes[0].second + passes[1].second) - (1381 + 4*706)) <= 8);
+    }
+    {
+        ds.costs = server_prefill_costs();
+        ds.costs.cpu_rows = 384;
+        const auto plan = server_prefill_plan_solve(ds, oracle_ds);
+        verify_plan_invariants(ds, plan, oracle_ds);
+        const auto passes = plan_passes(plan);
+        CHECK_COND(passes.size() == 2 && plan.cost.n_passes[C] == 1);
+        CHECK_COND((passes[0].first == C && passes[0].second == 166) || (passes[1].first == C && passes[1].second == 166));
+    }
+
+    // 3. a TIER pass runs in the decode workspace: it reserves nothing, the first STREAM pass after it reserves, the
+    //    second one keeps that, the tail after the checkpoint reserves again (R each)
+    {
+        server_prefill_plan_input in = glm;
+        in.costs = priced({ 19360000, 2600.0 }, { 1120000, 55360.0 }, { 1040000, 23610.0 }, 640, 640);
+        in.costs.reserve_us = 500000;
         const auto plan = server_prefill_plan_solve(in, oracle);
         verify_plan_invariants(in, plan, oracle);
-        CHECK_COND(plan.cost.total_passes == 1);
-        CHECK_COND(plan.cost.est_us == SERVER_PREFILL_PASS_US_UNKNOWN);
+        CHECK_COND(plan_passes(plan)[0].first == T && plan.cost.n_reservations == 2);
+        CHECK_COND(std::llabs(plan.cost.est_us - 91900000) < 100000);
     }
-    {
-        in.costs.full       = { 20000000, 20000.0 };
-        in.costs.short_pass = {   300000,  5000.0 };
-        in.costs.short_late = {  1500000,  8000.0 };
-        in.costs.short_rows = 32;
-        const auto plan = server_prefill_plan_solve(in, oracle);
-        verify_plan_invariants(in, plan, oracle);
-        CHECK_COND(plan.cost.total_passes == 2);
-        CHECK_COND(plan.full_seen);
-        const auto & st = plan.steps.front();
-        CHECK_COND(st.type == SERVER_PREFILL_STEP_BATCH);
-        // the new prompt puts 4 of its tokens in the short pass too (4 x 4 rows, no padding)
-        CHECK_COND(st.slot_idxs == std::vector<int32_t>({ 0, 1, 2, 3 }));
-        CHECK_COND(st.n_tokens_per == std::vector<int32_t>({ 4, 4, 4, 4 }));
-        CHECK_COND(plan.cost.est_us == 300000 + 5000*16 + 20000000 + 20000*204);
-    }
-    // 3. after a full pass of these prompts (the tier gave its memory to it) a short pass costs more: padded again
-    {
-        in.costs.full_seen  = true;
-        in.costs.short_late = { 15000000, 8000.0 }; // 15.1 + 24.1 s vs 20 + 16.6 s padded
-        const auto plan = server_prefill_plan_solve(in, oracle);
-        verify_plan_invariants(in, plan, oracle);
-        CHECK_COND(plan.cost.total_passes == 1);
-    }
-    // 4. no tier (a fresh server): small passes run on the CPU path of the stream. Not measured yet (cpu_rows 0) they
-    //    cost a full pass: one padded pass; measured, the turns go first as a CPU path pass, then the prompt
-    {
-        in.costs.full_seen  = false;
-        in.costs.short_rows = 0;
-        in.costs.cpu_rows   = 0;
-        in.costs.cpu_pass   = { 2600000, 100000.0 };
-        auto plan = server_prefill_plan_solve(in, oracle);
-        verify_plan_invariants(in, plan, oracle);
-        CHECK_COND(plan.cost.total_passes == 1);
-        CHECK_COND(plan.cost.est_us == 20000000 + 20000*832);
-        in.costs.cpu_rows = 32;
-        plan = server_prefill_plan_solve(in, oracle);
-        verify_plan_invariants(in, plan, oracle);
-        CHECK_COND(plan.cost.total_passes == 2);
-        // a row costs more on the CPU path than in the full pass: the new prompt stays out of it (unlike case 2). The
-        // order of the two passes costs the same (a CPU path pass is priced the same after a full pass)
-        const auto & st = plan.steps[plan.steps[0].slot_idxs.size() == 3 ? 0 : 1];
-        CHECK_COND(st.type == SERVER_PREFILL_STEP_BATCH);
-        CHECK_COND(st.slot_idxs == std::vector<int32_t>({ 0, 1, 3 }));
-        CHECK_COND(st.n_tokens_per == std::vector<int32_t>({ 4, 4, 4 }));
-        CHECK_COND(plan.cost.est_us == 2600000 + 100000*12 + 20000000 + 20000*208);
-        // the CPU path is slow per row: padding wins again
-        in.costs.cpu_pass = { 2600000, 1500000.0 };
-        plan = server_prefill_plan_solve(in, oracle);
-        verify_plan_invariants(in, plan, oracle);
-        CHECK_COND(plan.cost.total_passes == 1);
-    }
-    std::printf("  [PASS] measured pass cost tests\n");
+    std::printf("  [PASS] tier rule tests\n");
 }
 
 // the KV the other slots hold at a pass decides what it fits (LLAMA_KV_GROW, a stream per sequence): the owner's GLM
@@ -1223,10 +1372,8 @@ static void test_kv_layout() {
         s.media_spans = { { 39, 1302, true } };
         in.slots.push_back(s);
     }
-    // no GPU tier (the GPUs came back from ComfyUI): no short passes, the CPU path up to 640 rows
-    in.costs.full     = { 16730000, 3180.0 };
-    in.costs.cpu_pass = {  2650000, 45990.0 };
-    in.costs.cpu_rows = 640;
+    // no GPU tier (the GPUs came back from ComfyUI): no TIER passes, CPU passes up to 640 rows
+    in.costs = priced({ 16730000, 3180.0 }, { 2650000, 45990.0 }, { 16730000, 3180.0 }, 0, 640);
 
     // the calibration: 4 images fit with the other 4 slots at their cached tokens, not after 4 slots are done
     {
@@ -1275,7 +1422,7 @@ static void test_kv_layout() {
         for (int i = 0; i < 8; ++i) {
             in_ds.slots.push_back(make_slot(i, 2760 + 988, 2760));
         }
-        in_ds.costs.full = { 9700000, 2500.0 };
+        in_ds.costs = priced({ 9700000, 2500.0 }, { 9700000, 2500.0 }, { 9700000, 2500.0 }, 0, 0);
         const auto p_ds = server_prefill_plan_solve(in_ds, oracle_ds);
         verify_plan_invariants(in_ds, p_ds, oracle_ds);
         size_t k0 = 0;
@@ -1286,7 +1433,7 @@ static void test_kv_layout() {
                 same_k = same_k && st.slot_idxs.size() == k0;
             }
         }
-        CHECK_COND(p_ds.cost.total_passes == 2 && p_ds.cost.total_real_tokens == 8*988);
+        CHECK_COND(p_ds.cost.total_passes() == 2 && p_ds.cost.total_real_tokens == 8*988);
         CHECK_COND(p_ds.cost.n_reservations == 1 && same_k);
         std::printf("  [PASS] passes that keep the reservation count one\n");
     }
@@ -1303,7 +1450,7 @@ static void test_kv_layout() {
         for (int i = 0; i < 5; ++i) {
             in5.slots.push_back(make_slot(i, 4000 + 1600, 4000));
         }
-        in5.costs.full = { 14000000, 3000.0 };
+        in5.costs = priced({ 14000000, 3000.0 }, { 14000000, 3000.0 }, { 14000000, 3000.0 }, 0, 0);
         auto first_k = [&](const server_prefill_plan & p) {
             for (const auto & st : p.steps) {
                 if (st.type == SERVER_PREFILL_STEP_BATCH) {
@@ -1317,7 +1464,7 @@ static void test_kv_layout() {
             in5.res_ubatch = res_k*1600;
             const auto p5 = server_prefill_plan_solve(in5, oracle_3);
             verify_plan_invariants(in5, p5, oracle_3);
-            CHECK_COND(p5.cost.total_passes == 2 && first_k(p5) == res_k && p5.cost.n_reservations == 1);
+            CHECK_COND(p5.cost.total_passes() == 2 && first_k(p5) == res_k && p5.cost.n_reservations == 1);
         }
         in5.res_seqs   = 0;
         in5.res_ubatch = 0;
@@ -1449,18 +1596,17 @@ static void test_server_loop_fuzz() {
             }
         }
 
+        // the limits llama reports and the prices (none: not priced yet), the tier trusted or not
         server_prefill_costs costs;
+        costs.cpu_rows  = rnd(0, 1) ? (rnd(0, 1) ? 640 : 384) : 0;
+        costs.tier_rows = rnd(0, 1) ? (rnd(0, 1) ? 56 : 384) : 0;
+        costs.ws_used   = rnd(0, 3) == 0;
         if (rnd(0, 4) != 0) {
-            costs.full = { rnd(2000, 17000) * 1000LL, rnd(500, 5000) * 1.0 };
-            if (rnd(0, 1)) {
-                costs.cpu_rows = rnd(0, 1) ? 640 : 384;
-                costs.cpu_pass = { rnd(500, 3000) * 1000LL, rnd(5000, 140000) * 1.0 };
-            }
-            if (rnd(0, 1)) {
-                costs.short_rows = rnd(0, 1) ? 56 : 384;
-                costs.short_pass = { rnd(50, 500) * 1000LL, rnd(1000, 30000) * 1.0 };
-                costs.short_late = costs.short_pass;
-            }
+            costs.priced = true;
+            costs.price[SERVER_PREFILL_PASS_STREAM] = { rnd(2000, 17000) * 1000LL, rnd(500, 5000) * 1.0 };
+            costs.price[SERVER_PREFILL_PASS_CPU]    = { rnd(500, 3000) * 1000LL, rnd(5000, 140000) * 1.0 };
+            costs.price[SERVER_PREFILL_PASS_TIER]   = { rnd(50, 500) * 1000LL, rnd(1000, 30000) * 1.0 };
+            costs.reserve_us = rnd(0, 1500) * 1000LL;
         }
 
         sim_res res;
@@ -1479,6 +1625,7 @@ static void test_server_loop_fuzz() {
             max_steps += (x.total - x.cached) / 256 + 4;
         }
         int step_i = 0;
+        bool ws_used = costs.ws_used; // a CPU or STREAM pass ran (the server's prefill_ws_used)
         int64_t planned_first = -1;
         int64_t passes_run    = 0;
         for (; step_i < max_steps; ++step_i) {
@@ -1496,6 +1643,7 @@ static void test_server_loop_fuzz() {
             in.n_batch_max  = n_batch_max;
             in.ced_tail_cap = ds ? 2546 : 0;
             in.costs        = costs;
+            in.costs.ws_used = ws_used;
             in.res_seqs     = res.valid ? res.k : 0;
             in.res_ubatch   = res.valid ? res.ub : 0;
             const int KA = (int) active.size();
@@ -1548,7 +1696,7 @@ static void test_server_loop_fuzz() {
             CHECK_COND(!plan.steps.empty());
             verify_plan_invariants(in, plan, oracle);
             if (planned_first < 0) {
-                planned_first = plan.cost.total_passes;
+                planned_first = plan.cost.total_passes();
             }
 
             const auto & st = plan.steps[0];
@@ -1575,6 +1723,7 @@ static void test_server_loop_fuzz() {
             // the ubatch_fit steps
             const int32_t k = (int32_t) st.slot_idxs.size();
             int32_t most = 0, most_left = 0, cells_end = 0;
+            int64_t n_tok = 0;
             bool media = false;
             std::vector<int32_t> layout(KA, -1);
             for (int a = 0; a < KA; ++a) {
@@ -1584,26 +1733,36 @@ static void test_server_loop_fuzz() {
                 const sim_slot & x = sl[active[st.slot_idxs[j]]];
                 layout[st.slot_idxs[j]] = -1;
                 most      = std::max(most, st.n_tokens_per[j]);
+                n_tok    += st.n_tokens_per[j];
                 most_left = std::max(most_left, x.total - x.cached);
                 cells_end = std::max(cells_end, x.cached + st.n_tokens_per[j]);
                 for (const auto & [ms, ml] : x.media) {
                     media = media || (ms < x.cached + st.n_tokens_per[j] && ms + ml > x.cached);
                 }
             }
+            // a TIER pass (the kind from the limits at the pass, the tier is still there) runs in the decode workspace:
+            // no reservation, none in place after it
+            const int64_t rows = server_prefill_pass_rows(ds, k, most, n_tok);
+            const auto kind = server_prefill_pass_kind_of(rows, media, costs.tier_rows, costs.cpu_rows);
+            ws_used = ws_used || kind != SERVER_PREFILL_PASS_TIER;
             const int32_t rows_left = k * most_left;
             const bool covered = res.valid && res.k == k && (!res.is_short || rows_left <= res.ub);
-            if (!covered) {
-                int32_t exact = 0, ub = 0;
-                gpu.caps(k, cells_end, media, layout, gpu.ub_max, exact, ub);
-                const int32_t top = std::max(k, gpu.ub_max / k * k);
-                res = rows_left < top && rows_left <= exact ? sim_res{ true, k, rows_left, true } : sim_res{ true, k, ub, false };
+            if (kind == SERVER_PREFILL_PASS_TIER) {
+                res.valid = false;
+            } else {
+                if (!covered) {
+                    int32_t exact = 0, ub = 0;
+                    gpu.caps(k, cells_end, media, layout, gpu.ub_max, exact, ub);
+                    const int32_t top = std::max(k, gpu.ub_max / k * k);
+                    res = rows_left < top && rows_left <= exact ? sim_res{ true, k, rows_left, true } : sim_res{ true, k, ub, false };
+                }
+                // the server cuts the tokens of a slot to the reserved ubatch per prompt: a plan that does not fit it
+                if ((int64_t) k * most > res.ub) {
+                    std::printf("  case %d step %d: pass %dx%d planned, reserved ubatch %d (rows left %d, %s)\n", c, step_i, k, most,
+                            res.ub, rows_left, covered ? "kept" : "new");
+                }
+                CHECK_COND((int64_t) k * most <= res.ub);
             }
-            // the server cuts the tokens of a slot to the reserved ubatch per prompt: a plan that does not fit it
-            if ((int64_t) k * most > res.ub) {
-                std::printf("  case %d step %d: pass %dx%d planned, reserved ubatch %d (rows left %d, %s)\n", c, step_i, k, most,
-                        res.ub, rows_left, covered ? "kept" : "new");
-            }
-            CHECK_COND((int64_t) k * most <= res.ub);
             passes_run++;
             for (int j = 0; j < k; ++j) {
                 sim_slot & x = sl[active[st.slot_idxs[j]]];
@@ -1633,40 +1792,52 @@ static void test_timing_file() {
     close(fd);
     const std::string path = tmpl;
 
-    const auto same_fit = [](const server_prefill_timing::fit & a, const server_prefill_timing::fit & b) {
-        return a.w == b.w && a.sx == b.sx && a.sy == b.sy && a.sxx == b.sxx && a.sxy == b.sxy && a.row_us == b.row_us && a.any == b.any;
+    const auto same = [](const server_prefill_timing & a, const server_prefill_timing & b) {
+        for (int k = 0; k < SERVER_PREFILL_PASS_KINDS; ++k) {
+            if (a.passes[k].size() != b.passes[k].size()) {
+                return false;
+            }
+            for (size_t i = 0; i < a.passes[k].size(); ++i) {
+                const auto & x = a.passes[k][i];
+                const auto & y = b.passes[k][i];
+                if (x.rows != y.rows || x.us != y.us || x.tier_mib != y.tier_mib) {
+                    return false;
+                }
+            }
+        }
+        return a.reserves_us == b.reserves_us;
     };
-    const auto same = [&](const server_prefill_timing & a, const server_prefill_timing & b) {
-        return same_fit(a.full, b.full) && same_fit(a.short_pass[0], b.short_pass[0]) && same_fit(a.short_pass[1], b.short_pass[1]) &&
-            same_fit(a.cpu, b.cpu);
+    const auto write = [&](const char * text) {
+        FILE * f = std::fopen(path.c_str(), "w");
+        CHECK_COND(f);
+        std::fputs(text, f);
+        std::fclose(f);
     };
 
-    // 1. not a file of the fits (the empty temp file), or none: nothing restored
+    // 1. not a file of the samples (the empty temp file), or none: nothing restored
     server_prefill_timing a;
     CHECK_COND(!a.load(path));
     CHECK_COND(!a.load(path + ".missing"));
 
-    // 2. saved and restored exactly (doubles with all digits), the unmeasured kind stays unmeasured, the costs agree
-    for (int64_t rows : { 4512, 907, 208 }) {
-        a.add(rows, SERVER_PREFILL_PASS_FULL, false, 1000000 + 1840*rows + rows*rows/7);
+    // 2. saved and restored exactly (the samples, in order), a kind without samples stays without
+    for (int64_t rows : { 4512, 907, 208, 8192 }) {
+        a.add_pass(SERVER_PREFILL_PASS_STREAM, rows, 1000000 + 1840*rows + rows*rows/7, 0);
     }
-    a.add(16, SERVER_PREFILL_PASS_SHORT, false, 120000);
-    a.add(8, SERVER_PREFILL_PASS_CPU, false, 2650000);
+    a.add_pass(SERVER_PREFILL_PASS_TIER, 16, 120000, 2310);
+    a.add_reserve(410000);
     CHECK_COND(a.dirty);
     CHECK_COND(a.save(path));
     CHECK_COND(!a.dirty);
     {
         server_prefill_timing r;
         CHECK_COND(r.load(path));
-        CHECK_COND(same(r, a));
-        CHECK_COND(!r.short_pass[1].any);
-        CHECK_COND(r.describe() == a.describe());
-        CHECK_COND(r.costs(32, 256, true).short_late.fixed_us == a.costs(32, 256, true).short_late.fixed_us);
-        CHECK_COND(r.costs(32, 256, true).cpu_pass.fixed_us == 2650000 && r.costs(32, 256, true).cpu_rows == 256);
-        // a restored fit goes on learning like the one that was saved
+        CHECK_COND(same(r, a) && !r.dirty);
+        CHECK_COND(r.passes[SERVER_PREFILL_PASS_CPU].empty());
+        CHECK_COND(r.describe(2310) == a.describe(2310));
+        // a restored timing goes on learning like the one that was saved
         server_prefill_timing a2 = a;
-        a2.add(3000, SERVER_PREFILL_PASS_FULL, false, 7000000);
-        r.add(3000, SERVER_PREFILL_PASS_FULL, false, 7000000);
+        a2.add_pass(SERVER_PREFILL_PASS_CPU, 300, 7000000, 0);
+        r.add_pass(SERVER_PREFILL_PASS_CPU, 300, 7000000, 0);
         CHECK_COND(same(r, a2));
         // a later save replaces the file
         CHECK_COND(a2.save(path));
@@ -1674,28 +1845,24 @@ static void test_timing_file() {
         CHECK_COND(r2.load(path) && same(r2, a2));
     }
 
-    // 3. a damaged file restores nothing (the fits stay as they were), and the next save replaces it
+    // 3. a damaged file restores nothing (the samples stay as they were), and the next save replaces it
     {
-        FILE * f = std::fopen(path.c_str(), "w");
-        CHECK_COND(f);
-        std::fputs("prefill-timing 2\nfull 1 2 3\n", f);
-        std::fclose(f);
+        write("prefill-timing 3\nSTREAM 2\n100 2000 0\n");
         server_prefill_timing r;
+        r.add_reserve(5);
         CHECK_COND(!r.load(path));
-        CHECK_COND(!r.full.any);
+        CHECK_COND(r.reserves_us.size() == 1 && r.passes[SERVER_PREFILL_PASS_STREAM].empty());
         CHECK_COND(a.save(path));
         CHECK_COND(r.load(path) && same(r, a));
-        f = std::fopen(path.c_str(), "w");
-        CHECK_COND(f);
-        std::fputs("prefill-timing 2\nfull 1 2 3 4 5 nan\nshort 0 0 0 0 0 0\nlate 0 0 0 0 0 0\ncpu 0 0 0 0 0 0\n", f);
-        std::fclose(f);
-        server_prefill_timing r4;
-        CHECK_COND(!r4.load(path));
-        // a file of version 1 (three fits, the CPU path passes counted as full passes) is not restored
-        f = std::fopen(path.c_str(), "w");
-        CHECK_COND(f);
-        std::fputs("prefill-timing 1\nfull 1 2 3 4 5 6\nshort 0 0 0 0 0 0\nlate 0 0 0 0 0 0\n", f);
-        std::fclose(f);
+        write("prefill-timing 3\nSTREAM 1\n100 -2000 0\nCPU 0\nTIER 0\nreserve 0\n");
+        CHECK_COND(!r.load(path));
+        write("prefill-timing 3\nSTREAM 33\n");
+        CHECK_COND(!r.load(path));
+        write("prefill-timing 3\nSTREAM 0\nCPU 0\nTIER 0\nreserve 0\n");
+        server_prefill_timing e;
+        CHECK_COND(e.load(path) && same(e, server_prefill_timing()));
+        // a file of version 2 (the decayed fits) is not restored
+        write("prefill-timing 2\nfull 1 2 3 4 5 6\nshort 0 0 0 0 0 0\nlate 0 0 0 0 0 0\ncpu 0 0 0 0 0 0\n");
         server_prefill_timing r3;
         CHECK_COND(!r3.load(path));
     }
@@ -1714,7 +1881,8 @@ int main() {
     test_dsv41_planner_features();
     test_ced_sync_and_regressions();
     test_glm5_planner_features();
-    test_measured_costs();
+    test_fit();
+    test_tier_rule();
     test_kv_layout();
     test_server_loop_fuzz();
     test_timing_file();

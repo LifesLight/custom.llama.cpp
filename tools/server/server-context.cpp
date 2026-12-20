@@ -1821,18 +1821,23 @@ private:
         return (int64_t) (e ? atoi(e) : 200) * 1000;
     }();
 
-    // the planned prompt passes (add_planned_prefill_step) are timed: the planner estimates the next ones from them.
-    // prefill_full_seen: a full pass ran since the prompts started (a short pass after it has a smaller GPU tier)
+    // the planned prompt passes (add_planned_prefill_step) are timed: the planner estimates the next ones from them
+    // (notes/planner-v2.md). prefill_ws_used: a CPU or STREAM pass of the prompts ran since they started, which shrinks
+    // or releases the GPU tier by an amount nobody knows: the plans trust the tier only before it
     server_prefill_timing prefill_timing;
-    bool prefill_full_seen = false;
+    bool prefill_ws_used = false;
     // the file the pass times are saved to (--prefill-timing-state)
     std::string prefill_timing_path;
     struct {
         int64_t t_start_us = -1; // -1: the batch is not a timed pass
-        int32_t rows       = 0;
-        server_prefill_pass_kind kind = SERVER_PREFILL_PASS_FULL;
-        bool    late       = false;
+        int64_t rows       = 0;
+        server_prefill_pass_kind kind = SERVER_PREFILL_PASS_STREAM;
+        int64_t tier_mib   = 0;
     } prefill_pass;
+
+    int64_t moe_hot_mib() const {
+        return (int64_t) (llama_moe_hot_bytes(ctx_tgt) >> 20);
+    }
 
     // the slots with a prompt to process (new or in progress), in the order of their ids
     std::vector<server_slot *> prompt_slots() {
@@ -5710,7 +5715,7 @@ private:
         }
         prefill_timing_path = st.empty() ? params_base.model.path + ".prefill-timing" : st;
         if (prefill_timing.load(prefill_timing_path)) {
-            SRV_INF("prompt pass times restored from %s: %s\n", prefill_timing_path.c_str(), prefill_timing.describe().c_str());
+            SRV_INF("prompt pass times restored from %s: %s\n", prefill_timing_path.c_str(), prefill_timing.describe(moe_hot_mib()).c_str());
         } else {
             SRV_INF("no saved prompt pass times in %s\n", prefill_timing_path.c_str());
         }
@@ -5727,7 +5732,7 @@ private:
         }
     }
 
-    // the decode of a planned prompt pass is over: its time is a sample of its kind (ok = it ran in one decode)
+    // the decode of a planned prompt pass is over: its time is a sample of the kind it ran as (ok = it ran in one decode)
     void prefill_pass_done(bool ok) {
         if (prefill_pass.t_start_us < 0) {
             return;
@@ -5735,12 +5740,10 @@ private:
         if (ok) {
             llama_synchronize(ctx_tgt);
             const int64_t us = ggml_time_us() - prefill_pass.t_start_us;
-            prefill_timing.add(prefill_pass.rows, prefill_pass.kind, prefill_pass.late, us);
-            SRV_INF("prompt pass of %d rows (%s) took %.3f s: %s\n", prefill_pass.rows,
-                    prefill_pass.kind == SERVER_PREFILL_PASS_FULL ? "full" :
-                    prefill_pass.kind == SERVER_PREFILL_PASS_CPU  ? "CPU path" :
-                    prefill_pass.late ? "short, after a full pass" : "short",
-                    us/1e6, prefill_timing.describe().c_str());
+            prefill_timing.add_pass(prefill_pass.kind, prefill_pass.rows, us, prefill_pass.tier_mib);
+            SRV_INF("prompt pass of %lld rows (%s, tier %lld MiB) took %.3f s: %s\n", (long long) prefill_pass.rows,
+                    server_prefill_pass_kind_name(prefill_pass.kind), (long long) prefill_pass.tier_mib, us/1e6,
+                    prefill_timing.describe(moe_hot_mib()).c_str());
         }
         prefill_pass.t_start_us = -1;
     }
@@ -6498,9 +6501,11 @@ private:
 
             update_ubatch_hints_for(active);
 
-            const int32_t short_rows = (int32_t) llama_short_batch_max(ctx_tgt);
-            const int32_t cpu_rows   = (int32_t) llama_cpu_batch_max(ctx_tgt);
-            pin.costs = prefill_timing.costs(short_rows, cpu_rows, prefill_full_seen);
+            // the limits llama reports now: the kind of a pass and its price (server_prefill_pass_kind_of)
+            const int32_t tier_rows = (int32_t) llama_short_batch_max(ctx_tgt);
+            const int32_t cpu_rows  = (int32_t) llama_cpu_batch_max(ctx_tgt);
+            const int64_t tier_mib  = moe_hot_mib();
+            pin.costs = prefill_timing.costs(tier_rows, cpu_rows, tier_mib, prefill_ws_used);
 
             // the prompt hint holds the sequences of all slots of the plan: the layout of a pass names those it leaves out
             std::vector<llama_seq_id> other_seqs;
@@ -6543,10 +6548,11 @@ private:
             const int64_t t_plan = ggml_time_us();
             const server_prefill_plan plan = server_prefill_plan_solve(pin, oracle);
             if (plan.steps.empty()) {
+                SRV_WRN("prefill plan: no step for %d prompts, they run unplanned (a planner bug)\n", K);
                 return false;
             }
             {
-                // the plan (solved again before every step): k x tokens per batch pass, the planned estimate
+                // the plan (solved again before every step): kind k x tokens per batch pass, the planned estimate
                 std::string desc;
                 int n_shown = 0;
                 for (const auto & st : plan.steps) {
@@ -6559,15 +6565,16 @@ private:
                         for (int32_t t : st.n_tokens_per) {
                             most = std::max(most, t);
                         }
-                        desc += string_format(" %zux%d", st.slot_idxs.size(), most);
+                        desc += string_format(" %s %zux%d", server_prefill_pass_kind_name(st.kind), st.slot_idxs.size(), most);
                     } else {
                         desc += st.type == SERVER_PREFILL_STEP_DEDUP_COPY ? " copy" : " ckpt";
                     }
                 }
-                SRV_INF("prefill plan: %d prompts,%s, est %.1f s (%lld passes, %lld reservations), planned in %.0f ms "
-                        "(%lld states, %lld tries, %lld queries in %.0f ms)\n", K,
-                        desc.c_str(), plan.cost.est_us/1e6, (long long) plan.cost.total_passes,
-                        (long long) plan.cost.n_reservations, (ggml_time_us() - t_plan)/1000.0,
+                SRV_INF("prefill plan: %d prompts,%s, %s (%lld passes, %lld reservations), tier %d rows %lld MiB%s, CPU %d rows, "
+                        "planned in %.0f ms (%lld states, %lld tries, %lld queries in %.0f ms)\n", K, desc.c_str(),
+                        pin.costs.priced ? string_format("est %.1f s", plan.cost.est_us/1e6).c_str() : "not priced (STREAM not ready)",
+                        (long long) plan.cost.total_passes(), (long long) plan.cost.n_reservations, tier_rows, (long long) tier_mib,
+                        prefill_ws_used ? " (not trusted)" : "", cpu_rows, (ggml_time_us() - t_plan)/1000.0,
                         (long long) plan.n_states, (long long) plan.n_tries, (long long) n_query, t_query/1000.0);
             }
 
@@ -6697,7 +6704,7 @@ private:
                         s0.stats.n_prompt_processed += n_tok_out;
                         s0.stats.update_prompt_last();
                         s0.prompt.tokens.push_back_placeholder(itok.find_chunk(cidx).get());
-                        prefill_full_seen = true;
+                        prefill_ws_used = true;
                         return true;
                     }
                 }
@@ -6723,25 +6730,30 @@ private:
                 }
             }
 
-            // the pass is timed from here to the end of its decode (update_slots), with the change of the workspace
-            const int64_t t_pass     = ggml_time_us();
-            const int32_t pass_rows  = (int32_t) bslots.size() * max_per;
-            const bool    pass_short = short_rows > 0 && !step_media && pass_rows <= short_rows;
-            const server_prefill_pass_kind pass_kind = pass_short ? SERVER_PREFILL_PASS_SHORT :
-                cpu_rows > 0 && pass_rows <= cpu_rows ? SERVER_PREFILL_PASS_CPU : SERVER_PREFILL_PASS_FULL;
-            bool          pass_ced   = false; // it ends a CED prompt, so it also runs the decoder: not a sample
+            // the limits llama reports at the pass decide its kind (the plan may have expected another one)
+            const int32_t pass_tier_rows = (int32_t) llama_short_batch_max(ctx_tgt);
+            const int32_t pass_cpu_rows  = (int32_t) llama_cpu_batch_max(ctx_tgt);
+            const int64_t pass_tier_mib  = moe_hot_mib();
+            bool          pass_ced = false; // it ends a CED prompt, so it also runs the decoder: not a sample
 
+            // the reservation of the prompt workspace for the pass, when it makes one, is a sample of its own (not a part
+            // of the pass)
             uint32_t n_ubatch_prepared = 0;
             if (params_base.ubatch_auto) {
-                const uint32_t ub_req = (uint32_t) pass_rows;
-                if (ub_req > 0) {
-                    n_ubatch_prepared = llama_ubatch_prepare(ctx_tgt, std::min<uint32_t>(ub_req, (uint32_t) n_batch_max), step_media);
+                const uint32_t ub_req   = (uint32_t) bslots.size() * (uint32_t) max_per;
+                const uint32_t n_res    = llama_n_reserves(ctx_tgt);
+                const int64_t  t_res    = ggml_time_us();
+                n_ubatch_prepared = llama_ubatch_prepare(ctx_tgt, std::min<uint32_t>(ub_req, (uint32_t) n_batch_max), step_media);
+                if (n_ubatch_prepared > 0 && llama_n_reserves(ctx_tgt) != n_res) {
+                    prefill_timing.add_reserve(ggml_time_us() - t_res);
                 }
             }
             const int32_t per_slot_cap = n_ubatch_prepared > 0
                 ? std::max<int32_t>(1, (int32_t) (n_ubatch_prepared / bslots.size()))
                 : 0;
 
+            int32_t n_most = 0; // the rows of the pass as built: the most of a prompt, all of them
+            int64_t n_rows = 0;
             for (size_t j = 0; j < bslots.size(); ++j) {
                 server_slot & slot = *bslots[j];
                 const auto & input_tokens = slot.task->tokens;
@@ -6815,13 +6827,21 @@ private:
                     slot.init_sampler();
                     pass_ced = pass_ced || is_dsv4_ced;
                 }
+                n_most  = std::max(n_most, batch.size() - prev_sz);
+                n_rows += batch.size() - prev_sz;
             }
-            if (!pass_ced) {
-                prefill_pass = { t_pass, pass_rows, pass_kind, prefill_full_seen };
+            // the pass is timed from here to the end of its decode (update_slots): a sample unless it has media or runs a
+            // CED decoder (work that is not the pass)
+            const int64_t pass_rows = server_prefill_pass_rows(is_dsv4_ced, (int32_t) bslots.size(), n_most, n_rows);
+            const server_prefill_pass_kind pass_kind = server_prefill_pass_kind_of(pass_rows, step_media, pass_tier_rows, pass_cpu_rows);
+            if (!pass_ced && !step_media) {
+                prefill_pass = { ggml_time_us(), pass_rows, pass_kind, pass_tier_mib };
             }
-            prefill_full_seen = prefill_full_seen || !pass_short;
+            prefill_ws_used = prefill_ws_used || pass_kind != SERVER_PREFILL_PASS_TIER;
             return true;
         }
+        // every solve ran a copy or a checkpoint step and none a pass: one of them makes no progress
+        SRV_WRN("%s", "prefill plan: 16 solves without a pass, the prompts run unplanned (a planner bug)\n");
         return false;
     }
 
@@ -6935,7 +6955,7 @@ private:
         if (prompt_pending) {
             flush_idle_slots();
         } else {
-            prefill_full_seen = false;
+            prefill_ws_used = false;
             prefill_timing_save();
             // the decode steps that follow do not need what the workspace grew to for short prompt batches: the tier
             // takes it back

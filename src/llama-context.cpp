@@ -1920,6 +1920,14 @@ void llama_context::moe_hot_release() {
     }
 }
 
+size_t llama_context::moe_hot_bytes() const {
+    size_t n = 0;
+    for (ggml_backend_t backend : backend_ptrs) {
+        n += moe_hot ? moe_hot->device_bytes(ggml_backend_get_device(backend)) : 0;
+    }
+    return n;
+}
+
 bool llama_context::moe_hot_is_warming() const {
     if (!moe_hot_enabled) {
         return false;
@@ -2131,6 +2139,7 @@ void llama_context::sched_reserve() {
     }
 
     sched_need_reserve = false;
+    n_sched_reserve++;
 
     // the first reservation of the context at info, the later ones at debug: with workspace switching, ubatch_auto
     // and the GPU tier they repeat several times per prompt, and the workspace_switch lines already show them
@@ -10262,6 +10271,14 @@ size_t llama_moe_stream_fill(llama_context * ctx, size_t bytes) {
 
 bool llama_moe_hot_enabled(const llama_context * ctx) {
     return ctx->moe_hot_is_enabled();
+}
+
+uint32_t llama_n_reserves(const llama_context * ctx) {
+    return ctx ? ctx->n_reserves() : 0;
+}
+
+size_t llama_moe_hot_bytes(const llama_context * ctx) {
+    return ctx ? ctx->moe_hot_bytes() : 0;
 }
 
 bool llama_moe_hot_warming(const llama_context * ctx) {

@@ -635,6 +635,8 @@ extern "C" {
     // cut its batches at multiples of the ubatch (every ubatch costs a pass over the streamed experts)
     // returns the ubatch, or 0 when nothing was reserved (ubatch_auto off, or a batch of the decode workspace)
     LLAMA_API uint32_t llama_ubatch_prepare(struct llama_context * ctx, uint32_t n_tokens, bool media);
+    // the reservations of the compute buffers the context made so far: a call that made one changes it
+    LLAMA_API uint32_t llama_n_reserves(const struct llama_context * ctx);
     // ubatch_auto: the ubatch of the prompt workspace in place, 0 when there is none (the decode workspace is in use, or
     // it is reserved again before the next prompt batch); n_seqs (may be NULL): the sequences it is reserved for. the
     // next prompt batch of as many sequences runs in it while it covers that batch (llama_ubatch_prepare)
@@ -1291,6 +1293,9 @@ extern "C" {
 
     // The GPU expert tier is enabled (LLAMA_MOE_HOT=1): VRAM freed during decode is used by it
     LLAMA_API bool llama_moe_hot_enabled(const struct llama_context * ctx);
+
+    // The device memory the GPU expert tier holds now (all GPUs), 0 without a tier
+    LLAMA_API size_t llama_moe_hot_bytes(const struct llama_context * ctx);
 
     // True while the MoE GPU expert tier is still seeding or regrowing after a prompt
     LLAMA_API bool llama_moe_hot_warming(const struct llama_context * ctx);
