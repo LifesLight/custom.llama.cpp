@@ -1851,6 +1851,7 @@ private:
         int32_t cpu_rows   = 0;
         bool    ws_used    = false;
         int64_t reserve_us = 0;
+        int64_t plan_dec_us = 0; // the CED decoder of plan_us
         std::vector<std::array<int32_t, 2>> slots; // slot id, tokens in the pass
     } prefill_pass;
 
@@ -1865,8 +1866,8 @@ private:
         server_prefill_plan plan; // the first plan (and its greedy_steps), the slot_idxs of its steps made slot ids
         struct pass {
             // offset from t_start_us, time, kind (3: a checkpoint's decoder flush), planned kind, rows, planned rows,
-            // planned us, reservation us, event flags, tier rows, tier MiB, CPU rows
-            std::array<int64_t, 12> v;
+            // planned us, reservation us, event flags, tier rows, tier MiB, CPU rows, the CED decoder of the planned us
+            std::array<int64_t, 13> v;
             std::vector<std::array<int32_t, 2>> slots; // slot id, tokens (a flush: its decoder rows)
         };
         std::vector<pass> passes;
@@ -5899,7 +5900,7 @@ private:
                 std::lock_guard<std::mutex> lock(prefill_timing_mutex);
                 auto & run = prefill_runs.back();
                 run.passes.push_back({ { p.t_start_us - run.t_start_us, us, p.kind, p.plan_kind, p.rows, p.plan_rows, p.plan_us,
-                                         p.reserve_us, ev.flags, p.tier_rows, p.tier_mib, p.cpu_rows }, p.slots });
+                                         p.reserve_us, ev.flags, p.tier_rows, p.tier_mib, p.cpu_rows, p.plan_dec_us }, p.slots });
             }
         }
         prefill_pass.t_start_us = -1;
@@ -6854,7 +6855,7 @@ private:
                         }
                         if (prefill_run_open) {
                             auto & run = prefill_runs.back();
-                            run.passes.push_back({ { t_flush - run.t_start_us, us, 3, 3, 0, 0, step.dec_us, 0, 0, 0, 0, 0 },
+                            run.passes.push_back({ { t_flush - run.t_start_us, us, 3, 3, 0, 0, step.dec_us, 0, 0, 0, 0, 0, step.dec_us },
                                                    std::move(flush_rows) });
                         }
                     }
@@ -7061,7 +7062,7 @@ private:
                 server_prefill_pass_kind_of(pass_rows, pass_media || step_replay, pass_tier_rows, pass_cpu_rows);
             prefill_pass = { ggml_time_us(), pass_rows, pass_kind, pass_tier_mib, reserve_us_all(), pass_media, pass_ced,
                              step.kind, step.rows, step.est_us + step.dec_us, pass_tier_rows, pass_cpu_rows, prefill_ws_used, reserve_us,
-                             std::move(pass_slots) };
+                             step.dec_us, std::move(pass_slots) };
             prefill_ws_used = prefill_ws_used || pass_kind != SERVER_PREFILL_PASS_TIER;
             return true;
         }
