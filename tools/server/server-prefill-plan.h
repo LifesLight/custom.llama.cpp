@@ -73,12 +73,15 @@ int64_t server_prefill_pass_rows(bool padded, int32_t n_seqs, int32_t longest, i
 // no_tier: the pass has media or SWA replay rows, which llama runs in the prompt workspace
 server_prefill_pass_kind server_prefill_pass_kind_of(int64_t rows, bool no_tier, int32_t tier_rows, int32_t cpu_rows);
 
-// the time of a pass: fixed + per row
+// the time of a pass by its rows: a curve through knots (rows, us), straight between them and along the first or last
+// segment outside them, never below 0. Without knots (fewer than two): the line fixed + per row. With knots, fixed and
+// per row are a line at or below the curve at every rows >= 1 (the A* lower bounds)
 struct server_prefill_pass_cost {
     int64_t fixed_us = 0;
     double  row_us   = 0.0;
+    std::vector<std::array<int64_t, 2>> knots; // rows ascending, us not falling
 
-    int64_t at(int64_t rows) const { return fixed_us + (int64_t) (row_us * (double) rows); }
+    int64_t at(int64_t rows) const;
 };
 
 // what the planner prices plans with
@@ -87,6 +90,7 @@ struct server_prefill_costs {
     server_prefill_pass_cost price[SERVER_PREFILL_PASS_KINDS];
     bool    priced     = false; // the STREAM fit is ready: the prices are set
     int64_t reserve_us = 0;     // R: a reservation of the prompt workspace
+    int64_t gap_us     = 0;     // G: what a pass costs beyond its curve (server_prefill_timing::gap_us), per pass
     int32_t tier_rows  = 0;     // llama_short_batch_max now (0: no tier)
     int32_t cpu_rows   = 0;     // llama_cpu_batch_max
     bool    ws_used    = false; // a CPU or STREAM pass of these prompts ran: the tier is not trusted any more
@@ -111,25 +115,35 @@ struct server_prefill_fit {
 
 server_prefill_fit server_prefill_fit_samples(const std::vector<server_prefill_sample> & samples);
 
-// the pass times the server measured: the last passes of each kind as they ran, the last reservations, the last
-// checkpoint flushes of the CED decoder (the time it took, its price at the fits of the passes: dec_factor = 1)
+// the curve of a kind (server_prefill_pass_cost::knots): a knot at 1, 2, 4, ... rows from the samples near it, else the
+// line of all of them; ready as that line
+server_prefill_fit server_prefill_curve_samples(const std::vector<server_prefill_sample> & samples);
+
+// the pass times the server measured: the last passes of each kind and size as they ran, the last reservations, the
+// last checkpoint flushes of the CED decoder (the time it took, its price at the fits of the passes: dec_factor = 1),
+// the last gaps of the passes (what a pass took beyond its decode: the time since the pass before it and the
+// reservations inside it)
 struct server_prefill_timing {
     std::vector<server_prefill_sample> passes[SERVER_PREFILL_PASS_KINDS];
     std::vector<int64_t> reserves_us;
     std::vector<std::array<int64_t, 2>> decoders;
+    std::vector<int64_t> gaps_us;
 
     bool dirty = false; // a sample was added since the last save
 
     void add_pass(server_prefill_pass_kind kind, int64_t rows, int64_t us, int64_t tier_mib);
     void add_reserve(int64_t us);
     void add_decoder(int64_t us, int64_t fit_us);
+    void add_gap(int64_t us);
 
     // the median of took / priced over the decoder flushes, 1 with fewer than 3
     double dec_factor() const;
 
-    // the TIER fit: from the samples of a tier within 25 % of tier_mib when those make a ready fit, else from all
+    // the curve of a kind; TIER: from the samples of a tier within 25 % of tier_mib when those make a ready fit, else
+    // from all
     server_prefill_fit fit(server_prefill_pass_kind kind, int64_t tier_mib) const;
     int64_t reserve_us() const; // the median of the reservations, 0 without any
+    int64_t gap_us() const;     // the median of the gaps, 0 without any
 
     // a kind not ready is priced like a STREAM pass of the same rows; nothing priced while STREAM is not ready
     server_prefill_costs costs(int32_t tier_rows, int32_t cpu_rows, int64_t tier_mib, bool ws_used) const;

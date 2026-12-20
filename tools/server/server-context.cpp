@@ -1853,7 +1853,12 @@ private:
         int64_t reserve_us = 0;
         int64_t plan_dec_us = 0; // the CED decoder of plan_us
         std::vector<std::array<int32_t, 2>> slots; // slot id, tokens in the pass
+        int64_t gap_us     = -1;    // the time since the pass before it in the run, less what the plan prices on its own
     } prefill_pass;
+    // the gap of the next pass: when the last pass of the run ended (-1: none, or something not planned ran since), the
+    // time of the steps since then that the plan prices on their own (CED checkpoint flushes)
+    int64_t prefill_gap_t0       = -1;
+    int64_t prefill_gap_priced_us = 0;
 
     // the last prefill runs, for the monitor (--monitor-port; under prefill_timing_mutex): a run is the prompts planned
     // together until none is pending, with its first plan, the greedy plan then and the passes as they ran
@@ -1863,6 +1868,7 @@ private:
         std::vector<std::array<int32_t, 5>> prompts;
         int32_t n_first = 0;      // the prompts of the first plan (later ones joined the run)
         bool    priced  = false;
+        int64_t gap_us  = 0;      // G of the first plan: its time per pass beyond the curve
         server_prefill_plan plan; // the first plan (and its greedy_steps), the slot_idxs of its steps made slot ids
         struct pass {
             // offset from t_start_us, time, kind (3: a checkpoint's decoder flush), planned kind, rows, planned rows,
@@ -5714,6 +5720,9 @@ private:
                 // TODO @ngxson : maybe handle n_batch == 1 here instead of inside decode()
 
                 batch.render(off, n_tokens);
+                if (prefill_pass.t_start_us < 0) {
+                    prefill_gap_t0 = -1; // a decode that is not a planned pass: the next pass has no gap
+                }
                 const decode_status status = decode(n_batch, off);
 #ifdef DEBUG_TIMINGS
                 llama_synchronize(ctx_tgt);
@@ -5793,11 +5802,16 @@ private:
             for (const auto & sm : prefill_timing.passes[k]) {
                 samples.push_back(json::array({ sm.rows, sm.us, sm.tier_mib }));
             }
+            json knots = json::array();
+            for (const auto & kt : f.cost.knots) {
+                knots.push_back(json::array({ kt[0], kt[1] }));
+            }
             kinds.push_back({
                 { "name",     server_prefill_pass_kind_name(kind) },
                 { "samples",  samples },
                 { "fixed_us", f.cost.fixed_us },
                 { "row_us",   f.cost.row_us },
+                { "knots",    knots },
                 { "ready",    f.ready },
             });
         }
@@ -5841,6 +5855,7 @@ private:
                 { "age_us",  now - it->t_start_us },
                 { "open",    prefill_run_open && it == prefill_runs.rbegin() },
                 { "priced",  it->priced },
+                { "gap_us",  it->gap_us },
                 { "n_first", it->n_first },
                 { "prompts", prompts },
                 { "plan",    plan_json(it->plan.steps, it->plan.cost) },
@@ -5854,6 +5869,8 @@ private:
             { "reserve_us", prefill_timing.reserve_us() },
             { "dec_factor", prefill_timing.dec_factor() },
             { "dec_n",      prefill_timing.decoders.size() },
+            { "gaps",       prefill_timing.gaps_us },
+            { "gap_us",     prefill_timing.gap_us() },
             { "tier_mib",   prefill_tier_mib },
             { "runs",       runs },
         }.dump();
@@ -5871,15 +5888,24 @@ private:
             const int64_t res_us = reserve_us_all() - p.res_us0;
             const bool    cold   = prefill_ram_cold;
             const bool    sample = !p.ced_end && (!p.media || mtmd_mixed_causal) && !cold;
+            if (p.gap_us >= 0 && !cold) {
+                // what the pass took beyond its decode: the gap before it and the reservations inside it (any pass, a
+                // CED end or media one too: the plan adds G to each)
+                std::lock_guard<std::mutex> lock(prefill_timing_mutex);
+                prefill_timing.add_gap(p.gap_us + res_us);
+            }
+            prefill_gap_t0        = ggml_time_us();
+            prefill_gap_priced_us = 0;
             if (sample) {
                 {
                     std::lock_guard<std::mutex> lock(prefill_timing_mutex);
                     prefill_timing.add_pass(p.kind, p.rows, us - res_us, p.tier_mib);
                     prefill_tier_mib = p.tier_mib;
                 }
-                SRV_INF("prompt pass of %lld rows (%s%s, tier %lld MiB) took %.3f s (+ %.3f s reserving): %s\n", (long long) p.rows,
+                SRV_INF("prompt pass of %lld rows (%s%s, tier %lld MiB) took %.3f s (+ %.3f s reserving, %s before it): %s\n", (long long) p.rows,
                         server_prefill_pass_kind_name(p.kind), p.media ? ", media" : "", (long long) p.tier_mib,
-                        (us - res_us)/1e6, res_us/1e6, prefill_timing.describe(moe_hot_mib()).c_str());
+                        (us - res_us)/1e6, res_us/1e6, p.gap_us >= 0 ? string_format("%.3f s", p.gap_us/1e6).c_str() : "-",
+                        prefill_timing.describe(moe_hot_mib()).c_str());
             }
 
             llama_monitor_event ev = {};
@@ -5902,6 +5928,9 @@ private:
                 run.passes.push_back({ { p.t_start_us - run.t_start_us, us, p.kind, p.plan_kind, p.rows, p.plan_rows, p.plan_us,
                                          p.reserve_us, ev.flags, p.tier_rows, p.tier_mib, p.cpu_rows, p.plan_dec_us }, p.slots });
             }
+        }
+        if (!ok) {
+            prefill_gap_t0 = -1;
         }
         prefill_pass.t_start_us = -1;
     }
@@ -6717,7 +6746,7 @@ private:
                     if (prefill_runs.size() == 16) {
                         prefill_runs.pop_front();
                     }
-                    prefill_runs.push_back({ ggml_time_us(), {}, K, pin.costs.priced, plan, {} });
+                    prefill_runs.push_back({ ggml_time_us(), {}, K, pin.costs.priced, pin.costs.gap_us, plan, {} });
                     prefill_run_open = true;
                     for (auto * steps : { &prefill_runs.back().plan.steps, &prefill_runs.back().plan.greedy_steps }) {
                         for (auto & st : *steps) {
@@ -6842,7 +6871,8 @@ private:
                     });
                     // the flush is a sample of the decoder factor (its time against its price at the fits of the passes)
                     const bool dec_sample = rc_flush == 0 && step.dec_fit_us > 0 && !prefill_ram_cold;
-                    if (rc_flush == 0 && (prefill_run_open || dec_sample)) {
+                    if (rc_flush == 0) {
+                        // (also the gap of the next pass: the flush is not part of it)
                         llama_synchronize(ctx_tgt);
                         const int64_t us = ggml_time_us() - t_flush;
                         std::lock_guard<std::mutex> lock(prefill_timing_mutex);
@@ -6858,6 +6888,7 @@ private:
                             run.passes.push_back({ { t_flush - run.t_start_us, us, 3, 3, 0, 0, step.dec_us, 0, 0, 0, 0, 0, step.dec_us },
                                                    std::move(flush_rows) });
                         }
+                        prefill_gap_priced_us += us;
                     }
                     decode_task_ids.clear();
                     decode_task_cancelled.clear();
@@ -6900,6 +6931,7 @@ private:
                     const auto * chunk = itok.find_chunk(cidx).get();
                     const bool is_causal = mtmd_mixed_causal && !mtmd_decode_use_non_causal(s0.mctx, chunk);
                     if (!is_causal) {
+                        prefill_gap_t0 = -1; // not a planned pass: the next pass has no gap
                         metrics_pre_decode();
                         size_t n_tok_out = 0;
                         int32_t res = 0;
@@ -7060,9 +7092,13 @@ private:
             const int64_t pass_rows  = server_prefill_pass_rows(is_dsv4_ced, (int32_t) bslots.size(), n_most, n_rows);
             const server_prefill_pass_kind pass_kind =
                 server_prefill_pass_kind_of(pass_rows, pass_media || step_replay, pass_tier_rows, pass_cpu_rows);
-            prefill_pass = { ggml_time_us(), pass_rows, pass_kind, pass_tier_mib, reserve_us_all(), pass_media, pass_ced,
+            const int64_t t_pass = ggml_time_us();
+            // the gap: since the last pass of the run, less the reservation of the prompt workspace for this one (R) and
+            // the checkpoint flushes in between (priced as decoders)
+            const int64_t gap_us = prefill_gap_t0 >= 0 ? t_pass - prefill_gap_t0 - reserve_us - prefill_gap_priced_us : -1;
+            prefill_pass = { t_pass, pass_rows, pass_kind, pass_tier_mib, reserve_us_all(), pass_media, pass_ced,
                              step.kind, step.rows, step.est_us + step.dec_us, pass_tier_rows, pass_cpu_rows, prefill_ws_used, reserve_us,
-                             step.dec_us, std::move(pass_slots) };
+                             step.dec_us, std::move(pass_slots), gap_us };
             prefill_ws_used = prefill_ws_used || pass_kind != SERVER_PREFILL_PASS_TIER;
             return true;
         }
@@ -7182,6 +7218,7 @@ private:
             flush_idle_slots();
         } else {
             prefill_ws_used = false;
+            prefill_gap_t0  = -1;
             {
                 std::lock_guard<std::mutex> lock(prefill_timing_mutex);
                 prefill_run_open = false;

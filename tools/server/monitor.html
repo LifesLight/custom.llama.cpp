@@ -3107,7 +3107,17 @@ function plPoll() {
     .catch(() => {}).finally(() => { PL.timer = setTimeout(plPoll, 2000); });
 }
 
-// the samples of a kind (rows, s) with the fit line, dashed while it is not ready
+// the price of a pass of rows (server_prefill_pass_cost::at): the curve through the knots, else the line
+function priceAt(k, rows) {
+  const n = k.knots ? k.knots.length : 0;
+  if (n < 2) return k.fixed_us + k.row_us * rows;
+  let i = 1;
+  while (i + 1 < n && rows > k.knots[i][0]) i++;
+  const a = k.knots[i - 1], b = k.knots[i];
+  return Math.max(0, a[1] + (b[1] - a[1]) * (rows - a[0]) / (b[0] - a[0]));
+}
+
+// the samples of a kind (rows, s) with its curve, dashed while it is not ready
 function drawPlanFit(c, k, tierMib) {
   const w = c.parentElement.clientWidth - 16, h = 170, g = sizeCanvas(c, w, h);
   c.style.width = w + "px";
@@ -3120,7 +3130,7 @@ function drawPlanFit(c, k, tierMib) {
   }
   const P = { x0: 60, x1: w - 8, y0: 6, y1: h - 18 };
   const xMax = Math.max(1, ...k.samples.map((s) => s[0])) * 1.05;
-  const yMax = Math.max(1e-3, ...k.samples.map((s) => s[1] / 1e6), (k.fixed_us + k.row_us * xMax) / 1e6) * 1.1;
+  const yMax = Math.max(1e-3, ...k.samples.map((s) => s[1] / 1e6), priceAt(k, xMax) / 1e6) * 1.1;
   const X = (r) => P.x0 + r / xMax * (P.x1 - P.x0), Y = (sec) => P.y1 - sec / yMax * (P.y1 - P.y0);
   g.textBaseline = "middle"; g.textAlign = "right";
   for (const f of [0, 0.25, 0.5, 0.75, 1]) {
@@ -3132,7 +3142,9 @@ function drawPlanFit(c, k, tierMib) {
   for (const f of [0, 0.25, 0.5, 0.75, 1]) { g.textAlign = f < 1 ? "center" : "right"; g.fillText(fmtTok(f * xMax), X(f * xMax), P.y1 + 4); }
   // the price of a pass of x rows
   g.strokeStyle = css("--fg"); g.setLineDash(k.ready ? [] : [4, 4]); g.beginPath();
-  g.moveTo(X(0), Y(k.fixed_us / 1e6)); g.lineTo(X(xMax), Y((k.fixed_us + k.row_us * xMax) / 1e6)); g.stroke(); g.setLineDash([]);
+  const xs = [1, ...(k.knots || []).map((kt) => kt[0]).filter((x) => x > 1 && x < xMax), xMax];
+  xs.forEach((x, i) => { const y = Y(priceAt(k, x) / 1e6); if (i) g.lineTo(X(x), y); else g.moveTo(X(x), y); });
+  g.stroke(); g.setLineDash([]);
   const col = css(PK_COL[PK.indexOf(k.name)]);
   for (const s of k.samples) {
     // TIER: the samples of another tier size are only used when the near ones do not make a ready fit
@@ -3149,8 +3161,11 @@ function drawPlanFit(c, k, tierMib) {
 // the time from the start of the first pass (before it: the planning and its reservation) to the end of the last
 const runT0 = (r) => r.passes.length ? r.passes[0][0] : 0;
 const runEnd = (r) => Math.max(0, ...r.passes.map((p) => p[0] + p[1] - runT0(r)));
-const runEst = (r) => r.passes.reduce((a, p) => a + p[6], 0);                                 // the passes that ran
-const greedyEst = (r) => r.greedy.steps.reduce((a, st) => a + st[3] + st[4], 0);             // the greedy plan
+// G (gap_us): what the plan adds to a pass beyond its curve (the gap before it, the reservations inside it); here between
+// the passes, as "ran" starts at the first pass (a run's first pass has no gap sample either)
+const gapsEst = (r, n) => Math.max(0, n - 1) * (r.gap_us || 0);
+const runEst = (r) => r.passes.reduce((a, p) => a + p[6], 0) + gapsEst(r, r.passes.filter((p) => p[2] !== 3).length); // the passes that ran
+const greedyEst = (r) => r.greedy.steps.reduce((a, st) => a + st[3] + st[4], 0) + gapsEst(r, r.greedy.steps.filter((st) => st[0] === 0).length); // the greedy plan
 const runTok = (r) => r.prompts.reduce((a, p) => a + p[1], 0);
 const runAt = (r) => new Date(PL.t - r.age_us / 1000).toLocaleTimeString();
 const runKind = (k) => k === 3 ? "ckpt" : PK[k];               // 3: a checkpoint's decoder flush
@@ -3215,18 +3230,20 @@ function drawPlanRun(c, r) {
   title(yR, "ran", fmtMs(rEnd / 1000));
   if (r.priced) {
     // a pass that ends prompts runs their decoder in the same decode: one block (+dec), as it can only be timed whole
-    let t = 0;
+    // a pass after the first starts after its gap G (empty, as the gaps in "ran")
+    const gap = r.gap_us || 0;
+    let t = 0, n = 0;
     for (const st of steps) {
       const sl = st[5];
-      if (st[0] === 0) pass(yG, t, st[3] + st[4], st[1], st[2], sl, st[4] > 0 ? " +dec" : "");
+      if (st[0] === 0) { t += n++ ? gap : 0; pass(yG, t, st[3] + st[4], st[1], st[2], sl, st[4] > 0 ? " +dec" : ""); }
       else cells(yG, t, st[4], sl, css("--dim"), 0, `dec ${decRows(sl)}`);
       t += st[3] + st[4];
     }
-    t = 0;
+    t = 0; n = 0;
     for (const p of r.passes) {
       const sl = p[13] || [];
       if (p[2] === 3) cells(yP, t, p[6], sl, css("--dim"), 0, `dec ${decRows(sl)}`);
-      else pass(yP, t, p[6], p[3], p[5], sl, p[12] > 0 ? " +dec" : "");
+      else { t += n++ ? gap : 0; pass(yP, t, p[6], p[3], p[5], sl, p[12] > 0 ? " +dec" : ""); }
       t += p[6];
     }
   }
@@ -3244,7 +3261,8 @@ function drawPlan() {
   if (key === PL.drawn) return;
   PL.drawn = key;
   if (!d) { setText($("pl-sum"), "No passes yet."); return; }
-  setText($("pl-sum"), `R ${fmtMs(d.reserve_us / 1000)} (${d.reserves.length}) · decoder ×${(d.dec_factor ?? 1).toFixed(2)} (${d.dec_n ?? 0})` +
+  setText($("pl-sum"), `R ${fmtMs(d.reserve_us / 1000)} (${d.reserves.length}) · G ${fmtMs((d.gap_us ?? 0) / 1000)} (${(d.gaps || []).length})` +
+    ` · decoder ×${(d.dec_factor ?? 1).toFixed(2)} (${d.dec_n ?? 0})` +
     ` · tier ${d.tier_mib} MiB` + (d.kinds[0].ready ? "" : " · not priced yet"));
   const box = $("pl-fits");
   if (box.children.length !== d.kinds.length) {
@@ -3252,7 +3270,10 @@ function drawPlan() {
   }
   d.kinds.forEach((k, i) => {
     const card = box.children[i];
-    setText(card.firstChild, `${k.name} · ` + (k.samples.length ? `${fmtMs(k.fixed_us / 1000)} + ${(k.row_us / 1000).toFixed(2)} ms/row · ` : "") +
+    const kn = k.knots || [], kTxt = kn.length >= 2
+      ? `${fmtMs(priceAt(k, 1) / 1000)} at 1 row … ${fmtMs(kn[kn.length - 1][1] / 1000)} at ${fmtTok(kn[kn.length - 1][0])} · `
+      : `${fmtMs(k.fixed_us / 1000)} + ${(k.row_us / 1000).toFixed(2)} ms/row · `;
+    setText(card.firstChild, `${k.name} · ` + (k.samples.length ? kTxt : "") +
       `${k.samples.length} samples` + (k.ready ? "" : " · not ready"));
     drawPlanFit(card.lastChild, k, d.tier_mib);
   });
