@@ -3157,8 +3157,8 @@ const estMs = (r, us) => r.priced ? fmtMs(us / 1000) : "-";
 
 // the run as three timelines of its prompts on one time axis, like the slots of the timeline: the greedy plan and the
 // passes that ran, both at their estimates back to back, then the passes that ran as long as they took. a pass is a
-// cell on each of its prompts, its rows filled and its padding hatched; grey: a CED decoder (after a pass: of the
-// prompts it ends, in the same decode)
+// cell on each of its prompts, its rows filled and its padding hatched; grey: a CED decoder flush (+dec: the pass runs
+// the decoder of the prompts it ends)
 function drawPlanRun(c, r) {
   const n = r.prompts.length, RH = 13, GW = 118, HH = 16, CH = HH + n * RH + 8;
   const w = c.parentElement.clientWidth - 16, h = 3 * CH + 10, g = sizeCanvas(c, w, h);
@@ -3199,15 +3199,6 @@ function drawPlanRun(c, r) {
     const pad = sl.length && rows >= sl.length * most(sl) ? most(sl) : 0;
     cells(y0, t, d, sl, css(PK_COL[kind]), pad, `${PK[kind][0]} ${label(sl)}${sfx}`);
   };
-  // the prompts a pass ends, as the passes go by
-  const ender = () => {
-    const done = new Map();
-    return (sl) => sl.filter(([sid, tok]) => {
-      done.set(sid, (done.get(sid) || 0) + tok);
-      const p = r.prompts[row.get(sid)];
-      return p && done.get(sid) >= p[1];
-    }).map(([sid]) => [sid, 1]);
-  };
   const title = (y0, name, txt) => {
     g.fillStyle = css("--fg-hi"); g.fillText(name, 0, y0 - HH / 2);
     g.fillStyle = css("--dim"); g.fillText(txt, 50, y0 - HH / 2);
@@ -3221,27 +3212,19 @@ function drawPlanRun(c, r) {
   title(yP, "plan", r.priced ? `est ${fmtMs(pEnd / 1000)}` : "not priced");
   title(yR, "ran", fmtMs(rEnd / 1000));
   if (r.priced) {
-    let t = 0, end = ender();
+    // a pass that ends prompts runs their decoder in the same decode: one block (+dec), as it can only be timed whole
+    let t = 0;
     for (const st of steps) {
       const sl = st[5];
-      if (st[0] === 0) {
-        pass(yG, t, st[3], st[1], st[2], sl);
-        const e = end(sl);
-        if (st[4] > 0) cells(yG, t + st[3], st[4], e.length ? e : sl, css("--dim"), 0, "dec");
-      } else {
-        cells(yG, t, st[4], sl, css("--dim"), 0, `dec ${decRows(sl)}`);
-      }
+      if (st[0] === 0) pass(yG, t, st[3] + st[4], st[1], st[2], sl, st[4] > 0 ? " +dec" : "");
+      else cells(yG, t, st[4], sl, css("--dim"), 0, `dec ${decRows(sl)}`);
       t += st[3] + st[4];
     }
-    t = 0; end = ender();
+    t = 0;
     for (const p of r.passes) {
-      const sl = p[13] || [], dec = p[2] === 3 ? p[6] : p[12] || 0;
+      const sl = p[13] || [];
       if (p[2] === 3) cells(yP, t, p[6], sl, css("--dim"), 0, `dec ${decRows(sl)}`);
-      else {
-        pass(yP, t, p[6] - dec, p[3], p[5], sl);
-        const e = end(sl);
-        if (dec > 0) cells(yP, t + p[6] - dec, dec, e.length ? e : sl, css("--dim"), 0, "dec");
-      }
+      else pass(yP, t, p[6], p[3], p[5], sl, p[12] > 0 ? " +dec" : "");
       t += p[6];
     }
   }
