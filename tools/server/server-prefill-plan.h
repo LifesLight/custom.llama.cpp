@@ -58,7 +58,7 @@ using server_prefill_oracle_fn = std::function<server_prefill_cap(int32_t n_seqs
 enum server_prefill_pass_kind {
     SERVER_PREFILL_PASS_STREAM = 0, // takes the prompt workspace, streams the experts to the GPU
     SERVER_PREFILL_PASS_CPU    = 1, // takes the prompt workspace, the experts on the CPU (up to cpu_rows rows)
-    SERVER_PREFILL_PASS_TIER   = 2, // in the decode workspace with the GPU tier (up to tier_rows rows, no media)
+    SERVER_PREFILL_PASS_TIER   = 2, // in the decode workspace with the GPU tier (up to tier_rows rows, no media / SWA replay)
     SERVER_PREFILL_PASS_KINDS  = 3,
 };
 
@@ -68,8 +68,9 @@ const char * server_prefill_pass_kind_name(server_prefill_pass_kind kind);
 // pads every prompt of the pass to the longest (padded), GLM and Qwen4 do not
 int64_t server_prefill_pass_rows(bool padded, int32_t n_seqs, int32_t longest, int64_t n_tokens);
 
-// the kind of a pass of rows from the limits llama reports (llama_short_batch_max, llama_cpu_batch_max; 0: none)
-server_prefill_pass_kind server_prefill_pass_kind_of(int64_t rows, bool media, int32_t tier_rows, int32_t cpu_rows);
+// the kind of a pass of rows from the limits llama reports (llama_short_batch_max, llama_cpu_batch_max; 0: none).
+// no_tier: the pass has media or SWA replay rows, which llama runs in the prompt workspace
+server_prefill_pass_kind server_prefill_pass_kind_of(int64_t rows, bool no_tier, int32_t tier_rows, int32_t cpu_rows);
 
 // the time of a pass: fixed + per row
 struct server_prefill_pass_cost {

@@ -1836,8 +1836,9 @@ private:
         int64_t rows       = 0;
         server_prefill_pass_kind kind = SERVER_PREFILL_PASS_STREAM;
         int64_t tier_mib   = 0;
-        bool    media      = false; // media and CED ends are not samples
-        bool    ced_end    = false;
+        int64_t res_us0    = 0;     // llama_reserve_us at the start: a reservation inside the decode is not the pass
+        bool    media      = false; // a sample only with mixed media (mtmd_mixed_causal)
+        bool    ced_end    = false; // not a sample: it runs the decoder
         // for the monitor: the plan's step, the limits and ws_used before the pass, its reservation
         server_prefill_pass_kind plan_kind = SERVER_PREFILL_PASS_STREAM;
         int64_t plan_rows  = 0;
@@ -1850,6 +1851,11 @@ private:
 
     int64_t moe_hot_mib() const {
         return (int64_t) (llama_moe_hot_bytes(ctx_tgt) >> 20);
+    }
+
+    // the time the contexts spent on reservations so far (the draft context reserves in the same decodes)
+    int64_t reserve_us_all() const {
+        return llama_reserve_us(ctx_tgt) + (ctx_dft ? llama_reserve_us(ctx_dft) : 0);
     }
 
     // the slots with a prompt to process (new or in progress), in the order of their ids
@@ -5781,22 +5787,24 @@ private:
         }
         if (ok) {
             llama_synchronize(ctx_tgt);
-            const int64_t us = ggml_time_us() - p.t_start_us;
-            if (!p.media && !p.ced_end) {
+            const int64_t us    = ggml_time_us() - p.t_start_us;
+            const int64_t res_us = reserve_us_all() - p.res_us0;
+            const bool    sample = !p.ced_end && (!p.media || mtmd_mixed_causal);
+            if (sample) {
                 {
                     std::lock_guard<std::mutex> lock(prefill_timing_mutex);
-                    prefill_timing.add_pass(p.kind, p.rows, us, p.tier_mib);
+                    prefill_timing.add_pass(p.kind, p.rows, us - res_us, p.tier_mib);
                     prefill_tier_mib = p.tier_mib;
                 }
-                SRV_INF("prompt pass of %lld rows (%s, tier %lld MiB) took %.3f s: %s\n", (long long) p.rows,
-                        server_prefill_pass_kind_name(p.kind), (long long) p.tier_mib, us/1e6,
-                        prefill_timing.describe(moe_hot_mib()).c_str());
+                SRV_INF("prompt pass of %lld rows (%s%s, tier %lld MiB) took %.3f s (+ %.3f s reserving): %s\n", (long long) p.rows,
+                        server_prefill_pass_kind_name(p.kind), p.media ? ", media" : "", (long long) p.tier_mib,
+                        (us - res_us)/1e6, res_us/1e6, prefill_timing.describe(moe_hot_mib()).c_str());
             }
 
             llama_monitor_event ev = {};
             ev.type   = LLAMA_MONITOR_EV_PASS;
             ev.kind   = (uint8_t) p.kind;
-            ev.flags  = (uint16_t) (p.plan_kind | p.ws_used << 2 | p.media << 3 | p.ced_end << 4);
+            ev.flags  = (uint16_t) (p.plan_kind | p.ws_used << 2 | p.media << 3 | p.ced_end << 4 | !sample << 5);
             ev.t_us   = p.t_start_us;
             ev.dur_us = us;
             ev.n[0]   = (int32_t) p.rows;
@@ -6783,9 +6791,11 @@ private:
             update_ubatch_hints_for(bslots);
 
             int32_t max_per = 0;
-            bool step_media = false;
+            bool step_media  = false;
+            bool step_replay = false; // llama runs SWA replay rows in the prompt workspace: not TIER
             for (size_t j = 0; j < bslots.size(); ++j) {
                 max_per = std::max(max_per, step.n_tokens_per[j]);
+                step_replay = step_replay || bslots[j]->has_swa_replay();
                 const size_t from = (size_t) bslots[j]->prompt.n_tokens();
                 if (bslots[j]->has_swa_replay() ? bslots[j]->task->tokens.has_mtmd
                                                 : tokens_have_media(bslots[j]->task->tokens, from, from + (size_t) step.n_tokens_per[j])) {
@@ -6896,11 +6906,13 @@ private:
                 n_most  = std::max(n_most, batch.size() - prev_sz);
                 n_rows += batch.size() - prev_sz;
             }
-            // the pass is timed from here to the end of its decode (update_slots): a sample unless it has media or runs a
-            // CED decoder (work that is not the pass)
-            const int64_t pass_rows = server_prefill_pass_rows(is_dsv4_ced, (int32_t) bslots.size(), n_most, n_rows);
-            const server_prefill_pass_kind pass_kind = server_prefill_pass_kind_of(pass_rows, step_media, pass_tier_rows, pass_cpu_rows);
-            prefill_pass = { ggml_time_us(), pass_rows, pass_kind, pass_tier_mib, step_media, pass_ced,
+            // the pass is timed from here to the end of its decode (update_slots), without the reservations inside it: a
+            // sample unless it runs a CED decoder. media as llama sees it: the batch as built has embedding rows
+            const bool    pass_media = batch.has_embd();
+            const int64_t pass_rows  = server_prefill_pass_rows(is_dsv4_ced, (int32_t) bslots.size(), n_most, n_rows);
+            const server_prefill_pass_kind pass_kind =
+                server_prefill_pass_kind_of(pass_rows, pass_media || step_replay, pass_tier_rows, pass_cpu_rows);
+            prefill_pass = { ggml_time_us(), pass_rows, pass_kind, pass_tier_mib, reserve_us_all(), pass_media, pass_ced,
                              step.kind, step.rows, step.est_us, pass_tier_rows, pass_cpu_rows, prefill_ws_used, reserve_us };
             prefill_ws_used = prefill_ws_used || pass_kind != SERVER_PREFILL_PASS_TIER;
             return true;

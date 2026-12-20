@@ -448,7 +448,7 @@ const REJ_SHADE = "rgba(15, 16, 19, 0.5)"; // over the rejected drafts of a deco
 const PK = ["STREAM", "CPU", "TIER"];
 const PK_COL = ["--p-gpu", "--p-cpu", "--gpu"];
 const passPlanned = (e) => e.fl & 3;
-const passWhyNot = (e) => (e.fl & 8) ? "media" : (e.fl & 16) ? "ends a CED prompt (runs the decoder)" : "";
+const passWhyNot = (e) => !(e.fl & 32) ? "" : (e.fl & 16) ? "ends a CED prompt (runs the decoder)" : "media without mixed media";
 const markColor = (e) => css(e.k === 1 || e.k === 3 ? "--mark-rest" : "--mark-save");
 // a mark is where the state was saved or is back: the end of the event (a DS4.1 save runs the decoder rows still
 // owed first, which can take seconds)
@@ -2310,7 +2310,7 @@ function passLines(e) {
   const pk = passPlanned(e), why = passWhyNot(e);
   const rows = [
     ["planned", `${PK[pk]} ${e.n[1]} rows · ` + (e.x[0] > 0 ? fmtMs(e.x[0] / 1000) : "not priced")],
-    ["ran", `${PK[e.k]} ${e.n[0]} rows · ${fmtMs(dur(e))}`],
+    ["ran", `${PK[e.k]} ${e.n[0]} rows · ${fmtMs(dur(e))}` + ((e.fl & 8) ? " · media" : "")],
     ["tier", (e.n[2] > 0 ? `${e.n[2]} rows, ${e.x[1]} MiB` : "none") + ((e.fl & 4) ? " · not trusted (ws_used)" : "")],
     ["CPU path", `${e.n[3]} rows`],
   ];

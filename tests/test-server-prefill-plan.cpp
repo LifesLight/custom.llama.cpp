@@ -1333,6 +1333,22 @@ static void test_tier_rule() {
         CHECK_COND(plan_passes(plan)[0].first == T && plan.cost.n_reservations == 2);
         CHECK_COND(std::llabs(plan.cost.est_us - 91900000) < 100000);
     }
+
+    // 4. llama runs the SWA replay of a DS4.1 rollback in the prompt workspace: a pass that starts in it is not TIER (the
+    //    same follow-up without a replay takes the cheaper TIER pass)
+    {
+        server_prefill_plan_input in;
+        in.n_batch_max = 8192;
+        in.costs = priced({ 5410000, 2280.0 }, { 0, 39000.0 }, { 0, 4000.0 }, 256, 384);
+        in.slots = { make_slot(0, 3010, 3000, 100, -1, false, true) };
+        const auto plan = server_prefill_plan_solve(in, oracle_ds);
+        verify_plan_invariants(in, plan, oracle_ds);
+        CHECK_COND(!plan_passes(plan).empty() && plan_passes(plan)[0].first == C);
+        in.slots = { make_slot(0, 3010, 3000, 0, -1, false, true) };
+        const auto plan_nr = server_prefill_plan_solve(in, oracle_ds);
+        verify_plan_invariants(in, plan_nr, oracle_ds);
+        CHECK_COND(!plan_passes(plan_nr).empty() && plan_passes(plan_nr)[0].first == T);
+    }
     std::printf("  [PASS] tier rule tests\n");
 }
 

@@ -637,6 +637,8 @@ extern "C" {
     LLAMA_API uint32_t llama_ubatch_prepare(struct llama_context * ctx, uint32_t n_tokens, bool media);
     // the reservations of the compute buffers the context made so far: a call that made one changes it
     LLAMA_API uint32_t llama_n_reserves(const struct llama_context * ctx);
+    // the time those reservations took so far (us): the part of a llama_decode that went to reserving buffers
+    LLAMA_API int64_t  llama_reserve_us(const struct llama_context * ctx);
     // ubatch_auto: the ubatch of the prompt workspace in place, 0 when there is none (the decode workspace is in use, or
     // it is reserved again before the next prompt batch); n_seqs (may be NULL): the sequences it is reserved for. the
     // next prompt batch of as many sequences runs in it while it covers that batch (llama_ubatch_prepare)
@@ -2012,7 +2014,7 @@ extern "C" {
         LLAMA_MONITOR_EV_HOT            = 11, // GPU expert tier transfers since the previous report: n[0] experts promoted, n[1] failed, n[2] experts seeded, n[3] MiB RAM to GPU of the seeding; x[0] bytes RAM to GPU (without the seeding), x[1] bytes GPU to RAM, x[2] bytes file to RAM
         LLAMA_MONITOR_EV_DRAFT          = 12, // (server) a draft verified, after the ubatch that computed it: n[0] tokens drafted, n[1] accepted
         LLAMA_MONITOR_EV_SLOT           = 13, // (server/ctx) the part of a slot (flags) in a batch. kind 0 prompt, 1 decode, 2 ubatch slice; kind 0/1: n[0] tokens, n[1] prompt done / generated, n[2] prompt total, n[3] prompt cached, x[0] SWA replay tokens; kind 2: n[0] tokens, n[1] padded, n[2] outputs, n[3] ubatch kind, x[0] SWA replay tokens
-        LLAMA_MONITOR_EV_PASS           = 14, // (server) a planned prompt pass, after its decode (from the batch built). kind: the kind it ran as (server_prefill_pass_kind: 0 STREAM, 1 CPU, 2 TIER); flags: bits 0-1 the planned kind, bit 2 ws_used before it, bit 3 media, bit 4 ends a CED prompt (3, 4: not a sample); n[0] rows, n[1] planned rows, n[2] tier_rows, n[3] cpu_rows; x[0] planned us, x[1] tier MiB, x[2] us of its reservation (0: none)
+        LLAMA_MONITOR_EV_PASS           = 14, // (server) a planned prompt pass, after its decode (from the batch built; dur_us with the reservations inside it). kind: the kind it ran as (server_prefill_pass_kind: 0 STREAM, 1 CPU, 2 TIER); flags: bits 0-1 the planned kind, bit 2 ws_used before it, bit 3 media, bit 4 ends a CED prompt, bit 5 not a sample (a CED end, or media without mixed media); n[0] rows, n[1] planned rows, n[2] tier_rows, n[3] cpu_rows; x[0] planned us, x[1] tier MiB, x[2] us of its reservation (0: none)
     };
 
     enum llama_monitor_ubatch_kind {

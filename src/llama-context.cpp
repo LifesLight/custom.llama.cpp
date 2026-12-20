@@ -2141,6 +2141,13 @@ void llama_context::sched_reserve() {
     sched_need_reserve = false;
     n_sched_reserve++;
 
+    // the time of the reservation (llama_reserve_us), also of one that fails
+    struct reserve_timer {
+        int64_t & total;
+        const int64_t t_start = ggml_time_us();
+        ~reserve_timer() { total += ggml_time_us() - t_start; }
+    } timer { t_sched_reserve_us };
+
     // the first reservation of the context at info, the later ones at debug: with workspace switching, ubatch_auto
     // and the GPU tier they repeat several times per prompt, and the workspace_switch lines already show them
     const ggml_log_level log_lvl = sched_reserved ? GGML_LOG_LEVEL_DEBUG : GGML_LOG_LEVEL_INFO;
@@ -10275,6 +10282,10 @@ bool llama_moe_hot_enabled(const llama_context * ctx) {
 
 uint32_t llama_n_reserves(const llama_context * ctx) {
     return ctx ? ctx->n_reserves() : 0;
+}
+
+int64_t llama_reserve_us(const llama_context * ctx) {
+    return ctx ? ctx->reserve_us() : 0;
 }
 
 size_t llama_moe_hot_bytes(const llama_context * ctx) {

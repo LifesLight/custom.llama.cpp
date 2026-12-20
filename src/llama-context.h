@@ -77,6 +77,7 @@ struct llama_context {
     bool moe_hot_is_warming() const;
     size_t moe_hot_bytes() const;
     uint32_t n_reserves() const { return n_sched_reserve; }
+    int64_t  reserve_us() const { return t_sched_reserve_us; }
     // the most rows of a short batch without media (short_batch), 0 if there is none
     uint32_t short_batch_max() const;
     // the most rows of a prompt batch computed on the CPU path of the MoE stream without the tier, 0 if there is none
@@ -598,6 +599,7 @@ private:
 
     bool sched_need_reserve = true;
     uint32_t n_sched_reserve = 0; // the reservations so far (llama_n_reserves)
+    int64_t  t_sched_reserve_us = 0; // their time (llama_reserve_us)
     bool sched_reserved     = false; // a reservation was logged at info
 
     // decode workspace switching (LLAMA_DECODE_WORKSPACE): batches of up to that many tokens use a small workspace

@@ -103,11 +103,12 @@ struct cached_oracle {
     std::unordered_map<std::vector<int64_t>, server_prefill_plan, ints_hash> phases;
 
     // a batch pass of n_seqs prompts (n_tokens tokens, the most of one of them: longest) after a state with ws_used:
-    // its kind and price go into c, ws_used is what it is after the pass. returns how it was priced
-    pass_price add_pass(server_prefill_cost & c, bool & ws_used, int32_t n_seqs, int32_t longest, int64_t n_tokens, bool media) const {
+    // its kind and price go into c, ws_used is what it is after the pass. returns how it was priced. no_tier: media or SWA
+    // replay rows (server_prefill_pass_kind_of)
+    pass_price add_pass(server_prefill_cost & c, bool & ws_used, int32_t n_seqs, int32_t longest, int64_t n_tokens, bool no_tier) const {
         pass_price p;
         p.rows = server_prefill_pass_rows(padded, n_seqs, longest, n_tokens);
-        p.kind = server_prefill_pass_kind_of(p.rows, media, ws_used ? 0 : costs.tier_rows, costs.cpu_rows);
+        p.kind = server_prefill_pass_kind_of(p.rows, no_tier, ws_used ? 0 : costs.tier_rows, costs.cpu_rows);
         p.us   = costs.price[p.kind].at(p.rows);
         c.est_us += p.us;
         c.n_passes[p.kind]  += 1;
@@ -244,6 +245,11 @@ struct slot_work_view {
             }
         }
         return std::max<int32_t>(0, end - work_done);
+    }
+
+    // a pass from w0 to w1 that llama cannot run with the tier: it has media, or starts in the SWA replay
+    bool interval_no_tier(int32_t w0, int32_t w1) const {
+        return w0 < swa_replay_len || interval_has_media(w0, w1);
     }
 
     bool interval_has_media(int32_t w0, int32_t w1) const {
@@ -679,7 +685,7 @@ static server_prefill_plan solve_phase_search(
                 }
                 server_prefill_cost nc = cur_c;
                 bool ws = ws_cur;
-                const pass_price price = oracle.add_pass(nc, ws, 1, step_tok, step_tok, has_m);
+                const pass_price price = oracle.add_pass(nc, ws, 1, step_tok, step_tok, vw.interval_no_tier(pos, npos));
                 int32_t res_k  = 0;
                 int32_t res_ub = 0;
                 oracle.reserve(nc, price, prev_k, prev_ub, 1, enc_ub, vw.work_len() - pos, res_k, res_ub);
@@ -1002,7 +1008,7 @@ static server_prefill_plan solve_phase_search(
                 std::vector<int32_t> c_adv;
                 int32_t c_max = 0;
                 int64_t c_tok = 0;
-                bool    c_m   = false;
+                bool    c_nt  = false; // no TIER: media or SWA replay
                 bool    c_ced_end = false; // a CED prompt ends in a pass of fewer than all slots (its decoder alone)
                 for (int idx : sub) {
                     const int32_t rem = phase_end[idx] - st.done[idx];
@@ -1019,7 +1025,7 @@ static server_prefill_plan solve_phase_search(
                         c_adv.push_back(t);
                         c_max = std::max(c_max, t);
                         c_tok += t;
-                        c_m = c_m || views[idx].interval_has_media(st.done[idx], st.done[idx] + t);
+                        c_nt = c_nt || views[idx].interval_no_tier(st.done[idx], st.done[idx] + t);
                         c_ced_end = c_ced_end || (views[idx].dsv4_ced && st.done[idx] + t == views[idx].work_len());
                     }
                 }
@@ -1028,7 +1034,7 @@ static server_prefill_plan solve_phase_search(
                 }
                 server_prefill_cost c_cost;
                 bool c_ws = ws_used;
-                oracle.add_pass(c_cost, c_ws, (int32_t) c_idxs.size(), c_max, c_tok, c_m);
+                oracle.add_pass(c_cost, c_ws, (int32_t) c_idxs.size(), c_max, c_tok, c_nt);
                 const double rate = (double) c_cost.est_us / (double) c_tok;
                 if (b_idxs.empty() || rate < best_rate || (rate == best_rate && c_tok > best_tok)) {
                     best_rate = rate;
@@ -1051,11 +1057,13 @@ static server_prefill_plan solve_phase_search(
 
             const int32_t ks_b = (int32_t) b_idxs.size();
             int32_t max_c_b = 0;
-            bool any_m_b = false;
+            bool any_m_b  = false;
+            bool any_nt_b = false; // no TIER: media or SWA replay
             for (size_t j = 0; j < b_idxs.size(); ++j) {
                 const int idx = b_idxs[j];
-                max_c_b = std::max(max_c_b, views[idx].cells_at(st.done[idx] + b_adv[j]));
-                any_m_b = any_m_b || views[idx].interval_has_media(st.done[idx], st.done[idx] + b_adv[j]);
+                max_c_b  = std::max(max_c_b, views[idx].cells_at(st.done[idx] + b_adv[j]));
+                any_m_b  = any_m_b  || views[idx].interval_has_media(st.done[idx], st.done[idx] + b_adv[j]);
+                any_nt_b = any_nt_b || views[idx].interval_no_tier(st.done[idx], st.done[idx] + b_adv[j]);
             }
             const int64_t left_b = rows_left(st.done, b_idxs);
             const int32_t enc_ub = std::min(n_batch_max, oracle.pass_cap(ks_b, max_c_b, any_m_b, layout_at(st.done, b_idxs), left_b));
@@ -1084,7 +1092,7 @@ static server_prefill_plan solve_phase_search(
                     }
                 }
             }
-            const pass_price price = oracle.add_pass(cur_c, ws_used, ks_b, max_tok, sum_tok, any_m_b);
+            const pass_price price = oracle.add_pass(cur_c, ws_used, ks_b, max_tok, sum_tok, any_nt_b);
             oracle.reserve(cur_c, price, st.prev_k, st.prev_ub, ks_b, enc_ub, (int32_t) (left_b / ks_b), nst.prev_k, nst.prev_ub);
             if (any_ced_finish) {
                 std::vector<int32_t> fl(K, 0);
@@ -1497,7 +1505,9 @@ static server_prefill_plan solve_phase_search(
                 search_state nst = st;
                 bool any_reach_work_end = false;
                 bool any_ced_finish     = false;
+                bool no_tier            = false; // media or SWA replay
                 for (int j = 0; j < ks; ++j) {
+                    no_tier = no_tier || views[sub[j]].interval_no_tier(st.done[sub[j]], st.done[sub[j]] + adv[j]);
                     nst.done[sub[j]] += adv[j];
                     if (nst.done[sub[j]] == views[sub[j]].work_len()) {
                         any_reach_work_end = true;
@@ -1507,7 +1517,7 @@ static server_prefill_plan solve_phase_search(
                     }
                 }
                 server_prefill_cost ng = cur_g;
-                const pass_price price = oracle.add_pass(ng, nst.ws_used, ks, max_tok, sum_tok, step_has_media);
+                const pass_price price = oracle.add_pass(ng, nst.ws_used, ks, max_tok, sum_tok, no_tier);
                 oracle.reserve(ng, price, st.prev_k, st.prev_ub, ks, enc_step, (int32_t) (sub_left / ks), nst.prev_k, nst.prev_ub);
                 if (any_ced_finish) {
                     std::vector<int32_t> fl(K, 0);
@@ -2157,8 +2167,8 @@ int64_t server_prefill_pass_rows(bool padded, int32_t n_seqs, int32_t longest, i
     return padded ? (int64_t) n_seqs * longest : n_tokens;
 }
 
-server_prefill_pass_kind server_prefill_pass_kind_of(int64_t rows, bool media, int32_t tier_rows, int32_t cpu_rows) {
-    if (!media && rows <= tier_rows) {
+server_prefill_pass_kind server_prefill_pass_kind_of(int64_t rows, bool no_tier, int32_t tier_rows, int32_t cpu_rows) {
+    if (!no_tier && rows <= tier_rows) {
         return SERVER_PREFILL_PASS_TIER;
     }
     if (rows <= cpu_rows) {
