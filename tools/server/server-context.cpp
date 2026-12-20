@@ -6913,7 +6913,7 @@ private:
             const server_prefill_pass_kind pass_kind =
                 server_prefill_pass_kind_of(pass_rows, pass_media || step_replay, pass_tier_rows, pass_cpu_rows);
             prefill_pass = { ggml_time_us(), pass_rows, pass_kind, pass_tier_mib, reserve_us_all(), pass_media, pass_ced,
-                             step.kind, step.rows, step.est_us, pass_tier_rows, pass_cpu_rows, prefill_ws_used, reserve_us };
+                             step.kind, step.rows, step.est_us + step.dec_us, pass_tier_rows, pass_cpu_rows, prefill_ws_used, reserve_us };
             prefill_ws_used = prefill_ws_used || pass_kind != SERVER_PREFILL_PASS_TIER;
             return true;
         }

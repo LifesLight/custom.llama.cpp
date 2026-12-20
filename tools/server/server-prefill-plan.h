@@ -133,7 +133,7 @@ struct server_prefill_timing {
 // in the order of the kinds, the reservations and the rows
 struct server_prefill_cost {
     int64_t est_us            = 0;
-    int64_t n_passes[SERVER_PREFILL_PASS_KINDS] = {}; // by kind; the CED decoder chunks are STREAM passes
+    int64_t n_passes[SERVER_PREFILL_PASS_KINDS] = {}; // by kind, the CED decoder chunks included
     int64_t n_reservations    = 0;
     int64_t total_real_tokens = 0;
     int64_t total_padded_rows = 0; // the rows llama computes beyond the tokens (server_prefill_pass_rows)
@@ -185,6 +185,7 @@ struct server_prefill_step {
     server_prefill_pass_kind kind = SERVER_PREFILL_PASS_STREAM;
     int64_t rows   = 0; // server_prefill_pass_rows
     int64_t est_us = 0; // the pass alone (no reservation, no CED decoder)
+    int64_t dec_us = 0; // the CED decoder that runs after it, in the same llama_decode
 
     // For DEDUP_COPY: source leader slot_idx and uncached prefix length to copy.
     int32_t src_slot_idx = -1;

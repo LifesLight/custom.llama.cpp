@@ -77,13 +77,15 @@ static bool pass_reserves(int32_t prev_k, int32_t prev_ub, int32_t k, int32_t ca
 // how a batch pass was priced (the step shows it)
 struct pass_price {
     server_prefill_pass_kind kind = SERVER_PREFILL_PASS_STREAM;
-    int64_t rows = 0;
-    int64_t us   = 0;
+    int64_t rows   = 0;
+    int64_t us     = 0;
+    int64_t dec_us = 0; // the CED decoder after it
 
     void to(server_prefill_step & step) const {
         step.kind   = kind;
         step.rows   = rows;
         step.est_us = us;
+        step.dec_us = dec_us;
     }
 };
 
@@ -319,11 +321,14 @@ static int32_t slot_hold_tokens(const slot_work_view & v, int32_t goal) {
 
 // Compute exact CED decoder flush cost over right-aligned deferred token lengths,
 // matching dynamic active-stream chunking and contiguous span pruning in ced_flush_decoder_run().
+// The decoder runs in the workspace in place: with the tier while no CPU or STREAM pass ran (ws_used, after the pass
+// before it) and the flush is short, else in the prompt workspace, each chunk CPU or STREAM by its rows
 static server_prefill_cost eval_decoder_flush_cost(
         const std::vector<int32_t> & deferred_lens,
         const std::vector<int32_t> & cells_end,
         cached_oracle              & oracle,
-        bool                         dsv4_ced) {
+        bool                         dsv4_ced,
+        bool                         ws_used) {
     server_prefill_cost cost;
     if (!dsv4_ced) {
         return cost;
@@ -389,20 +394,23 @@ static server_prefill_cost eval_decoder_flush_cost(
         return i_hi >= i_lo ? (i_hi - i_lo + 1) : 1;
     };
 
-    // the decoder chunks are STREAM passes
-    const auto with_est = [&](server_prefill_cost c) {
-        const server_prefill_pass_cost & p = oracle.costs.price[SERVER_PREFILL_PASS_STREAM];
-        c.est_us = c.n_passes[SERVER_PREFILL_PASS_STREAM]*p.fixed_us + (int64_t) (p.row_us * (double) (c.total_real_tokens + c.total_padded_rows));
-        return c;
+    // a chunk of rows: its kind and price (llama: a flush of the longest tail times the prompts is short)
+    const auto & cs = oracle.costs;
+    const bool tier = !ws_used && (int64_t) L_tot * k_tot <= cs.tier_rows;
+    const auto add_chunk = [&](server_prefill_cost & c, int64_t rows) {
+        const server_prefill_pass_kind kind = tier ? SERVER_PREFILL_PASS_TIER : server_prefill_pass_kind_of(rows, true, 0, cs.cpu_rows);
+        c.n_passes[kind] += 1;
+        c.est_us += cs.price[kind].at(rows);
     };
 
     if (bp.size() == 2) {
-        const int32_t per_s  = std::max<int32_t>(1, dec_ub / k_tot);
-        const int64_t chunks = (L_tot + per_s - 1) / per_s;
-        cost.n_passes[SERVER_PREFILL_PASS_STREAM] = chunks;
+        const int32_t per_s = std::max<int32_t>(1, dec_ub / k_tot);
+        for (int32_t col = 0; col < L_tot; col += per_s) {
+            add_chunk(cost, (int64_t) std::min(per_s, L_tot - col) * k_tot);
+        }
         cost.total_real_tokens = real_sum;
         cost.total_padded_rows = 0;
-        return with_est(cost);
+        return cost;
     }
 
     // Build exact state coordinates backward from L_tot across breakpoints.
@@ -450,11 +458,12 @@ static server_prefill_cost eval_decoder_flush_cost(
     struct dp_node {
         int64_t chunks = std::numeric_limits<int64_t>::max() / 4;
         int64_t work   = std::numeric_limits<int64_t>::max() / 4;
+        server_prefill_cost chunk_cost; // the chunks so far (add_chunk)
     };
 
     const size_t M = pts.size();
     std::vector<dp_node> dp(M);
-    dp[0] = { 0, 0 };
+    dp[0] = { 0, 0, {} };
 
     for (size_t i = 0; i < M; ++i) {
         if (dp[i].chunks >= std::numeric_limits<int64_t>::max() / 8) {
@@ -478,17 +487,24 @@ static server_prefill_cost eval_decoder_flush_cost(
             }
             const int64_t ch_add = (dist + per_s - 1) / per_s;
             const int64_t wk_add = (int64_t) dist * (int64_t) k_c;
-            const dp_node cand = { dp[i].chunks + ch_add, dp[i].work + wk_add };
-            if (cand.chunks < dp[j].chunks || (cand.chunks == dp[j].chunks && cand.work < dp[j].work)) {
-                dp[j] = cand;
+            if (dp[i].chunks + ch_add < dp[j].chunks || (dp[i].chunks + ch_add == dp[j].chunks && dp[i].work + wk_add < dp[j].work)) {
+                dp[j] = { dp[i].chunks + ch_add, dp[i].work + wk_add, dp[i].chunk_cost };
+                for (int64_t c = 0; c < ch_add; ++c) {
+                    add_chunk(dp[j].chunk_cost, (int64_t) std::min<int64_t>(per_s, dist - c*per_s) * k_c);
+                }
             }
         }
     }
 
-    cost.n_passes[SERVER_PREFILL_PASS_STREAM] = dp.back().chunks;
+    cost = dp.back().chunk_cost;
     cost.total_real_tokens = real_sum;
     cost.total_padded_rows = std::max<int64_t>(0, dp.back().work - real_sum);
-    return with_est(cost);
+    return cost;
+}
+
+// a CPU or STREAM chunk of a decoder flush: the prompt workspace was used
+static bool takes_ws(const server_prefill_cost & dec) {
+    return dec.n_passes[SERVER_PREFILL_PASS_CPU] + dec.n_passes[SERVER_PREFILL_PASS_STREAM] > 0;
 }
 
 // Compute a single optimal phase plan moving active slots from start_w[i] to goal_w[i],
@@ -589,7 +605,8 @@ static server_prefill_plan solve_phase_search(
         pq.push({ {}, st0 });
 
         dp_key goal_key = { -1, 0, 0, 0 };
-        bool goal_ws = ws_before;
+        bool    goal_ws  = ws_before;
+        int64_t goal_dec = 0;
         server_prefill_cost goal_best;
         bool found_goal = false;
 
@@ -609,18 +626,21 @@ static server_prefill_plan solve_phase_search(
             }
             if (pos == end) {
                 server_prefill_cost fin = cur_c;
-                bool fin_ws = ws_cur;
+                bool    fin_ws  = ws_cur;
+                int64_t fin_dec = 0;
                 if (vw.dsv4_ced && end == vw.work_len()) {
                     const int32_t def_len = std::max<int32_t>(0, end - flushed_base_w[solo_idx]);
-                    const server_prefill_cost dec = eval_decoder_flush_cost({ def_len }, { vw.cells_at(end) }, oracle, true);
+                    const server_prefill_cost dec = eval_decoder_flush_cost({ def_len }, { vw.cells_at(end) }, oracle, true, ws_cur);
                     fin += dec;
-                    fin_ws = fin_ws || dec.total_passes() > 0;
+                    fin_ws  = fin_ws || takes_ws(dec);
+                    fin_dec = dec.est_us;
                 }
                 if (!found_goal || fin < goal_best) {
                     found_goal = true;
                     goal_best  = fin;
                     goal_key   = key;
                     goal_ws    = fin_ws;
+                    goal_dec   = fin_dec;
                 }
                 continue;
             }
@@ -720,6 +740,9 @@ static server_prefill_plan solve_phase_search(
                 cur = { rec.prev_pos, rec.prev_k, rec.prev_ub, rec.prev_ws };
             }
             std::reverse(res.steps.begin(), res.steps.end());
+            if (!res.steps.empty()) {
+                res.steps.back().dec_us = goal_dec;
+            }
         }
         return res;
     }
@@ -890,13 +913,13 @@ static server_prefill_plan solve_phase_search(
         }
         const int64_t n_long = (long_rows + max_enc_ub_any - 1) / max_enc_ub_any;
 
-        // the small kinds this state allows (TIER until the first CPU or STREAM pass); without them every pass is a
-        // STREAM pass. The decoder chunks are STREAM passes
+        // the small kinds this state allows (TIER until the first CPU or STREAM pass); without them every pass, and
+        // every decoder chunk, is a STREAM pass
         const auto & cs = oracle.costs;
         const server_prefill_pass_cost & ps = cs.price[SERVER_PREFILL_PASS_STREAM];
         const int32_t tier_rows  = ws_used ? 0 : cs.tier_rows;
         const int32_t small_rows = std::max(tier_rows, cs.cpu_rows);
-        lb.n_passes[SERVER_PREFILL_PASS_STREAM] = (small_rows > 0 ? n_long : enc_lb) + dec_lb;
+        lb.n_passes[SERVER_PREFILL_PASS_STREAM] = small_rows > 0 ? n_long : enc_lb + dec_lb;
         lb.total_real_tokens = rem_sum + dec_real_lb;
 
         // the time: at least one STREAM pass and the other passes small, or all of it in small passes (their rows cost
@@ -911,13 +934,13 @@ static server_prefill_plan solve_phase_search(
             }
             const int64_t n_small = std::max<int64_t>(enc_lb, (rem_sum + small_rows - 1) / small_rows);
             lb.est_us = std::min(ps.fixed_us + (enc_lb - 1)*s_min, n_small*s_min);
+            if (long_rows > 0) {
+                lb.est_us = std::max(lb.est_us, n_long*ps.fixed_us + (int64_t) (ps.row_us * (double) long_rows));
+            }
+            lb.est_us += dec_lb*s_min;
         } else {
-            lb.est_us = enc_lb*ps.fixed_us + (int64_t) (ps.row_us * (double) rem_sum);
+            lb.est_us = (enc_lb + dec_lb)*ps.fixed_us + (int64_t) (ps.row_us * (double) (rem_sum + dec_real_lb));
         }
-        if (long_rows > 0) {
-            lb.est_us = std::max(lb.est_us, n_long*ps.fixed_us + (int64_t) (ps.row_us * (double) long_rows));
-        }
-        lb.est_us += dec_lb*ps.fixed_us + (int64_t) (ps.row_us * (double) dec_real_lb);
         return lb;
     };
 
@@ -951,7 +974,7 @@ static server_prefill_plan solve_phase_search(
                 nst.done[solo_nm] += len;
                 const int32_t enc_ub = std::min(n_batch_max, oracle.pass_cap(1, views[solo_nm].cells_at(nst.done[solo_nm]), true,
                             layout_at(st.done, { solo_nm }), rows_left(st.done, { solo_nm })));
-                const pass_price price = oracle.add_pass(cur_c, ws_used, 1, len, len, true);
+                pass_price price = oracle.add_pass(cur_c, ws_used, 1, len, len, true);
                 oracle.reserve(cur_c, price, st.prev_k, st.prev_ub, 1, enc_ub, views[solo_nm].work_len() - st.done[solo_nm],
                         nst.prev_k, nst.prev_ub);
                 const bool reach_end = (nst.done[solo_nm] == views[solo_nm].work_len());
@@ -960,9 +983,10 @@ static server_prefill_plan solve_phase_search(
                     std::vector<int32_t> ce(K, 0);
                     fl[solo_nm] = std::max<int32_t>(0, nst.done[solo_nm] - flushed_base_w[solo_nm]);
                     ce[solo_nm] = views[solo_nm].cells_at(nst.done[solo_nm]);
-                    const server_prefill_cost dec = eval_decoder_flush_cost(fl, ce, oracle, true);
+                    const server_prefill_cost dec = eval_decoder_flush_cost(fl, ce, oracle, true, ws_used);
                     cur_c += dec;
-                    ws_used = ws_used || dec.total_passes() > 0;
+                    ws_used = ws_used || takes_ws(dec);
+                    price.dec_us = dec.est_us;
                 }
                 server_prefill_step step;
                 step.type = SERVER_PREFILL_STEP_BATCH;
@@ -1092,7 +1116,7 @@ static server_prefill_plan solve_phase_search(
                     }
                 }
             }
-            const pass_price price = oracle.add_pass(cur_c, ws_used, ks_b, max_tok, sum_tok, any_nt_b);
+            pass_price price = oracle.add_pass(cur_c, ws_used, ks_b, max_tok, sum_tok, any_nt_b);
             oracle.reserve(cur_c, price, st.prev_k, st.prev_ub, ks_b, enc_ub, (int32_t) (left_b / ks_b), nst.prev_k, nst.prev_ub);
             if (any_ced_finish) {
                 std::vector<int32_t> fl(K, 0);
@@ -1103,9 +1127,10 @@ static server_prefill_plan solve_phase_search(
                         ce[idx] = views[idx].cells_at(nst.done[idx]);
                     }
                 }
-                const server_prefill_cost dec = eval_decoder_flush_cost(fl, ce, oracle, true);
+                const server_prefill_cost dec = eval_decoder_flush_cost(fl, ce, oracle, true, ws_used);
                 cur_c += dec;
-                ws_used = ws_used || dec.total_passes() > 0;
+                ws_used = ws_used || takes_ws(dec);
+                price.dec_us = dec.est_us;
             }
             server_prefill_step step;
             step.type = SERVER_PREFILL_STEP_BATCH;
@@ -1349,16 +1374,17 @@ static server_prefill_plan solve_phase_search(
                                 layout_at(st.done, { idx }), rows_left(st.done, { idx })));
                     const bool reach_end = (nst.done[idx] == views[idx].work_len());
                     server_prefill_cost ng = cur_g;
-                    const pass_price price = oracle.add_pass(ng, nst.ws_used, 1, len, len, true);
+                    pass_price price = oracle.add_pass(ng, nst.ws_used, 1, len, len, true);
                     oracle.reserve(ng, price, st.prev_k, st.prev_ub, 1, enc_ub, views[idx].work_len() - st.done[idx], nst.prev_k, nst.prev_ub);
                     if (reach_end && views[idx].dsv4_ced) {
                         std::vector<int32_t> fl(K, 0);
                         std::vector<int32_t> ce(K, 0);
                         fl[idx] = std::max<int32_t>(0, nst.done[idx] - flushed_base_w[idx]);
                         ce[idx] = views[idx].cells_at(nst.done[idx]);
-                        const server_prefill_cost dec = eval_decoder_flush_cost(fl, ce, oracle, true);
+                        const server_prefill_cost dec = eval_decoder_flush_cost(fl, ce, oracle, true, nst.ws_used);
                         ng += dec;
-                        nst.ws_used = nst.ws_used || dec.total_passes() > 0;
+                        nst.ws_used = nst.ws_used || takes_ws(dec);
+                        price.dec_us = dec.est_us;
                     }
                     server_prefill_cost nf = ng;
                     nf += lower_bound(nst.done, nst.ws_used);
@@ -1517,7 +1543,7 @@ static server_prefill_plan solve_phase_search(
                     }
                 }
                 server_prefill_cost ng = cur_g;
-                const pass_price price = oracle.add_pass(ng, nst.ws_used, ks, max_tok, sum_tok, no_tier);
+                pass_price price = oracle.add_pass(ng, nst.ws_used, ks, max_tok, sum_tok, no_tier);
                 oracle.reserve(ng, price, st.prev_k, st.prev_ub, ks, enc_step, (int32_t) (sub_left / ks), nst.prev_k, nst.prev_ub);
                 if (any_ced_finish) {
                     std::vector<int32_t> fl(K, 0);
@@ -1529,9 +1555,10 @@ static server_prefill_plan solve_phase_search(
                             ce[idx] = views[idx].cells_at(nst.done[idx]);
                         }
                     }
-                    const server_prefill_cost dec = eval_decoder_flush_cost(fl, ce, oracle, true);
+                    const server_prefill_cost dec = eval_decoder_flush_cost(fl, ce, oracle, true, nst.ws_used);
                     ng += dec;
-                    nst.ws_used = nst.ws_used || dec.total_passes() > 0;
+                    nst.ws_used = nst.ws_used || takes_ws(dec);
+                    price.dec_us = dec.est_us;
                 }
 
                 server_prefill_cost nf = ng;
@@ -1741,7 +1768,7 @@ static server_prefill_plan solve_with_sys_ckpts(
     }
 
     auto make_ckpt_step = [&](const std::vector<int> & ck_ids, const std::vector<int32_t> & flushed_at,
-                              const std::vector<int32_t> & end_w) {
+                              const std::vector<int32_t> & end_w, bool ws_used) {
         std::vector<int32_t> def_lens(K, 0);
         std::vector<int32_t> c_ends(K, 0);
         server_prefill_step st;
@@ -1755,7 +1782,7 @@ static server_prefill_plan solve_with_sys_ckpts(
                 c_ends[idx]   = views[idx].cells_at(end_w[idx]);
             }
         }
-        server_prefill_cost c = eval_decoder_flush_cost(def_lens, c_ends, oracle, any_ced_ck);
+        server_prefill_cost c = eval_decoder_flush_cost(def_lens, c_ends, oracle, any_ced_ck, ws_used);
         return std::make_pair(st, c);
     };
 
@@ -1773,10 +1800,10 @@ static server_prefill_plan solve_with_sys_ckpts(
         if (!ready_now.empty() && ready_now.size() < need_ckpt.size()) {
             server_prefill_plan plan_c;
             std::vector<int32_t> approx_end(K, 0);
-            auto [ck0, c0] = make_ckpt_step(ready_now, flushed_init_w, approx_end);
+            auto [ck0, c0] = make_ckpt_step(ready_now, flushed_init_w, approx_end, ws_before);
             plan_c.steps.push_back(std::move(ck0));
             plan_c.cost += c0;
-            plan_c.ws_used = ws_before || c0.total_passes() > 0;
+            plan_c.ws_used = ws_before || takes_ws(c0);
             auto slots_after = slots;
             auto def_after   = initial_deferred;
             if (def_after.size() != (size_t) K) {
@@ -1797,10 +1824,10 @@ static server_prefill_plan solve_with_sys_ckpts(
     // STEP_CED_FLUSH_CKPT, then solve full suffixes of all K slots.
     server_prefill_plan plan_a = solve_phase_optimal(views, zero_w, ckpt_w, flushed_init_w, n_batch_max, oracle, ws_before, res_before);
     {
-        auto [ck_st, ck_c] = make_ckpt_step(need_ckpt, flushed_init_w, ckpt_w);
+        auto [ck_st, ck_c] = make_ckpt_step(need_ckpt, flushed_init_w, ckpt_w, plan_a.ws_used);
         plan_a.steps.push_back(std::move(ck_st));
         plan_a.cost += ck_c;
-        plan_a.ws_used = plan_a.ws_used || ck_c.total_passes() > 0;
+        plan_a.ws_used = plan_a.ws_used || takes_ws(ck_c);
     }
     {
         std::vector<int32_t> flushed_a = flushed_init_w;
@@ -1836,10 +1863,10 @@ static server_prefill_plan solve_with_sys_ckpts(
         flushed_b[idx] = ckpt_w[idx];
     }
     {
-        auto [ck_st, ck_c] = make_ckpt_step(need_ckpt, flushed_init_w, ckpt_w);
+        auto [ck_st, ck_c] = make_ckpt_step(need_ckpt, flushed_init_w, ckpt_w, plan_b.ws_used);
         plan_b.steps.push_back(std::move(ck_st));
         plan_b.cost += ck_c;
-        plan_b.ws_used = plan_b.ws_used || ck_c.total_passes() > 0;
+        plan_b.ws_used = plan_b.ws_used || takes_ws(ck_c);
     }
     {
         auto tail_b = solve_phase_optimal(views, joint_w, full_w, flushed_b, n_batch_max, oracle, plan_b.ws_used, {});
@@ -2086,9 +2113,9 @@ server_prefill_plan server_prefill_plan_solve(
                     cluster_ckpted[leader_cluster_idx[li]] = true;
                 }
                 plan_d.steps.push_back(std::move(ck));
-                const server_prefill_cost dec = eval_decoder_flush_cost(defs, cends, oracle, any_ced_ld);
+                const server_prefill_cost dec = eval_decoder_flush_cost(defs, cends, oracle, any_ced_ld, plan_d.ws_used);
                 plan_d.cost += dec;
-                plan_d.ws_used = plan_d.ws_used || dec.total_passes() > 0;
+                plan_d.ws_used = plan_d.ws_used || takes_ws(dec);
                 auto p2 = solve_phase_optimal(ld_views, ld_ck_w, ld_goal_all, ld_flushed, n_batch_max, oracle, plan_d.ws_used, {});
                 append_plan(plan_d, p2);
             } else {

@@ -1349,6 +1349,31 @@ static void test_tier_rule() {
         verify_plan_invariants(in, plan_nr, oracle_ds);
         CHECK_COND(!plan_passes(plan_nr).empty() && plan_passes(plan_nr)[0].first == T);
     }
+
+    // 5. the DS4.1 decoder runs in the workspace in place: with the tier after TIER passes while its flush is short, in
+    //    the prompt workspace after a CPU or STREAM pass (CPU or STREAM by its rows), or when the flush is not short
+    {
+        server_prefill_plan_input in;
+        in.n_batch_max = 8192;
+        in.costs = priced({ 5410000, 2280.0 }, { 0, 39000.0 }, { 100000, 4000.0 }, 384, 384);
+        const auto dec_of = [&](int32_t n_new, bool ws_used) {
+            in.slots = { make_slot(0, 3000 + n_new, 3000, 0, -1, false, true) };
+            in.costs.ws_used = ws_used;
+            const auto plan = server_prefill_plan_solve(in, oracle_ds);
+            verify_plan_invariants(in, plan, oracle_ds);
+            int64_t dec_us = 0;
+            for (const auto & st : plan.steps) {
+                dec_us += st.dec_us;
+            }
+            return std::make_pair(plan, dec_us);
+        };
+        const auto [p_tier, d_tier] = dec_of(200, false);
+        CHECK_COND(d_tier == 100000 + 4000*200 && p_tier.cost.n_passes[S] == 0 && !p_tier.ws_used);
+        const auto [p_cpu, d_cpu] = dec_of(200, true);
+        CHECK_COND(d_cpu == 39000*200 && p_cpu.cost.n_passes[T] == 0);
+        const auto [p_long, d_long] = dec_of(2000, false);
+        CHECK_COND(d_long == 5410000 + (int64_t) (2280.0*2000) && p_long.ws_used);
+    }
     std::printf("  [PASS] tier rule tests\n");
 }
 
