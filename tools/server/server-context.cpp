@@ -1691,6 +1691,7 @@ private:
             // misses fill it, and the most used experts fill the rest when idle (on_idle)
             gpu_suspend_release();
             llama_moe_stream_grow(ctx_tgt);
+            prefill_ram_cold = true;
         }
         queue_tasks.pop_all_deferred_tasks();
         return nullptr;
@@ -1831,6 +1832,9 @@ private:
     // the monitor reads prefill_timing (prefill_timing_json): the loop changes it under this
     std::mutex prefill_timing_mutex;
     int64_t    prefill_tier_mib = 0; // the tier at the last pass, for the TIER fit the monitor shows
+    // --suspend-free-ram: from a resume until the RAM it took back is filled again (llama_moe_stream_fill), the experts
+    // come from the disk: the passes, reservations and decoder flushes then are slower than usual and not samples
+    std::atomic<bool> prefill_ram_cold{false};
     struct {
         int64_t t_start_us = -1; // -1: the batch is not a planned pass
         int64_t rows       = 0;
@@ -2749,7 +2753,11 @@ private:
                         return false; // not idle after all: again in a moment
                     }
                 }
-                return llama_moe_stream_fill(ctx_tgt, REGROW_CHUNK) == 0;
+                const bool filled = llama_moe_stream_fill(ctx_tgt, REGROW_CHUNK) == 0;
+                if (filled) {
+                    prefill_ram_cold = false;
+                }
+                return filled;
             }, REGROW_IDLE_MS);
         }
 
@@ -5843,6 +5851,8 @@ private:
             { "kinds",      kinds },
             { "reserves",   prefill_timing.reserves_us },
             { "reserve_us", prefill_timing.reserve_us() },
+            { "dec_factor", prefill_timing.dec_factor() },
+            { "dec_n",      prefill_timing.decoders.size() },
             { "tier_mib",   prefill_tier_mib },
             { "runs",       runs },
         }.dump();
@@ -5858,7 +5868,8 @@ private:
             llama_synchronize(ctx_tgt);
             const int64_t us    = ggml_time_us() - p.t_start_us;
             const int64_t res_us = reserve_us_all() - p.res_us0;
-            const bool    sample = !p.ced_end && (!p.media || mtmd_mixed_causal);
+            const bool    cold   = prefill_ram_cold;
+            const bool    sample = !p.ced_end && (!p.media || mtmd_mixed_causal) && !cold;
             if (sample) {
                 {
                     std::lock_guard<std::mutex> lock(prefill_timing_mutex);
@@ -5873,7 +5884,7 @@ private:
             llama_monitor_event ev = {};
             ev.type   = LLAMA_MONITOR_EV_PASS;
             ev.kind   = (uint8_t) p.kind;
-            ev.flags  = (uint16_t) (p.plan_kind | p.ws_used << 2 | p.media << 3 | p.ced_end << 4 | !sample << 5);
+            ev.flags  = (uint16_t) (p.plan_kind | p.ws_used << 2 | p.media << 3 | p.ced_end << 4 | !sample << 5 | cold << 6);
             ev.t_us   = p.t_start_us;
             ev.dur_us = us;
             ev.n[0]   = (int32_t) p.rows;
@@ -6824,15 +6835,28 @@ private:
                     }
                     int32_t rc_flush = 0;
                     const int64_t t_flush = ggml_time_us();
+                    const int64_t res0    = reserve_us_all();
                     queue_tasks.yield_to_queue([&]() {
                         rc_flush = llama_ced_flush_deferred(ctx_tgt, flush_seqs.data(), (int32_t) flush_seqs.size());
                     });
-                    if (prefill_run_open && rc_flush == 0) {
+                    // the flush is a sample of the decoder factor (its time against its price at the fits of the passes)
+                    const bool dec_sample = rc_flush == 0 && step.dec_fit_us > 0 && !prefill_ram_cold;
+                    if (rc_flush == 0 && (prefill_run_open || dec_sample)) {
                         llama_synchronize(ctx_tgt);
+                        const int64_t us = ggml_time_us() - t_flush;
                         std::lock_guard<std::mutex> lock(prefill_timing_mutex);
-                        auto & run = prefill_runs.back();
-                        run.passes.push_back({ { t_flush - run.t_start_us, ggml_time_us() - t_flush, 3, 3, 0, 0, step.dec_us, 0, 0, 0, 0, 0 },
-                                               std::move(flush_rows) });
+                        if (dec_sample) {
+                            // a reservation the flush made is not the decoder (as with the passes)
+                            const int64_t dec_us = us - (reserve_us_all() - res0);
+                            prefill_timing.add_decoder(dec_us, step.dec_fit_us);
+                            SRV_INF("CED decoder flush took %.3f s, priced %.3f s at the pass fits: decoder x%.2f (%zu)\n", dec_us/1e6,
+                                    step.dec_fit_us/1e6, prefill_timing.dec_factor(), prefill_timing.decoders.size());
+                        }
+                        if (prefill_run_open) {
+                            auto & run = prefill_runs.back();
+                            run.passes.push_back({ { t_flush - run.t_start_us, us, 3, 3, 0, 0, step.dec_us, 0, 0, 0, 0, 0 },
+                                                   std::move(flush_rows) });
+                        }
                     }
                     decode_task_ids.clear();
                     decode_task_cancelled.clear();
@@ -6939,8 +6963,10 @@ private:
                 n_ubatch_prepared = llama_ubatch_prepare(ctx_tgt, std::min<uint32_t>(ub_req, (uint32_t) n_batch_max), step_media);
                 if (n_ubatch_prepared > 0 && llama_n_reserves(ctx_tgt) != n_res) {
                     reserve_us = ggml_time_us() - t_res;
-                    std::lock_guard<std::mutex> lock(prefill_timing_mutex);
-                    prefill_timing.add_reserve(reserve_us);
+                    if (!prefill_ram_cold) {
+                        std::lock_guard<std::mutex> lock(prefill_timing_mutex);
+                        prefill_timing.add_reserve(reserve_us);
+                    }
                 }
             }
             const int32_t per_slot_cap = n_ubatch_prepared > 0

@@ -401,7 +401,7 @@ static server_prefill_cost eval_decoder_flush_cost(
     const auto add_chunk = [&](server_prefill_cost & c, int64_t rows) {
         const server_prefill_pass_kind kind = tier ? SERVER_PREFILL_PASS_TIER : server_prefill_pass_kind_of(rows, true, 0, cs.cpu_rows);
         c.n_passes[kind] += 1;
-        c.est_us += cs.price[kind].at(rows);
+        c.est_us += (int64_t) (cs.dec_factor * (double) cs.price[kind].at(rows));
     };
 
     if (bp.size() == 2) {
@@ -938,9 +938,10 @@ static server_prefill_plan solve_phase_search(
             if (long_rows > 0) {
                 lb.est_us = std::max(lb.est_us, n_long*ps.fixed_us + (int64_t) (ps.row_us * (double) long_rows));
             }
-            lb.est_us += dec_lb*s_min;
+            lb.est_us += (int64_t) (cs.dec_factor * (double) (dec_lb*s_min));
         } else {
-            lb.est_us = (enc_lb + dec_lb)*ps.fixed_us + (int64_t) (ps.row_us * (double) (rem_sum + dec_real_lb));
+            lb.est_us = enc_lb*ps.fixed_us + (int64_t) (ps.row_us * (double) rem_sum) +
+                (int64_t) (cs.dec_factor * ((double) (dec_lb*ps.fixed_us) + ps.row_us * (double) dec_real_lb));
         }
         return lb;
     };
@@ -1789,6 +1790,11 @@ static server_prefill_plan solve_with_sys_ckpts(
         }
         server_prefill_cost c = eval_decoder_flush_cost(def_lens, c_ends, oracle, any_ced_ck, ws_used);
         st.dec_us = c.est_us;
+        bool fits_ready = oracle.costs.priced && oracle.costs.dec_factor > 0.0;
+        for (int k = 0; k < SERVER_PREFILL_PASS_KINDS; ++k) {
+            fits_ready = fits_ready && (c.n_passes[k] == 0 || oracle.costs.ready[k]);
+        }
+        st.dec_fit_us = fits_ready ? (int64_t) ((double) c.est_us / oracle.costs.dec_factor) : 0;
         return std::make_pair(st, c);
     };
 
@@ -2268,6 +2274,7 @@ server_prefill_fit server_prefill_fit_samples(const std::vector<server_prefill_s
 // the samples kept: the last 32 passes of a kind (TIER: 64, they are filtered by the tier size), the last 16 reservations
 static const size_t PASS_SAMPLES[SERVER_PREFILL_PASS_KINDS] = { 32, 32, 64 };
 static const size_t RESERVE_SAMPLES = 16;
+static const size_t DECODER_SAMPLES = 16;
 
 template <typename T>
 static void push_last(std::vector<T> & v, const T & x, size_t n_max) {
@@ -2285,6 +2292,26 @@ void server_prefill_timing::add_pass(server_prefill_pass_kind kind, int64_t rows
 void server_prefill_timing::add_reserve(int64_t us) {
     push_last(reserves_us, us, RESERVE_SAMPLES);
     dirty = true;
+}
+
+void server_prefill_timing::add_decoder(int64_t us, int64_t fit_us) {
+    if (fit_us > 0) {
+        push_last(decoders, { us, fit_us }, DECODER_SAMPLES);
+        dirty = true;
+    }
+}
+
+double server_prefill_timing::dec_factor() const {
+    if (decoders.size() < 3) {
+        return 1.0;
+    }
+    std::vector<double> r;
+    for (const auto & d : decoders) {
+        r.push_back((double) d[0] / (double) d[1]);
+    }
+    std::sort(r.begin(), r.end());
+    const size_t n = r.size();
+    return n % 2 ? r[n/2] : 0.5 * (r[n/2 - 1] + r[n/2]);
 }
 
 server_prefill_fit server_prefill_timing::fit(server_prefill_pass_kind kind, int64_t tier_mib) const {
@@ -2323,8 +2350,10 @@ server_prefill_costs server_prefill_timing::costs(int32_t tier_rows, int32_t cpu
     for (int k = 0; k < SERVER_PREFILL_PASS_KINDS; ++k) {
         const server_prefill_fit f = fit((server_prefill_pass_kind) k, tier_mib);
         c.price[k] = f.ready ? f.cost : stream.cost;
+        c.ready[k] = f.ready;
     }
     c.reserve_us = reserve_us();
+    c.dec_factor = dec_factor();
     return c;
 }
 
@@ -2347,11 +2376,18 @@ std::string server_prefill_timing::describe(int64_t tier_mib) const {
         snprintf(buf, sizeof(buf), ", reservation %.2f s (%zu)", reserve_us()/1e6, reserves_us.size());
         res += buf;
     }
+    if (!decoders.empty()) {
+        char buf[64];
+        snprintf(buf, sizeof(buf), ", decoder x%.2f (%zu)", dec_factor(), decoders.size());
+        res += buf;
+    }
     return res;
 }
 
-// the file: a header, then per kind "<kind> <n>" and n lines "rows us tier_mib", then "reserve <n>" and n lines "us"
-static const char * const TIMING_HEADER = "prefill-timing 3";
+// the file: a header, then per kind "<kind> <n>" and n lines "rows us tier_mib", then "reserve <n>" and n lines "us",
+// then "decoder <n>" and n lines "us fit_us" (version 4; a version 3 file has no decoder section)
+static const char * const TIMING_HEADER    = "prefill-timing 4";
+static const char * const TIMING_HEADER_V3 = "prefill-timing 3";
 
 // a section of the file: its tag and count, then count lines of n_vals values (none negative)
 static bool read_section(std::istream & in, const char * tag, size_t n_max, size_t n_vals, std::vector<std::vector<int64_t>> & out) {
@@ -2384,9 +2420,10 @@ static bool read_section(std::istream & in, const char * tag, size_t n_max, size
 bool server_prefill_timing::load(const std::string & path) {
     std::ifstream in(path);
     std::string line;
-    if (path.empty() || !in || !std::getline(in, line) || line != TIMING_HEADER) {
+    if (path.empty() || !in || !std::getline(in, line) || (line != TIMING_HEADER && line != TIMING_HEADER_V3)) {
         return false;
     }
+    const bool v3 = line == TIMING_HEADER_V3;
     server_prefill_timing t;
     for (int k = 0; k < SERVER_PREFILL_PASS_KINDS; ++k) {
         std::vector<std::vector<int64_t>> rows;
@@ -2403,6 +2440,15 @@ bool server_prefill_timing::load(const std::string & path) {
     }
     for (const auto & v : res) {
         t.reserves_us.push_back(v[0]);
+    }
+    std::vector<std::vector<int64_t>> dec;
+    if (!v3 && !read_section(in, "decoder", DECODER_SAMPLES, 2, dec)) {
+        return false;
+    }
+    for (const auto & v : dec) {
+        if (v[1] > 0) {
+            t.decoders.push_back({ v[0], v[1] });
+        }
     }
     *this = std::move(t);
     return true;
@@ -2428,6 +2474,10 @@ bool server_prefill_timing::save(const std::string & path) {
         out << "reserve " << reserves_us.size() << "\n";
         for (int64_t us : reserves_us) {
             out << us << "\n";
+        }
+        out << "decoder " << decoders.size() << "\n";
+        for (const auto & d : decoders) {
+            out << d[0] << " " << d[1] << "\n";
         }
         if (!out.flush()) {
             return false;

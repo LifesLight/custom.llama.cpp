@@ -1227,6 +1227,9 @@ static server_prefill_costs priced(server_prefill_pass_cost stream, server_prefi
     c.price[SERVER_PREFILL_PASS_TIER]   = tier;
     c.tier_rows = tier_rows;
     c.cpu_rows  = cpu_rows;
+    for (bool & r : c.ready) {
+        r = true;
+    }
     return c;
 }
 
@@ -1386,6 +1389,39 @@ static void test_tier_rule() {
         CHECK_COND(d_cpu == 39000*200 && p_cpu.cost.n_passes[T] == 0);
         const auto [p_long, d_long] = dec_of(2000, false);
         CHECK_COND(d_long == 5410000 + (int64_t) (2280.0*2000) && p_long.ws_used);
+
+        // the decoder factor scales the decoder chunks, not the passes
+        in.costs.dec_factor = 0.5;
+        const auto [p_half, d_half] = dec_of(200, true);
+        CHECK_COND(d_half == 39000*200/2);
+        CHECK_COND(p_half.cost.est_us == p_cpu.cost.est_us - d_cpu/2);
+    }
+
+    // 6. a checkpoint's decoder flush is a sample of the decoder factor (dec_fit_us: its price at factor 1) when every
+    //    kind it is priced as has a ready fit
+    {
+        server_prefill_plan_input in;
+        in.n_batch_max = 8192;
+        in.costs = priced({ 5410000, 2280.0 }, { 0, 39000.0 }, { 100000, 4000.0 }, 384, 384);
+        in.costs.ws_used    = true;
+        in.costs.dec_factor = 0.7;
+        in.slots = { make_slot(0, 3200, 3000, 0, 3199, false, true) };
+        const auto flush_of = [&]() {
+            const auto plan = server_prefill_plan_solve(in, oracle_ds);
+            verify_plan_invariants(in, plan, oracle_ds);
+            for (const auto & st : plan.steps) {
+                if (st.type == SERVER_PREFILL_STEP_CED_FLUSH_CKPT) {
+                    return st;
+                }
+            }
+            return server_prefill_step();
+        };
+        const auto ck = flush_of();
+        CHECK_COND(ck.type == SERVER_PREFILL_STEP_CED_FLUSH_CKPT && ck.dec_us > 0);
+        CHECK_COND(std::llabs(ck.dec_fit_us - 39000*199) <= 2 && ck.n_tokens_per.size() == 1 && ck.n_tokens_per[0] == 199);
+        in.costs.ready[SERVER_PREFILL_PASS_CPU] = false; // priced as STREAM: not a sample
+        const auto ck2 = flush_of();
+        CHECK_COND(ck2.type == SERVER_PREFILL_STEP_CED_FLUSH_CKPT && ck2.dec_fit_us == 0);
     }
     std::printf("  [PASS] tier rule tests\n");
 }
@@ -1868,7 +1904,7 @@ static void test_timing_file() {
                 }
             }
         }
-        return a.reserves_us == b.reserves_us;
+        return a.reserves_us == b.reserves_us && a.decoders == b.decoders;
     };
     const auto write = [&](const char * text) {
         FILE * f = std::fopen(path.c_str(), "w");
@@ -1888,6 +1924,13 @@ static void test_timing_file() {
     }
     a.add_pass(SERVER_PREFILL_PASS_TIER, 16, 120000, 2310);
     a.add_reserve(410000);
+    // the decoder factor: 1 below 3 flushes, then the median of took / priced (a flush priced 0 is no sample)
+    a.add_decoder(7800000, 10890000);
+    a.add_decoder(3720000, 6340000);
+    a.add_decoder(5000000, 0);
+    CHECK_COND(a.decoders.size() == 2 && a.dec_factor() == 1.0);
+    a.add_decoder(14880000, 16220000);
+    CHECK_COND(std::fabs(a.dec_factor() - 7800000.0/10890000.0) < 1e-9);
     CHECK_COND(a.dirty);
     CHECK_COND(a.save(path));
     CHECK_COND(!a.dirty);
@@ -1924,6 +1967,15 @@ static void test_timing_file() {
         write("prefill-timing 3\nSTREAM 0\nCPU 0\nTIER 0\nreserve 0\n");
         server_prefill_timing e;
         CHECK_COND(e.load(path) && same(e, server_prefill_timing()));
+        // version 3 (no decoder section) is restored, version 4 needs it
+        write("prefill-timing 3\nSTREAM 1\n100 2000 0\nCPU 0\nTIER 0\nreserve 1\n5\n");
+        server_prefill_timing v3;
+        CHECK_COND(v3.load(path) && v3.passes[SERVER_PREFILL_PASS_STREAM].size() == 1 && v3.reserves_us.size() == 1 && v3.decoders.empty());
+        write("prefill-timing 4\nSTREAM 0\nCPU 0\nTIER 0\nreserve 0\n");
+        CHECK_COND(!v3.load(path));
+        write("prefill-timing 4\nSTREAM 0\nCPU 0\nTIER 0\nreserve 0\ndecoder 1\n700 1000\n");
+        server_prefill_timing v4;
+        CHECK_COND(v4.load(path) && v4.decoders.size() == 1 && v4.decoders[0][1] == 1000);
         // a file of version 2 (the decayed fits) is not restored
         write("prefill-timing 2\nfull 1 2 3 4 5 6\nshort 0 0 0 0 0 0\nlate 0 0 0 0 0 0\ncpu 0 0 0 0 0 0\n");
         server_prefill_timing r3;

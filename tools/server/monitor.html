@@ -453,7 +453,7 @@ const REJ_SHADE = "rgba(15, 16, 19, 0.5)"; // over the rejected drafts of a deco
 const PK = ["STREAM", "CPU", "TIER"];
 const PK_COL = ["--p-gpu", "--p-cpu", "--gpu"];
 const passPlanned = (e) => e.fl & 3;
-const passWhyNot = (e) => !(e.fl & 32) ? "" : (e.fl & 16) ? "CED decoder" : "media, not mixed";
+const passWhyNot = (e) => !(e.fl & 32) ? "" : (e.fl & 64) ? "RAM refilling" : (e.fl & 16) ? "CED decoder" : "media, not mixed";
 const markColor = (e) => css(e.k === 1 || e.k === 3 ? "--mark-rest" : "--mark-save");
 // a mark is where the state was saved or is back: the end of the event (a DS4.1 save runs the decoder rows still
 // owed first, which can take seconds)
@@ -3250,7 +3250,8 @@ function drawPlan() {
   if (key === PL.drawn) return;
   PL.drawn = key;
   if (!d) { setText($("pl-sum"), "No passes yet."); return; }
-  setText($("pl-sum"), `R ${fmtMs(d.reserve_us / 1000)} (${d.reserves.length}) · tier ${d.tier_mib} MiB` + (d.kinds[0].ready ? "" : " · not priced yet"));
+  setText($("pl-sum"), `R ${fmtMs(d.reserve_us / 1000)} (${d.reserves.length}) · decoder ×${(d.dec_factor ?? 1).toFixed(2)} (${d.dec_n ?? 0})` +
+    ` · tier ${d.tier_mib} MiB` + (d.kinds[0].ready ? "" : " · not priced yet"));
   const box = $("pl-fits");
   if (box.children.length !== d.kinds.length) {
     box.innerHTML = d.kinds.map((k) => `<div class="xs-card"><div class="xs-h"></div><canvas></canvas></div>`).join("");
@@ -3285,7 +3286,7 @@ function drawPlan() {
     html += `<tr><td>+${fmtMs(p[0] / 1000)}</td><td>${runKind(p[3])}</td><td>${p[3] === 3 ? "" : p[5]}</td><td>${p[6] > 0 ? fmtMs(p[6] / 1000) : "-"}</td>` +
       `<td><i style="background:${runCol(p[2])}"></i>${runKind(p[2])}</td><td>${p[2] === 3 ? "" : p[4]}</td><td>${fmtMs(p[1] / 1000)}</td>` +
       (p[2] === 3 ? "<td></td><td></td><td></td><td></td>" : `<td>${p[9]}</td><td>${p[10]}</td><td>${p[11]}</td><td>${(p[8] & 4) ? "yes" : "no"}</td>`) +
-      `<td>${p[7] > 0 ? fmtMs(p[7] / 1000) : ""}</td><td>${esc([(e.fl & 16) ? "decoder" : "", (e.fl & 8) ? "media" : "", passWhyNot(e) ? "no sample" : ""].filter(Boolean).join(" · "))}</td></tr>`;
+      `<td>${p[7] > 0 ? fmtMs(p[7] / 1000) : ""}</td><td>${esc([(e.fl & 16) ? "decoder" : "", (e.fl & 8) ? "media" : "", (e.fl & 64) ? "no sample: RAM refilling" : passWhyNot(e) ? "no sample" : ""].filter(Boolean).join(" · "))}</td></tr>`;
   }
   $("pl-tbl").innerHTML = html;
 }

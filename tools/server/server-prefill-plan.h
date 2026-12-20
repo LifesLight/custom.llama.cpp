@@ -1,5 +1,6 @@
 #pragma once
 
+#include <array>
 #include <cstdint>
 #include <functional>
 #include <string>
@@ -89,6 +90,10 @@ struct server_prefill_costs {
     int32_t tier_rows  = 0;     // llama_short_batch_max now (0: no tier)
     int32_t cpu_rows   = 0;     // llama_cpu_batch_max
     bool    ws_used    = false; // a CPU or STREAM pass of these prompts ran: the tier is not trusted any more
+    bool    ready[SERVER_PREFILL_PASS_KINDS] = {}; // the fit of the kind is ready (else it is priced as STREAM)
+    // a CED decoder chunk costs dec_factor times a pass of its kind and rows (it runs fewer layers than the encoder;
+    // server_prefill_timing::dec_factor)
+    double  dec_factor = 1.0;
 };
 
 // a measured prompt pass: the rows llama computed, the time of its llama_decode, the GPU tier (MiB) then
@@ -106,15 +111,21 @@ struct server_prefill_fit {
 
 server_prefill_fit server_prefill_fit_samples(const std::vector<server_prefill_sample> & samples);
 
-// the pass times the server measured: the last passes of each kind as they ran, the last reservations
+// the pass times the server measured: the last passes of each kind as they ran, the last reservations, the last
+// checkpoint flushes of the CED decoder (the time it took, its price at the fits of the passes: dec_factor = 1)
 struct server_prefill_timing {
     std::vector<server_prefill_sample> passes[SERVER_PREFILL_PASS_KINDS];
     std::vector<int64_t> reserves_us;
+    std::vector<std::array<int64_t, 2>> decoders;
 
     bool dirty = false; // a sample was added since the last save
 
     void add_pass(server_prefill_pass_kind kind, int64_t rows, int64_t us, int64_t tier_mib);
     void add_reserve(int64_t us);
+    void add_decoder(int64_t us, int64_t fit_us);
+
+    // the median of took / priced over the decoder flushes, 1 with fewer than 3
+    double dec_factor() const;
 
     // the TIER fit: from the samples of a tier within 25 % of tier_mib when those make a ready fit, else from all
     server_prefill_fit fit(server_prefill_pass_kind kind, int64_t tier_mib) const;
@@ -186,6 +197,9 @@ struct server_prefill_step {
     int64_t rows   = 0; // server_prefill_pass_rows
     int64_t est_us = 0; // the pass alone (no reservation, no CED decoder)
     int64_t dec_us = 0; // the CED decoder that runs after it, in the same llama_decode (CED_FLUSH_CKPT: its decoder)
+    // CED_FLUSH_CKPT: its decoder at dec_factor 1 when every kind it was priced as has a ready fit, else 0: what the
+    // flush is a sample of (server_prefill_timing::add_decoder)
+    int64_t dec_fit_us = 0;
 
     // For DEDUP_COPY: source leader slot_idx and uncached prefix length to copy.
     int32_t src_slot_idx = -1;
