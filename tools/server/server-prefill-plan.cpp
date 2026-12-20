@@ -99,6 +99,7 @@ struct cached_oracle {
     std::vector<int32_t> base_cells; // the cells each slot of the input holds now (by slot_idx)
     std::unordered_map<oracle_key, server_prefill_cap, oracle_key_hash> cache;
     oracle_key lookup; // the key of a query (no allocation when the answer is known)
+    bool    greedy_only = false; // the phases take the greedy passes (no DP, no search): server_prefill_plan::greedy
     int64_t n_states = 0; // the search states of the solve so far
     int64_t n_tries  = 0; // the passes its searches tried
     // the phases solved (the strategies of a solve share phases): by all that the plan of a phase depends on
@@ -574,7 +575,7 @@ static server_prefill_plan solve_phase_search(
         }
     }
 
-    if (n_nonzero == 1) {
+    if (n_nonzero == 1 && !oracle.greedy_only) {
         // (position, batch seqs, ubatch, ws_used)
         using dp_key = std::tuple<int32_t, int32_t, int32_t, int32_t>;
         const auto & vw = views[solo_idx];
@@ -1151,6 +1152,9 @@ static server_prefill_plan solve_phase_search(
     };
 
     server_prefill_plan greedy_plan = build_greedy_plan(init_st, {});
+    if (oracle.greedy_only) {
+        return greedy_plan;
+    }
     bool have_ub = !greedy_plan.steps.empty();
     bool found_astar = false;
     server_prefill_cost best_end_cost = greedy_plan.cost;
@@ -1783,6 +1787,7 @@ static server_prefill_plan solve_with_sys_ckpts(
             }
         }
         server_prefill_cost c = eval_decoder_flush_cost(def_lens, c_ends, oracle, any_ced_ck, ws_used);
+        st.dec_us = c.est_us;
         return std::make_pair(st, c);
     };
 
@@ -1878,35 +1883,8 @@ static server_prefill_plan solve_with_sys_ckpts(
 
 } // namespace
 
-server_prefill_plan server_prefill_plan_solve(
-        const server_prefill_plan_input & input,
-        const server_prefill_oracle_fn  & oracle_fn) {
+static server_prefill_plan solve_input(const server_prefill_plan_input & input, cached_oracle & oracle, int32_t n_batch_max) {
     server_prefill_plan best_plan;
-    if (input.slots.empty()) {
-        return best_plan;
-    }
-
-    int32_t n_batch_max = input.n_batch_max;
-    if (n_batch_max <= 0) {
-        n_batch_max = 1;
-        for (const auto & s : input.slots) {
-            n_batch_max = std::max(n_batch_max, s.work_len());
-        }
-    }
-
-    cached_oracle oracle;
-    oracle.fn           = oracle_fn;
-    oracle.n_batch_max  = n_batch_max;
-    oracle.ced_tail_cap = input.ced_tail_cap;
-    oracle.costs        = input.costs;
-    oracle.base_cells.assign(input.slots.size(), 0);
-    for (const auto & s : input.slots) {
-        oracle.padded = oracle.padded || s.dsv4_ced;
-        if (s.slot_idx >= 0 && (size_t) s.slot_idx < input.slots.size()) {
-            oracle.base_cells[s.slot_idx] = s.cached_tokens;
-        }
-    }
-
     const int K = (int) input.slots.size();
     std::vector<int32_t> init_deferred(K, 0);
     for (int i = 0; i < K; ++i) {
@@ -2180,6 +2158,44 @@ server_prefill_plan server_prefill_plan_solve(
     return solved();
 }
 
+server_prefill_plan server_prefill_plan_solve(
+        const server_prefill_plan_input & input,
+        const server_prefill_oracle_fn  & oracle_fn) {
+    if (input.slots.empty()) {
+        return {};
+    }
+
+    int32_t n_batch_max = input.n_batch_max;
+    if (n_batch_max <= 0) {
+        n_batch_max = 1;
+        for (const auto & s : input.slots) {
+            n_batch_max = std::max(n_batch_max, s.work_len());
+        }
+    }
+
+    cached_oracle oracle;
+    oracle.fn           = oracle_fn;
+    oracle.n_batch_max  = n_batch_max;
+    oracle.ced_tail_cap = input.ced_tail_cap;
+    oracle.costs        = input.costs;
+    oracle.base_cells.assign(input.slots.size(), 0);
+    for (const auto & s : input.slots) {
+        oracle.padded = oracle.padded || s.dsv4_ced;
+        if (s.slot_idx >= 0 && (size_t) s.slot_idx < input.slots.size()) {
+            oracle.base_cells[s.slot_idx] = s.cached_tokens;
+        }
+    }
+
+    server_prefill_plan plan = solve_input(input, oracle, n_batch_max);
+    if (input.with_greedy) {
+        oracle.greedy_only = true;
+        oracle.phases.clear();
+        server_prefill_plan greedy = solve_input(input, oracle, n_batch_max);
+        plan.greedy_steps = std::move(greedy.steps);
+        plan.greedy_cost  = greedy.cost;
+    }
+    return plan;
+}
 
 const char * server_prefill_pass_kind_name(server_prefill_pass_kind kind) {
     switch (kind) {

@@ -1269,6 +1269,19 @@ static void test_tier_rule() {
         CHECK_COND(std::llabs(plan.cost.est_us - 90900000) < 100000);
         CHECK_COND(plan.ws_used && plan.steps[0].est_us == 1040000 + (int64_t) (23610.0*306));
     }
+    // the greedy plan (for the monitor): full passes first, a valid plan that costs no less
+    {
+        server_prefill_plan_input in = glm;
+        in.with_greedy = true;
+        const auto plan = server_prefill_plan_solve(in, oracle);
+        server_prefill_plan greedy;
+        greedy.steps = plan.greedy_steps;
+        greedy.cost  = plan.greedy_cost;
+        verify_plan_invariants(in, greedy, oracle);
+        const std::vector<std::pair<server_prefill_pass_kind, int64_t>> want = { { S, 8192 }, { S, 8192 }, { C, 306 }, { C, 4 } };
+        CHECK_COND(plan_passes(greedy) == want);
+        CHECK_COND(plan.cost.est_us < greedy.cost.est_us && plan_passes(plan)[0].first == T);
+    }
     // after a CPU or STREAM pass the tier is not trusted: the small pass is a CPU pass, wherever it goes
     {
         glm.costs.ws_used = true;
@@ -1738,6 +1751,15 @@ static void test_server_loop_fuzz() {
             verify_plan_invariants(in, plan, oracle);
             if (planned_first < 0) {
                 planned_first = plan.cost.total_passes();
+                // the greedy plan of the first solve (the monitor): valid, no cheaper than the plan
+                server_prefill_plan_input in_g = in;
+                in_g.with_greedy = true;
+                const auto plan_g = server_prefill_plan_solve(in_g, oracle);
+                server_prefill_plan greedy;
+                greedy.steps = plan_g.greedy_steps;
+                greedy.cost  = plan_g.greedy_cost;
+                CHECK_COND(!greedy.steps.empty() && !(greedy.cost < plan_g.cost));
+                verify_plan_invariants(in_g, greedy, oracle);
             }
 
             const auto & st = plan.steps[0];

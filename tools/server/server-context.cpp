@@ -1849,6 +1849,21 @@ private:
         int64_t reserve_us = 0;
     } prefill_pass;
 
+    // the last prefill runs, for the monitor (--monitor-port; under prefill_timing_mutex): a run is the prompts planned
+    // together until none is pending, with its first plan, the greedy plan then and the passes as they ran
+    struct prefill_run {
+        int64_t t_start_us = 0;
+        std::vector<std::array<int32_t, 2>> prompts; // slot id, tokens to compute
+        int32_t n_first = 0;                         // the prompts of the first plan (later ones joined the run)
+        bool    priced  = false;
+        server_prefill_plan plan;                    // the first plan (and its greedy_steps)
+        // offset from t_start_us, time, kind (3: a checkpoint's decoder flush), planned kind, rows, planned rows, planned
+        // us, reservation us, event flags
+        std::vector<std::array<int64_t, 9>> passes;
+    };
+    std::deque<prefill_run> prefill_runs;
+    bool prefill_run_open = false;
+
     int64_t moe_hot_mib() const {
         return (int64_t) (llama_moe_hot_bytes(ctx_tgt) >> 20);
     }
@@ -5771,11 +5786,47 @@ private:
                 { "ready",    f.ready },
             });
         }
+        // a plan: its estimate, reservations and steps (type, kind, rows, est us, decoder us, prompts)
+        const auto plan_json = [](const std::vector<server_prefill_step> & steps, const server_prefill_cost & cost) {
+            json js = json::array();
+            for (const auto & st : steps) {
+                js.push_back(json::array({ st.type, st.kind, st.rows, st.est_us, st.dec_us, st.slot_idxs.size() }));
+            }
+            return json { { "est_us", cost.est_us }, { "n_res", cost.n_reservations }, { "steps", js } };
+        };
+        json runs = json::array();
+        const int64_t now = ggml_time_us();
+        for (auto it = prefill_runs.rbegin(); it != prefill_runs.rend(); ++it) {
+            json prompts = json::array();
+            for (const auto & pr : it->prompts) {
+                prompts.push_back(json::array({ pr[0], pr[1] }));
+            }
+            json passes = json::array();
+            for (const auto & ps : it->passes) {
+                json a = json::array();
+                for (int64_t v : ps) {
+                    a.push_back(v);
+                }
+                passes.push_back(a);
+            }
+            runs.push_back({
+                { "id",      it->t_start_us },
+                { "age_us",  now - it->t_start_us },
+                { "open",    prefill_run_open && it == prefill_runs.rbegin() },
+                { "priced",  it->priced },
+                { "n_first", it->n_first },
+                { "prompts", prompts },
+                { "plan",    plan_json(it->plan.steps, it->plan.cost) },
+                { "greedy",  plan_json(it->plan.greedy_steps, it->plan.greedy_cost) },
+                { "passes",  passes },
+            });
+        }
         return json {
             { "kinds",      kinds },
             { "reserves",   prefill_timing.reserves_us },
             { "reserve_us", prefill_timing.reserve_us() },
             { "tier_mib",   prefill_tier_mib },
+            { "runs",       runs },
         }.dump();
     }
 
@@ -5815,6 +5866,12 @@ private:
             ev.x[1]   = p.tier_mib;
             ev.x[2]   = p.reserve_us;
             llama_monitor_emit(ctx_tgt, &ev);
+            if (prefill_run_open) {
+                std::lock_guard<std::mutex> lock(prefill_timing_mutex);
+                auto & run = prefill_runs.back();
+                run.passes.push_back({ p.t_start_us - run.t_start_us, us, p.kind, p.plan_kind, p.rows, p.plan_rows, p.plan_us,
+                                       p.reserve_us, ev.flags });
+            }
         }
         prefill_pass.t_start_us = -1;
     }
@@ -6616,11 +6673,29 @@ private:
                 return cap;
             };
 
+            const bool monitor_runs = params_base.monitor_port > 0;
+            pin.with_greedy = monitor_runs && !prefill_run_open;
             const int64_t t_plan = ggml_time_us();
             const server_prefill_plan plan = server_prefill_plan_solve(pin, oracle);
             if (plan.steps.empty()) {
                 SRV_WRN("prefill plan: no step for %d prompts, they run unplanned (a planner bug)\n", K);
                 return false;
+            }
+            if (monitor_runs) {
+                std::lock_guard<std::mutex> lock(prefill_timing_mutex);
+                if (!prefill_run_open) {
+                    if (prefill_runs.size() == 16) {
+                        prefill_runs.pop_front();
+                    }
+                    prefill_runs.push_back({ ggml_time_us(), {}, K, pin.costs.priced, plan, {} });
+                    prefill_run_open = true;
+                }
+                auto & prompts = prefill_runs.back().prompts;
+                for (const auto & sd : pin.slots) {
+                    if (std::none_of(prompts.begin(), prompts.end(), [&](const auto & pr) { return pr[0] == sd.slot_id; })) {
+                        prompts.push_back({ sd.slot_id, sd.work_len() });
+                    }
+                }
             }
             {
                 // the plan (solved again before every step): kind k x tokens per batch pass, the planned estimate
@@ -6712,9 +6787,16 @@ private:
                     decode_task_cancelled.assign(decode_task_ids.size(), 0);
                     abort_decode.store(terminating.load(std::memory_order_relaxed), std::memory_order_relaxed);
                     int32_t rc_flush = 0;
+                    const int64_t t_flush = ggml_time_us();
                     queue_tasks.yield_to_queue([&]() {
                         rc_flush = llama_ced_flush_deferred(ctx_tgt, flush_seqs.data(), (int32_t) flush_seqs.size());
                     });
+                    if (prefill_run_open && rc_flush == 0) {
+                        llama_synchronize(ctx_tgt);
+                        std::lock_guard<std::mutex> lock(prefill_timing_mutex);
+                        auto & run = prefill_runs.back();
+                        run.passes.push_back({ t_flush - run.t_start_us, ggml_time_us() - t_flush, 3, 3, 0, 0, step.dec_us, 0, 0 });
+                    }
                     decode_task_ids.clear();
                     decode_task_cancelled.clear();
                     abort_decode.store(terminating.load(std::memory_order_relaxed), std::memory_order_relaxed);
@@ -7033,6 +7115,10 @@ private:
             flush_idle_slots();
         } else {
             prefill_ws_used = false;
+            {
+                std::lock_guard<std::mutex> lock(prefill_timing_mutex);
+                prefill_run_open = false;
+            }
             prefill_timing_save();
             // the decode steps that follow do not need what the workspace grew to for short prompt batches: the tier
             // takes it back

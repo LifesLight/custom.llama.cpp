@@ -184,6 +184,10 @@ canvas { display: block; }
 #pl-body { flex: 1; min-height: 0; overflow-y: auto; padding: 8px; display: flex; flex-direction: column; gap: 8px; }
 #pl-fits > .xs-card { flex: 1 1 300px; min-width: 0; }
 #pl-tbl td i { display: inline-block; width: 8px; height: 8px; margin-right: 6px; }
+#pl-runs tr[data-id] { cursor: pointer; }
+#pl-runs tr.on td { background: var(--bg-alt); color: var(--fg-hi); }
+#pl-run canvas { cursor: default; margin-bottom: 6px; }
+#pl-run.hidden { display: none; }
 </style>
 </head>
 <body>
@@ -282,7 +286,8 @@ canvas { display: block; }
       <div id="pl-bar"><span id="pl-sum"></span></div>
       <div id="pl-body">
         <div class="xs-row" id="pl-fits"></div>
-        <div class="xs-card"><div class="xs-h"><span>Prompt passes since the page opened, the plan and what ran (on the timeline: the row "prefill plan", see Rows)</span></div><table class="xs-tbl" id="pl-tbl"></table></div>
+        <div class="xs-card"><div class="xs-h"><span>Runs</span></div><table class="xs-tbl" id="pl-runs"></table></div>
+        <div class="xs-card hidden" id="pl-run"><div class="xs-h"><span id="pl-run-h"></span></div><canvas></canvas><table class="xs-tbl" id="pl-tbl"></table></div>
       </div>
     </div>
   </div>
@@ -386,7 +391,7 @@ const S = {
   now: 0, wall: null, mem: [], dropped: 0, tFirst: null,
   st: null,          // [graph start or -1, tokens, phase, kv used, kv mapped, suspended]
   ced: false, has: {}, lastG: null, lastUb: null, pendG: null, run: null, reqOpen: {}, nSlots: 0, slotIds: [],
-  acc: [], pendUb: [], passes: [],
+  acc: [], pendUb: [],
   heat: [], where: [], lstat: [], lkey: "", lyVer: 0, lyDrawn: "", runVer: 0,
   selLayer: -1, lyFilter: -1,
   view: "timeline", inspOpen: false, sel: null,
@@ -448,7 +453,7 @@ const REJ_SHADE = "rgba(15, 16, 19, 0.5)"; // over the rejected drafts of a deco
 const PK = ["STREAM", "CPU", "TIER"];
 const PK_COL = ["--p-gpu", "--p-cpu", "--gpu"];
 const passPlanned = (e) => e.fl & 3;
-const passWhyNot = (e) => !(e.fl & 32) ? "" : (e.fl & 16) ? "ends a CED prompt (runs the decoder)" : "media without mixed media";
+const passWhyNot = (e) => !(e.fl & 32) ? "" : (e.fl & 16) ? "CED decoder" : "media, not mixed";
 const markColor = (e) => css(e.k === 1 || e.k === 3 ? "--mark-rest" : "--mark-save");
 // a mark is where the state was saved or is back: the end of the event (a DS4.1 save runs the decoder rows still
 // owed first, which can take seconds)
@@ -576,9 +581,6 @@ function onEvent(e) {
     }
     case T.PREFILL:
       return;
-    case T.PASS:
-      S.passes.push(e);
-      break;
   }
   S.ev.push(e);
   const key = laneOf(e);
@@ -634,7 +636,7 @@ function trim() {
 
 function clearData() {
   S.ev = []; S.gr = []; S.hot = []; S.marks = []; S.kv = []; S.kvSlot = {}; S.reqs = []; S.sel = null; S.has = {}; S.lastG = null; S.lastUb = null; S.run = null; S.reqOpen = {}; S.nSlots = 0; S.slotIds = [];
-  S.liveU1 = 0; S.pendUb = []; S.acc = []; S.passes = []; S.tFirst = null; S.playheadT = null; S.zoomStack = []; S.dataVer++; S.lyVer++;
+  S.liveU1 = 0; S.pendUb = []; S.acc = []; S.tFirst = null; S.playheadT = null; S.zoomStack = []; S.dataVer++; S.lyVer++;
   $("btn-zback").disabled = true;
 }
 
@@ -2311,7 +2313,7 @@ function passLines(e) {
   const rows = [
     ["planned", `${PK[pk]} ${e.n[1]} rows · ` + (e.x[0] > 0 ? fmtMs(e.x[0] / 1000) : "not priced")],
     ["ran", `${PK[e.k]} ${e.n[0]} rows · ${fmtMs(dur(e))}` + ((e.fl & 8) ? " · media" : "")],
-    ["tier", (e.n[2] > 0 ? `${e.n[2]} rows, ${e.x[1]} MiB` : "none") + ((e.fl & 4) ? " · not trusted (ws_used)" : "")],
+    ["tier", (e.n[2] > 0 ? `${e.n[2]} rows, ${e.x[1]} MiB` : "none") + ((e.fl & 4) ? " · ws_used" : "")],
     ["CPU path", `${e.n[3]} rows`],
   ];
   if (e.x[2] > 0) rows.push(["reservation", fmtMs(e.x[2] / 1000)]);
@@ -3097,11 +3099,11 @@ document.addEventListener("visibilitychange", () => { if (!document.hidden && S.
 
 // ---- Toolbar & View Controls ----
 // ---- Planner: the prompt pass times the prefill planner learned (GET /api/prefill, notes/planner-v2.md) ----
-const PL = { d: null, timer: 0, drawn: "" };
+const PL = { d: null, timer: 0, drawn: "", t: 0, sel: null }; // t: when d came, sel: the id of the run shown
 function plPoll() {
   clearTimeout(PL.timer);
   if (S.view !== "plan" || document.hidden) return;
-  fetch("/api/prefill").then((r) => r.json()).then((d) => { PL.d = d; dirty = true; })
+  fetch("/api/prefill").then((r) => r.json()).then((d) => { PL.d = d; PL.t = Date.now(); dirty = true; })
     .catch(() => {}).finally(() => { PL.timer = setTimeout(plPoll, 2000); });
 }
 
@@ -3113,7 +3115,7 @@ function drawPlanFit(c, k, tierMib) {
   g.font = `10px ${css("--mono")}`;
   if (!k.samples.length) {
     g.fillStyle = css("--dim"); g.textAlign = "center"; g.textBaseline = "middle";
-    g.fillText("no passes of this kind yet", w / 2, h / 2);
+    g.fillText("no samples", w / 2, h / 2);
     return;
   }
   const P = { x0: 60, x1: w - 8, y0: 6, y1: h - 18 };
@@ -3140,16 +3142,56 @@ function drawPlanFit(c, k, tierMib) {
   g.globalAlpha = 1;
 }
 
+// a run (the prompts planned together): the passes as they ran (offset, time, kind, planned kind, rows, planned rows,
+// planned us, reservation us, flags) and the greedy plan's steps (type, kind, rows, est us, decoder us, prompts)
+const runEnd = (r) => Math.max(0, ...r.passes.map((p) => p[0] + p[1]));
+const runTok = (r) => r.prompts.reduce((a, p) => a + p[1], 0);
+const runAt = (r) => new Date(PL.t - r.age_us / 1000).toLocaleTimeString();
+const runKind = (k) => k === 3 ? "ckpt" : PK[k];               // 3: a checkpoint's decoder flush
+const runCol = (k) => css(k === 3 ? "--dim" : PK_COL[k]);
+const estMs = (r, p) => r.priced ? fmtMs(p.est_us / 1000) : "-";
+
+// the run on two lanes of one time axis: what ran (filled: the time it took, outlined: the estimate when it ran) and
+// the greedy plan (its estimates back to back; grey: a checkpoint's decoder)
+function drawPlanRun(c, r) {
+  const w = c.parentElement.clientWidth - 16, L = 20, h = 2 * L + 30, g = sizeCanvas(c, w, h);
+  c.style.width = w + "px";
+  g.clearRect(0, 0, w, h);
+  g.font = `10px ${css("--mono")}`;
+  const greedy = r.greedy.steps.filter((st) => st[3] + st[4] > 0);
+  const tMax = Math.max(1, ...r.passes.map((p) => p[0] + Math.max(p[1], p[6])), greedy.reduce((a, st) => a + st[3] + st[4], 0)) * 1.02;
+  const x0 = 50, X = (us) => x0 + us / tMax * (w - 8 - x0), y0 = 4, y1 = y0 + L + 6;
+  const block = (t, d, y, col, label) => {
+    const xa = X(t), bw = Math.max(1, X(t + d) - xa - 1);
+    g.fillStyle = col; g.fillRect(xa, y, bw, L - 4);
+    if (g.measureText(label).width + 6 < bw) { g.fillStyle = css("--bg"); g.fillText(label, xa + 3, y + (L - 4) / 2); }
+  };
+  g.textBaseline = "middle"; g.textAlign = "left";
+  g.fillStyle = css("--dim"); g.fillText("ran", 0, y0 + L / 2 - 2); g.fillText("greedy", 0, y1 + L / 2 - 2);
+  for (const p of r.passes) {
+    block(p[0], p[1], y0, runCol(p[2]), p[2] === 3 ? "ckpt" : `${PK[p[2]][0]} ${p[4]}`);
+    if (p[6] > 0) { g.strokeStyle = css("--fg-hi"); g.strokeRect(X(p[0]) + 0.5, y0 - 1.5, Math.max(1, X(p[0] + p[6]) - X(p[0]) - 1), L - 1); }
+  }
+  let t = 0;
+  for (const st of greedy) {
+    block(t, st[3] + st[4], y1, st[0] === 0 ? css(PK_COL[st[1]]) : css("--dim"), st[0] === 0 ? `${PK[st[1]][0]} ${st[2]}` : "ckpt");
+    t += st[3] + st[4];
+  }
+  if (!r.priced) { g.fillStyle = css("--dim"); g.fillText("not priced", x0, y1 + L / 2 - 2); }
+  g.textBaseline = "top";
+  for (const f of [0, 0.25, 0.5, 0.75, 1]) {
+    g.textAlign = f === 0 ? "left" : f < 1 ? "center" : "right";
+    g.fillStyle = css("--dim"); g.fillText(fmtMs(f * tMax / 1000), X(f * tMax), y1 + L + 6);
+  }
+}
+
 function drawPlan() {
-  const d = PL.d, n = S.passes.length;
-  const key = [d ? JSON.stringify(d).length : -1, d ? d.reserves.length + ":" + d.reserve_us : "", n, $("pl-body").clientWidth].join();
+  const d = PL.d;
+  const key = [d ? JSON.stringify(d).length : -1, d ? d.reserves.length + ":" + d.reserve_us + ":" + d.runs.length : "", PL.sel, $("pl-body").clientWidth].join();
   if (key === PL.drawn) return;
   PL.drawn = key;
-  if (!d) { setText($("pl-sum"), "No prompt pass times yet."); return; }
-  const stream = d.kinds[0];
-  setText($("pl-sum"), `R (a reservation of the prompt workspace) ${fmtMs(d.reserve_us / 1000)}, median of ${d.reserves.length}` +
-    ` · tier ${d.tier_mib} MiB at the last pass · ` +
-    (stream.ready ? "a kind that is not ready is priced like STREAM" : "nothing is priced until STREAM is ready: plans take the fewest STREAM, then CPU, then TIER passes"));
+  if (!d) { setText($("pl-sum"), "No passes yet."); return; }
+  setText($("pl-sum"), `R ${fmtMs(d.reserve_us / 1000)} (${d.reserves.length}) · tier ${d.tier_mib} MiB` + (d.kinds[0].ready ? "" : " · not priced yet"));
   const box = $("pl-fits");
   if (box.children.length !== d.kinds.length) {
     box.innerHTML = d.kinds.map((k) => `<div class="xs-card"><div class="xs-h"></div><canvas></canvas></div>`).join("");
@@ -3161,17 +3203,35 @@ function drawPlan() {
     drawPlanFit(card.lastChild, k, d.tier_mib);
   });
 
-  // the passes, the latest first
-  let html = `<tr><th>at</th><th>planned</th><th>rows</th><th>est</th><th>ran</th><th>rows</th><th>took</th><th>tier rows</th><th>MiB</th><th>CPU rows</th><th>ws_used</th><th>reservation</th><th></th></tr>`;
-  for (const e of S.passes.slice(-60).reverse()) {
-    const pk = passPlanned(e);
-    html += `<tr><td>${clock(e.t, 1)}</td><td>${PK[pk]}</td><td>${e.n[1]}</td><td>${e.x[0] > 0 ? fmtMs(e.x[0] / 1000) : "-"}</td>` +
-      `<td><i style="background:${css(PK_COL[e.k])}"></i>${PK[e.k]}</td><td>${e.n[0]}</td><td>${fmtMs(dur(e))}</td>` +
-      `<td>${e.n[2]}</td><td>${e.x[1]}</td><td>${e.n[3]}</td><td>${(e.fl & 4) ? "yes" : "no"}</td><td>${e.x[2] > 0 ? fmtMs(e.x[2] / 1000) : ""}</td>` +
-      `<td>${esc(passWhyNot(e) ? "not a sample: " + passWhyNot(e) : "")}</td></tr>`;
+  // the runs, the latest first; the one picked (else the latest) below
+  const r = d.runs.find((x) => x.id === PL.sel) || d.runs[0];
+  let html = `<tr><th>at</th><th>prompts</th><th>tokens</th><th>plan</th><th>greedy</th><th>ran</th><th>passes</th></tr>`;
+  for (const x of d.runs) {
+    const n = x.prompts.length;
+    html += `<tr data-id="${x.id}"${x === r ? ' class="on"' : ""}><td>${runAt(x)}</td><td>${n > x.n_first ? `${x.n_first}+${n - x.n_first}` : n}</td>` +
+      `<td>${fmtTok(runTok(x))}</td><td>${estMs(x, x.plan)}</td><td>${estMs(x, x.greedy)}</td>` +
+      `<td>${x.passes.length ? fmtMs(runEnd(x) / 1000) : "-"}${x.open ? " …" : ""}</td><td>${x.passes.length}</td></tr>`;
+  }
+  $("pl-runs").innerHTML = html;
+  $("pl-run").classList.toggle("hidden", !r);
+  if (!r) return;
+  setText($("pl-run-h"), `${runAt(r)} · ${r.prompts.length} prompts, ${fmtTok(runTok(r))} tokens · plan ${estMs(r, r.plan)}` +
+    ` (${r.plan.n_res} reservations) · greedy ${estMs(r, r.greedy)} (${r.greedy.n_res}) · ran ${fmtMs(runEnd(r) / 1000)}` +
+    (r.prompts.length > r.n_first ? ` · plans: the first ${r.n_first} prompts` : ""));
+  drawPlanRun($("pl-run").querySelector("canvas"), r);
+  html = `<tr><th>at</th><th>planned</th><th>rows</th><th>est</th><th>ran</th><th>rows</th><th>took</th><th>reservation</th><th></th></tr>`;
+  for (const p of r.passes) {
+    const e = { fl: p[8] };
+    html += `<tr><td>+${fmtMs(p[0] / 1000)}</td><td>${runKind(p[3])}</td><td>${p[3] === 3 ? "" : p[5]}</td><td>${p[6] > 0 ? fmtMs(p[6] / 1000) : "-"}</td>` +
+      `<td><i style="background:${runCol(p[2])}"></i>${runKind(p[2])}</td><td>${p[2] === 3 ? "" : p[4]}</td><td>${fmtMs(p[1] / 1000)}</td>` +
+      `<td>${p[7] > 0 ? fmtMs(p[7] / 1000) : ""}</td><td>${esc([(e.fl & 16) ? "decoder" : "", (e.fl & 8) ? "media" : "", passWhyNot(e) ? "no sample" : ""].filter(Boolean).join(" · "))}</td></tr>`;
   }
   $("pl-tbl").innerHTML = html;
 }
+$("pl-runs").addEventListener("click", (ev) => {
+  const tr = ev.target.closest("tr[data-id]");
+  if (tr) { PL.sel = +tr.dataset.id; dirty = true; }
+});
 
 function updateHash() {
   history.replaceState(null, "", location.search + "#" + S.view + ((S.view === "split" || S.view === "layers") && S.selLayer >= 0 ? "/" + S.selLayer : ""));

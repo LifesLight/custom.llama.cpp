@@ -185,7 +185,7 @@ struct server_prefill_step {
     server_prefill_pass_kind kind = SERVER_PREFILL_PASS_STREAM;
     int64_t rows   = 0; // server_prefill_pass_rows
     int64_t est_us = 0; // the pass alone (no reservation, no CED decoder)
-    int64_t dec_us = 0; // the CED decoder that runs after it, in the same llama_decode
+    int64_t dec_us = 0; // the CED decoder that runs after it, in the same llama_decode (CED_FLUSH_CKPT: its decoder)
 
     // For DEDUP_COPY: source leader slot_idx and uncached prefix length to copy.
     int32_t src_slot_idx = -1;
@@ -199,6 +199,9 @@ struct server_prefill_plan {
     bool ws_used    = false; // a CPU or STREAM pass ran by the end of the plan (or before it)
     int64_t n_states = 0;    // the search states the solve went through
     int64_t n_tries  = 0;    // the passes its searches tried (what its time goes into)
+    // with_greedy: the plan of the greedy passes alone (the same solve without the DP and the search), for the monitor
+    std::vector<server_prefill_step> greedy_steps;
+    server_prefill_cost greedy_cost;
 };
 
 struct server_prefill_plan_input {
@@ -211,6 +214,7 @@ struct server_prefill_plan_input {
     // the prompt workspace in place (llama_ubatch_reserved): its ubatch and the slots it is reserved for, 0: none
     int32_t res_seqs   = 0;
     int32_t res_ubatch = 0;
+    bool    with_greedy = false; // also solve the greedy plan (server_prefill_plan::greedy_steps)
 };
 
 // Solve for the least cost (server_prefill_cost).
