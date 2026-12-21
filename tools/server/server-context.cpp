@@ -8258,6 +8258,13 @@ private:
                     slot.copy_state_to(*child);
                     child->state = SLOT_STATE_DONE_PROMPT;
                 }
+
+                // now: a copy to another stream is queued by stream, and the next step reads (the checkpoint of a
+                // child) and swaps (compact_streams) the streams before a decode would run it
+                llama_memory_flush(ctx_tgt);
+                if (ctx_dft) {
+                    llama_memory_flush(ctx_dft);
+                }
             }
         }
 
