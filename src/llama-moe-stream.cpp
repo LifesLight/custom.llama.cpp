@@ -2391,9 +2391,9 @@ struct llama_moe_stream::impl {
         return true;
     }
 
-    // the largest batch of a layer computed on the CPU; hot: with the limit of the tier's graphs (set_hot_cpu_max)
-    int64_t cpu_limit(const layer & l, bool hot = true) const {
-        const int64_t limit = hot ? std::max(cpu_max, hot_cpu_max) : cpu_max;
+    // the largest batch of a layer computed on the CPU, hot_max: the limit of the tier's graphs (set_hot_cpu_max)
+    int64_t cpu_limit(const layer & l, int64_t hot_max) const {
+        const int64_t limit = std::max(cpu_max, hot_max);
         if (!l.streamed() || l.window) {
             return limit;
         }
@@ -2405,7 +2405,7 @@ struct llama_moe_stream::impl {
     void check_offload() {
         int64_t lim = INT64_MAX;
         for (const auto & l : layers) {
-            lim = std::min(lim, cpu_limit(l));
+            lim = std::min(lim, cpu_limit(l, hot_cpu_max));
         }
         LLAMA_LOG_INFO("moe_stream: batches of up to %" PRId64 " tokens on the CPU from the cache%s, larger ones on %s\n",
                 lim, overlap_mode ? (overlap_down_mode ? " (reads overlapped with gate, up and down)" : " (reads overlapped with gate and up)") : "", ggml_backend_name(target_backend));
@@ -3939,7 +3939,7 @@ struct llama_moe_stream::impl {
             return false;
         }
         const auto & l = layers[layer_of_il[il]];
-        if (n > cpu_limit(l) || n == 0) {
+        if (n > cpu_limit(l, hot_cpu_max) || n == 0) {
             return false;
         }
         for (int idx : l.tensors) {
@@ -5337,7 +5337,7 @@ bool llama_moe_stream::cpu_batch(int64_t tokens) const {
 #endif
 }
 
-int64_t llama_moe_stream::cpu_batch_max(bool prompt) const {
+int64_t llama_moe_stream::cpu_batch_max(int64_t hot_max) const {
 #ifdef __linux__
     if (!active() || pimpl->layers.empty()) {
         return 0;
@@ -5345,11 +5345,11 @@ int64_t llama_moe_stream::cpu_batch_max(bool prompt) const {
     int64_t n = INT64_MAX;
     for (const auto & l : pimpl->layers) {
         // cpu_path() takes from 1 to cpu_limit() tokens, if all the tensors of the layer have a bank
-        n = std::min(n, pimpl->cpu_path(l.il, 1) ? pimpl->cpu_limit(l, !prompt) : 0);
+        n = std::min(n, pimpl->cpu_path(l.il, 1) ? pimpl->cpu_limit(l, hot_max) : 0);
     }
     return n;
 #else
-    GGML_UNUSED(prompt);
+    GGML_UNUSED(hot_max);
     return 0;
 #endif
 }

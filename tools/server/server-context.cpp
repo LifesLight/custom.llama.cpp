@@ -7006,8 +7006,7 @@ private:
                 ? std::max<int32_t>(1, (int32_t) (n_ubatch_prepared / bslots.size()))
                 : 0;
 
-            int32_t n_most = 0; // the rows of the pass as built: the most of a prompt, all of them
-            int64_t n_rows = 0;
+            int32_t n_most = 0; // the most tokens of a prompt in the pass as built
             std::vector<std::array<int32_t, 2>> pass_slots; // for the monitor
             for (size_t j = 0; j < bslots.size(); ++j) {
                 server_slot & slot = *bslots[j];
@@ -7083,13 +7082,12 @@ private:
                     pass_ced = pass_ced || is_dsv4_ced;
                 }
                 n_most  = std::max(n_most, batch.size() - prev_sz);
-                n_rows += batch.size() - prev_sz;
                 pass_slots.push_back({ slot.id, batch.size() - prev_sz });
             }
             // the pass is timed from here to the end of its decode (update_slots), without the reservations inside it: a
             // sample unless it runs a CED decoder. media as llama sees it: the batch as built has embedding rows
             const bool    pass_media = batch.has_embd();
-            const int64_t pass_rows  = server_prefill_pass_rows(is_dsv4_ced, (int32_t) bslots.size(), n_most, n_rows);
+            const int64_t pass_rows  = server_prefill_pass_rows((int32_t) bslots.size(), n_most);
             const server_prefill_pass_kind pass_kind =
                 server_prefill_pass_kind_of(pass_rows, pass_media || step_replay, pass_tier_rows, pass_cpu_rows);
             const int64_t t_pass = ggml_time_us();

@@ -1956,22 +1956,22 @@ bool llama_context::small_seqs_grow(uint32_t n_seqs) {
 }
 
 bool llama_context::short_batch(uint32_t n_rows, bool media) const {
-    return n_rows > 0 && !media && sched_decode_workspace > 0 && !cparams.training && moe_hot && moe_hot_params.shrinkable &&
-        loras->empty() && moe_stream && moe_stream->cpu_batch(n_rows);
+    return n_rows > 0 && !media && n_rows <= short_batch_max();
 }
 
 uint32_t llama_context::short_batch_max() const {
-    if (!short_batch(1, false)) {
+    if (sched_decode_workspace == 0 || cparams.training || !moe_hot || !moe_hot_params.shrinkable || !loras->empty() || !moe_stream) {
         return 0;
     }
-    return (uint32_t) std::min<int64_t>(moe_stream->cpu_batch_max(), cparams.n_batch);
+    // the limit such a batch runs with (sched_reserve_for_batch), also while a prompt workspace without it is in place
+    return (uint32_t) std::min<int64_t>(moe_stream->cpu_batch_max(sched_decode_workspace * cparams.n_seq_max), cparams.n_batch);
 }
 
 uint32_t llama_context::cpu_batch_max() const {
     if (!moe_stream || cparams.training) {
         return 0;
     }
-    return (uint32_t) std::min<int64_t>(moe_stream->cpu_batch_max(/*prompt=*/true), cparams.n_batch);
+    return (uint32_t) std::min<int64_t>(moe_stream->cpu_batch_max(0), cparams.n_batch);
 }
 
 void llama_context::seq_stream_swap(llama_seq_id seq_id_a, llama_seq_id seq_id_b) {
@@ -6549,9 +6549,11 @@ int llama_context::decode(const llama_batch_ext & batch_inp, bool startup_probe)
 
     // Branch 1: CED ENC_ONLY deferred prefill (no outputs requested in this batch)
     if (ced_eligible && n_outputs_all == 0) {
-        // on the prompt workspace, unless it is a short batch that runs with the tier (short_batch)
-        const bool enc_large = any_seq_replay || !short_batch(n_tokens_all, batch_inp.n_embd > 0);
-        if (!sched_reserve_for_batch(n_tokens_all, batch_inp.n_embd > 0, startup_probe, enc_large, n_seqs_all, n_new_tokens_all)) {
+        // on the prompt workspace, unless it is a short batch that runs with the tier (short_batch: by the rows it
+        // computes, every sequence padded to the longest)
+        const uint32_t n_rows_enc = std::max(n_tokens_all, n_seqs_all*max_seq_tok);
+        const bool enc_large = any_seq_replay || !short_batch(n_rows_enc, batch_inp.n_embd > 0);
+        if (!sched_reserve_for_batch(n_tokens_all, batch_inp.n_embd > 0, startup_probe, enc_large, n_seqs_all, n_new_tokens_all, max_seq_tok)) {
             return -2;
         }
         if (t_compute_start_us == 0) {
@@ -6608,7 +6610,7 @@ int llama_context::decode(const llama_batch_ext & batch_inp, bool startup_probe)
         // a short flush runs in the small workspace with the tier (short_batch), a longer one in the large workspace
         const bool force_large = any_seq_replay || (sched_decode_workspace > 0 && n_flush_max > sched_decode_workspace &&
             !short_batch(n_flush_max*std::max(1u, n_seqs_all), batch_inp.n_embd > 0));
-        if (!sched_reserve_for_batch(n_tokens_all, batch_inp.n_embd > 0, startup_probe, force_large, n_seqs_all, n_new_tokens_all)) {
+        if (!sched_reserve_for_batch(n_tokens_all, batch_inp.n_embd > 0, startup_probe, force_large, n_seqs_all, n_new_tokens_all, max_seq_tok)) {
             return -2;
         }
         if (t_compute_start_us == 0) {

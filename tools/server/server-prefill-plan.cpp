@@ -94,7 +94,6 @@ struct cached_oracle {
     server_prefill_oracle_fn fn;
     int32_t n_batch_max  = 1;
     int32_t ced_tail_cap = 0;
-    bool    padded       = false; // DS4.1 CED: the prompts of a pass are padded to the longest
     server_prefill_costs costs;
     std::vector<int32_t> base_cells; // the cells each slot of the input holds now (by slot_idx)
     std::unordered_map<oracle_key, server_prefill_cap, oracle_key_hash> cache;
@@ -110,7 +109,7 @@ struct cached_oracle {
     // replay rows (server_prefill_pass_kind_of)
     pass_price add_pass(server_prefill_cost & c, bool & ws_used, int32_t n_seqs, int32_t longest, int64_t n_tokens, bool no_tier) const {
         pass_price p;
-        p.rows = server_prefill_pass_rows(padded, n_seqs, longest, n_tokens);
+        p.rows = server_prefill_pass_rows(n_seqs, longest);
         p.kind = server_prefill_pass_kind_of(p.rows, no_tier, ws_used ? 0 : costs.tier_rows, costs.cpu_rows);
         p.us   = costs.price[p.kind].at(p.rows);
         c.est_us += p.us + costs.gap_us;
@@ -295,7 +294,7 @@ static slot_work_view make_view(const server_prefill_slot_desc & s) {
 }
 
 static bool slot_needs_sys_ckpt(const slot_work_view & v) {
-    if ((!v.dsv4_ced && !v.free_ckpt) || v.has_sys_ckpt || v.first_user_pos <= 16 || v.total_tokens <= v.first_user_pos) {
+    if ((!v.dsv4_ced && !v.free_ckpt) || v.has_sys_ckpt || v.first_user_pos <= 0 || v.total_tokens <= v.first_user_pos) {
         return false;
     }
     const int32_t delta = v.first_user_pos > v.cached_tokens ? v.first_user_pos - v.cached_tokens : 0;
@@ -1951,7 +1950,7 @@ static server_prefill_plan solve_input(const server_prefill_plan_input & input, 
             const int32_t lcp = input.shared_prefix[i][j];
             if (lcp > 0) {
                 cand_cuts.push_back(lcp);
-                if (input.slots[i].first_user_pos > 16 && input.slots[i].first_user_pos <= lcp) {
+                if (input.slots[i].first_user_pos > 0 && input.slots[i].first_user_pos <= lcp) {
                     cand_cuts.push_back(input.slots[i].first_user_pos);
                 }
             }
@@ -2026,7 +2025,7 @@ static server_prefill_plan solve_input(const server_prefill_plan_input & input, 
             const auto & origin = input.slots[clusters[c][0]];
             const int32_t goal_w = L_cut - origin.cached_tokens;
             const bool need_ck_at_zero = (goal_w == 0 && (origin.dsv4_ced || origin.free_ckpt) && !origin.has_sys_ckpt &&
-                    origin.first_user_pos > 16 && origin.first_user_pos <= L_cut);
+                    origin.first_user_pos > 0 && origin.first_user_pos <= L_cut);
             if (goal_w > 0 || need_ck_at_zero) {
                 leader_descs.push_back(origin);
                 leader_cluster_idx.push_back((int) c);
@@ -2042,7 +2041,7 @@ static server_prefill_plan solve_input(const server_prefill_plan_input & input, 
 
         for (size_t c = 0; c < clusters.size(); ++c) {
             const auto & origin = input.slots[clusters[c][0]];
-            if (origin.has_sys_ckpt && origin.first_user_pos > 16 && origin.first_user_pos <= L_cut) {
+            if (origin.has_sys_ckpt && origin.first_user_pos > 0 && origin.first_user_pos <= L_cut) {
                 cluster_ckpted[c] = true;
                 cluster_deferred[c] = (origin.cached_tokens >= origin.first_user_pos)
                     ? (std::max<int32_t>(0, origin.deferred_tokens) + std::max<int32_t>(0, L_cut - origin.cached_tokens))
@@ -2071,7 +2070,7 @@ static server_prefill_plan solve_input(const server_prefill_plan_input & input, 
             for (int li = 0; li < L; ++li) {
                 const auto & origin = leader_descs[li];
                 const int32_t ck_rel = origin.first_user_pos - origin.cached_tokens;
-                if ((origin.dsv4_ced || origin.free_ckpt) && !origin.has_sys_ckpt && origin.first_user_pos > 16 &&
+                if ((origin.dsv4_ced || origin.free_ckpt) && !origin.has_sys_ckpt && origin.first_user_pos > 0 &&
                         origin.first_user_pos <= L_cut && ck_rel >= 0 && ck_rel <= ld_goal_all[li] &&
                         !ld_views[li].pos_inside_media(ck_rel)) {
                     ld_need_ckpt.push_back(li);
@@ -2137,7 +2136,7 @@ static server_prefill_plan solve_input(const server_prefill_plan_input & input, 
                 auto & ps = post_slots[pos_in_cl];
                 const int32_t prev_cached = ps.cached_tokens;
                 ps.cached_tokens = L_cut;
-                if (cluster_ckpted[c] && ps.first_user_pos > 16 && ps.first_user_pos <= L_cut) {
+                if (cluster_ckpted[c] && ps.first_user_pos > 0 && ps.first_user_pos <= L_cut) {
                     ps.has_sys_ckpt = true;
                 }
                 post_deferred[pos_in_cl] = cluster_deferred[c];
@@ -2190,7 +2189,6 @@ server_prefill_plan server_prefill_plan_solve(
     oracle.costs        = input.costs;
     oracle.base_cells.assign(input.slots.size(), 0);
     for (const auto & s : input.slots) {
-        oracle.padded = oracle.padded || s.dsv4_ced;
         if (s.slot_idx >= 0 && (size_t) s.slot_idx < input.slots.size()) {
             oracle.base_cells[s.slot_idx] = s.cached_tokens;
         }
@@ -2216,8 +2214,8 @@ const char * server_prefill_pass_kind_name(server_prefill_pass_kind kind) {
     }
 }
 
-int64_t server_prefill_pass_rows(bool padded, int32_t n_seqs, int32_t longest, int64_t n_tokens) {
-    return padded ? (int64_t) n_seqs * longest : n_tokens;
+int64_t server_prefill_pass_rows(int32_t n_seqs, int32_t longest) {
+    return (int64_t) n_seqs * longest;
 }
 
 server_prefill_pass_kind server_prefill_pass_kind_of(int64_t rows, bool no_tier, int32_t tier_rows, int32_t cpu_rows) {
@@ -2537,11 +2535,8 @@ std::string server_prefill_timing::describe(int64_t tier_mib) const {
 }
 
 // the file: a header, then per kind "<kind> <n>" and n lines "rows us tier_mib", then "reserve <n>" and n lines "us",
-// then "decoder <n>" and n lines "us fit_us", then "gap <n>" and n lines "us" (version 5; version 4 has no gap section,
-// version 3 no decoder section either)
-static const char * const TIMING_HEADER    = "prefill-timing 5";
-static const char * const TIMING_HEADER_V4 = "prefill-timing 4";
-static const char * const TIMING_HEADER_V3 = "prefill-timing 3";
+// then "decoder <n>" and n lines "us fit_us", then "gap <n>" and n lines "us". A file with another header is ignored
+static const char * const TIMING_HEADER = "prefill-timing 6";
 
 // a section of the file: its tag and count, then count lines of n_vals values (none negative)
 static bool read_section(std::istream & in, const char * tag, size_t n_max, size_t n_vals, std::vector<std::vector<int64_t>> & out) {
@@ -2574,21 +2569,17 @@ static bool read_section(std::istream & in, const char * tag, size_t n_max, size
 bool server_prefill_timing::load(const std::string & path) {
     std::ifstream in(path);
     std::string line;
-    if (path.empty() || !in || !std::getline(in, line) ||
-            (line != TIMING_HEADER && line != TIMING_HEADER_V4 && line != TIMING_HEADER_V3)) {
+    if (path.empty() || !in || !std::getline(in, line) || line != TIMING_HEADER) {
         return false;
     }
-    const bool v3 = line == TIMING_HEADER_V3;
-    const bool v4 = line == TIMING_HEADER_V4;
     server_prefill_timing t;
     for (int k = 0; k < SERVER_PREFILL_PASS_KINDS; ++k) {
         std::vector<std::vector<int64_t>> rows;
         if (!read_section(in, server_prefill_pass_kind_name((server_prefill_pass_kind) k), PASS_SAMPLES, 3, rows)) {
             return false;
         }
-        // oldest first: the samples a file of an older version kept beyond PASS_PER_SIZE drop out as they would here
         for (const auto & v : rows) {
-            push_pass(t.passes[k], { std::max<int64_t>(1, v[0]), v[1], v[2] });
+            t.passes[k].push_back({ std::max<int64_t>(1, v[0]), v[1], v[2] });
         }
     }
     std::vector<std::vector<int64_t>> res;
@@ -2599,7 +2590,7 @@ bool server_prefill_timing::load(const std::string & path) {
         t.reserves_us.push_back(v[0]);
     }
     std::vector<std::vector<int64_t>> dec;
-    if (!v3 && !read_section(in, "decoder", DECODER_SAMPLES, 2, dec)) {
+    if (!read_section(in, "decoder", DECODER_SAMPLES, 2, dec)) {
         return false;
     }
     for (const auto & v : dec) {
@@ -2608,7 +2599,7 @@ bool server_prefill_timing::load(const std::string & path) {
         }
     }
     std::vector<std::vector<int64_t>> gap;
-    if (!v3 && !v4 && !read_section(in, "gap", GAP_SAMPLES, 1, gap)) {
+    if (!read_section(in, "gap", GAP_SAMPLES, 1, gap)) {
         return false;
     }
     for (const auto & v : gap) {

@@ -21,7 +21,7 @@ struct server_prefill_slot_desc {
     int32_t swa_replay_len  = 0;
     int32_t deferred_tokens = 0;
     int32_t total_tokens    = 0;
-    int32_t first_user_pos = -1;
+    int32_t first_user_pos = -1; // where a checkpoint is due (-1: none)
     bool    has_sys_ckpt   = false;
     bool    can_split      = true;
     bool    has_media      = false;
@@ -38,7 +38,7 @@ struct server_prefill_slot_desc {
     }
 
     bool needs_sys_ckpt() const {
-        return (dsv4_ced || free_ckpt) && !has_sys_ckpt && first_user_pos > 16 && total_tokens > first_user_pos;
+        return (dsv4_ced || free_ckpt) && !has_sys_ckpt && first_user_pos > 0 && total_tokens > first_user_pos;
     }
 };
 
@@ -65,9 +65,9 @@ enum server_prefill_pass_kind {
 
 const char * server_prefill_pass_kind_name(server_prefill_pass_kind kind);
 
-// the rows llama computes for a pass of n_seqs prompts with n_tokens tokens, longest of them for one prompt: DS4.1 CED
-// pads every prompt of the pass to the longest (padded), GLM and Qwen4 do not
-int64_t server_prefill_pass_rows(bool padded, int32_t n_seqs, int32_t longest, int64_t n_tokens);
+// the rows llama computes for a pass of n_seqs prompts, the longest with longest tokens: every prompt of the pass is
+// padded to it (llama_batch_allocr::split_equal_pad)
+int64_t server_prefill_pass_rows(int32_t n_seqs, int32_t longest);
 
 // the kind of a pass of rows from the limits llama reports (llama_short_batch_max, llama_cpu_batch_max; 0: none).
 // no_tier: the pass has media or SWA replay rows, which llama runs in the prompt workspace

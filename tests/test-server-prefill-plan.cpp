@@ -88,7 +88,7 @@ static void verify_plan_invariants(
                 const int32_t delta = st.copy_tokens - dst_pos;
                 work_done[dst] += delta;
                 dec_pending[dst] = dec_pending[src];
-                if (has_ckpt[src] && input.slots[dst].first_user_pos > 16 && input.slots[dst].first_user_pos <= st.copy_tokens) {
+                if (has_ckpt[src] && input.slots[dst].first_user_pos > 0 && input.slots[dst].first_user_pos <= st.copy_tokens) {
                     has_ckpt[dst] = true;
                 }
             }
@@ -1281,8 +1281,7 @@ static void test_fit() {
 
     // 6. the kind of a pass and its rows
     {
-        CHECK_COND(server_prefill_pass_rows(true, 4, 702, 2000) == 2808);
-        CHECK_COND(server_prefill_pass_rows(false, 4, 702, 2000) == 2000);
+        CHECK_COND(server_prefill_pass_rows(4, 702) == 2808);
         CHECK_COND(server_prefill_pass_kind_of(306, false, 640, 640) == SERVER_PREFILL_PASS_TIER);
         CHECK_COND(server_prefill_pass_kind_of(306, true, 640, 640) == SERVER_PREFILL_PASS_CPU);
         CHECK_COND(server_prefill_pass_kind_of(306, false, 0, 640) == SERVER_PREFILL_PASS_CPU);
@@ -1941,7 +1940,6 @@ static void test_server_loop_fuzz() {
             // the ubatch_fit steps
             const int32_t k = (int32_t) st.slot_idxs.size();
             int32_t most = 0, most_left = 0, cells_end = 0;
-            int64_t n_tok = 0;
             bool media = false;
             std::vector<int32_t> layout(KA, -1);
             for (int a = 0; a < KA; ++a) {
@@ -1951,7 +1949,6 @@ static void test_server_loop_fuzz() {
                 const sim_slot & x = sl[active[st.slot_idxs[j]]];
                 layout[st.slot_idxs[j]] = -1;
                 most      = std::max(most, st.n_tokens_per[j]);
-                n_tok    += st.n_tokens_per[j];
                 most_left = std::max(most_left, x.total - x.cached);
                 cells_end = std::max(cells_end, x.cached + st.n_tokens_per[j]);
                 for (const auto & [ms, ml] : x.media) {
@@ -1960,7 +1957,7 @@ static void test_server_loop_fuzz() {
             }
             // a TIER pass (the kind from the limits at the pass, the tier is still there) runs in the decode workspace:
             // no reservation, none in place after it
-            const int64_t rows = server_prefill_pass_rows(ds, k, most, n_tok);
+            const int64_t rows = server_prefill_pass_rows(k, most);
             const auto kind = server_prefill_pass_kind_of(rows, media, costs.tier_rows, costs.cpu_rows);
             ws_used = ws_used || kind != SERVER_PREFILL_PASS_TIER;
             const int32_t rows_left = k * most_left;
