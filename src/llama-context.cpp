@@ -3374,8 +3374,8 @@ bool llama_context::memory_update(bool optimize) {
         sched_workspace_recreate = true;
         sched_reserve();
     } else if (ced_use_split_reserve()) {
-        // ubatch_auto: the cells of the prompt reservation
-        llama_memory_reserve_scope reserve_scope(ubatch_res_valid ? ubatch_res_cells : 0);
+        // the cells of the reservation in place (sched_reserve), not the full context
+        llama_memory_reserve_scope reserve_scope(ubatch_res_valid ? ubatch_res_cells : sched_res_cap);
         llama_memory_reserve_streams_scope streams_scope(n_seqs_reserve() < cparams.n_seq_max ? n_seqs_reserve() : 0);
 
         auto * kv_dsv4 = get_kv_dsv4();
@@ -3399,8 +3399,8 @@ bool llama_context::memory_update(bool optimize) {
             LLAMA_LOG_ERROR("%s: failed to reserve graph after the memory update\n", __func__);
         }
     } else {
-        // ubatch_auto: the cells of the prompt reservation
-        llama_memory_reserve_scope reserve_scope(ubatch_res_valid ? ubatch_res_cells : 0);
+        // the cells of the reservation in place (sched_reserve), not the full context
+        llama_memory_reserve_scope reserve_scope(ubatch_res_valid ? ubatch_res_cells : sched_res_cap);
         llama_memory_reserve_streams_scope streams_scope(n_seqs_reserve() < cparams.n_seq_max ? n_seqs_reserve() : 0);
 
         const auto mctx = memory->init_full();
