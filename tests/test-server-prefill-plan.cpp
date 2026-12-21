@@ -481,13 +481,14 @@ static void test_dsv41_planner_features() {
         CHECK_COND(plan.cost.total_real_tokens == 2000);
     }
 
-    // D. System prompt checkpoint: <= 16 skips interrupting ckpt; > 16 creates ONE merged STEP_CED_FLUSH_CKPT.
+    // D. System prompt checkpoint: none due (-1: the server applies its minimum length) runs no STEP_CED_FLUSH_CKPT, two
+    //    due ones make ONE merged step.
     {
         server_prefill_plan_input in_short;
         in_short.n_batch_max = 8192;
         in_short.slots = {
-            make_slot(0, 2000, 0, 0, 14, false, true),
-            make_slot(1, 2000, 0, 0, 16, false, true),
+            make_slot(0, 2000, 0, 0, -1, false, true),
+            make_slot(1, 2000, 0, 0, -1, false, true),
         };
         const auto p_short = server_prefill_plan_solve(in_short, oracle_ds41);
         verify_plan_invariants(in_short, p_short, oracle_ds41);
@@ -1467,7 +1468,8 @@ static void test_tier_rule() {
         verify_plan_invariants(ds, plan, oracle_ds);
         const auto passes = plan_passes(plan);
         CHECK_COND(passes.size() == 2 && plan.cost.n_passes[C] == 1);
-        CHECK_COND((passes[0].first == C && passes[0].second == 166) || (passes[1].first == C && passes[1].second == 166));
+        // the CPU pass takes all it can (384), not only the 166 tokens that make the rest fit
+        CHECK_COND(passes[0].first == C && passes[0].second == 384 && passes[1].first == S && passes[1].second == 4*1703);
     }
 
     // 3. a TIER pass runs in the decode workspace: it reserves nothing, the first STREAM pass after it reserves, the
@@ -2147,47 +2149,29 @@ static void test_timing_file() {
 
     // 3. a damaged file restores nothing (the samples stay as they were), and the next save replaces it
     {
-        write("prefill-timing 3\nSTREAM 2\n100 2000 0\n");
+        write("prefill-timing 6\nSTREAM 2\n100 2000 0\n");
         server_prefill_timing r;
         r.add_reserve(5);
         CHECK_COND(!r.load(path));
         CHECK_COND(r.reserves_us.size() == 1 && r.passes[SERVER_PREFILL_PASS_STREAM].empty());
         CHECK_COND(a.save(path));
         CHECK_COND(r.load(path) && same(r, a));
-        write("prefill-timing 3\nSTREAM 1\n100 -2000 0\nCPU 0\nTIER 0\nreserve 0\n");
+        const std::string rest = "CPU 0\nTIER 0\nreserve 0\ndecoder 0\ngap 0\n";
+        write(("prefill-timing 6\nSTREAM 1\n100 -2000 0\n" + rest).c_str());
         CHECK_COND(!r.load(path));
-        write("prefill-timing 3\nSTREAM 513\n");
+        write("prefill-timing 6\nSTREAM 513\n");
         CHECK_COND(!r.load(path));
-        write("prefill-timing 3\nSTREAM 0\nCPU 0\nTIER 0\nreserve 0\n");
+        write(("prefill-timing 6\nSTREAM 0\n" + rest).c_str());
         server_prefill_timing e;
         CHECK_COND(e.load(path) && same(e, server_prefill_timing()));
-        // version 3 (no decoder section) is restored, version 4 needs it
-        write("prefill-timing 3\nSTREAM 1\n100 2000 0\nCPU 0\nTIER 0\nreserve 1\n5\n");
-        server_prefill_timing v3;
-        CHECK_COND(v3.load(path) && v3.passes[SERVER_PREFILL_PASS_STREAM].size() == 1 && v3.reserves_us.size() == 1 && v3.decoders.empty());
-        write("prefill-timing 4\nSTREAM 0\nCPU 0\nTIER 0\nreserve 0\n");
-        CHECK_COND(!v3.load(path));
-        write("prefill-timing 4\nSTREAM 0\nCPU 0\nTIER 0\nreserve 0\ndecoder 1\n700 1000\n");
-        server_prefill_timing v4;
-        CHECK_COND(v4.load(path) && v4.decoders.size() == 1 && v4.decoders[0][1] == 1000 && v4.gaps_us.empty());
-        // version 5 needs the gap section; an older file keeps the last PASS_PER_SIZE samples of each size class
-        write("prefill-timing 5\nSTREAM 0\nCPU 0\nTIER 0\nreserve 0\ndecoder 0\n");
-        CHECK_COND(!v4.load(path));
-        write("prefill-timing 5\nSTREAM 0\nCPU 0\nTIER 0\nreserve 0\ndecoder 0\ngap 2\n300000\n100000\n");
-        server_prefill_timing v5;
-        CHECK_COND(v5.load(path) && v5.gaps_us.size() == 2 && v5.gap_us() == 200000);
-        std::string many = "prefill-timing 4\nSTREAM 0\nCPU 0\nTIER 10\n";
-        for (int i = 0; i < 10; ++i) {
-            many += std::to_string(4 + i % 4) + " " + std::to_string(500000 + i) + " 0\n";
-        }
-        many += "reserve 0\ndecoder 0\n";
-        write(many.c_str());
-        CHECK_COND(v5.load(path) && v5.passes[SERVER_PREFILL_PASS_TIER].size() == 8 &&
-                   v5.passes[SERVER_PREFILL_PASS_TIER].front().us == 500002);
-        // a file of version 2 (the decayed fits) is not restored
-        write("prefill-timing 2\nfull 1 2 3 4 5 6\nshort 0 0 0 0 0 0\nlate 0 0 0 0 0 0\ncpu 0 0 0 0 0 0\n");
-        server_prefill_timing r3;
-        CHECK_COND(!r3.load(path));
+        // every section is needed
+        write("prefill-timing 6\nSTREAM 0\nCPU 0\nTIER 0\nreserve 0\ndecoder 0\n");
+        CHECK_COND(!e.load(path));
+        write("prefill-timing 6\nSTREAM 0\nCPU 0\nTIER 0\nreserve 0\ndecoder 1\n700 1000\ngap 2\n300000\n100000\n");
+        CHECK_COND(e.load(path) && e.decoders.size() == 1 && e.decoders[0][1] == 1000 && e.gaps_us.size() == 2 && e.gap_us() == 200000);
+        // a file of another version is not restored
+        write(("prefill-timing 5\nSTREAM 0\n" + rest).c_str());
+        CHECK_COND(!r.load(path));
     }
 
     std::remove(path.c_str());
