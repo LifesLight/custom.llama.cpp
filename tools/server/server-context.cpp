@@ -1823,10 +1823,8 @@ private:
     }();
 
     // the planned prompt passes (add_planned_prefill_step) are timed: the planner estimates the next ones from them
-    // (notes/planner-v2.md). prefill_ws_used: a CPU or STREAM pass of the prompts ran since they started, which shrinks
-    // or releases the GPU tier by an amount nobody knows: the plans trust the tier only before it
+    // (notes/planner-v2.md)
     server_prefill_timing prefill_timing;
-    bool prefill_ws_used = false;
     // the file the pass times are saved to (--prefill-timing-state)
     std::string prefill_timing_path;
     // the monitor reads prefill_timing (prefill_timing_json): the loop changes it under this
@@ -1843,13 +1841,12 @@ private:
         int64_t res_us0    = 0;     // llama_reserve_us at the start: a reservation inside the decode is not the pass
         bool    media      = false; // a sample only with mixed media (mtmd_mixed_causal)
         bool    ced_end    = false; // not a sample: it runs the decoder
-        // for the monitor: the plan's step, the limits and ws_used before the pass, its reservation
+        // for the monitor: the plan's step, the limits before the pass, its reservation
         server_prefill_pass_kind plan_kind = SERVER_PREFILL_PASS_STREAM;
         int64_t plan_rows  = 0;
         int64_t plan_us    = 0;
         int32_t tier_rows  = 0;
         int32_t cpu_rows   = 0;
-        bool    ws_used    = false;
         int64_t reserve_us = 0;
         int64_t plan_dec_us = 0; // the CED decoder of plan_us
         std::vector<std::array<int32_t, 2>> slots; // slot id, tokens in the pass
@@ -5911,7 +5908,7 @@ private:
             llama_monitor_event ev = {};
             ev.type   = LLAMA_MONITOR_EV_PASS;
             ev.kind   = (uint8_t) p.kind;
-            ev.flags  = (uint16_t) (p.plan_kind | p.ws_used << 2 | p.media << 3 | p.ced_end << 4 | !sample << 5 | cold << 6);
+            ev.flags  = (uint16_t) (p.plan_kind | p.media << 3 | p.ced_end << 4 | !sample << 5 | cold << 6);
             ev.t_us   = p.t_start_us;
             ev.dur_us = us;
             ev.n[0]   = (int32_t) p.rows;
@@ -6692,7 +6689,7 @@ private:
             const int32_t tier_rows = (int32_t) llama_short_batch_max(ctx_tgt);
             const int32_t cpu_rows  = (int32_t) llama_cpu_batch_max(ctx_tgt);
             const int64_t tier_mib  = moe_hot_mib();
-            pin.costs = prefill_timing.costs(tier_rows, cpu_rows, tier_mib, prefill_ws_used);
+            pin.costs = prefill_timing.costs(tier_rows, cpu_rows, tier_mib);
 
             // the prompt hint holds the sequences of all slots of the plan: the layout of a pass names those it leaves out
             std::vector<llama_seq_id> other_seqs;
@@ -6786,11 +6783,11 @@ private:
                         desc += st.type == SERVER_PREFILL_STEP_DEDUP_COPY ? " copy" : " ckpt";
                     }
                 }
-                SRV_INF("prefill plan: %d prompts,%s, %s (%lld passes, %lld reservations), tier %d rows %lld MiB%s, CPU %d rows, "
+                SRV_INF("prefill plan: %d prompts,%s, %s (%lld passes, %lld reservations), tier %d rows %lld MiB, CPU %d rows, "
                         "planned in %.0f ms (%lld states, %lld tries, %lld queries in %.0f ms)\n", K, desc.c_str(),
                         pin.costs.priced ? string_format("est %.1f s", plan.cost.est_us/1e6).c_str() : "not priced (STREAM not ready)",
                         (long long) plan.cost.total_passes(), (long long) plan.cost.n_reservations, tier_rows, (long long) tier_mib,
-                        prefill_ws_used ? " (not trusted)" : "", cpu_rows, (ggml_time_us() - t_plan)/1000.0,
+                        cpu_rows, (ggml_time_us() - t_plan)/1000.0,
                         (long long) plan.n_states, (long long) plan.n_tries, (long long) n_query, t_query/1000.0);
             }
 
@@ -6951,7 +6948,6 @@ private:
                         s0.stats.n_prompt_processed += n_tok_out;
                         s0.stats.update_prompt_last();
                         s0.prompt.tokens.push_back_placeholder(itok.find_chunk(cidx).get());
-                        prefill_ws_used = true;
                         return true;
                     }
                 }
@@ -7095,9 +7091,8 @@ private:
             // the checkpoint flushes in between (priced as decoders)
             const int64_t gap_us = prefill_gap_t0 >= 0 ? t_pass - prefill_gap_t0 - reserve_us - prefill_gap_priced_us : -1;
             prefill_pass = { t_pass, pass_rows, pass_kind, pass_tier_mib, reserve_us_all(), pass_media, pass_ced,
-                             step.kind, step.rows, step.est_us + step.dec_us, pass_tier_rows, pass_cpu_rows, prefill_ws_used, reserve_us,
+                             step.kind, step.rows, step.est_us + step.dec_us, pass_tier_rows, pass_cpu_rows, reserve_us,
                              step.dec_us, std::move(pass_slots), gap_us };
-            prefill_ws_used = prefill_ws_used || pass_kind != SERVER_PREFILL_PASS_TIER;
             return true;
         }
         // every solve ran a copy or a checkpoint step and none a pass: one of them makes no progress
@@ -7215,8 +7210,7 @@ private:
         if (prompt_pending) {
             flush_idle_slots();
         } else {
-            prefill_ws_used = false;
-            prefill_gap_t0  = -1;
+            prefill_gap_t0 = -1;
             {
                 std::lock_guard<std::mutex> lock(prefill_timing_mutex);
                 prefill_run_open = false;

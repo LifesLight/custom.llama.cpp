@@ -91,9 +91,10 @@ struct server_prefill_costs {
     bool    priced     = false; // the STREAM fit is ready: the prices are set
     int64_t reserve_us = 0;     // R: a reservation of the prompt workspace
     int64_t gap_us     = 0;     // G: what a pass costs beyond its curve (server_prefill_timing::gap_us), per pass
-    int32_t tier_rows  = 0;     // llama_short_batch_max now (0: no tier)
+    // llama_short_batch_max now (0: no tier). a plan counts on the tier up to its first CPU or STREAM pass, which takes
+    // an unknown part of it for the prompt workspace; the next solve starts from what is left
+    int32_t tier_rows  = 0;
     int32_t cpu_rows   = 0;     // llama_cpu_batch_max
-    bool    ws_used    = false; // a CPU or STREAM pass of these prompts ran: the tier is not trusted any more
     bool    ready[SERVER_PREFILL_PASS_KINDS] = {}; // the fit of the kind is ready (else it is priced as STREAM)
     // a CED decoder chunk costs dec_factor times a pass of its kind and rows (it runs fewer layers than the encoder;
     // server_prefill_timing::dec_factor)
@@ -140,13 +141,13 @@ struct server_prefill_timing {
     double dec_factor() const;
 
     // the curve of a kind; TIER: from the samples of a tier within 25 % of tier_mib when those make a ready fit, else
-    // from all
+    // from all, with a larger tier than now as if it had been smaller: what it saved over the CPU path shrinks with it
     server_prefill_fit fit(server_prefill_pass_kind kind, int64_t tier_mib) const;
     int64_t reserve_us() const; // the median of the reservations, 0 without any
     int64_t gap_us() const;     // the median of the gaps, 0 without any
 
     // a kind not ready is priced like a STREAM pass of the same rows; nothing priced while STREAM is not ready
-    server_prefill_costs costs(int32_t tier_rows, int32_t cpu_rows, int64_t tier_mib, bool ws_used) const;
+    server_prefill_costs costs(int32_t tier_rows, int32_t cpu_rows, int64_t tier_mib) const;
     std::string describe(int64_t tier_mib) const;
 
     // the samples in a file (next to the model), so that a server started for one task plans its first prompts with them
@@ -224,7 +225,7 @@ struct server_prefill_plan {
     std::vector<server_prefill_step> steps;
     server_prefill_cost cost;
     bool used_dedup = false;
-    bool ws_used    = false; // a CPU or STREAM pass ran by the end of the plan (or before it)
+    bool ws_used    = false; // the plan has a CPU or STREAM pass
     int64_t n_states = 0;    // the search states the solve went through
     int64_t n_tries  = 0;    // the passes its searches tried (what its time goes into)
     // with_greedy: the plan of the greedy passes alone (the same solve without the DP and the search), for the monitor

@@ -1174,7 +1174,7 @@ static void test_fit() {
             tm.add_gap(i < 4 ? 9000000 : 100000 + 1000*i);
         }
         CHECK_COND(tm.gaps_us.size() == 16 && tm.gap_us() == 100000 + 1000*12 - 500);
-        CHECK_COND(tm.costs(0, 0, 0, false).gap_us == tm.gap_us());
+        CHECK_COND(tm.costs(0, 0, 0).gap_us == tm.gap_us());
     }
 
     // 4. TIER: the passes of a tier within 25 % of the tier now when they make a ready fit, else all of them
@@ -1196,6 +1196,15 @@ static void test_fit() {
             t3.add_pass(SERVER_PREFILL_PASS_TIER, x.rows, x.us, x.tier_mib);
         }
         CHECK_COND(t3.fit(SERVER_PREFILL_PASS_TIER, 2000).cost.row_us < 50000.0);
+        // the samples of a tier of 4000 MiB saved 2 s of the 3 s of the CPU path at 100 rows: half as large, it saves 1 s
+        server_prefill_timing t4;
+        for (int64_t rows : { 20, 40, 80, 160, 320 }) {
+            t4.add_pass(SERVER_PREFILL_PASS_CPU,  rows, 30000*rows, 0);
+            t4.add_pass(SERVER_PREFILL_PASS_TIER, rows, 10000*rows, 4000);
+        }
+        CHECK_COND(std::llabs(t4.fit(SERVER_PREFILL_PASS_TIER, 4000).cost.at(100) - 1000000) <= 10);
+        CHECK_COND(std::llabs(t4.fit(SERVER_PREFILL_PASS_TIER, 2000).cost.at(100) - 2000000) <= 10);
+        CHECK_COND(std::llabs(t4.fit(SERVER_PREFILL_PASS_TIER, 8000).cost.at(100) - 1000000) <= 10);
     }
 
     // 5. the prices: none before STREAM is ready (plans compare by passes); then a kind not ready costs a STREAM pass
@@ -1208,13 +1217,13 @@ static void test_fit() {
             tm.add_pass(SERVER_PREFILL_PASS_STREAM, x.rows, x.us, 0);
         }
         tm.add_reserve(300000);
-        auto c = tm.costs(640, 384, 3000, true);
-        CHECK_COND(!c.priced && c.tier_rows == 640 && c.cpu_rows == 384 && c.ws_used && c.reserve_us == 0);
+        auto c = tm.costs(640, 384, 3000);
+        CHECK_COND(!c.priced && c.tier_rows == 640 && c.cpu_rows == 384 && c.reserve_us == 0);
         for (const auto & p : c.price) {
             CHECK_COND(p.fixed_us == 0 && p.row_us == 0.0);
         }
         tm.add_pass(SERVER_PREFILL_PASS_STREAM, 1000, 19360000 + 2600000, 0);
-        c = tm.costs(640, 384, 3000, false);
+        c = tm.costs(640, 384, 3000);
         CHECK_COND(c.priced && c.reserve_us == 300000);
         CHECK_COND(std::llabs(c.price[SERVER_PREFILL_PASS_STREAM].at(1000) - (19360000 + 2600000)) <= 2);
         CHECK_COND(c.price[SERVER_PREFILL_PASS_CPU].at(1000) == c.price[SERVER_PREFILL_PASS_STREAM].at(1000));
@@ -1222,7 +1231,7 @@ static void test_fit() {
         for (const auto & x : line_samples({ 10, 20 }, 1100000, 55000.0)) {
             tm.add_pass(SERVER_PREFILL_PASS_CPU, x.rows, x.us, 0);
         }
-        c = tm.costs(640, 384, 3000, false);
+        c = tm.costs(640, 384, 3000);
         for (int64_t r : { 1, 4, 13, 20, 300 }) {
             CHECK_COND(std::llabs(c.price[SERVER_PREFILL_PASS_CPU].at(r) - (1100000 + 55000*r)) <= 2);
         }
@@ -1403,14 +1412,14 @@ static void test_tier_rule() {
         CHECK_COND(plan_passes(greedy) == want);
         CHECK_COND(plan.cost.est_us < greedy.cost.est_us && plan_passes(plan)[0].first == T);
     }
-    // after a CPU or STREAM pass the tier is not trusted: the small pass is a CPU pass, wherever it goes
+    // no tier: the small pass is a CPU pass, wherever it goes
     {
-        glm.costs.ws_used = true;
+        glm.costs.tier_rows = 0;
         const auto plan = server_prefill_plan_solve(glm, oracle);
         verify_plan_invariants(glm, plan, oracle);
         CHECK_COND(plan.cost.n_passes[S] == 2 && plan.cost.n_passes[C] == 2 && plan.cost.n_passes[T] == 0);
         CHECK_COND(std::llabs(plan.cost.est_us - 100700000) < 100000);
-        glm.costs.ws_used = false;
+        glm.costs.tier_rows = 640;
     }
     // nothing priced: the fewest STREAM passes, then CPU, then TIER passes: the same passes as priced
     {
@@ -1490,9 +1499,9 @@ static void test_tier_rule() {
         server_prefill_plan_input in;
         in.n_batch_max = 8192;
         in.costs = priced({ 5410000, 2280.0 }, { 0, 39000.0 }, { 100000, 4000.0 }, 384, 384);
-        const auto dec_of = [&](int32_t n_new, bool ws_used) {
+        const auto dec_of = [&](int32_t n_new, bool no_tier) {
             in.slots = { make_slot(0, 3000 + n_new, 3000, 0, -1, false, true) };
-            in.costs.ws_used = ws_used;
+            in.costs.tier_rows = no_tier ? 0 : 384;
             const auto plan = server_prefill_plan_solve(in, oracle_ds);
             verify_plan_invariants(in, plan, oracle_ds);
             int64_t dec_us = 0;
@@ -1521,7 +1530,7 @@ static void test_tier_rule() {
         server_prefill_plan_input in;
         in.n_batch_max = 8192;
         in.costs = priced({ 5410000, 2280.0 }, { 0, 39000.0 }, { 100000, 4000.0 }, 384, 384);
-        in.costs.ws_used    = true;
+        in.costs.tier_rows  = 0;
         in.costs.dec_factor = 0.7;
         in.slots = { make_slot(0, 3200, 3000, 0, 3199, false, true) };
         const auto flush_of = [&]() {
@@ -1808,7 +1817,6 @@ static void test_server_loop_fuzz() {
         server_prefill_costs costs;
         costs.cpu_rows  = rnd(0, 1) ? (rnd(0, 1) ? 640 : 384) : 0;
         costs.tier_rows = rnd(0, 1) ? (rnd(0, 1) ? 56 : 384) : 0;
-        costs.ws_used   = rnd(0, 3) == 0;
         if (rnd(0, 4) != 0) {
             costs.priced = true;
             costs.price[SERVER_PREFILL_PASS_STREAM] = { rnd(2000, 17000) * 1000LL, rnd(500, 5000) * 1.0 };
@@ -1833,7 +1841,6 @@ static void test_server_loop_fuzz() {
             max_steps += (x.total - x.cached) / 256 + 4;
         }
         int step_i = 0;
-        bool ws_used = costs.ws_used; // a CPU or STREAM pass ran (the server's prefill_ws_used)
         int64_t planned_first = -1;
         int64_t passes_run    = 0;
         for (; step_i < max_steps; ++step_i) {
@@ -1851,7 +1858,6 @@ static void test_server_loop_fuzz() {
             in.n_batch_max  = n_batch_max;
             in.ced_tail_cap = ds ? 2546 : 0;
             in.costs        = costs;
-            in.costs.ws_used = ws_used;
             in.res_seqs     = res.valid ? res.k : 0;
             in.res_ubatch   = res.valid ? res.ub : 0;
             const int KA = (int) active.size();
@@ -1959,7 +1965,6 @@ static void test_server_loop_fuzz() {
             // no reservation, none in place after it
             const int64_t rows = server_prefill_pass_rows(k, most);
             const auto kind = server_prefill_pass_kind_of(rows, media, costs.tier_rows, costs.cpu_rows);
-            ws_used = ws_used || kind != SERVER_PREFILL_PASS_TIER;
             const int32_t rows_left = k * most_left;
             const bool covered = res.valid && res.k == k && (!res.is_short || rows_left <= res.ub);
             if (kind == SERVER_PREFILL_PASS_TIER) {

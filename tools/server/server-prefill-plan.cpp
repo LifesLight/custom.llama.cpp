@@ -1907,7 +1907,7 @@ static server_prefill_plan solve_input(const server_prefill_plan_input & input, 
 
     // 1. Exact solve without uncached prefix dedup.
     const pass_res res_in = { input.res_seqs, input.res_ubatch };
-    best_plan = solve_with_sys_ckpts(input.slots, init_deferred, n_batch_max, oracle, input.costs.ws_used, res_in);
+    best_plan = solve_with_sys_ckpts(input.slots, init_deferred, n_batch_max, oracle, false, res_in);
 
     // 2. Evaluate candidate shared-prefix deduplications via STEP_DEDUP_COPY (both initial
     // uncached pairs and multi-turn continuation from an already-advanced leader).
@@ -2035,7 +2035,6 @@ static server_prefill_plan solve_input(const server_prefill_plan_input & input, 
 
         server_prefill_plan plan_d;
         plan_d.used_dedup = true;
-        plan_d.ws_used  = input.costs.ws_used;
         std::vector<int32_t> cluster_deferred(clusters.size(), 0);
         std::vector<bool> cluster_ckpted(clusters.size(), false);
 
@@ -2457,6 +2456,15 @@ server_prefill_fit server_prefill_timing::fit(server_prefill_pass_kind kind, int
         if (f.ready) {
             return f;
         }
+        const server_prefill_fit cpu = server_prefill_curve_samples(passes[SERVER_PREFILL_PASS_CPU]);
+        std::vector<server_prefill_sample> all = passes[kind];
+        for (auto & s : all) {
+            const int64_t saved = cpu.ready ? cpu.cost.at(s.rows) - s.us : 0;
+            if (saved > 0 && s.tier_mib > tier_mib) {
+                s.us += (int64_t) ((double) saved * (1.0 - (double) tier_mib / (double) s.tier_mib));
+            }
+        }
+        return server_prefill_curve_samples(all);
     }
     return server_prefill_curve_samples(passes[kind]);
 }
@@ -2468,11 +2476,10 @@ int64_t server_prefill_timing::reserve_us() const {
     return (int64_t) median_of(std::vector<double>(reserves_us.begin(), reserves_us.end()));
 }
 
-server_prefill_costs server_prefill_timing::costs(int32_t tier_rows, int32_t cpu_rows, int64_t tier_mib, bool ws_used) const {
+server_prefill_costs server_prefill_timing::costs(int32_t tier_rows, int32_t cpu_rows, int64_t tier_mib) const {
     server_prefill_costs c;
     c.tier_rows = tier_rows;
     c.cpu_rows  = cpu_rows;
-    c.ws_used   = ws_used;
     const server_prefill_fit stream = fit(SERVER_PREFILL_PASS_STREAM, tier_mib);
     if (!stream.ready) {
         return c;

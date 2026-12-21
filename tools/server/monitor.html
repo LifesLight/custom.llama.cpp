@@ -2313,7 +2313,7 @@ function passLines(e) {
   const rows = [
     ["planned", `${PK[pk]} ${e.n[1]} rows · ` + (e.x[0] > 0 ? fmtMs(e.x[0] / 1000) : "not priced")],
     ["ran", `${PK[e.k]} ${e.n[0]} rows · ${fmtMs(dur(e))}` + ((e.fl & 8) ? " · media" : "")],
-    ["tier", (e.n[2] > 0 ? `${e.n[2]} rows, ${e.x[1]} MiB` : "none") + ((e.fl & 4) ? " · ws_used" : "")],
+    ["tier", (e.n[2] > 0 ? `${e.n[2]} rows, ${e.x[1]} MiB` : "none")],
     ["CPU path", `${e.n[3]} rows`],
   ];
   if (e.x[2] > 0) rows.push(["reservation", fmtMs(e.x[2] / 1000)]);
@@ -3294,12 +3294,12 @@ function drawPlan() {
     (r.prompts.length > r.n_first ? ` · greedy: the first ${r.n_first} prompts` : ""));
   drawPlanRun($("pl-run").querySelector("canvas"), r);
   html = `<tr><th>at</th><th>planned</th><th>rows</th><th>est</th><th>ran</th><th>rows</th><th>took</th><th>tier rows</th><th>MiB</th>` +
-    `<th>CPU rows</th><th>ws_used</th><th>reservation</th><th></th></tr>`;
+    `<th>CPU rows</th><th>reservation</th><th></th></tr>`;
   for (const p of r.passes) {
     const e = { fl: p[8] };
     html += `<tr><td>+${fmtMs((p[0] - runT0(r)) / 1000)}</td><td>${runKind(p[3])}</td><td>${p[3] === 3 ? "" : p[5]}</td><td>${p[6] > 0 ? fmtMs(p[6] / 1000) : "-"}</td>` +
       `<td><i style="background:${runCol(p[2])}"></i>${runKind(p[2])}</td><td>${p[2] === 3 ? "" : p[4]}</td><td>${fmtMs(p[1] / 1000)}</td>` +
-      (p[2] === 3 ? "<td></td><td></td><td></td><td></td>" : `<td>${p[9]}</td><td>${p[10]}</td><td>${p[11]}</td><td>${(p[8] & 4) ? "yes" : "no"}</td>`) +
+      (p[2] === 3 ? "<td></td><td></td><td></td>" : `<td>${p[9]}</td><td>${p[10]}</td><td>${p[11]}</td>`) +
       `<td>${p[7] > 0 ? fmtMs(p[7] / 1000) : ""}</td><td>${esc([(e.fl & 16) ? "decoder" : "", (e.fl & 8) ? "media" : "", (e.fl & 64) ? "no sample: RAM refilling" : passWhyNot(e) ? "no sample" : ""].filter(Boolean).join(" · "))}</td></tr>`;
   }
   $("pl-tbl").innerHTML = html;
