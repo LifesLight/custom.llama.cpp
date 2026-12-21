@@ -2432,14 +2432,9 @@ struct llama_moe_stream::impl {
         }
 
         std::string line;
-        if (!std::getline(in, line) || (line != "moe-stream-state 1" && line != "moe-stream-state 2" && line != "moe-stream-state 3")) {
+        if (!std::getline(in, line) || line != "moe-stream-state 3") {
             LLAMA_LOG_WARN("moe_stream: %s is not a state file, ignored\n", state_path.c_str());
             return 0;
-        }
-        // before version 3 the scores also counted the prompts: only the cached experts are kept
-        const bool gen_scores = line == "moe-stream-state 3";
-        if (!gen_scores) {
-            LLAMA_LOG_INFO("moe_stream: %s is from an older version, its usage scores are not restored\n", state_path.c_str());
         }
 
         int n_loaded = 0;
@@ -2447,9 +2442,6 @@ struct llama_moe_stream::impl {
             std::istringstream ss(line);
             if (line.rfind("s ", 0) == 0) {
                 // scores
-                if (!gen_scores) {
-                    continue;
-                }
                 std::string tag;
                 int il = -1;
                 int64_t n_expert = 0;
