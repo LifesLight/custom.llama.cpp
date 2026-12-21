@@ -969,7 +969,8 @@ ggml_tensor * llama_model_deepseek41::graph::build_attention41(
         // few queries per stream: attend over [window | top-k rows of the query], one FA stream per query; same keys and mask as dense, different key order
         // several queries in several streams (batched decode with drafts) copy each stream's window once per query; no quantized copy kernel for that
         const bool gather = sparse && cparams.flash_attn && raw_mask->type == GGML_TYPE_F16 && comp_mask->type == GGML_TYPE_F16 &&
-                ((n_stream == 1 && nt <= 32) || nt == n_stream || (nt <= 32*n_stream && nt/n_stream <= 32 && !ggml_is_quantized(raw_k->type)));
+                ((n_stream == 1 && nt <= LLAMA_DSV4_GATHER_SEQ_TOKENS) || nt == n_stream ||
+                 (nt <= LLAMA_DSV4_GATHER_SEQ_TOKENS*n_stream && nt/n_stream <= LLAMA_DSV4_GATHER_SEQ_TOKENS && !ggml_is_quantized(raw_k->type)));
 
         if (gather) {
             // ggml_top_k returns the rows in no fixed order and FA sums the keys in that order: sort them so the result is deterministic

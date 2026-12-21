@@ -2276,6 +2276,51 @@ void llama_context::sched_reserve() {
 
     resolve_fused_ops(mctx.get(), n_seqs);
 
+    // DS4.1: a small workspace of more tokens per sequence than the attention gathers keys for (grown for short batches)
+    // runs the batches of fewer tokens on the gather path (LLAMA_DSV4_GATHER_SEQ_TOKENS), which its graphs of n_full
+    // tokens (the dense path) do not hold: the window in view after a prompt pass, repeated per query, took 410 MiB
+    // more on CUDA0 than the 107 MiB reserved for a 27-row tail. So the full, encoder-only (the CED branches of short
+    // batches) and decoder graphs are measured into need (max), or reserved, at that size too
+    auto small_gather = [&](uint32_t n_full, uint32_t n_dec, std::vector<size_t> * need) {
+        auto * kv_dsv4 = get_kv_dsv4();
+        const uint32_t n_g = LLAMA_DSV4_GATHER_SEQ_TOKENS*n_seqs;
+        if (!sched_workspace_small || cparams.training || !kv_dsv4 || !memory || model.no_alloc()) {
+            return;
+        }
+        const bool ced = kv_dsv4->ced_enabled() && cparams.causal_attn;
+        std::vector<size_t> sz(backend_ptrs.size(), 0);
+        auto one = [&](uint32_t n_tok, uint32_t n_out, const llama_memory_context_i * mc, const char * what) {
+            if (need) {
+                std::fill(sz.begin(), sz.end(), 0);
+                if (auto * gf = graph_reserve(n_tok, n_seqs, n_out, mc, true, sz.data())) {
+                    ubatch_add_cuda_scratch(gf, sz);
+                }
+                for (size_t i = 0; i < need->size(); ++i) {
+                    (*need)[i] = std::max((*need)[i], sz[i]);
+                }
+            } else if (!graph_reserve(n_tok, n_seqs, n_out, mc)) {
+                throw std::runtime_error(format("failed to allocate compute %s buffers (gather path)", what));
+            }
+        };
+        if (n_full > n_g) {
+            one(n_g, std::min(n_g, cparams.n_outputs_max), mctx.get(), "pp");
+            if (ced) {
+                auto mctx_enc = kv_dsv4->init_full_enc_only();
+                if (!mctx_enc) {
+                    throw std::runtime_error("failed to initialize compute enc_only memory context");
+                }
+                one(n_g, 1, mctx_enc.get(), "enc_only");
+            }
+        }
+        if (ced && n_dec > n_g) {
+            auto mctx_dec = kv_dsv4->init_full_dec_only();
+            if (!mctx_dec) {
+                throw std::runtime_error("failed to initialize compute dec_only memory context");
+            }
+            one(n_g, 1, mctx_dec.get(), "dec_only");
+        }
+    };
+
     // a small workspace that grew (more sequences, short batches) or is larger than the decode steps of its sequences,
     // reserved anew: the kept tier gives back what its buffers need
     if (switching && sched_workspace_small && moe_hot && moe_hot_graph && moe_hot_params.shrinkable && memory &&
@@ -2304,6 +2349,9 @@ void llama_context::sched_reserve() {
             for (size_t i = 0; i < need.size(); ++i) {
                 need[i] = std::max(need[i], dec_need[i]);
             }
+            small_gather(n_tokens_pp, dec_max, &need);
+        } else {
+            small_gather(n_tokens_pp, 0, &need);
         }
         moe_hot_fit(need, (uint32_t) std::min<uint64_t>(cparams.n_ctx_seq, cells_used(true) + n_tokens));
     }
@@ -3002,6 +3050,8 @@ void llama_context::sched_reserve() {
             }
             ced_dec_n_ubatch = dec_ub;
         }
+
+        small_gather(n_tokens_pp, ced_dec_n_ubatch, nullptr);
 
         // reserve again with pp graph to avoid ggml-alloc reallocations during inference
         {
