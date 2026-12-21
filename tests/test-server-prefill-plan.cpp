@@ -1550,6 +1550,54 @@ static void test_tier_rule() {
         const auto ck2 = flush_of();
         CHECK_COND(ck2.type == SERVER_PREFILL_STEP_CED_FLUSH_CKPT && ck2.dec_fit_us == 0);
     }
+
+    // 7. a little more than a TIER or CPU pass takes: as much as it takes, then the rest, not one STREAM pass
+    {
+        server_prefill_plan_input in;
+        in.n_batch_max = 8192;
+        in.costs = priced({ 19360000, 2600.0 }, { 1120000, 27000.0 }, { 1040000, 23610.0 }, 640, 640);
+        in.slots = { make_slot(0, 660) };
+        auto plan = server_prefill_plan_solve(in, oracle);
+        const std::vector<std::pair<server_prefill_pass_kind, int64_t>> want_tier = { { T, 640 }, { T, 20 } };
+        CHECK_COND(plan_passes(plan) == want_tier);
+        in.costs.tier_rows = 0;
+        plan = server_prefill_plan_solve(in, oracle);
+        CHECK_COND(plan.cost.n_passes[C] == 2 && plan.cost.n_passes[S] == 0);
+        in.slots = { make_slot(0, 330), make_slot(1, 330) };
+        in.costs.tier_rows = 640;
+        plan = server_prefill_plan_solve(in, oracle);
+        CHECK_COND(plan.cost.n_passes[T] == 2 && plan.cost.n_passes[S] == 0);
+    }
+
+    // 8. a short tail does not ride along with a long prompt of any model: llama would pad it to the long one
+    {
+        server_prefill_plan_input in;
+        in.n_batch_max = 16384;
+        in.costs = priced({ 19360000, 2600.0 }, { 1120000, 55360.0 }, { 0, 0.0 }, 0, 640);
+        in.slots = { make_slot(0, 16694, 16690), make_slot(1, 4000) };
+        auto oracle_16k = [](int32_t k, int32_t, bool, const std::vector<int32_t> &, int32_t) -> server_prefill_cap {
+            return { 16384 / k * k, 16384 / k * k };
+        };
+        const auto plan = server_prefill_plan_solve(in, oracle_16k);
+        CHECK_COND(plan.cost.n_passes[S] == 1 && plan.cost.n_passes[C] == 1 && plan.cost.total_padded_rows == 0);
+    }
+
+    // 9. prompts that all fit a TIER pass: planned without asking for the caps of the prompt workspace
+    {
+        int n_query = 0;
+        auto counting = [&](int32_t k, int32_t, bool, const std::vector<int32_t> &, int32_t) -> server_prefill_cap {
+            n_query++;
+            return { 8192 / k * k, 8192 / k * k };
+        };
+        server_prefill_plan_input in;
+        in.n_batch_max = 8192;
+        in.costs = priced({ 19360000, 2600.0 }, { 1120000, 55360.0 }, { 1040000, 23610.0 }, 640, 640);
+        for (int i = 0; i < 8; ++i) {
+            in.slots.push_back(make_slot(i, 3000 + 40 + i, 3000));
+        }
+        const auto plan = server_prefill_plan_solve(in, counting);
+        CHECK_COND(plan.cost.n_passes[T] == 1 && plan.cost.total_passes() == 1 && n_query == 0);
+    }
     std::printf("  [PASS] tier rule tests\n");
 }
 
@@ -1836,9 +1884,11 @@ static void test_server_loop_fuzz() {
             return server_prefill_cap{ ub, ub, exact };
         };
 
+        // (a prompt runs in TIER passes only when those are the cheapest)
+        const int32_t rows_min = costs.tier_rows > 0 ? std::min(256, costs.tier_rows) : 256;
         int32_t max_steps = 40;
         for (const auto & x : sl) {
-            max_steps += (x.total - x.cached) / 256 + 4;
+            max_steps += (x.total - x.cached) / rows_min + 4;
         }
         int step_i = 0;
         int64_t planned_first = -1;

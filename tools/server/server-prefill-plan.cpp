@@ -94,6 +94,7 @@ struct cached_oracle {
     server_prefill_oracle_fn fn;
     int32_t n_batch_max  = 1;
     int32_t ced_tail_cap = 0;
+    bool    no_tier      = false; // a slot has media or SWA replay: some passes cannot be TIER
     server_prefill_costs costs;
     std::vector<int32_t> base_cells; // the cells each slot of the input holds now (by slot_idx)
     std::unordered_map<oracle_key, server_prefill_cap, oracle_key_hash> cache;
@@ -176,8 +177,13 @@ struct cached_oracle {
     }
 
     // the most rows of a pass of n_seqs slots that have rows_left rows left in all (n_seqs times the most one of them
-    // has left, 0: the most of any pass): the server reserves those rows when they fit, else the multiples of 256
-    int32_t pass_cap(int32_t n_seqs, int32_t n_cells_end, bool media, const std::vector<int32_t> & layout, int64_t rows_left) {
+    // has left, 0: the most of any pass): the server reserves those rows when they fit, else the multiples of 256. rows
+    // that all fit a TIER pass run in the decode workspace, whatever the pass takes of them: nothing to ask (a query
+    // measures graphs)
+    int32_t pass_cap(bool ws_used, int32_t n_seqs, int32_t n_cells_end, bool media, const std::vector<int32_t> & layout, int64_t rows_left) {
+        if (!ws_used && !no_tier && rows_left > 0 && rows_left <= costs.tier_rows) {
+            return (int32_t) rows_left;
+        }
         const server_prefill_cap cap = query(n_seqs, n_cells_end, media, layout);
         if (rows_left <= cap.enc_ub || rows_left > n_batch_max) {
             return cap.enc_ub;
@@ -364,8 +370,12 @@ static server_prefill_cost eval_decoder_flush_cost(
         return cost;
     }
 
+    // a flush of the longest tail times the prompts is short: with the tier, in the decode workspace, in one chunk
+    const auto & cs = oracle.costs;
+    const bool tier = !ws_used && (int64_t) L_tot * k_tot <= cs.tier_rows;
+
     // Query dec_ub once for the merged flush (matching flush_run's single ced_dec_n_ubatch).
-    const int32_t dec_ub = std::max<int32_t>(k_tot, oracle.query(k_tot, max_cells, false, {}).dec_ub);
+    const int32_t dec_ub = tier ? L_tot * k_tot : std::max<int32_t>(k_tot, oracle.query(k_tot, max_cells, false, {}).dec_ub);
 
     // Breakpoints where the contiguous active span [i_lo .. i_hi] can change.
     std::vector<int32_t> bp;
@@ -394,9 +404,7 @@ static server_prefill_cost eval_decoder_flush_cost(
         return i_hi >= i_lo ? (i_hi - i_lo + 1) : 1;
     };
 
-    // a chunk of rows: its kind and price (llama: a flush of the longest tail times the prompts is short)
-    const auto & cs = oracle.costs;
-    const bool tier = !ws_used && (int64_t) L_tot * k_tot <= cs.tier_rows;
+    // a chunk of rows: its kind and price
     const auto add_chunk = [&](server_prefill_cost & c, int64_t rows) {
         const server_prefill_pass_kind kind = tier ? SERVER_PREFILL_PASS_TIER : server_prefill_pass_kind_of(rows, true, 0, cs.cpu_rows);
         c.n_passes[kind] += 1;
@@ -655,9 +663,9 @@ static server_prefill_plan solve_phase_search(
                 const int32_t cells_cur = vw.cells_at(pos);
                 const bool m_cur = vw.interval_has_media(pos, end);
                 const int64_t left_cur = vw.work_len() - pos;
-                const int32_t ub_low  = std::min(n_batch_max, oracle.pass_cap(1, cells_cur, m_cur, solo_layout, left_cur));
+                const int32_t ub_low  = std::min(n_batch_max, oracle.pass_cap(ws_cur, 1, cells_cur, m_cur, solo_layout, left_cur));
                 const int32_t cells_hi = vw.cells_at(std::min(end, pos + ub_low));
-                const int32_t ub_hi   = std::min(n_batch_max, oracle.pass_cap(1, cells_hi, m_cur, solo_layout, left_cur));
+                const int32_t ub_hi   = std::min(n_batch_max, oracle.pass_cap(ws_cur, 1, cells_hi, m_cur, solo_layout, left_cur));
 
                 const int32_t step_hi = vw.clamp_advance(pos, std::min(end - pos, ub_hi));
                 if (step_hi > 0) {
@@ -671,6 +679,13 @@ static server_prefill_plan solve_phase_search(
                 const int32_t step_rem = vw.clamp_advance(pos, (end - pos) % std::max<int32_t>(1, ub_hi));
                 if (step_rem > 0) {
                     cands.push_back(step_rem);
+                }
+                // as much as a TIER or CPU pass takes, the rest after it
+                for (int32_t rows : { ws_cur ? 0 : oracle.costs.tier_rows, oracle.costs.cpu_rows }) {
+                    const int32_t step_small = rows < end - pos ? vw.clamp_advance(pos, rows) : 0;
+                    if (step_small > 0) {
+                        cands.push_back(step_small);
+                    }
                 }
                 for (int32_t mult = (cells_cur / 4096 + 1) * 4096; mult <= cells_hi; mult += 4096) {
                     const int32_t w_cliff = mult - vw.cached_tokens + vw.swa_replay_len;
@@ -699,7 +714,7 @@ static server_prefill_plan solve_phase_search(
                 }
                 const bool has_m = vw.interval_has_media(pos, npos);
                 const int32_t c_end = vw.cells_at(npos);
-                const int32_t enc_ub = std::min(n_batch_max, oracle.pass_cap(1, c_end, has_m, solo_layout, vw.work_len() - pos));
+                const int32_t enc_ub = std::min(n_batch_max, oracle.pass_cap(ws_cur, 1, c_end, has_m, solo_layout, vw.work_len() - pos));
                 if (step_tok > enc_ub) {
                     continue;
                 }
@@ -793,10 +808,19 @@ static server_prefill_plan solve_phase_search(
     auto bound_layout = [&](int k) {
         return layout_at(start_w, std::vector<int>(by_cells.begin(), by_cells.begin() + k));
     };
-    const int32_t max_enc_ub_1 = std::max<int32_t>(1, std::min(n_batch_max, oracle.pass_cap(1, min_start_cells, false, bound_layout(1), 0)));
+    // (a pass that takes all its slots have left may be up to 255 rows larger than the multiple of 256, see pass_cap)
+    const int64_t rows_all = rows_left(start_w, by_cells);
+    int32_t max_enc_ub_1   = (int32_t) std::min<int64_t>(n_batch_max, rows_all);
     int32_t max_enc_ub_any = max_enc_ub_1;
-    for (int k = 2; k <= K; ++k) {
-        max_enc_ub_any = std::max(max_enc_ub_any, std::min(n_batch_max, oracle.pass_cap(k, min_start_cells, false, bound_layout(k), 0)));
+    if (ws_before || oracle.no_tier || rows_all > oracle.costs.tier_rows) {
+        const auto bound_cap = [&](int k) {
+            return std::min(n_batch_max, oracle.pass_cap(ws_before, k, min_start_cells, false, bound_layout(k), 0) + 255);
+        };
+        max_enc_ub_1   = bound_cap(1);
+        max_enc_ub_any = max_enc_ub_1;
+        for (int k = 2; k <= K; ++k) {
+            max_enc_ub_any = std::max(max_enc_ub_any, bound_cap(k));
+        }
     }
 
     // Precompute per-slot decoder lower bounds (zero allocation inside lower_bound).
@@ -893,7 +917,7 @@ static server_prefill_plan solve_phase_search(
                     rem_pass.push_back(i);
                 }
             }
-            const int32_t enc_1pass = std::min(n_batch_max, oracle.pass_cap(rs, c_goal_max, any_media_rem, layout_at(d, rem_pass),
+            const int32_t enc_1pass = std::min(n_batch_max, oracle.pass_cap(ws_used, rs, c_goal_max, any_media_rem, layout_at(d, rem_pass),
                         rows_left(d, rem_pass)));
             const bool one_pass_ok = !blocked_by_non_mix && ((int64_t) rs * (int64_t) rem_max <= (int64_t) enc_1pass);
             if (!one_pass_ok) {
@@ -975,7 +999,7 @@ static server_prefill_plan solve_phase_search(
                 const int32_t len = views[solo_nm].span_at(st.done[solo_nm])->len;
                 search_state nst = st;
                 nst.done[solo_nm] += len;
-                const int32_t enc_ub = std::min(n_batch_max, oracle.pass_cap(1, views[solo_nm].cells_at(nst.done[solo_nm]), true,
+                const int32_t enc_ub = std::min(n_batch_max, oracle.pass_cap(ws_used, 1, views[solo_nm].cells_at(nst.done[solo_nm]), true,
                             layout_at(st.done, { solo_nm }), rows_left(st.done, { solo_nm })));
                 pass_price price = oracle.add_pass(cur_c, ws_used, 1, len, len, true);
                 oracle.reserve(cur_c, price, st.prev_k, st.prev_ub, 1, enc_ub, views[solo_nm].work_len() - st.done[solo_nm],
@@ -1027,7 +1051,7 @@ static server_prefill_plan solve_phase_search(
                     max_rem = std::max(max_rem, phase_end[idx] - st.done[idx]);
                     sub_m   = sub_m || views[idx].interval_has_media(st.done[idx], phase_end[idx]);
                 }
-                const int32_t enc_sub   = std::min(n_batch_max, oracle.pass_cap(ks, max_c, sub_m, layout_at(st.done, sub), rows_left(st.done, sub)));
+                const int32_t enc_sub   = std::min(n_batch_max, oracle.pass_cap(ws_used, ks, max_c, sub_m, layout_at(st.done, sub), rows_left(st.done, sub)));
                 const int32_t share_sub = std::max<int32_t>(1, enc_sub / ks);
                 const bool final_batch  = (int) act.size() == ks && max_rem <= share_sub;
 
@@ -1075,7 +1099,7 @@ static server_prefill_plan solve_phase_search(
             if (b_idxs.empty()) {
                 const int idx = act[0];
                 const int32_t rem = phase_end[idx] - st.done[idx];
-                const int32_t enc_ub_1 = std::min(n_batch_max, oracle.pass_cap(1, views[idx].cells_at(phase_end[idx]), any_m,
+                const int32_t enc_ub_1 = std::min(n_batch_max, oracle.pass_cap(ws_used, 1, views[idx].cells_at(phase_end[idx]), any_m,
                             layout_at(st.done, { idx }), rows_left(st.done, { idx })));
                 const int32_t t = std::max<int32_t>(1, views[idx].clamp_advance(st.done[idx], std::min(rem, enc_ub_1)));
                 b_idxs.push_back(idx);
@@ -1093,7 +1117,7 @@ static server_prefill_plan solve_phase_search(
                 any_nt_b = any_nt_b || views[idx].interval_no_tier(st.done[idx], st.done[idx] + b_adv[j]);
             }
             const int64_t left_b = rows_left(st.done, b_idxs);
-            const int32_t enc_ub = std::min(n_batch_max, oracle.pass_cap(ks_b, max_c_b, any_m_b, layout_at(st.done, b_idxs), left_b));
+            const int32_t enc_ub = std::min(n_batch_max, oracle.pass_cap(ws_used, ks_b, max_c_b, any_m_b, layout_at(st.done, b_idxs), left_b));
             const int32_t share_b = std::max<int32_t>(1, enc_ub / ks_b);
 
             int32_t max_tok = 0;
@@ -1358,7 +1382,7 @@ static server_prefill_plan solve_phase_search(
         }
         const int32_t rs = (int32_t) rem_ids.size();
         const int32_t enc_all_rem = rs > 0
-            ? std::min(n_batch_max, oracle.pass_cap(rs, c_goal_all, any_media_all_rem, layout_at(st.done, rem_ids), rows_left(st.done, rem_ids)))
+            ? std::min(n_batch_max, oracle.pass_cap(st.ws_used, rs, c_goal_all, any_media_all_rem, layout_at(st.done, rem_ids), rows_left(st.done, rem_ids)))
             : 0;
         const int32_t S_all = rs > 0 ? (enc_all_rem / rs) : 0;
 
@@ -1376,7 +1400,7 @@ static server_prefill_plan solve_phase_search(
                     oracle.n_tries++;
                     search_state nst = st;
                     nst.done[idx] += len;
-                    const int32_t enc_ub = std::min(n_batch_max, oracle.pass_cap(1, views[idx].cells_at(nst.done[idx]), true,
+                    const int32_t enc_ub = std::min(n_batch_max, oracle.pass_cap(st.ws_used, 1, views[idx].cells_at(nst.done[idx]), true,
                                 layout_at(st.done, { idx }), rows_left(st.done, { idx })));
                     const bool reach_end = (nst.done[idx] == views[idx].work_len());
                     server_prefill_cost ng = cur_g;
@@ -1434,13 +1458,13 @@ static server_prefill_plan solve_phase_search(
 
             const std::vector<int32_t> sub_layout = layout_at(st.done, sub);
             const int64_t sub_left = rows_left(st.done, sub);
-            const int32_t enc_max = std::min(n_batch_max, oracle.pass_cap(ks, max_cells_now, any_media_all, sub_layout, sub_left));
+            const int32_t enc_max = std::min(n_batch_max, oracle.pass_cap(st.ws_used, ks, max_cells_now, any_media_all, sub_layout, sub_left));
             const int32_t share_full = enc_max / ks;
             int32_t min_cells_now = 0;
             for (int j = 0; j < ks; ++j) {
                 min_cells_now = std::max(min_cells_now, views[sub[j]].cells_at(st.done[sub[j]]));
             }
-            const int32_t enc_now = std::min(n_batch_max, oracle.pass_cap(ks, min_cells_now, any_media_all, sub_layout, sub_left));
+            const int32_t enc_now = std::min(n_batch_max, oracle.pass_cap(st.ws_used, ks, min_cells_now, any_media_all, sub_layout, sub_left));
             const int32_t share_now = enc_now / ks;
             if (share_now <= 0 && share_full <= 0) {
                 continue;
@@ -1465,6 +1489,13 @@ static server_prefill_plan solve_phase_search(
                 const int32_t rem_first = *std::max_element(max_adv.begin(), max_adv.end()) % share_full;
                 if (rem_first > 0) {
                     limits.push_back(rem_first);
+                }
+            }
+            // as much as a TIER or CPU pass takes, the rest after it
+            for (int32_t rows : { st.ws_used ? 0 : oracle.costs.tier_rows, oracle.costs.cpu_rows }) {
+                const int32_t lim = rows / ks;
+                if (lim > 0 && lim < std::max(share_now, share_full) && lim < *std::max_element(max_adv.begin(), max_adv.end())) {
+                    limits.push_back(lim);
                 }
             }
             if (any_ced && min_hold_non_zero > 0 && min_hold_non_zero <= std::max(share_now, share_full)) {
@@ -1515,7 +1546,7 @@ static server_prefill_plan solve_phase_search(
             auto push_transition = [&](std::vector<int32_t> adv, int32_t max_tok, int64_t sum_tok,
                                        int32_t max_cells_step, bool step_has_media) -> std::pair<bool, search_state> {
                 oracle.n_tries++;
-                const int32_t enc_step = std::min(n_batch_max, oracle.pass_cap(ks, max_cells_step, step_has_media, sub_layout, sub_left));
+                const int32_t enc_step = std::min(n_batch_max, oracle.pass_cap(st.ws_used, ks, max_cells_step, step_has_media, sub_layout, sub_left));
                 if ((int64_t) ks * (int64_t) max_tok > (int64_t) enc_step) {
                     return { false, st };
                 }
@@ -1741,6 +1772,37 @@ static void append_plan(server_prefill_plan & dst, const server_prefill_plan & s
     dst.ws_used  = dst.ws_used || src.ws_used;
 }
 
+// the checkpoint step of the slots ck_ids at end_w after plan, with the decoder flush of a CED model. The passes after it
+// are solved on their own and count their reservation again ({}): also after a checkpoint of a recurrent model, which
+// leaves the workspace in place, since the cheapest passes before it would depend on the reservation they leave
+static void append_ckpt(server_prefill_plan & plan, const std::vector<slot_work_view> & views, const std::vector<int> & ck_ids,
+        const std::vector<int32_t> & flushed_at, const std::vector<int32_t> & end_w, cached_oracle & oracle) {
+    std::vector<int32_t> def_lens(views.size(), 0);
+    std::vector<int32_t> c_ends(views.size(), 0);
+    server_prefill_step st;
+    st.type = SERVER_PREFILL_STEP_CED_FLUSH_CKPT;
+    bool any_ced = false;
+    for (int idx : ck_ids) {
+        st.slot_idxs.push_back(views[idx].slot_idx);
+        if (views[idx].dsv4_ced) {
+            any_ced = true;
+            def_lens[idx] = std::max<int32_t>(0, end_w[idx] - flushed_at[idx]);
+            c_ends[idx]   = views[idx].cells_at(end_w[idx]);
+        }
+        st.n_tokens_per.push_back(oracle.ced_tail_cap > 0 ? std::min(def_lens[idx], oracle.ced_tail_cap) : def_lens[idx]);
+    }
+    const server_prefill_cost c = eval_decoder_flush_cost(def_lens, c_ends, oracle, any_ced, plan.ws_used);
+    st.dec_us = c.est_us;
+    bool fits_ready = oracle.costs.priced && oracle.costs.dec_factor > 0.0;
+    for (int k = 0; k < SERVER_PREFILL_PASS_KINDS; ++k) {
+        fits_ready = fits_ready && (c.n_passes[k] == 0 || oracle.costs.ready[k]);
+    }
+    st.dec_fit_us = fits_ready ? (int64_t) ((double) c.est_us / oracle.costs.dec_factor) : 0;
+    plan.steps.push_back(std::move(st));
+    plan.cost += c;
+    plan.ws_used = plan.ws_used || takes_ws(c);
+}
+
 static server_prefill_plan solve_with_sys_ckpts(
         const std::vector<server_prefill_slot_desc> & slots,
         const std::vector<int32_t>                  & initial_deferred,
@@ -1773,32 +1835,6 @@ static server_prefill_plan solve_with_sys_ckpts(
         return solve_phase_optimal(views, zero_w, full_w, flushed_init_w, n_batch_max, oracle, ws_before, res_before);
     }
 
-    auto make_ckpt_step = [&](const std::vector<int> & ck_ids, const std::vector<int32_t> & flushed_at,
-                              const std::vector<int32_t> & end_w, bool ws_used) {
-        std::vector<int32_t> def_lens(K, 0);
-        std::vector<int32_t> c_ends(K, 0);
-        server_prefill_step st;
-        st.type = SERVER_PREFILL_STEP_CED_FLUSH_CKPT;
-        bool any_ced_ck = false;
-        for (int idx : ck_ids) {
-            st.slot_idxs.push_back(views[idx].slot_idx);
-            if (views[idx].dsv4_ced) {
-                any_ced_ck = true;
-                def_lens[idx] = std::max<int32_t>(0, end_w[idx] - flushed_at[idx]);
-                c_ends[idx]   = views[idx].cells_at(end_w[idx]);
-            }
-            st.n_tokens_per.push_back(oracle.ced_tail_cap > 0 ? std::min(def_lens[idx], oracle.ced_tail_cap) : def_lens[idx]);
-        }
-        server_prefill_cost c = eval_decoder_flush_cost(def_lens, c_ends, oracle, any_ced_ck, ws_used);
-        st.dec_us = c.est_us;
-        bool fits_ready = oracle.costs.priced && oracle.costs.dec_factor > 0.0;
-        for (int k = 0; k < SERVER_PREFILL_PASS_KINDS; ++k) {
-            fits_ready = fits_ready && (c.n_passes[k] == 0 || oracle.costs.ready[k]);
-        }
-        st.dec_fit_us = fits_ready ? (int64_t) ((double) c.est_us / oracle.costs.dec_factor) : 0;
-        return std::make_pair(st, c);
-    };
-
     // If a strict subset C0 is already sitting at ckpt_w == 0, evaluate flushing C0 immediately
     // so those slots can continue in parallel with the rest instead of waiting stalled.
     server_prefill_plan best_ck;
@@ -1813,10 +1849,8 @@ static server_prefill_plan solve_with_sys_ckpts(
         if (!ready_now.empty() && ready_now.size() < need_ckpt.size()) {
             server_prefill_plan plan_c;
             std::vector<int32_t> approx_end(K, 0);
-            auto [ck0, c0] = make_ckpt_step(ready_now, flushed_init_w, approx_end, ws_before);
-            plan_c.steps.push_back(std::move(ck0));
-            plan_c.cost += c0;
-            plan_c.ws_used = ws_before || takes_ws(c0);
+            plan_c.ws_used = ws_before;
+            append_ckpt(plan_c, views, ready_now, flushed_init_w, approx_end, oracle);
             auto slots_after = slots;
             auto def_after   = initial_deferred;
             if (def_after.size() != (size_t) K) {
@@ -1836,12 +1870,7 @@ static server_prefill_plan solve_with_sys_ckpts(
     // Strategy A (SysCkpt-first): advance subset C together up to ckpt_w, run ONE merged
     // STEP_CED_FLUSH_CKPT, then solve full suffixes of all K slots.
     server_prefill_plan plan_a = solve_phase_optimal(views, zero_w, ckpt_w, flushed_init_w, n_batch_max, oracle, ws_before, res_before);
-    {
-        auto [ck_st, ck_c] = make_ckpt_step(need_ckpt, flushed_init_w, ckpt_w, plan_a.ws_used);
-        plan_a.steps.push_back(std::move(ck_st));
-        plan_a.cost += ck_c;
-        plan_a.ws_used = plan_a.ws_used || takes_ws(ck_c);
-    }
+    append_ckpt(plan_a, views, need_ckpt, flushed_init_w, ckpt_w, oracle);
     {
         std::vector<int32_t> flushed_a = flushed_init_w;
         for (int idx : need_ckpt) {
@@ -1875,12 +1904,7 @@ static server_prefill_plan solve_with_sys_ckpts(
     for (int idx : need_ckpt) {
         flushed_b[idx] = ckpt_w[idx];
     }
-    {
-        auto [ck_st, ck_c] = make_ckpt_step(need_ckpt, flushed_init_w, ckpt_w, plan_b.ws_used);
-        plan_b.steps.push_back(std::move(ck_st));
-        plan_b.cost += ck_c;
-        plan_b.ws_used = plan_b.ws_used || takes_ws(ck_c);
-    }
+    append_ckpt(plan_b, views, need_ckpt, flushed_init_w, ckpt_w, oracle);
     {
         auto tail_b = solve_phase_optimal(views, joint_w, full_w, flushed_b, n_batch_max, oracle, plan_b.ws_used, {});
         append_plan(plan_b, tail_b);
@@ -2080,28 +2104,15 @@ static server_prefill_plan solve_input(const server_prefill_plan_input & input, 
             if (!ld_need_ckpt.empty()) {
                 auto p1 = solve_phase_optimal(ld_views, ld_zero, ld_ck_w, ld_flushed_init, n_batch_max, oracle, plan_d.ws_used, res_in);
                 append_plan(plan_d, p1);
-                server_prefill_step ck;
-                ck.type = SERVER_PREFILL_STEP_CED_FLUSH_CKPT;
-                std::vector<int32_t> defs(L, 0);
-                std::vector<int32_t> cends(L, 0);
+                append_ckpt(plan_d, ld_views, ld_need_ckpt, ld_flushed_init, ld_ck_w, oracle);
                 std::vector<int32_t> ld_flushed = ld_flushed_init;
-                bool any_ced_ld = false;
                 for (int li : ld_need_ckpt) {
-                    ck.slot_idxs.push_back(ld_views[li].slot_idx);
                     if (ld_views[li].dsv4_ced) {
-                        any_ced_ld = true;
-                        defs[li] = std::max<int32_t>(0, ld_ck_w[li] - ld_flushed_init[li]);
-                        cends[li] = ld_views[li].cells_at(ld_ck_w[li]);
                         ld_flushed[li] = ld_ck_w[li];
                         cluster_deferred[leader_cluster_idx[li]] = L_cut - leader_descs[li].first_user_pos;
                     }
-                    ck.n_tokens_per.push_back(oracle.ced_tail_cap > 0 ? std::min(defs[li], oracle.ced_tail_cap) : defs[li]);
                     cluster_ckpted[leader_cluster_idx[li]] = true;
                 }
-                plan_d.steps.push_back(std::move(ck));
-                const server_prefill_cost dec = eval_decoder_flush_cost(defs, cends, oracle, any_ced_ld, plan_d.ws_used);
-                plan_d.cost += dec;
-                plan_d.ws_used = plan_d.ws_used || takes_ws(dec);
                 auto p2 = solve_phase_optimal(ld_views, ld_ck_w, ld_goal_all, ld_flushed, n_batch_max, oracle, plan_d.ws_used, {});
                 append_plan(plan_d, p2);
             } else {
@@ -2186,6 +2197,9 @@ server_prefill_plan server_prefill_plan_solve(
     oracle.n_batch_max  = n_batch_max;
     oracle.ced_tail_cap = input.ced_tail_cap;
     oracle.costs        = input.costs;
+    oracle.no_tier      = std::any_of(input.slots.begin(), input.slots.end(), [](const server_prefill_slot_desc & s) {
+        return s.swa_replay_len > 0 || !s.media_spans.empty();
+    });
     oracle.base_cells.assign(input.slots.size(), 0);
     for (const auto & s : input.slots) {
         if (s.slot_idx >= 0 && (size_t) s.slot_idx < input.slots.size()) {
