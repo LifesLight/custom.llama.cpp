@@ -3117,20 +3117,25 @@ function priceAt(k, rows) {
   return Math.max(0, a[1] + (b[1] - a[1]) * (rows - a[0]) / (b[0] - a[0]));
 }
 
-// the samples of a kind (rows, s) with its curve, dashed while it is not ready
-function drawPlanFit(c, k, tierMib) {
+// the samples of a kind (rows, s) with its curve, dashed while it is not ready. the TIER price also depends on the size of
+// the tier: its curve is the one of the size now, thin ones show smaller tiers (dashed: scaled, not measured at that size),
+// the dots are paler the smaller their tier was. a line from a dot goes to the time it counts with at the size now, a ring
+// is a sample the curve does not use
+function drawPlanFit(c, k) {
   const w = c.parentElement.clientWidth - 16, h = 170, g = sizeCanvas(c, w, h);
   c.style.width = w + "px";
   g.clearRect(0, 0, w, h);
   g.font = `10px ${css("--mono")}`;
+  c._dots = [];
   if (!k.samples.length) {
     g.fillStyle = css("--dim"); g.textAlign = "center"; g.textBaseline = "middle";
     g.fillText("no samples", w / 2, h / 2);
     return;
   }
-  const P = { x0: 60, x1: w - 8, y0: 6, y1: h - 18 };
+  const tier = c._tier = k.name === "TIER", sizes = k.sizes || [];
+  const P = { x0: 60, x1: w - (tier ? 62 : 8), y0: 6, y1: h - 18 };
   const xMax = Math.max(1, ...k.samples.map((s) => s[0])) * 1.05;
-  const yMax = Math.max(1e-3, ...k.samples.map((s) => s[1] / 1e6), priceAt(k, xMax) / 1e6) * 1.1;
+  const yMax = Math.max(1e-3, ...k.samples.map((s) => Math.max(s[1], s[3]) / 1e6), ...[k, ...sizes].map((f) => priceAt(f, xMax) / 1e6)) * 1.1;
   const X = (r) => P.x0 + r / xMax * (P.x1 - P.x0), Y = (sec) => P.y1 - sec / yMax * (P.y1 - P.y0);
   g.textBaseline = "middle"; g.textAlign = "right";
   for (const f of [0, 0.25, 0.5, 0.75, 1]) {
@@ -3141,18 +3146,49 @@ function drawPlanFit(c, k, tierMib) {
   g.textAlign = "center"; g.textBaseline = "top";
   for (const f of [0, 0.25, 0.5, 0.75, 1]) { g.textAlign = f < 1 ? "center" : "right"; g.fillText(fmtTok(f * xMax), X(f * xMax), P.y1 + 4); }
   // the price of a pass of x rows
-  g.strokeStyle = css("--fg"); g.setLineDash(k.ready ? [] : [4, 4]); g.beginPath();
-  const xs = [1, ...(k.knots || []).map((kt) => kt[0]).filter((x) => x > 1 && x < xMax), xMax];
-  xs.forEach((x, i) => { const y = Y(priceAt(k, x) / 1e6); if (i) g.lineTo(X(x), y); else g.moveTo(X(x), y); });
-  g.stroke(); g.setLineDash([]);
+  const curve = (f, col, dash) => {
+    g.strokeStyle = css(col); g.setLineDash(dash ? [4, 4] : []); g.beginPath();
+    const xs = [1, ...(f.knots || []).map((kt) => kt[0]).filter((x) => x > 1 && x < xMax), xMax];
+    xs.forEach((x, i) => { const y = Y(priceAt(f, x) / 1e6); if (i) g.lineTo(X(x), y); else g.moveTo(X(x), y); });
+    g.stroke(); g.setLineDash([]);
+  };
+  for (const f of sizes) curve(f, "--dim", !f.near);
+  curve(k, "--fg", !k.ready);
+  if (tier) {
+    // the tier size at the end of each curve, kept apart
+    const lb = [k, ...sizes].map((f) => ({ f, y: Y(priceAt(f, xMax) / 1e6) })).sort((a, b) => a.y - b.y);
+    lb.forEach((l, i) => { l.y = Math.max(l.y, i ? lb[i - 1].y + 12 : P.y0 + 5); });
+    for (let i = lb.length - 1, y = P.y1 - 4; i >= 0; i--, y -= 12) lb[i].y = Math.min(lb[i].y, y);
+    g.textAlign = "left"; g.textBaseline = "middle";
+    for (const l of lb) { g.fillStyle = css(l.f === k ? "--fg" : "--dim"); g.fillText(fmtGiB(l.f.mib), P.x1 + 4, l.y); }
+  }
   const col = css(PK_COL[PK.indexOf(k.name)]);
+  const mibMax = Math.max(1, ...k.samples.map((s) => s[2]));
   for (const s of k.samples) {
-    // TIER: the samples of another tier size are only used when the near ones do not make a ready fit
-    g.globalAlpha = k.name !== "TIER" || 4 * Math.abs(s[2] - tierMib) <= tierMib ? 1 : 0.35;
-    g.fillStyle = col; g.beginPath(); g.arc(X(s[0]), Y(s[1] / 1e6), 3, 0, 2 * Math.PI); g.fill();
+    const x = X(s[0]), y = Y(s[1] / 1e6);
+    g.globalAlpha = tier ? 0.25 + 0.75 * s[2] / mibMax : 1;
+    g.fillStyle = g.strokeStyle = col;
+    if (s[3] > s[1]) { g.beginPath(); g.moveTo(x, y); g.lineTo(x, Y(s[3] / 1e6)); g.stroke(); }
+    g.beginPath(); g.arc(x, y, 3, 0, 2 * Math.PI);
+    if (s[3] < 0) g.stroke(); else g.fill();
+    c._dots.push([x, y, s]);
   }
   g.globalAlpha = 1;
 }
+const fmtGiB = (mib) => (mib / 1024).toFixed(1) + " GiB";
+$("pl-fits").addEventListener("mousemove", (ev) => {
+  const c = ev.target.closest("canvas"), box = c && c.getBoundingClientRect();
+  let hit = null, best = 100;
+  for (const [x, y, s] of (c && c._dots) || []) {
+    const d = (x - ev.clientX + box.left) ** 2 + (y - ev.clientY + box.top) ** 2;
+    if (d <= best) { best = d; hit = s; }
+  }
+  if (!hit) { hideTip(); return; }
+  const more = c._tier ? `<div class="td">tier ${fmtGiB(hit[2])}` +
+    (hit[3] < 0 ? "\nnot used: another tier size" : hit[3] > hit[1] ? `\ncounts as ${fmtMs(hit[3] / 1000)} at the tier size now` : "") + `</div>` : "";
+  showTip(ev.clientX, ev.clientY, `<div class="th">${hit[0]} rows · ${fmtMs(hit[1] / 1000)}</div>${more}`);
+});
+$("pl-fits").addEventListener("mouseleave", hideTip);
 
 // a run (the prompts planned together): its prompts (slot, tokens to compute, cached, media tokens and SWA replay rows
 // among those to compute), the passes as they ran (offset, time, kind, planned kind, rows, planned rows, planned us,
@@ -3275,7 +3311,7 @@ function drawPlan() {
       : `${fmtMs(k.fixed_us / 1000)} + ${(k.row_us / 1000).toFixed(2)} ms/row · `;
     setText(card.firstChild, `${k.name} · ` + (k.samples.length ? kTxt : "") +
       `${k.samples.length} samples` + (k.ready ? "" : " · not ready"));
-    drawPlanFit(card.lastChild, k, d.tier_mib);
+    drawPlanFit(card.lastChild, k);
   });
 
   // the runs, the latest first; the one picked (else the latest) below

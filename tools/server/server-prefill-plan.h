@@ -112,6 +112,7 @@ struct server_prefill_sample {
 struct server_prefill_fit {
     server_prefill_pass_cost cost;
     bool ready = false;
+    bool near  = true; // TIER: from the samples of a tier of about this size, not from all of them
 };
 
 server_prefill_fit server_prefill_fit_samples(const std::vector<server_prefill_sample> & samples);
@@ -142,7 +143,8 @@ struct server_prefill_timing {
 
     // the curve of a kind; TIER: from the samples of a tier within 25 % of tier_mib when those make a ready fit, else
     // from all, with a larger tier than now as if it had been smaller: what it saved over the CPU path shrinks with it
-    server_prefill_fit fit(server_prefill_pass_kind kind, int64_t tier_mib) const;
+    // used_us (for the monitor): the time each sample counts with in the curve, -1: not used
+    server_prefill_fit fit(server_prefill_pass_kind kind, int64_t tier_mib, std::vector<int64_t> * used_us = nullptr) const;
     int64_t reserve_us() const; // the median of the reservations, 0 without any
     int64_t gap_us() const;     // the median of the gaps, 0 without any
 

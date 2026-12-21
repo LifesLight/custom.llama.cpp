@@ -1205,6 +1205,11 @@ static void test_fit() {
         CHECK_COND(std::llabs(t4.fit(SERVER_PREFILL_PASS_TIER, 4000).cost.at(100) - 1000000) <= 10);
         CHECK_COND(std::llabs(t4.fit(SERVER_PREFILL_PASS_TIER, 2000).cost.at(100) - 2000000) <= 10);
         CHECK_COND(std::llabs(t4.fit(SERVER_PREFILL_PASS_TIER, 8000).cost.at(100) - 1000000) <= 10);
+        // the times the samples count with, for the monitor: as measured, scaled, or not at all
+        std::vector<int64_t> used;
+        CHECK_COND(t4.fit(SERVER_PREFILL_PASS_TIER, 4000, &used).near && used.size() == 5 && used[0] == 200000);
+        CHECK_COND(!t4.fit(SERVER_PREFILL_PASS_TIER, 2000, &used).near && std::llabs(used[0] - 400000) <= 1);
+        CHECK_COND(tm.fit(SERVER_PREFILL_PASS_TIER, 4900, &used).near && used.size() == 12 && used.front() == -1 && used.back() > 0);
     }
 
     // 5. the prices: none before STREAM is ready (plans compare by passes); then a kind not ready costs a STREAM pass

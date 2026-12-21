@@ -5819,26 +5819,53 @@ private:
     // for the monitor (any thread): the samples of each kind with its fit, the reservations and R
     std::string prefill_timing_json() {
         std::lock_guard<std::mutex> lock(prefill_timing_mutex);
-        json kinds = json::array();
-        for (int k = 0; k < SERVER_PREFILL_PASS_KINDS; ++k) {
-            const auto kind = (server_prefill_pass_kind) k;
-            const server_prefill_fit f = prefill_timing.fit(kind, prefill_tier_mib);
-            json samples = json::array();
-            for (const auto & sm : prefill_timing.passes[k]) {
-                samples.push_back(json::array({ sm.rows, sm.us, sm.tier_mib }));
-            }
+        const auto fit_json = [](const server_prefill_fit & f, int64_t mib) {
             json knots = json::array();
             for (const auto & kt : f.cost.knots) {
                 knots.push_back(json::array({ kt[0], kt[1] }));
             }
-            kinds.push_back({
-                { "name",     server_prefill_pass_kind_name(kind) },
-                { "samples",  samples },
+            return json {
                 { "fixed_us", f.cost.fixed_us },
                 { "row_us",   f.cost.row_us },
                 { "knots",    knots },
                 { "ready",    f.ready },
-            });
+                { "near",     f.near },
+                { "mib",      mib },
+            };
+        };
+        int64_t mib_max = 0; // the largest tier of the TIER samples
+        for (const auto & sm : prefill_timing.passes[SERVER_PREFILL_PASS_TIER]) {
+            mib_max = std::max(mib_max, sm.tier_mib);
+        }
+        json kinds = json::array();
+        for (int k = 0; k < SERVER_PREFILL_PASS_KINDS; ++k) {
+            const auto kind = (server_prefill_pass_kind) k;
+            const int64_t mib = prefill_tier_mib > 0 ? prefill_tier_mib : mib_max; // no tier (yet): the largest one
+            std::vector<int64_t> used_us;
+            json jk = fit_json(prefill_timing.fit(kind, mib, &used_us), mib);
+            // a sample: rows, us, the tier (MiB), the us it counts with in the curve (-1: not used)
+            json samples = json::array();
+            for (size_t i = 0; i < used_us.size(); ++i) {
+                const auto & sm = prefill_timing.passes[k][i];
+                samples.push_back(json::array({ sm.rows, sm.us, sm.tier_mib, used_us[i] }));
+            }
+            jk["name"]    = server_prefill_pass_kind_name(kind);
+            jk["samples"] = samples;
+            // the TIER price of a smaller tier: 75 % and 50 % of the largest. without samples of that size it is the one of
+            // all samples scaled with the CPU curve, so it needs that
+            json sizes = json::array();
+            for (int64_t pct : { 75, 50 }) {
+                const int64_t m = mib_max*pct/100;
+                if (kind != SERVER_PREFILL_PASS_TIER || m <= 0 || 10*std::llabs(m - mib) <= mib) {
+                    continue;
+                }
+                const server_prefill_fit f = prefill_timing.fit(kind, m);
+                if (f.ready && (f.near || prefill_timing.fit(SERVER_PREFILL_PASS_CPU, m).ready)) {
+                    sizes.push_back(fit_json(f, m));
+                }
+            }
+            jk["sizes"] = sizes;
+            kinds.push_back(jk);
         }
         // a plan: its estimate, reservations and steps (type, kind, rows, est us, decoder us, prompts)
         const auto slots_json = [](const std::vector<std::array<int32_t, 2>> & sl) {

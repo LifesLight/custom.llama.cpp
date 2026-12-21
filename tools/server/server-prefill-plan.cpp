@@ -2459,16 +2459,28 @@ double server_prefill_timing::dec_factor() const {
     return n % 2 ? r[n/2] : 0.5 * (r[n/2 - 1] + r[n/2]);
 }
 
-server_prefill_fit server_prefill_timing::fit(server_prefill_pass_kind kind, int64_t tier_mib) const {
+server_prefill_fit server_prefill_timing::fit(server_prefill_pass_kind kind, int64_t tier_mib, std::vector<int64_t> * used_us) const {
+    if (used_us) {
+        used_us->clear();
+        for (const auto & s : passes[kind]) {
+            used_us->push_back(s.us);
+        }
+    }
     if (kind == SERVER_PREFILL_PASS_TIER) {
+        const auto is_near = [&](const server_prefill_sample & s) { return 4*std::llabs(s.tier_mib - tier_mib) <= tier_mib; };
         std::vector<server_prefill_sample> near;
         for (const auto & s : passes[kind]) {
-            if (4*std::llabs(s.tier_mib - tier_mib) <= tier_mib) {
+            if (is_near(s)) {
                 near.push_back(s);
             }
         }
-        const server_prefill_fit f = server_prefill_curve_samples(near);
+        server_prefill_fit f = server_prefill_curve_samples(near);
         if (f.ready) {
+            for (size_t i = 0; used_us && i < used_us->size(); ++i) {
+                if (!is_near(passes[kind][i])) {
+                    (*used_us)[i] = -1;
+                }
+            }
             return f;
         }
         const server_prefill_fit cpu = server_prefill_curve_samples(passes[SERVER_PREFILL_PASS_CPU]);
@@ -2479,7 +2491,12 @@ server_prefill_fit server_prefill_timing::fit(server_prefill_pass_kind kind, int
                 s.us += (int64_t) ((double) saved * (1.0 - (double) tier_mib / (double) s.tier_mib));
             }
         }
-        return server_prefill_curve_samples(all);
+        for (size_t i = 0; used_us && i < all.size(); ++i) {
+            (*used_us)[i] = all[i].us;
+        }
+        f = server_prefill_curve_samples(all);
+        f.near = false;
+        return f;
     }
     return server_prefill_curve_samples(passes[kind]);
 }
