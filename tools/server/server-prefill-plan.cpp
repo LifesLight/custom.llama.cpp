@@ -944,6 +944,7 @@ static server_prefill_plan solve_phase_search(
         const int32_t tier_rows  = ws_used ? 0 : cs.tier_rows;
         const int32_t small_rows = std::max(tier_rows, cs.cpu_rows);
         lb.n_passes[SERVER_PREFILL_PASS_STREAM] = small_rows > 0 ? n_long : enc_lb + dec_lb;
+        lb.n_passes[SERVER_PREFILL_PASS_TIER]   = std::max<int64_t>(0, enc_lb + dec_lb - lb.n_passes[SERVER_PREFILL_PASS_STREAM]);
         lb.total_real_tokens = rem_sum + dec_real_lb;
 
         // the time: at least one STREAM pass and the other passes small, or all of it in small passes (their rows cost

@@ -155,8 +155,9 @@ struct server_prefill_timing {
     bool save(const std::string & path);
 };
 
-// the cost of a plan: the estimated time, then (when nothing is priced or at an equal estimate) the passes of each kind
-// in the order of the kinds, the reservations and the rows
+// the cost of a plan: the estimated time, then (when nothing is priced or at an equal estimate) the passes, those of each
+// kind in the order of the kinds, the reservations and the rows. all passes first: a full TIER or CPU pass takes about as
+// long as a STREAM pass of many times its rows, so several of them never stand in for one STREAM pass
 struct server_prefill_cost {
     int64_t est_us            = 0;
     int64_t n_passes[SERVER_PREFILL_PASS_KINDS] = {}; // by kind, the CED decoder chunks included
@@ -169,7 +170,7 @@ struct server_prefill_cost {
     }
 
     auto key() const {
-        return std::make_tuple(est_us, n_passes[SERVER_PREFILL_PASS_STREAM], n_passes[SERVER_PREFILL_PASS_CPU],
+        return std::make_tuple(est_us, total_passes(), n_passes[SERVER_PREFILL_PASS_STREAM], n_passes[SERVER_PREFILL_PASS_CPU],
                 n_passes[SERVER_PREFILL_PASS_TIER], n_reservations, total_real_tokens + total_padded_rows);
     }
 

@@ -1598,6 +1598,22 @@ static void test_tier_rule() {
         const auto plan = server_prefill_plan_solve(in, counting);
         CHECK_COND(plan.cost.n_passes[T] == 1 && plan.cost.total_passes() == 1 && n_query == 0);
     }
+
+    // 10. nothing priced yet: a prompt runs as one STREAM pass, not cut into passes that fill the tier. A small remainder
+    //     of two full passes still goes to the tier
+    {
+        server_prefill_plan_input in;
+        in.n_batch_max = 8192;
+        in.costs.tier_rows = 640;
+        in.costs.cpu_rows  = 640;
+        in.slots = { make_slot(0, 1626) };
+        auto plan = server_prefill_plan_solve(in, oracle);
+        const std::vector<std::pair<server_prefill_pass_kind, int64_t>> want_one = { { S, 1626 } };
+        CHECK_COND(plan_passes(plan) == want_one);
+        in.slots = { make_slot(0, 2*8192 + 306) };
+        plan = server_prefill_plan_solve(in, oracle);
+        CHECK_COND(plan.cost.n_passes[S] == 2 && plan.cost.n_passes[T] == 1 && plan.cost.n_passes[C] == 0);
+    }
     std::printf("  [PASS] tier rule tests\n");
 }
 
