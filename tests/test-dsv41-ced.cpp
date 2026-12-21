@@ -765,6 +765,48 @@ static void run_suite_for_device(ggml_backend_dev_t dev, const char * dev_name, 
         printf("[PASS] Scenario 9: Multi-seq + seq_cp mid-deferred prefill\n");
     }
 
+    // 9b. seq_cp of a sequence with a pending rollback (rejected draft tokens): the copy continues after the tokens kept,
+    //     wherever these end in a compression block
+    for (int n_kept = 120; n_kept < 124; ++n_kept) {
+        const auto toks = make_tokens(n_kept + 12, n_vocab, 990 + n_kept);
+        const auto rej  = make_tokens(4, n_vocab, 995);
+
+        auto ctx_ref = make_ctx(model.get(), true, 64, 256, 2, 4);
+        auto ctx_cp  = make_ctx(model.get(), true, 64, 256, 2, 4);
+
+        for (auto * ctx : { ctx_ref.get(), ctx_cp.get() }) {
+            std::vector<float> dummy;
+            feed_tokens_split(ctx, std::vector<llama_token>(toks.begin(), toks.begin() + n_kept - 1), 0, 0, { (uint32_t) n_kept - 1 }, true, dummy, n_vocab);
+            // the last token kept, in the copied context with a draft of which nothing is accepted
+            common_batch batch(ctx);
+            batch.add(toks[n_kept - 1], n_kept - 1, 0, true);
+            if (ctx == ctx_cp.get()) {
+                for (int i = 0; i < 4; ++i) {
+                    batch.add(rej[i], n_kept + i, 0, true);
+                }
+            }
+            GGML_ASSERT(llama_process(ctx, LLAMA_PROCESS_TYPE_DECODE, batch.get()) == 0);
+        }
+        GGML_ASSERT(llama_memory_seq_rm(llama_get_memory(ctx_cp.get()), 0, n_kept, -1));
+        llama_memory_seq_cp(llama_get_memory(ctx_cp.get()), 0, 1, -1, -1);
+
+        for (int s = 1; s >= 0; --s) { // the copy, then the source, which still has its rollback pending
+            llama_context * ctxs[2] = { ctx_ref.get(), ctx_cp.get() };
+            for (int c = 0; c < 2; ++c) {
+                if (c == 0 && s == 0) {
+                    continue; // the reference ran already
+                }
+                common_batch batch(ctxs[c]);
+                for (int i = 0; i < 12; ++i) {
+                    batch.add(toks[n_kept + i], n_kept + i, c == 0 ? 0 : s, i == 11);
+                }
+                GGML_ASSERT(llama_process(ctxs[c], LLAMA_PROCESS_TYPE_DECODE, batch.get()) == 0);
+            }
+            assert_vec_close(llama_get_logits_ith(ctxs[0], 11), llama_get_logits_ith(ctxs[1], 11), n_vocab, tol, s == 1 ? "9b copy" : "9b source");
+        }
+    }
+    printf("[PASS] Scenario 9b: seq_cp with a pending rollback\n");
+
     // 10. ubatch_auto + LLAMA_DECODE_WORKSPACE=4 + Q8_0 K-cache (Hadamard k_rot check)
     {
         set_env_str("LLAMA_DECODE_WORKSPACE", "4");

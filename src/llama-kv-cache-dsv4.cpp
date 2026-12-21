@@ -1148,7 +1148,7 @@ llama_dsv4_comp_state::llama_dsv4_comp_state(
         auto it = ctx_map.find(buft);
         if (it == ctx_map.end()) {
             ggml_init_params params = {
-                /*.mem_size   =*/ size_t(2u*(1 + n_stream)*hparams.n_layer()*ggml_tensor_overhead()),
+                /*.mem_size   =*/ size_t(2u*(1 + n_stream*(1 + n_rs_seq))*hparams.n_layer()*ggml_tensor_overhead()),
                 /*.mem_buffer =*/ NULL,
                 /*.no_alloc   =*/ true,
             };
@@ -1199,7 +1199,8 @@ llama_dsv4_comp_state::llama_dsv4_comp_state(
         std::vector<ggml_tensor *> kv_stream;
         std::vector<ggml_tensor *> score_stream;
 
-        for (uint32_t s = 0; s < n_stream; ++s) {
+        // the streams, then those of the rollback snapshots: a copy can start from one
+        for (uint32_t s = 0; s < n_planes; ++s) {
             kv_stream.push_back(ggml_view_2d(ctx, kv, n_embd_state, state_size, kv->nb[1], s*kv->nb[2]));
             score_stream.push_back(ggml_view_2d(ctx, score, n_embd_state, state_size, score->nb[1], s*score->nb[2]));
         }
@@ -1243,7 +1244,7 @@ void llama_dsv4_comp_state::clear(llama_seq_id seq_id, bool data) {
     }
 }
 
-void llama_dsv4_comp_state::seq_cp(llama_seq_id seq_id_src, llama_seq_id seq_id_dst) {
+void llama_dsv4_comp_state::seq_cp(llama_seq_id seq_id_src, llama_seq_id seq_id_dst, uint32_t rs_idx_src) {
     GGML_ASSERT(seq_id_src >= 0 && (uint32_t) seq_id_src < n_stream);
     GGML_ASSERT(seq_id_dst >= 0 && (uint32_t) seq_id_dst < n_stream);
 
@@ -1251,9 +1252,12 @@ void llama_dsv4_comp_state::seq_cp(llama_seq_id seq_id_src, llama_seq_id seq_id_
         return;
     }
 
+    GGML_ASSERT(rs_idx_src <= n_rs_seq);
+
     clear(seq_id_dst, true);
 
-    sc_info.ssrc.push_back((*seq_map)[seq_id_src]);
+    // a pending rollback of the source: the copy starts from its snapshot, so it has none
+    sc_info.ssrc.push_back(rs_idx_src*n_stream + (*seq_map)[seq_id_src]);
     sc_info.sdst.push_back((*seq_map)[seq_id_dst]);
 }
 
@@ -2441,9 +2445,9 @@ void llama_kv_cache_dsv4::seq_cp(llama_seq_id seq_id_src, llama_seq_id seq_id_ds
     kv_hca->seq_cp(seq_id_src, seq_id_dst, -1, -1, dsv4_state_n_used_k_rows(p_src, hca_state->get_ratio(), kv_hca->get_size()));
     kv_lid->seq_cp(seq_id_src, seq_id_dst, -1, -1, dsv4_state_n_used_k_rows(p_src, lid_state->get_ratio(), kv_lid->get_size()));
 
-    csa_state->seq_cp(seq_id_src, seq_id_dst);
-    hca_state->seq_cp(seq_id_src, seq_id_dst);
-    lid_state->seq_cp(seq_id_src, seq_id_dst);
+    csa_state->seq_cp(seq_id_src, seq_id_dst, rs_idx[seq_id_src]);
+    hca_state->seq_cp(seq_id_src, seq_id_dst, rs_idx[seq_id_src]);
+    lid_state->seq_cp(seq_id_src, seq_id_dst, rs_idx[seq_id_src]);
 
     if (seq_id_src != seq_id_dst) {
         rs_idx[seq_id_dst] = 0;
