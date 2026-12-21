@@ -1729,11 +1729,12 @@ private:
         }
         // before the prompt is processed, the cached prefix is not known yet
         const auto & tokens = slot.task->tokens;
-        const size_t from = slot.state == SLOT_STATE_PROCESSING_PROMPT ? (size_t) slot.prompt.n_tokens() : 0;
-        if (from < tokens.size() && tokens[from] == LLAMA_TOKEN_NULL) {
-            return true;
-        }
-        return tokens.find_next_media_chunk(from).first != nullptr;
+        return tokens_have_media(tokens, slot.state == SLOT_STATE_PROCESSING_PROMPT ? media_from(slot) : 0, tokens.size());
+    }
+
+    // the first token of the prompt that is still to run
+    static size_t media_from(const server_slot & slot) {
+        return slot.has_swa_replay() ? (size_t) slot.swa_replay_idx : (size_t) slot.prompt.n_tokens();
     }
 
     // with the GPU expert tier, the device memory of the vision projector goes to the tier while no active slot has a
@@ -1760,8 +1761,19 @@ private:
     std::map<ggml_backend_dev_t, size_t> mmproj_dev_mem;
     uint32_t mmproj_ubatch_min = 0;
 
-    // ubatch_auto: before the batches of the prompts, the cells they end at, and the device memory the projector
-    // takes back when it is restored for a media chunk of a prompt
+    // ubatch_auto: the device memory the projector takes back when it is restored for a media chunk of a prompt. With
+    // mtmd_preencode it is gone again before the prompt workspace is reserved
+    void update_mmproj_reserve() {
+        if (mctx == nullptr || mmproj_resident || mtmd_preencode) {
+            return;
+        }
+        const bool restore_ahead = mtmd_device_memory_released(mctx) && std::any_of(slots.begin(), slots.end(), slot_has_media_ahead);
+        for (const auto & [dev, size] : mmproj_dev_mem) {
+            llama_set_device_reserve(ctx_tgt, dev, restore_ahead ? size : 0);
+        }
+    }
+
+    // ubatch_auto: before the batches of the prompts, the cells they end at, and update_mmproj_reserve
     void update_ubatch_hints() {
         // the slots with a prompt (they run together, the longest one bounds the cells), else all of them. a prompt
         // that is all in the batch (DONE_PROMPT) still runs with the others
@@ -1784,12 +1796,7 @@ private:
         llama_set_prompt_hint(ctx_tgt, seqs_prompt.data(), ends_prompt.data(), (int32_t) seqs_prompt.size(),
                 seqs_prompt.empty() ? n_hint : n_hint_prompt);
 
-        if (mctx != nullptr && !mmproj_resident) {
-            const bool restore_ahead = mtmd_device_memory_released(mctx) && std::any_of(slots.begin(), slots.end(), slot_has_media_ahead);
-            for (const auto & [dev, size] : mmproj_dev_mem) {
-                llama_set_device_reserve(ctx_tgt, dev, restore_ahead ? size : 0);
-            }
-        }
+        update_mmproj_reserve();
     }
 
     void update_ubatch_hints_for(const std::vector<server_slot *> & active_slots) {
@@ -1806,12 +1813,7 @@ private:
         }
         llama_set_prompt_hint(ctx_tgt, seqs_prompt.data(), ends_prompt.data(), (int32_t) seqs_prompt.size(), n_hint_prompt);
 
-        if (mctx != nullptr && !mmproj_resident) {
-            const bool restore_ahead = mtmd_device_memory_released(mctx) && std::any_of(slots.begin(), slots.end(), slot_has_media_ahead);
-            for (const auto & [dev, size] : mmproj_dev_mem) {
-                llama_set_device_reserve(ctx_tgt, dev, restore_ahead ? size : 0);
-            }
-        }
+        update_mmproj_reserve();
     }
 
     // the time the latest prompt took a slot, and how long a new group of prompts waits after it for more
@@ -1970,25 +1972,55 @@ private:
         return (n_batch / (int32_t) n_ubatch) * (int32_t) n_ubatch;
     }
 
-    // before a media encode: free the GPU tier and any leftover large prefill workspace so that the projector fits where it was at load
+    // before a media encode: make room for the projector on its device. Its size is the measured one of the encodes so
+    // far (mtmd_device_memory_need), the first of them at load with the largest image
     void restore_mmproj() {
         if (mctx != nullptr && mtmd_device_memory_released(mctx)) {
-            llama_workspace_shrink(ctx_tgt);
+            ggml_backend_dev_t dev = nullptr;
+            const size_t need = mtmd_device_memory_need(mctx, &dev);
+            if (need == 0) {
+                llama_workspace_shrink(ctx_tgt);
+            } else if (!llama_device_room(ctx_tgt, dev, need)) {
+                SRV_WRN("no room for the %.0f MiB of the projector\n", need/1048576.0);
+            }
             if (!mtmd_restore_device_memory(mctx)) {
                 SRV_ERR("%s", "failed to restore the mmproj weights\n");
             }
         }
     }
 
-    // projector first (LLAMA_SERVER_MTMD_PREENCODE, default 1): at the start of a prompt, all its media after the cached
-    // prefix are encoded, their embeddings wait in host memory, and the projector releases its device memory before
-    // the compute buffers of the prompt are reserved, instead of sharing the device with them during the prompt
+    // projector first (LLAMA_SERVER_MTMD_PREENCODE, default 1): all media of the prompts after their cached prefixes are
+    // encoded, their embeddings wait in host memory, and the projector releases its device memory before the compute
+    // buffers of the prompts are reserved, instead of sharing the device with them during the prompts
     bool mtmd_preencode = true;
 
+    // encode the media of all prompts that are not encoded yet. returns whether there were any
+    bool preencode_pending() {
+        if (mctx == nullptr || !mtmd_preencode) {
+            return false;
+        }
+        bool any = false;
+        for (auto & slot : slots) {
+            if (slot.state != SLOT_STATE_PROCESSING_PROMPT || !slot_has_media_ahead(slot)) {
+                continue;
+            }
+            any = true;
+            if (!preencode_media(slot)) {
+                SLT_ERR(slot, "%s", "failed to encode the media of the prompt\n");
+                send_error(slot, "failed to process mtmd chunk", ERROR_TYPE_SERVER);
+                slot.release();
+            }
+        }
+        if (any && !mmproj_resident && !std::any_of(slots.begin(), slots.end(), slot_has_media_ahead)) {
+            mmproj_resident = !mtmd_release_device_memory(mctx); // host memory, or audio
+        }
+        return any;
+    }
+
     // returns false on error, the caller releases the slot
-    bool preencode_media(server_slot & slot, size_t start_idx = SIZE_MAX) {
+    bool preencode_media(server_slot & slot) {
         const auto & tokens = slot.task->tokens;
-        const size_t n_past = start_idx == SIZE_MAX ? (size_t) slot.prompt.n_tokens() : start_idx;
+        const size_t n_past = media_from(slot);
 
         // the first media chunk at or after n_past
         size_t first = 0;
@@ -1997,10 +2029,7 @@ private:
             first = c ? c_start : n_past;
         } else {
             const auto [c, i] = tokens.find_next_media_chunk(n_past);
-            if (c == nullptr) {
-                slot.media_pre_encoded = true;
-                return true;
-            }
+            GGML_ASSERT(c != nullptr); // slot_has_media_ahead
             first = i;
         }
 
@@ -2040,12 +2069,6 @@ private:
             }
         }
         slot.media_pre_encoded = true;
-
-        if (!mmproj_resident && !std::any_of(slots.begin(), slots.end(), slot_has_media_ahead)) {
-            if (!mtmd_release_device_memory(mctx)) {
-                mmproj_resident = true;
-            }
-        }
         SLT_INF(slot, "projector first: media encoded in %d batches in %.0f ms\n", n_batches, (ggml_time_us() - t_start)/1000.0);
         return true;
     }
@@ -2338,6 +2361,11 @@ private:
                 return false;
             }
             SRV_INF("loaded multimodal model, '%s'\n", mmproj_path.c_str());
+
+            // with the GPU expert tier the projector comes and goes: measure what it takes, the tier gives it no more
+            if (llama_moe_hot_enabled(ctx_tgt) && !mtmd_measure_device_memory(mctx)) {
+                SRV_INF("%s", "the device memory of the projector is not measured (host memory, or audio)\n");
+            }
 
             if (const char * env = getenv("LLAMA_SERVER_MTMD_PREENCODE")) {
                 mtmd_preencode = atoi(env) != 0;
@@ -6067,7 +6095,7 @@ private:
     };
 
     // Phase 0: prepare a newly started prompt slot (prefix reuse, disk/ckpt match, target SWA rollback
-    // range, streaming headers, pre-encode media) before releasing mmproj and planning the batch.
+    // range, streaming headers) before the media are encoded and the batch is planned.
     bool prepare_started_slot(
             server_slot & slot,
             int32_t n_batch_hint,
@@ -6083,7 +6111,6 @@ private:
 
         int n_past = 0;
         bool has_pending_replay = false;
-        size_t replay_idx_start = SIZE_MAX;
 
         if (input_tokens.empty()) {
             SLT_WRN(slot, "%s", "empty prompt - releasing slot\n");
@@ -6340,7 +6367,6 @@ private:
 
                                 if (can_swa_replay) {
                                     has_pending_replay = true;
-                                    replay_idx_start   = idx_start;
                                     pending_replays.push_back({ &slot, target_pos, (int32_t) idx_start, n_target });
                                     reuse.ckpt     = nullptr;
                                     reuse.n_past   = n_target;
@@ -6395,7 +6421,6 @@ private:
             if (has_pending_replay && !pending_replays.empty() && pending_replays.back().slot == &slot) {
                 pending_replays.pop_back();
                 has_pending_replay = false;
-                replay_idx_start   = SIZE_MAX;
             }
             SLT_WRN(slot, "need to evaluate at least 1 token for each active slot (n_past = %d, task.n_tokens() = %d)\n", n_past, slot.task->n_tokens());
             n_past--;
@@ -6420,19 +6445,6 @@ private:
         slot.prompt.tokens.keep_first(n_past);
         slot.n_tokens_input = input_tokens.size();
 
-        if (mctx != nullptr && mtmd_preencode && input_tokens.has_mtmd && !slot.media_pre_encoded) {
-            const size_t media_from = has_pending_replay ? replay_idx_start : SIZE_MAX;
-            if (!preencode_media(slot, media_from)) {
-                if (has_pending_replay && !pending_replays.empty() && pending_replays.back().slot == &slot) {
-                    pending_replays.pop_back();
-                }
-                SLT_ERR(slot, "%s", "failed to encode the media of the prompt\n");
-                send_error(slot, "failed to process mtmd chunk", ERROR_TYPE_SERVER);
-                slot.release();
-                return false;
-            }
-        }
-
         if (params_base.ubatch_auto && !has_pending_replay) {
             slot.mem.seq_rm(slot.id, slot.prompt.tokens.pos_next(), -1);
         }
@@ -6450,7 +6462,7 @@ private:
         return true;
     }
 
-    // Arm fused/multi-stream SWA rollback state after mmproj has released device memory.
+    // Arm fused/multi-stream SWA rollback state, before the media are encoded (from the first replay token on).
     void finalize_pending_swa_replays(std::vector<pending_swa_replay_req> & reqs) {
         for (const auto & req : reqs) {
             server_slot & slot = *req.slot;
@@ -6479,9 +6491,6 @@ private:
                 }
                 slot.prompt_clear();
                 slot.stats.n_prompt_cached = 0;
-                slot.media_pre_encoded = false;
-                slot.mbatch.reset();
-                slot.mbatch_pre.clear();
             }
         }
         reqs.clear();
@@ -6792,6 +6801,13 @@ private:
             }
 
             const auto & step = plan.steps[0];
+
+            // the media are encoded before the first pass that takes the memory of the GPU tier anyway: the steps before
+            // it (TIER passes, decoder flushes, copies) still have the whole tier. solved again with what the encode left
+            if (step.type == SERVER_PREFILL_STEP_BATCH && step.kind != SERVER_PREFILL_PASS_TIER && preencode_pending()) {
+                prefill_gap_t0 = -1;
+                continue;
+            }
 
             if (step.type == SERVER_PREFILL_STEP_DEDUP_COPY) {
                 // each copy makes room for what it maps (llama_seq_cp: a shrinkable GPU tier gives it back)
@@ -7409,8 +7425,8 @@ private:
 
         // next, batch any pending prompts without exceeding n_batch
         if (params_base.cont_batching || batch.size() == 0) {
-            // Phase 0: prepare all starting prompts (prefix/disk/ckpt/media) before mmproj release,
-            // SWA rollback prepare, or optimal planner invocation.
+            // Phase 0: prepare all starting prompts (prefix/disk/ckpt) before the SWA rollback prepare, the media
+            // encode, or optimal planner invocation.
             std::vector<pending_swa_replay_req> pending_swa_replays;
             bool had_started = false;
             for (auto & slot : slots) {
@@ -7435,6 +7451,7 @@ private:
                     }
                 }
                 if (!(use_planned_prefill && !prompting.empty())) {
+                    preencode_pending();
                     update_ubatch_hints();
                     n_batch  = n_batch_prompt(true);
                     n_ubatch = params_base.ubatch_auto ? llama_n_ubatch_cur(ctx_tgt) : llama_n_ubatch(ctx_tgt);
@@ -7445,6 +7462,7 @@ private:
                 return;
             }
             if (skip_pre_reserve || (use_planned_prefill && !prompting.empty())) {
+                preencode_pending();
                 update_ubatch_hints();
                 n_batch  = n_batch_prompt(had_started);
                 n_ubatch = params_base.ubatch_auto ? llama_n_ubatch_cur(ctx_tgt) : llama_n_ubatch(ctx_tgt);
