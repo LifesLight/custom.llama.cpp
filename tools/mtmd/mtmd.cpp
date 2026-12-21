@@ -829,6 +829,8 @@ struct mtmd_context {
 
     // the device memory of the vision projector is freed (mtmd_release_device_memory)
     bool released = false;
+    size_t dev_free_restore = 0; // the free memory of the device before the projector came back
+    size_t dev_need         = 0; // the most the projector took of it after an encode, see mtmd_device_memory_need()
 
     std::unique_ptr<mtmd_subcontext> ctx_v; // vision
     std::unique_ptr<mtmd_subcontext> ctx_a; // audio
@@ -2921,12 +2923,30 @@ static int32_t mtmd_encode_chunk_impl(mtmd_context * ctx, const mtmd_input_chunk
     return 1;
 }
 
+static size_t mtmd_device_free(const mtmd_context * ctx) {
+    size_t free = 0, total = 0;
+    if (ctx->backends->device) {
+        ggml_backend_dev_memory(ctx->backends->device, &free, &total);
+    }
+    return free;
+}
+
+// with compute_mutex held, after an encode: the memory the projector takes now. the backend keeps the temporary buffers
+// of its operations (the pool of CUDA), which are not a part of the compute buffers
+static void mtmd_measure_need(mtmd_context * ctx) {
+    if (ctx->dev_free_restore > 0) {
+        const size_t free = mtmd_device_free(ctx);
+        ctx->dev_need = std::max(ctx->dev_need, ctx->dev_free_restore - std::min(ctx->dev_free_restore, free));
+    }
+}
+
 // with compute_mutex held: the weights of a released projector, read again before an encode
 static bool mtmd_restore_locked(mtmd_context * ctx) {
     if (!ctx->released) {
         return true;
     }
     try {
+        ctx->dev_free_restore = mtmd_device_free(ctx);
         const int64_t t_start = ggml_time_us();
         ctx->backends->restore_device();
         mtmd_model_restore_weights(*ctx->models.v);
@@ -2939,8 +2959,7 @@ static bool mtmd_restore_locked(mtmd_context * ctx) {
     }
 }
 
-bool mtmd_release_device_memory(mtmd_context * ctx) {
-    std::lock_guard<std::mutex> lock(ctx->compute_mutex);
+static bool mtmd_release_locked(mtmd_context * ctx) {
     // vision only: the audio preprocessor keeps the scheduler, and audio generation runs during decode
     if (ctx->released || !ctx->ctx_v || ctx->ctx_a || ctx->ctx_gen_a) {
         return ctx->released;
@@ -2958,9 +2977,42 @@ bool mtmd_release_device_memory(mtmd_context * ctx) {
     ctx->backends->release_device();
     ctx->ctx_v->is_allocated = false; // the next encode reserves its graph
     ctx->released = true;
-    LOG_INF("%s: mmproj released: %.0f MiB of weights, %.0f MiB of compute buffers\n", __func__,
-            weights/1048576.0, compute/1048576.0);
+    LOG_INF("%s: mmproj released: %.0f MiB of weights, %.0f MiB of compute buffers, up to %.0f MiB in all\n", __func__,
+            weights/1048576.0, compute/1048576.0, ctx->dev_need/1048576.0);
     return true;
+}
+
+bool mtmd_release_device_memory(mtmd_context * ctx) {
+    std::lock_guard<std::mutex> lock(ctx->compute_mutex);
+    return mtmd_release_locked(ctx);
+}
+
+size_t mtmd_device_memory_need(mtmd_context * ctx, ggml_backend_dev_t * dev) {
+    std::lock_guard<std::mutex> lock(ctx->compute_mutex);
+    *dev = ctx->backends->device;
+    return ctx->dev_need;
+}
+
+bool mtmd_measure_device_memory(mtmd_context * ctx) {
+    std::lock_guard<std::mutex> lock(ctx->compute_mutex);
+    if (!ctx->backends->device || !mtmd_release_locked(ctx) || !mtmd_restore_locked(ctx)) {
+        return false;
+    }
+    try {
+        const int64_t t_start = ggml_time_us();
+        const auto imgs = ctx->ctx_v->get_dummy_batch();
+        std::vector<float> embd((size_t) ctx->n_embd_out()*ctx->ctx_v->model.n_output_tokens(&imgs.entries[0]));
+        if (!ctx->ctx_v->encode_batch(ctx->n_threads, &imgs, embd)) {
+            return false;
+        }
+        mtmd_measure_need(ctx);
+        LOG_INF("%s: the projector takes %.0f MiB for an image of %d x %d (measured in %.0f ms)\n", __func__,
+                ctx->dev_need/1048576.0, imgs.entries[0].nx(), imgs.entries[0].ny(), (ggml_time_us() - t_start)/1000.0);
+        return mtmd_release_locked(ctx);
+    } catch (const std::exception & e) {
+        LOG_ERR("%s: error: %s\n", __func__, e.what());
+        return false;
+    }
 }
 
 bool mtmd_restore_device_memory(mtmd_context * ctx) {
@@ -5008,7 +5060,9 @@ int32_t mtmd_batch_encode(mtmd_batch * batch) {
         return 1;
     }
     try {
-        return mtmd_batch_encode_impl(batch);
+        const int32_t res = mtmd_batch_encode_impl(batch);
+        mtmd_measure_need(batch->ctx);
+        return res;
     } catch (const std::exception & e) {
         LOG_ERR("%s: error: %s\n", __func__, e.what());
         return 1;

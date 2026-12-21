@@ -1276,6 +1276,11 @@ extern "C" {
     // the context (e.g. restoring an unloaded multimodal projector or suspending CUDA buffers).
     LLAMA_API void llama_workspace_shrink(struct llama_context * ctx);
 
+    // Make bytes of the memory of dev free for an allocation outside the context, and take no more than that: a large
+    // prefill workspace goes back to the small one, then the GPU expert tier gives back what is missing (it grows again
+    // with the next decode steps). llama_workspace_shrink if that is not enough. Returns false if it still does not fit
+    LLAMA_API bool llama_device_room(struct llama_context * ctx, ggml_backend_dev_t dev, size_t bytes);
+
     // The prompts are done: the decode workspace goes back to the size of the decode steps, dropping what it grew to
     // for short prompt batches; the GPU expert tier takes the memory back at its next reservation. No-op if it did
     // not grow

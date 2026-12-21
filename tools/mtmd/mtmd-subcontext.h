@@ -235,6 +235,9 @@ struct mtmd_subcontext {
     bool encode_image(int n_threads, const mtmd_image_f32 * img, std::vector<float> & out_vec);
     bool encode_batch(int n_threads, const mtmd_image_f32_batch * imgs, std::vector<float> & out_batch_embd);
 
+    // the image the compute buffers are reserved for
+    mtmd_image_f32_batch get_dummy_batch() const;
+
     // n_frames_max is the maximum number of encoder frames per encode() call, free the result with delete
     mtmd_subctx_enc_state * enc_state_init(int32_t n_frames_max);
 
@@ -266,8 +269,6 @@ private:
 
         std::vector<support_info_op> ops;
     };
-
-    mtmd_image_f32_batch get_dummy_batch() const;
 
     // kokoro GEN_WAV: codes are the phoneme tokens, feats the voice row followed by the backbone state of each token
     bool encode_kokoro(mtmd_subctx_encode_params * params);

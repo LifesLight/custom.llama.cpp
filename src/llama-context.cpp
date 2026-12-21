@@ -2130,6 +2130,47 @@ void llama_context::workspace_shrink() {
     }
 }
 
+bool llama_context::device_room(ggml_backend_dev_t dev, size_t bytes) {
+    const auto fits = [&]() {
+        size_t free = 0, total = 0;
+        ggml_backend_dev_memory(dev, &free, &total);
+        return bytes <= free;
+    };
+    if (fits()) {
+        return true;
+    }
+    if (hot_ctx() && !cparams.training) {
+        // the prompt workspace first. its tier is not in use (moe_hot_graph), so this reservation does not let it grow
+        if (sched_decode_workspace > 0 && !sched_workspace_small) {
+            synchronize();
+            prefill_end();
+            sched_workspace_small    = true;
+            sched_small_seqs         = 1;
+            sched_small_tokens       = 0;
+            sched_large_seqs         = 1;
+            sched_workspace_recreate = true;
+            sched_need_reserve       = true;
+            ubatch_query_cache_clear();
+            try {
+                sched_reserve();
+            } catch (const std::exception & e) {
+                sched_need_reserve       = true;
+                sched_workspace_recreate = true;
+                LLAMA_LOG_ERROR("workspace_switch: reservation failed: %s\n", e.what());
+            }
+        }
+        const size_t before = moe_hot_bytes();
+        moe_hot_room({ { ggml_backend_dev_buffer_type(dev), (int64_t) bytes } });
+        if (fits()) {
+            LLAMA_LOG_INFO("moe_hot: the tier gives %.0f MiB for %.0f MiB on %s\n", (before - moe_hot_bytes())/1048576.0,
+                    bytes/1048576.0, ggml_backend_dev_name(dev));
+            return true;
+        }
+    }
+    workspace_shrink();
+    return fits();
+}
+
 void llama_context::sched_reserve() {
     // the contexts that share the compute buffers must be done with them, before this context uses or grows them
     sched_sync_family();
@@ -10323,6 +10364,10 @@ void llama_moe_hot_release(llama_context * ctx) {
 
 void llama_workspace_shrink(llama_context * ctx) {
     ctx->workspace_shrink();
+}
+
+bool llama_device_room(llama_context * ctx, ggml_backend_dev_t dev, size_t bytes) {
+    return ctx->device_room(dev, bytes);
 }
 
 void llama_short_workspace_release(llama_context * ctx) {

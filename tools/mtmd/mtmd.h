@@ -160,6 +160,11 @@ MTMD_API void mtmd_free(mtmd_context * ctx);
 MTMD_API bool mtmd_release_device_memory(mtmd_context * ctx);
 MTMD_API bool mtmd_restore_device_memory(mtmd_context * ctx); // false on failure
 MTMD_API bool mtmd_device_memory_released(mtmd_context * ctx);
+// the most device memory a released projector took again up to now, with an encode (mtmd_batch_encode): the weights, the
+// compute buffers and what the backend keeps for its operations. 0: not measured
+MTMD_API size_t mtmd_device_memory_need(mtmd_context * ctx, ggml_backend_dev_t * dev);
+// measure it with the largest image (mtmd_context_params::warmup_max), the projector is released after it
+MTMD_API bool mtmd_measure_device_memory(mtmd_context * ctx);
 
 // whether we need to set non-causal mask before llama_decode
 // if chunk is nullptr, we assume the default case where chunk is an image chunk
