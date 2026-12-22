@@ -5714,7 +5714,7 @@ llm_graph_result * llama_context::process_ubatch(const llama_ubatch & ubatch, ll
     // a full ubatch is likely followed by another one, the stream prefetches its first layer
     if (moe_stream) {
         moe_stream->begin_graph(sched.get(), res->get_gf(), ubatch.n_real(), ubatch.n_tokens >= cparams.n_ubatch,
-                ubatch.pad, ubatch.n_tokens, ubatch.n_seqs);
+                ubatch.pad, ubatch.n_tokens, ubatch.n_seqs, ubatch.n_seqs_unq);
     }
 
     const auto status = graph_compute(res->get_gf(), ubatch.n_tokens > 1);

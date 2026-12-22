@@ -293,7 +293,7 @@ struct llama_moe_stream::impl {
     // with the GPU expert tier, at least that many (still within the cache constraints)
     int64_t hot_cpu_max = 0;
 
-    // half-life of the usage scores in tokens (LLAMA_MOE_STREAM_HALFLIFE)
+    // half-life of the usage scores in tokens (LLAMA_MOE_STREAM_HALFLIFE), of generation in tokens of each sequence
     double halflife = 512.0;
     // LLAMA_MOE_STREAM_TRACE: the selected experts of each layer of the CPU batches are appended to this file
     // (int32 il, k, n, then the k*n ids), for offline studies of the routing
@@ -2608,13 +2608,14 @@ struct llama_moe_stream::impl {
     }
 
     // the weight of a selection in score: only the tokens of the batches computed on the CPU (generation) advance its
-    // clock, so that a long prompt does not erase what generation used
+    // clock, so that a long prompt does not erase what generation used. its unit is a token of each sequence of the
+    // batch: with many sequences the experts of each one stay as long as with one
     double gweight() const {
         return std::exp2(gclock/halflife - gbase);
     }
 
-    void gadvance(int64_t n) {
-        gclock += (double) n;
+    void gadvance(double n) {
+        gclock += n;
         if (gclock/halflife - gbase > SCORE_RESCALE) {
             const double f = std::exp2(-SCORE_RESCALE);
             for (auto & l : layers) {
@@ -3467,6 +3468,7 @@ struct llama_moe_stream::impl {
     // the padding rows of the ubatch of the current graph (llama_ubatch::pad), empty if none
     std::vector<int8_t> row_pad;
     int64_t             row_n_seqs = 1;
+    int64_t             n_seqs_unq = 1; // sequences of the current graph
 
     void set_pad(const int8_t * pad, int64_t n_rows, int64_t n_seqs) {
         row_pad.clear();
@@ -5257,7 +5259,7 @@ struct llama_moe_stream::impl {
         }
 
         if (graph_cached && !last_streamed) {
-            gadvance(n_tokens);
+            gadvance((double) n_tokens/n_seqs_unq);
             cpu_tokens   += n_tokens;
             cpu_batches  += 1;
             state_tokens += n_tokens;
@@ -5901,9 +5903,10 @@ ggml_tensor * llama_moe_stream::build_slots(ggml_context * ctx, ggml_tensor * se
 }
 
 void llama_moe_stream::begin_graph(ggml_backend_sched_t sched, ggml_cgraph * gf, int64_t n_tokens, bool expect_more,
-        const int8_t * pad, int64_t n_rows, int64_t n_seqs) {
+        const int8_t * pad, int64_t n_rows, int64_t n_seqs, int64_t n_seqs_unq) {
 #ifdef __linux__
     pimpl->set_pad(pad, n_rows, n_seqs);
+    pimpl->n_seqs_unq = std::max<int64_t>(1, n_seqs_unq);
     pimpl->begin_graph(sched, gf, n_tokens, expect_more);
 #else
     GGML_UNUSED(sched);
@@ -5913,6 +5916,7 @@ void llama_moe_stream::begin_graph(ggml_backend_sched_t sched, ggml_cgraph * gf,
     GGML_UNUSED(pad);
     GGML_UNUSED(n_rows);
     GGML_UNUSED(n_seqs);
+    GGML_UNUSED(n_seqs_unq);
 #endif
 }
 
