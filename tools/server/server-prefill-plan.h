@@ -54,13 +54,13 @@ struct server_prefill_cap {
 using server_prefill_oracle_fn = std::function<server_prefill_cap(int32_t n_seqs, int32_t n_cells_end, bool media,
         const std::vector<int32_t> & layout, int32_t n_rows)>;
 
-// where a prompt pass computes the experts (notes/planner-v2.md). The order is that of the plans before the stream
-// fit is ready: fewer STREAM passes first, then CPU, then TIER
+// where a prompt pass computes the experts (notes/planner-v2.md)
 enum server_prefill_pass_kind {
-    SERVER_PREFILL_PASS_STREAM = 0, // takes the prompt workspace, streams the experts to the GPU
-    SERVER_PREFILL_PASS_CPU    = 1, // takes the prompt workspace, the experts on the CPU (up to cpu_rows rows)
-    SERVER_PREFILL_PASS_TIER   = 2, // in the decode workspace with the GPU tier (up to tier_rows rows, no media / SWA replay)
-    SERVER_PREFILL_PASS_KINDS  = 3,
+    SERVER_PREFILL_PASS_STREAM = 0, // streams the experts to the GPU, in the prompt workspace
+    // as a decode step does: the experts of the GPU tier there, the others on the CPU. the tier may be of any size, also
+    // none. a pass with media or SWA replay runs in the prompt workspace, which computes without the tier (0 MiB)
+    SERVER_PREFILL_PASS_DEC    = 1,
+    SERVER_PREFILL_PASS_KINDS  = 2,
 };
 
 const char * server_prefill_pass_kind_name(server_prefill_pass_kind kind);
@@ -70,7 +70,7 @@ const char * server_prefill_pass_kind_name(server_prefill_pass_kind kind);
 int64_t server_prefill_pass_rows(int32_t n_seqs, int32_t longest);
 
 // the kind of a pass of rows from the limits llama reports (llama_short_batch_max, llama_cpu_batch_max; 0: none).
-// no_tier: the pass has media or SWA replay rows, which llama runs in the prompt workspace
+// no_tier: the pass has media or SWA replay rows, which llama runs in the prompt workspace (up to cpu_rows rows as DEC)
 server_prefill_pass_kind server_prefill_pass_kind_of(int64_t rows, bool no_tier, int32_t tier_rows, int32_t cpu_rows);
 
 // the time of a pass by its rows: a curve through knots (rows, us), straight between them and along the first or last
@@ -86,22 +86,31 @@ struct server_prefill_pass_cost {
 
 // what the planner prices plans with
 struct server_prefill_costs {
-    // per kind; all 0 while the STREAM fit is not ready (plans then compare by their passes, see server_prefill_cost)
+    // per kind, DEC with the tier as it is now; all 0 while the STREAM fit is not ready (plans then compare by their
+    // passes, see server_prefill_cost)
     server_prefill_pass_cost price[SERVER_PREFILL_PASS_KINDS];
+    server_prefill_pass_cost price_no_tier; // DEC with a tier of 0 MiB
     bool    priced     = false; // the STREAM fit is ready: the prices are set
     int64_t reserve_us = 0;     // R: a reservation of the prompt workspace
     int64_t gap_us     = 0;     // G: what a pass costs beyond its curve (server_prefill_timing::gap_us), per pass
-    // llama_short_batch_max now (0: no tier). a plan counts on the tier up to its first CPU or STREAM pass, which takes
-    // an unknown part of it for the prompt workspace; the next solve starts from what is left
+    // the most rows of a DEC pass: in the decode workspace (llama_short_batch_max now, 0: there is no tier), in the
+    // prompt workspace (llama_cpu_batch_max). a plan counts on the tier up to its first pass in the prompt workspace,
+    // which takes an unknown part of it; the next solve starts from what is left
     int32_t tier_rows  = 0;
-    int32_t cpu_rows   = 0;     // llama_cpu_batch_max
+    int32_t cpu_rows   = 0;
     bool    ready[SERVER_PREFILL_PASS_KINDS] = {}; // the fit of the kind is ready (else it is priced as STREAM)
     // a CED decoder chunk costs dec_factor times a pass of its kind and rows (it runs fewer layers than the encoder;
     // server_prefill_timing::dec_factor)
     double  dec_factor = 1.0;
+
+    // the time of a pass; tier: a DEC pass that has the tier as it is now
+    int64_t pass_us(server_prefill_pass_kind kind, int64_t rows, bool tier) const {
+        return (kind == SERVER_PREFILL_PASS_DEC && !tier ? price_no_tier : price[kind]).at(rows);
+    }
 };
 
-// a measured prompt pass: the rows llama computed, the time of its llama_decode, the GPU tier (MiB) then
+// a measured prompt pass: the rows llama computed, the time of its llama_decode, the GPU tier it computed with (MiB, 0 in
+// the prompt workspace)
 struct server_prefill_sample {
     int64_t rows     = 0;
     int64_t us       = 0;
@@ -112,7 +121,6 @@ struct server_prefill_sample {
 struct server_prefill_fit {
     server_prefill_pass_cost cost;
     bool ready = false;
-    bool near  = true; // TIER: from the samples of a tier of about this size, not from all of them
 };
 
 server_prefill_fit server_prefill_fit_samples(const std::vector<server_prefill_sample> & samples);
@@ -121,7 +129,7 @@ server_prefill_fit server_prefill_fit_samples(const std::vector<server_prefill_s
 // line of all of them; ready as that line
 server_prefill_fit server_prefill_curve_samples(const std::vector<server_prefill_sample> & samples);
 
-// the pass times the server measured: the last passes of each kind and size as they ran, the last reservations, the
+// the pass times the server measured: the last passes of each kind and size (rows, tier) as they ran, the last reservations, the
 // last checkpoint flushes of the CED decoder (the time it took, its price at the fits of the passes: dec_factor = 1),
 // the last gaps of the passes (what a pass took beyond its decode: the time since the pass before it and the
 // reservations inside it)
@@ -141,10 +149,14 @@ struct server_prefill_timing {
     // the median of took / priced over the decoder flushes, 1 with fewer than 3
     double dec_factor() const;
 
-    // the curve of a kind; TIER: from the samples of a tier within 25 % of tier_mib when those make a ready fit, else
-    // from all, with a larger tier than now as if it had been smaller: what it saved over the CPU path shrinks with it
-    // used_us (for the monitor): the time each sample counts with in the curve, -1: not used
-    server_prefill_fit fit(server_prefill_pass_kind kind, int64_t tier_mib, std::vector<int64_t> * used_us = nullptr) const;
+    // DEC: the share of the time without a tier that each MiB of it saves (0: not known yet), from the passes of about as
+    // many rows with different tiers
+    double tier_saves() const;
+    int64_t tier_max_mib() const; // the largest tier of the samples
+
+    // the curve of a kind; DEC: (the time without a tier) x (1 - tier_saves x tier_mib). every sample counts, whatever its
+    // tier was: with the time it would have taken without one. a tier larger than any measured counts as the largest
+    server_prefill_fit fit(server_prefill_pass_kind kind, int64_t tier_mib) const;
     int64_t reserve_us() const; // the median of the reservations, 0 without any
     int64_t gap_us() const;     // the median of the gaps, 0 without any
 
@@ -157,9 +169,9 @@ struct server_prefill_timing {
     bool save(const std::string & path);
 };
 
-// the cost of a plan: the estimated time, then (when nothing is priced or at an equal estimate) the passes, those of each
-// kind in the order of the kinds, the reservations and the rows. all passes first: a full TIER or CPU pass takes about as
-// long as a STREAM pass of many times its rows, so several of them never stand in for one STREAM pass
+// the cost of a plan: the estimated time, then (when nothing is priced or at an equal estimate) the passes, the STREAM
+// ones among them, the reservations and the rows. all passes first: a full DEC pass takes about as long as a STREAM pass of
+// many times its rows, so several of them never stand in for one STREAM pass
 struct server_prefill_cost {
     int64_t est_us            = 0;
     int64_t n_passes[SERVER_PREFILL_PASS_KINDS] = {}; // by kind, the CED decoder chunks included
@@ -168,12 +180,12 @@ struct server_prefill_cost {
     int64_t total_padded_rows = 0; // the rows llama computes beyond the tokens (server_prefill_pass_rows)
 
     int64_t total_passes() const {
-        return n_passes[SERVER_PREFILL_PASS_STREAM] + n_passes[SERVER_PREFILL_PASS_CPU] + n_passes[SERVER_PREFILL_PASS_TIER];
+        return n_passes[SERVER_PREFILL_PASS_STREAM] + n_passes[SERVER_PREFILL_PASS_DEC];
     }
 
     auto key() const {
-        return std::make_tuple(est_us, total_passes(), n_passes[SERVER_PREFILL_PASS_STREAM], n_passes[SERVER_PREFILL_PASS_CPU],
-                n_passes[SERVER_PREFILL_PASS_TIER], n_reservations, total_real_tokens + total_padded_rows);
+        return std::make_tuple(est_us, total_passes(), n_passes[SERVER_PREFILL_PASS_STREAM], n_reservations,
+                total_real_tokens + total_padded_rows);
     }
 
     bool operator<(const server_prefill_cost & other) const {
@@ -212,6 +224,7 @@ struct server_prefill_step {
 
     // For BATCH: how the plan priced it
     server_prefill_pass_kind kind = SERVER_PREFILL_PASS_STREAM;
+    bool    prompt_ws = false; // it takes the prompt workspace (a STREAM pass, a DEC pass without a tier or with media / SWA replay)
     int64_t rows   = 0; // server_prefill_pass_rows
     int64_t est_us = 0; // the pass alone (no reservation, no CED decoder)
     int64_t dec_us = 0; // the CED decoder that runs after it, in the same llama_decode (CED_FLUSH_CKPT: its decoder)
@@ -228,7 +241,7 @@ struct server_prefill_plan {
     std::vector<server_prefill_step> steps;
     server_prefill_cost cost;
     bool used_dedup = false;
-    bool ws_used    = false; // the plan has a CPU or STREAM pass
+    bool ws_used    = false; // a pass of the plan took the prompt workspace
     int64_t n_states = 0;    // the search states the solve went through
     int64_t n_tries  = 0;    // the passes its searches tried (what its time goes into)
     // with_greedy: the plan of the greedy passes alone (the same solve without the DP and the search), for the monitor

@@ -41,6 +41,12 @@
   --mark-rest: #62a3b0;
   --ssd-dim: #6d5136;
   --gap: #17181c;
+  /* the GPU tier in the planner: none, 25, 50, 75, 100 % of the largest */
+  --t0: #3c6b56;
+  --t1: #4f8a6f;
+  --t2: #68aa8b;
+  --t3: #8ccbad;
+  --t4: #c0ecd6;
   --mono: ui-monospace, "Cascadia Mono", "DejaVu Sans Mono", Menlo, Consolas, monospace;
   --sans: system-ui, -apple-system, "Segoe UI", Roboto, sans-serif;
 }
@@ -182,7 +188,10 @@ canvas { display: block; }
 #xs-empty { color: var(--dim); padding: 20px; }
 #pl-bar { flex: 0 0 30px; display: flex; align-items: center; padding: 0 8px; background: var(--bg-alt); border-bottom: 1px solid var(--rule); font: 11px var(--mono); color: var(--dim); white-space: nowrap; overflow: hidden; }
 #pl-body { flex: 1; min-height: 0; overflow-y: auto; padding: 8px; display: flex; flex-direction: column; gap: 8px; }
-#pl-fits > .xs-card { flex: 1 1 300px; min-width: 0; }
+#pl-fits > .xs-card { flex: 1 1 340px; min-width: 0; }
+#pl-fits > .xs-card.dec { flex: 2 1 560px; }
+#pl-fits .xs-tbl { margin-top: 6px; }
+#pl-fits .xs-tbl tr.now td { color: var(--fg-hi); }
 #pl-tbl td i { display: inline-block; width: 8px; height: 8px; margin-right: 6px; }
 #pl-runs tr[data-id] { cursor: pointer; }
 #pl-runs tr.on td { background: var(--bg-alt); color: var(--fg-hi); }
@@ -450,8 +459,8 @@ function evSlot(e) {
 const evColor = (e, key) => { if (e.ty === T.PASS) return css(PK_COL[e.k] || "--dim"); const s = evSlot(e); return s !== null ? slotCol(s) : css(LANE_COLOR[key] || "--dim"); };
 const REJ_SHADE = "rgba(15, 16, 19, 0.5)"; // over the rejected drafts of a decode step
 // the prompt pass kinds of the planner (notes/planner-v2.md), as server_prefill_pass_kind
-const PK = ["STREAM", "CPU", "TIER"];
-const PK_COL = ["--p-gpu", "--p-cpu", "--gpu"];
+const PK = ["STREAM", "DEC"];
+const PK_COL = ["--p-gpu", "--gpu"];
 const passPlanned = (e) => e.fl & 3;
 const passWhyNot = (e) => !(e.fl & 32) ? "" : (e.fl & 64) ? "RAM refilling" : (e.fl & 16) ? "CED decoder" : "media, not mixed";
 const markColor = (e) => css(e.k === 1 || e.k === 3 ? "--mark-rest" : "--mark-save");
@@ -2314,7 +2323,7 @@ function passLines(e) {
     ["planned", `${PK[pk]} ${e.n[1]} rows · ` + (e.x[0] > 0 ? fmtMs(e.x[0] / 1000) : "not priced")],
     ["ran", `${PK[e.k]} ${e.n[0]} rows · ${fmtMs(dur(e))}` + ((e.fl & 8) ? " · media" : "")],
     ["tier", (e.n[2] > 0 ? `${e.n[2]} rows, ${e.x[1]} MiB` : "none")],
-    ["CPU path", `${e.n[3]} rows`],
+    ["without the tier", `up to ${e.n[3]} rows`],
   ];
   if (e.x[2] > 0) rows.push(["reservation", fmtMs(e.x[2] / 1000)]);
   if (why) rows.push(["not a sample", why]);
@@ -3117,76 +3126,111 @@ function priceAt(k, rows) {
   return Math.max(0, a[1] + (b[1] - a[1]) * (rows - a[0]) / (b[0] - a[0]));
 }
 
-// the samples of a kind (rows, s) with its curve, dashed while it is not ready. the TIER price also depends on the size of
-// the tier: its curve is the one of the size now, thin ones show smaller tiers (dashed: scaled, not measured at that size),
-// the dots are paler the smaller their tier was. a line from a dot goes to the time it counts with at the size now, a ring
-// is a sample the curve does not use
-function drawPlanFit(c, k) {
-  const w = c.parentElement.clientWidth - 16, h = 170, g = sizeCanvas(c, w, h);
+// the share of its time without a tier that a DEC pass takes with one of mib (server_prefill_timing::fit)
+const tierLeft = (d, mib) => 1 - d.tier_saves * Math.min(mib, d.tier_max);
+const TIER_COL = ["--t0", "--t1", "--t2", "--t3", "--t4"];
+const tierLevel = (d, mib) => d.tier_max > 0 ? clamp(Math.round(4 * mib / d.tier_max), 0, 4) : 0;
+const fmtGiB = (mib) => (mib / 1024).toFixed(1) + " GiB";
+const fmtSec = (us) => (us / 1e6).toFixed(us < 9.95e6 ? 2 : 1);
+
+// the curves of a kind: STREAM one, DEC one for each quarter of the largest tier measured (none ... all of it)
+function planCurves(d, k) {
+  if (k.name !== "DEC") return [{ col: PK_COL[0], at: (r) => priceAt(k, r) }];
+  const n = d.tier_max > 0 && d.tier_saves > 0 ? [0, 1, 2, 3, 4] : [tierLevel(d, d.tier_max)];
+  return n.map((i) => {
+    const mib = d.tier_max * i / 4;
+    return { col: TIER_COL[i], mib, at: (r) => priceAt(k, r) * tierLeft(d, mib) };
+  });
+}
+
+// the samples of a kind by their rows (log) with its curves, dashed while it is not ready. DEC: the color is the GPU tier,
+// of the curves and of the samples
+function drawPlanFit(c, d, k) {
+  const w = c.parentElement.clientWidth - 16, h = 230, g = sizeCanvas(c, w, h);
   c.style.width = w + "px";
   g.clearRect(0, 0, w, h);
   g.font = `10px ${css("--mono")}`;
-  c._dots = [];
+  c._fit = null;
   if (!k.samples.length) {
     g.fillStyle = css("--dim"); g.textAlign = "center"; g.textBaseline = "middle";
     g.fillText("no samples", w / 2, h / 2);
     return;
   }
-  const tier = c._tier = k.name === "TIER", sizes = k.sizes || [];
-  const P = { x0: 60, x1: w - (tier ? 62 : 8), y0: 6, y1: h - 18 };
-  const xMax = Math.max(1, ...k.samples.map((s) => s[0])) * 1.05;
-  const yMax = Math.max(1e-3, ...k.samples.map((s) => Math.max(s[1], s[3]) / 1e6), ...[k, ...sizes].map((f) => priceAt(f, xMax) / 1e6)) * 1.1;
-  const X = (r) => P.x0 + r / xMax * (P.x1 - P.x0), Y = (sec) => P.y1 - sec / yMax * (P.y1 - P.y0);
+  const dec = k.name === "DEC", curves = planCurves(d, k), rows = k.samples.map((s) => s[0]);
+  const P = { x0: 52, x1: w - (dec ? 62 : 10), y0: 8, y1: h - 20 };
+  const lo = 2 ** Math.floor(Math.log2(Math.min(...rows))), hi = Math.max(2 * lo, Math.max(...rows) * 1.08);
+  const top = Math.max(1e3, ...k.samples.map((s) => s[1]), ...curves.map((f) => f.at(hi))) * 1.04;
+  const step = [1, 2, 2.5, 5, 10].map((m) => m * 10 ** Math.floor(Math.log10(top / 4))).find((m) => top / m <= 5) || top / 4;
+  const X = (r) => P.x0 + Math.log(r / lo) / Math.log(hi / lo) * (P.x1 - P.x0), Y = (us) => P.y1 - us / top * (P.y1 - P.y0);
   g.textBaseline = "middle"; g.textAlign = "right";
-  for (const f of [0, 0.25, 0.5, 0.75, 1]) {
-    const y = Y(f * yMax);
-    g.fillStyle = css("--rule"); g.fillRect(P.x0, Math.round(y), P.x1 - P.x0, 1);
-    g.fillStyle = css("--dim"); g.fillText(fmtMs(f * yMax * 1000), P.x0 - 4, y);
+  for (let us = 0; us <= top; us += step) {
+    g.fillStyle = css("--rule"); g.fillRect(P.x0, Math.round(Y(us)), P.x1 - P.x0, 1);
+    g.fillStyle = css("--dim"); g.fillText(us ? fmtMs(us / 1000) : "0", P.x0 - 5, Y(us));
   }
   g.textAlign = "center"; g.textBaseline = "top";
-  for (const f of [0, 0.25, 0.5, 0.75, 1]) { g.textAlign = f < 1 ? "center" : "right"; g.fillText(fmtTok(f * xMax), X(f * xMax), P.y1 + 4); }
-  // the price of a pass of x rows
-  const curve = (f, col, dash) => {
-    g.strokeStyle = css(col); g.setLineDash(dash ? [4, 4] : []); g.beginPath();
-    const xs = [1, ...(f.knots || []).map((kt) => kt[0]).filter((x) => x > 1 && x < xMax), xMax];
-    xs.forEach((x, i) => { const y = Y(priceAt(f, x) / 1e6); if (i) g.lineTo(X(x), y); else g.moveTo(X(x), y); });
-    g.stroke(); g.setLineDash([]);
-  };
-  for (const f of sizes) curve(f, "--dim", !f.near);
-  curve(k, "--fg", !k.ready);
-  if (tier) {
-    // the tier size at the end of each curve, kept apart
-    const lb = [k, ...sizes].map((f) => ({ f, y: Y(priceAt(f, xMax) / 1e6) })).sort((a, b) => a.y - b.y);
-    lb.forEach((l, i) => { l.y = Math.max(l.y, i ? lb[i - 1].y + 12 : P.y0 + 5); });
-    for (let i = lb.length - 1, y = P.y1 - 4; i >= 0; i--, y -= 12) lb[i].y = Math.min(lb[i].y, y);
-    g.textAlign = "left"; g.textBaseline = "middle";
-    for (const l of lb) { g.fillStyle = css(l.f === k ? "--fg" : "--dim"); g.fillText(fmtGiB(l.f.mib), P.x1 + 4, l.y); }
+  for (let r = lo; r <= hi; r *= 2) {
+    g.fillStyle = css("--rule-hi"); g.fillRect(Math.round(X(r)), P.y1, 1, 3);
+    g.fillStyle = css("--dim"); g.fillText(r, X(r), P.y1 + 6);
   }
-  const col = css(PK_COL[PK.indexOf(k.name)]);
-  const mibMax = Math.max(1, ...k.samples.map((s) => s[2]));
+  // the samples first, the curves over them
+  c._fit = { d, k, curves, P, lo, hi, dots: [] };
   for (const s of k.samples) {
-    const x = X(s[0]), y = Y(s[1] / 1e6);
-    g.globalAlpha = tier ? 0.25 + 0.75 * s[2] / mibMax : 1;
-    g.fillStyle = g.strokeStyle = col;
-    if (s[3] > s[1]) { g.beginPath(); g.moveTo(x, y); g.lineTo(x, Y(s[3] / 1e6)); g.stroke(); }
-    g.beginPath(); g.arc(x, y, 3, 0, 2 * Math.PI);
-    if (s[3] < 0) g.stroke(); else g.fill();
-    c._dots.push([x, y, s]);
+    const x = X(s[0]), y = Y(s[1]);
+    g.fillStyle = css(dec ? TIER_COL[tierLevel(d, s[2])] : PK_COL[0]);
+    g.globalAlpha = 0.75;
+    g.beginPath(); g.arc(x, y, 3, 0, 2 * Math.PI); g.fill();
+    c._fit.dots.push([x, y, s]);
   }
   g.globalAlpha = 1;
-}
-const fmtGiB = (mib) => (mib / 1024).toFixed(1) + " GiB";
-$("pl-fits").addEventListener("mousemove", (ev) => {
-  const c = ev.target.closest("canvas"), box = c && c.getBoundingClientRect();
-  let hit = null, best = 100;
-  for (const [x, y, s] of (c && c._dots) || []) {
-    const d = (x - ev.clientX + box.left) ** 2 + (y - ev.clientY + box.top) ** 2;
-    if (d <= best) { best = d; hit = s; }
+  const xs = [lo, ...(k.knots || []).map((kt) => kt[0]).filter((x) => x > lo && x < hi), hi];
+  const pts = [];
+  for (let i = 0; i + 1 < xs.length; i++) for (let j = 0; j < 8; j++) pts.push(xs[i] * (xs[i + 1] / xs[i]) ** (j / 8)); // (straight in rows, bent here)
+  pts.push(hi);
+  g.lineWidth = 2; g.lineJoin = "round"; g.setLineDash(k.ready ? [] : [5, 5]);
+  for (const f of curves) {
+    g.strokeStyle = css(f.col); g.beginPath();
+    pts.forEach((r, i) => { if (i) g.lineTo(X(r), Y(f.at(r))); else g.moveTo(X(r), Y(f.at(r))); });
+    g.stroke();
   }
-  if (!hit) { hideTip(); return; }
-  const more = c._tier ? `<div class="td">tier ${fmtGiB(hit[2])}` +
-    (hit[3] < 0 ? "\nnot used: another tier size" : hit[3] > hit[1] ? `\ncounts as ${fmtMs(hit[3] / 1000)} at the tier size now` : "") + `</div>` : "";
-  showTip(ev.clientX, ev.clientY, `<div class="th">${hit[0]} rows · ${fmtMs(hit[1] / 1000)}</div>${more}`);
+  g.setLineDash([]); g.lineWidth = 1;
+  if (!dec) return;
+  // the tier at the end of each curve, kept apart
+  const lb = curves.map((f) => ({ f, y: Y(f.at(hi)) })).sort((a, b) => a.y - b.y);
+  lb.forEach((l, i) => { l.y = Math.max(l.y, i ? lb[i - 1].y + 12 : P.y0); });
+  g.textAlign = "left"; g.textBaseline = "middle"; g.fillStyle = css("--fg");
+  for (const l of lb) g.fillText(l.f.mib > 0 ? fmtGiB(l.f.mib) : "no tier", P.x1 + 6, l.y);
+}
+
+// the seconds of a DEC pass by its rows and the tier: the curves in numbers, and the tier as it is now
+function planTierTable(d, k) {
+  if (!k.samples.length) return "";
+  const most = Math.max(...k.samples.map((s) => s[0])), cols = [1, 4, 16, 64, 256, 1024].filter((r) => r < most * 0.8).concat(most);
+  const line = (name, col, left, cls = "") => `<tr class="${cls}"><td><i style="background:${css(col)}"></i>${name}</td>` +
+    cols.map((r) => `<td>${fmtSec(priceAt(k, r) * left)}</td>`).join("") + `</tr>`;
+  let html = `<tr><th>s by tier and rows</th>${cols.map((r) => `<th>${r}</th>`).join("")}</tr>`;
+  for (const f of planCurves(d, k)) html += line(f.mib > 0 ? fmtGiB(f.mib) : "no tier", f.col, tierLeft(d, f.mib));
+  if (d.tier_mib > 0) html += line(`now ${fmtGiB(d.tier_mib)}`, TIER_COL[tierLevel(d, d.tier_mib)], tierLeft(d, d.tier_mib), "ref now");
+  return html;
+}
+$("pl-fits").addEventListener("mousemove", (ev) => {
+  const c = ev.target.closest("canvas"), f = c && c._fit, box = c && c.getBoundingClientRect();
+  const x = f ? ev.clientX - box.left : 0, y = f ? ev.clientY - box.top : 0;
+  if (!f || x < f.P.x0 || x > f.P.x1) { hideTip(); return; }
+  let hit = null, best = 144;
+  for (const [dx, dy, s] of f.dots) {
+    const dist = (dx - x) ** 2 + (dy - y) ** 2;
+    if (dist <= best) { best = dist; hit = s; }
+  }
+  // a pass near the mouse with its price, else the price of so many rows on every curve
+  if (hit) {
+    const est = priceAt(f.k, hit[0]) * (f.k.name === "DEC" ? tierLeft(f.d, hit[2]) : 1);
+    showTip(ev.clientX, ev.clientY, `<div class="th">${hit[0]} rows · ${fmtMs(hit[1] / 1000)}</div><div class="td">` +
+      (f.k.name === "DEC" ? `${hit[2] > 0 ? "tier " + fmtGiB(hit[2]) : "no tier"}\n` : "") + `the curve: ${fmtMs(est / 1000)}</div>`);
+    return;
+  }
+  const r = Math.max(1, Math.round(f.lo * (f.hi / f.lo) ** ((x - f.P.x0) / (f.P.x1 - f.P.x0))));
+  showTip(ev.clientX, ev.clientY, `<div class="th">${r} rows</div><div class="td">` +
+    f.curves.map((cv) => (cv.mib === undefined ? "" : (cv.mib > 0 ? fmtGiB(cv.mib) : "no tier").padEnd(10)) + fmtMs(cv.at(r) / 1000)).join("\n") + `</div>`);
 });
 $("pl-fits").addEventListener("mouseleave", hideTip);
 
@@ -3210,7 +3254,7 @@ const estMs = (r, us) => r.priced ? fmtMs(us / 1000) : "-";
 
 // the run as three timelines of its prompts on one time axis, like the slots of the timeline: the greedy plan and the
 // passes that ran, both at their estimates back to back, then the passes that ran as long as they took. a pass is a
-// cell on each of its prompts, its rows filled and its padding hatched; grey: a CED decoder flush (+dec: the pass runs
+// cell on each of its prompts, its rows filled and its padding hatched; grey: a CED decoder flush (+ced: the pass runs
 // the decoder of the prompts it ends)
 function drawPlanRun(c, r) {
   const n = r.prompts.length, RH = 13, GW = 118, HH = 16, CH = HH + n * RH + 8;
@@ -3265,29 +3309,29 @@ function drawPlanRun(c, r) {
   title(yP, "plan", r.priced ? `est ${fmtMs(pEnd / 1000)}` : "not priced");
   title(yR, "ran", fmtMs(rEnd / 1000));
   if (r.priced) {
-    // a pass that ends prompts runs their decoder in the same decode: one block (+dec), as it can only be timed whole
+    // a pass that ends prompts runs their decoder in the same decode: one block (+ced), as it can only be timed whole
     // a pass after the first starts after its gap G (empty, as the gaps in "ran")
     const gap = r.gap_us || 0;
     let t = 0, n = 0;
     for (const st of steps) {
       const sl = st[5];
-      if (st[0] === 0) { t += n++ ? gap : 0; pass(yG, t, st[3] + st[4], st[1], st[2], sl, st[4] > 0 ? " +dec" : ""); }
-      else cells(yG, t, st[4], sl, css("--dim"), 0, `dec ${decRows(sl)}`);
+      if (st[0] === 0) { t += n++ ? gap : 0; pass(yG, t, st[3] + st[4], st[1], st[2], sl, st[4] > 0 ? " +ced" : ""); }
+      else cells(yG, t, st[4], sl, css("--dim"), 0, `ced ${decRows(sl)}`);
       t += st[3] + st[4];
     }
     t = 0; n = 0;
     for (const p of r.passes) {
       const sl = p[13] || [];
-      if (p[2] === 3) cells(yP, t, p[6], sl, css("--dim"), 0, `dec ${decRows(sl)}`);
-      else { t += n++ ? gap : 0; pass(yP, t, p[6], p[3], p[5], sl, p[12] > 0 ? " +dec" : ""); }
+      if (p[2] === 3) cells(yP, t, p[6], sl, css("--dim"), 0, `ced ${decRows(sl)}`);
+      else { t += n++ ? gap : 0; pass(yP, t, p[6], p[3], p[5], sl, p[12] > 0 ? " +ced" : ""); }
       t += p[6];
     }
   }
   const t0 = runT0(r);
   for (const p of r.passes) {
     const sl = p[13] || [];
-    if (p[2] === 3) cells(yR, p[0] - t0, p[1], sl, css("--dim"), 0, `dec ${decRows(sl)}`);
-    else pass(yR, p[0] - t0, p[1], p[2], p[4], sl, (p[8] & 16) ? " +dec" : "");
+    if (p[2] === 3) cells(yR, p[0] - t0, p[1], sl, css("--dim"), 0, `ced ${decRows(sl)}`);
+    else pass(yR, p[0] - t0, p[1], p[2], p[4], sl, (p[8] & 16) ? " +ced" : "");
   }
 }
 
@@ -3302,16 +3346,15 @@ function drawPlan() {
     ` · tier ${d.tier_mib} MiB` + (d.kinds[0].ready ? "" : " · not priced yet"));
   const box = $("pl-fits");
   if (box.children.length !== d.kinds.length) {
-    box.innerHTML = d.kinds.map((k) => `<div class="xs-card"><div class="xs-h"></div><canvas></canvas></div>`).join("");
+    box.innerHTML = d.kinds.map((k) => `<div class="xs-card${k.name === "DEC" ? " dec" : ""}"><div class="xs-h"></div><canvas></canvas><table class="xs-tbl"></table></div>`).join("");
   }
   d.kinds.forEach((k, i) => {
     const card = box.children[i];
-    const kn = k.knots || [], kTxt = kn.length >= 2
-      ? `${fmtMs(priceAt(k, 1) / 1000)} at 1 row … ${fmtMs(kn[kn.length - 1][1] / 1000)} at ${fmtTok(kn[kn.length - 1][0])} · `
-      : `${fmtMs(k.fixed_us / 1000)} + ${(k.row_us / 1000).toFixed(2)} ms/row · `;
-    setText(card.firstChild, `${k.name} · ` + (k.samples.length ? kTxt : "") +
-      `${k.samples.length} samples` + (k.ready ? "" : " · not ready"));
-    drawPlanFit(card.lastChild, k);
+    const what = k.name === "DEC" ? "as a decode step: experts of the GPU tier there, the others on the CPU" : "experts streamed to the GPU";
+    setText(card.firstChild, `${k.name} · ${what} · ${k.samples.length} samples` + (k.ready ? "" : " · not ready") +
+      (k.name === "DEC" && d.tier_saves > 0 ? ` · the tier saves ${(d.tier_saves * 102400).toFixed(1)} % per GiB` : ""));
+    drawPlanFit(card.children[1], d, k);
+    if (k.name === "DEC") card.children[2].innerHTML = planTierTable(d, k);
   });
 
   // the runs, the latest first; the one picked (else the latest) below
@@ -3329,8 +3372,8 @@ function drawPlan() {
   setText($("pl-run-h"), `${runAt(r)} · ${r.prompts.length} prompts, ${fmtTok(runTok(r))} tokens` +
     (r.prompts.length > r.n_first ? ` · greedy: the first ${r.n_first} prompts` : ""));
   drawPlanRun($("pl-run").querySelector("canvas"), r);
-  html = `<tr><th>at</th><th>planned</th><th>rows</th><th>est</th><th>ran</th><th>rows</th><th>took</th><th>tier rows</th><th>MiB</th>` +
-    `<th>CPU rows</th><th>reservation</th><th></th></tr>`;
+  html = `<tr><th>at</th><th>planned</th><th>rows</th><th>est</th><th>ran</th><th>rows</th><th>took</th><th>DEC up to</th><th>tier MiB</th>` +
+    `<th>without tier</th><th>reservation</th><th></th></tr>`;
   for (const p of r.passes) {
     const e = { fl: p[8] };
     html += `<tr><td>+${fmtMs((p[0] - runT0(r)) / 1000)}</td><td>${runKind(p[3])}</td><td>${p[3] === 3 ? "" : p[5]}</td><td>${p[6] > 0 ? fmtMs(p[6] / 1000) : "-"}</td>` +

@@ -1831,7 +1831,7 @@ private:
     std::string prefill_timing_path;
     // the monitor reads prefill_timing (prefill_timing_json): the loop changes it under this
     std::mutex prefill_timing_mutex;
-    int64_t    prefill_tier_mib = 0; // the tier at the last pass, for the TIER fit the monitor shows
+    int64_t    prefill_tier_mib = 0; // the tier at the last pass, for the monitor
     // --suspend-free-ram: from a resume until the RAM it took back is filled again (llama_moe_stream_fill), the experts
     // come from the disk: the passes, reservations and decoder flushes then are slower than usual and not samples
     std::atomic<bool> prefill_ram_cold{false};
@@ -1839,7 +1839,8 @@ private:
         int64_t t_start_us = -1; // -1: the batch is not a planned pass
         int64_t rows       = 0;
         server_prefill_pass_kind kind = SERVER_PREFILL_PASS_STREAM;
-        int64_t tier_mib   = 0;
+        int64_t tier_mib   = 0;     // the GPU tier there is
+        int64_t used_mib   = 0;     // the one the pass computes with (0 in the prompt workspace)
         int64_t res_us0    = 0;     // llama_reserve_us at the start: a reservation inside the decode is not the pass
         bool    media      = false; // a sample only with mixed media (mtmd_mixed_causal)
         bool    ced_end    = false; // not a sample: it runs the decoder
@@ -1871,7 +1872,7 @@ private:
         server_prefill_plan plan; // the first plan (and its greedy_steps), the slot_idxs of its steps made slot ids
         struct pass {
             // offset from t_start_us, time, kind (3: a checkpoint's decoder flush), planned kind, rows, planned rows,
-            // planned us, reservation us, event flags, tier rows, tier MiB, CPU rows, the CED decoder of the planned us
+            // planned us, reservation us, event flags, the most rows with the tier, tier MiB, the most rows without it, the CED decoder of the planned us
             std::array<int64_t, 13> v;
             std::vector<std::array<int32_t, 2>> slots; // slot id, tokens (a flush: its decoder rows)
         };
@@ -5819,53 +5820,27 @@ private:
     // for the monitor (any thread): the samples of each kind with its fit, the reservations and R
     std::string prefill_timing_json() {
         std::lock_guard<std::mutex> lock(prefill_timing_mutex);
-        const auto fit_json = [](const server_prefill_fit & f, int64_t mib) {
+        json kinds = json::array();
+        for (int k = 0; k < SERVER_PREFILL_PASS_KINDS; ++k) {
+            const auto kind = (server_prefill_pass_kind) k;
+            // DEC: the curve without a tier. with one of m MiB (up to tier_max) it is that x (1 - tier_saves x m)
+            const server_prefill_fit f = prefill_timing.fit(kind, 0);
             json knots = json::array();
             for (const auto & kt : f.cost.knots) {
                 knots.push_back(json::array({ kt[0], kt[1] }));
             }
-            return json {
+            json samples = json::array(); // rows, us, the tier (MiB)
+            for (const auto & sm : prefill_timing.passes[k]) {
+                samples.push_back(json::array({ sm.rows, sm.us, sm.tier_mib }));
+            }
+            kinds.push_back({
+                { "name",     server_prefill_pass_kind_name(kind) },
                 { "fixed_us", f.cost.fixed_us },
                 { "row_us",   f.cost.row_us },
                 { "knots",    knots },
                 { "ready",    f.ready },
-                { "near",     f.near },
-                { "mib",      mib },
-            };
-        };
-        int64_t mib_max = 0; // the largest tier of the TIER samples
-        for (const auto & sm : prefill_timing.passes[SERVER_PREFILL_PASS_TIER]) {
-            mib_max = std::max(mib_max, sm.tier_mib);
-        }
-        json kinds = json::array();
-        for (int k = 0; k < SERVER_PREFILL_PASS_KINDS; ++k) {
-            const auto kind = (server_prefill_pass_kind) k;
-            const int64_t mib = prefill_tier_mib > 0 ? prefill_tier_mib : mib_max; // no tier (yet): the largest one
-            std::vector<int64_t> used_us;
-            json jk = fit_json(prefill_timing.fit(kind, mib, &used_us), mib);
-            // a sample: rows, us, the tier (MiB), the us it counts with in the curve (-1: not used)
-            json samples = json::array();
-            for (size_t i = 0; i < used_us.size(); ++i) {
-                const auto & sm = prefill_timing.passes[k][i];
-                samples.push_back(json::array({ sm.rows, sm.us, sm.tier_mib, used_us[i] }));
-            }
-            jk["name"]    = server_prefill_pass_kind_name(kind);
-            jk["samples"] = samples;
-            // the TIER price of a smaller tier: 75 % and 50 % of the largest. without samples of that size it is the one of
-            // all samples scaled with the CPU curve, so it needs that
-            json sizes = json::array();
-            for (int64_t pct : { 75, 50 }) {
-                const int64_t m = mib_max*pct/100;
-                if (kind != SERVER_PREFILL_PASS_TIER || m <= 0 || 10*std::llabs(m - mib) <= mib) {
-                    continue;
-                }
-                const server_prefill_fit f = prefill_timing.fit(kind, m);
-                if (f.ready && (f.near || prefill_timing.fit(SERVER_PREFILL_PASS_CPU, m).ready)) {
-                    sizes.push_back(fit_json(f, m));
-                }
-            }
-            jk["sizes"] = sizes;
-            kinds.push_back(jk);
+                { "samples",  samples },
+            });
         }
         // a plan: its estimate, reservations and steps (type, kind, rows, est us, decoder us, prompts)
         const auto slots_json = [](const std::vector<std::array<int32_t, 2>> & sl) {
@@ -5924,6 +5899,8 @@ private:
             { "gaps",       prefill_timing.gaps_us },
             { "gap_us",     prefill_timing.gap_us() },
             { "tier_mib",   prefill_tier_mib },
+            { "tier_max",   prefill_timing.tier_max_mib() },
+            { "tier_saves", prefill_timing.tier_saves() },
             { "runs",       runs },
         }.dump();
     }
@@ -5951,11 +5928,11 @@ private:
             if (sample) {
                 {
                     std::lock_guard<std::mutex> lock(prefill_timing_mutex);
-                    prefill_timing.add_pass(p.kind, p.rows, us - res_us, p.tier_mib);
+                    prefill_timing.add_pass(p.kind, p.rows, us - res_us, p.used_mib);
                     prefill_tier_mib = p.tier_mib;
                 }
                 SRV_INF("prompt pass of %lld rows (%s%s, tier %lld MiB) took %.3f s (+ %.3f s reserving, %s before it): %s\n", (long long) p.rows,
-                        server_prefill_pass_kind_name(p.kind), p.media ? ", media" : "", (long long) p.tier_mib,
+                        server_prefill_pass_kind_name(p.kind), p.media ? ", media" : "", (long long) p.used_mib,
                         (us - res_us)/1e6, res_us/1e6, p.gap_us >= 0 ? string_format("%.3f s", p.gap_us/1e6).c_str() : "-",
                         prefill_timing.describe(moe_hot_mib()).c_str());
             }
@@ -6819,19 +6796,20 @@ private:
                         desc += st.type == SERVER_PREFILL_STEP_DEDUP_COPY ? " copy" : " ckpt";
                     }
                 }
-                SRV_INF("prefill plan: %d prompts,%s, %s (%lld passes, %lld reservations), tier %d rows %lld MiB, CPU %d rows, "
+                SRV_INF("prefill plan: %d prompts,%s, %s (%lld passes, %lld reservations), tier %lld MiB, DEC up to %d rows (%d without the tier), "
                         "planned in %.0f ms (%lld states, %lld tries, %lld queries in %.0f ms)\n", K, desc.c_str(),
                         pin.costs.priced ? string_format("est %.1f s", plan.cost.est_us/1e6).c_str() : "not priced (STREAM not ready)",
-                        (long long) plan.cost.total_passes(), (long long) plan.cost.n_reservations, tier_rows, (long long) tier_mib,
-                        cpu_rows, (ggml_time_us() - t_plan)/1000.0,
+                        (long long) plan.cost.total_passes(), (long long) plan.cost.n_reservations, (long long) tier_mib,
+                        std::max(tier_rows, cpu_rows), cpu_rows, (ggml_time_us() - t_plan)/1000.0,
                         (long long) plan.n_states, (long long) plan.n_tries, (long long) n_query, t_query/1000.0);
             }
 
             const auto & step = plan.steps[0];
 
             // the media are encoded before the first pass that takes the memory of the GPU tier anyway: the steps before
-            // it (TIER passes, decoder flushes, copies) still have the whole tier. solved again with what the encode left
-            if (step.type == SERVER_PREFILL_STEP_BATCH && step.kind != SERVER_PREFILL_PASS_TIER && preencode_pending()) {
+            // it (passes in the decode workspace, decoder flushes, copies) still have the whole tier. solved again with
+            // what the encode left
+            if (step.type == SERVER_PREFILL_STEP_BATCH && step.prompt_ws && preencode_pending()) {
                 prefill_gap_t0 = -1;
                 continue;
             }
@@ -7007,7 +6985,7 @@ private:
 
             int32_t max_per = 0;
             bool step_media  = false;
-            bool step_replay = false; // llama runs SWA replay rows in the prompt workspace: not TIER
+            bool step_replay = false; // llama runs SWA replay rows in the prompt workspace, without the tier
             for (size_t j = 0; j < bslots.size(); ++j) {
                 max_per = std::max(max_per, step.n_tokens_per[j]);
                 step_replay = step_replay || bslots[j]->has_swa_replay();
@@ -7127,13 +7105,15 @@ private:
             // sample unless it runs a CED decoder. media as llama sees it: the batch as built has embedding rows
             const bool    pass_media = batch.has_embd();
             const int64_t pass_rows  = server_prefill_pass_rows((int32_t) bslots.size(), n_most);
-            const server_prefill_pass_kind pass_kind =
-                server_prefill_pass_kind_of(pass_rows, pass_media || step_replay, pass_tier_rows, pass_cpu_rows);
+            const bool    no_tier    = pass_media || step_replay;
+            const server_prefill_pass_kind pass_kind = server_prefill_pass_kind_of(pass_rows, no_tier, pass_tier_rows, pass_cpu_rows);
+            // the prompt workspace computes without the tier
+            const int64_t used_mib   = no_tier || pass_rows > pass_tier_rows ? 0 : pass_tier_mib;
             const int64_t t_pass = ggml_time_us();
             // the gap: since the last pass of the run, less the reservation of the prompt workspace for this one (R) and
             // the checkpoint flushes in between (priced as decoders)
             const int64_t gap_us = prefill_gap_t0 >= 0 ? t_pass - prefill_gap_t0 - reserve_us - prefill_gap_priced_us : -1;
-            prefill_pass = { t_pass, pass_rows, pass_kind, pass_tier_mib, reserve_us_all(), pass_media, pass_ced,
+            prefill_pass = { t_pass, pass_rows, pass_kind, pass_tier_mib, used_mib, reserve_us_all(), pass_media, pass_ced,
                              step.kind, step.rows, step.est_us + step.dec_us, pass_tier_rows, pass_cpu_rows, reserve_us,
                              step.dec_us, std::move(pass_slots), gap_us };
             return true;

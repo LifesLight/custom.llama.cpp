@@ -80,9 +80,11 @@ struct pass_price {
     int64_t rows   = 0;
     int64_t us     = 0;
     int64_t dec_us = 0; // the CED decoder after it
+    bool    prompt_ws = true; // it runs in the prompt workspace
 
     void to(server_prefill_step & step) const {
         step.kind   = kind;
+        step.prompt_ws = prompt_ws;
         step.rows   = rows;
         step.est_us = us;
         step.dec_us = dec_us;
@@ -94,7 +96,7 @@ struct cached_oracle {
     server_prefill_oracle_fn fn;
     int32_t n_batch_max  = 1;
     int32_t ced_tail_cap = 0;
-    bool    no_tier      = false; // a slot has media or SWA replay: some passes cannot be TIER
+    bool    no_tier      = false; // a slot has media or SWA replay: some passes run in the prompt workspace whatever their rows
     server_prefill_costs costs;
     std::vector<int32_t> base_cells; // the cells each slot of the input holds now (by slot_idx)
     std::unordered_map<oracle_key, server_prefill_cap, oracle_key_hash> cache;
@@ -111,24 +113,25 @@ struct cached_oracle {
     pass_price add_pass(server_prefill_cost & c, bool & ws_used, int32_t n_seqs, int32_t longest, int64_t n_tokens, bool no_tier) const {
         pass_price p;
         p.rows = server_prefill_pass_rows(n_seqs, longest);
-        p.kind = server_prefill_pass_kind_of(p.rows, no_tier, ws_used ? 0 : costs.tier_rows, costs.cpu_rows);
-        p.us   = costs.price[p.kind].at(p.rows);
+        p.kind = server_prefill_pass_kind_of(p.rows, no_tier, costs.tier_rows, costs.cpu_rows);
+        p.prompt_ws = no_tier || p.rows > costs.tier_rows;
+        p.us   = costs.pass_us(p.kind, p.rows, !p.prompt_ws && !ws_used);
         c.est_us += p.us + costs.gap_us;
         c.n_passes[p.kind]  += 1;
         c.total_real_tokens += n_tokens;
         c.total_padded_rows += p.rows - n_tokens;
-        ws_used = ws_used || p.kind != SERVER_PREFILL_PASS_TIER;
+        ws_used = ws_used || p.prompt_ws;
         return p;
     }
 
     // the reservation for a pass of k prompts priced as p after the one in place (prev_k, prev_ub; pass_reserves) into
-    // c; res_k, res_ub: the one in place after the pass. A TIER pass runs in the decode workspace: it reserves nothing
-    // and leaves none in place
+    // c; res_k, res_ub: the one in place after the pass. A pass in the decode workspace reserves nothing and leaves none
+    // in place
     void reserve(server_prefill_cost & c, const pass_price & p, int32_t prev_k, int32_t prev_ub, int32_t k, int32_t cap,
             int32_t max_left, int32_t & res_k, int32_t & res_ub) const {
         res_k  = 0;
         res_ub = 0;
-        if (p.kind == SERVER_PREFILL_PASS_TIER) {
+        if (!p.prompt_ws) {
             return;
         }
         res_k = k;
@@ -178,10 +181,10 @@ struct cached_oracle {
 
     // the most rows of a pass of n_seqs slots that have rows_left rows left in all (n_seqs times the most one of them
     // has left, 0: the most of any pass): the server reserves those rows when they fit, else the multiples of 256. rows
-    // that all fit a TIER pass run in the decode workspace, whatever the pass takes of them: nothing to ask (a query
+    // that all fit a pass of the decode workspace run there, whatever the pass takes of them: nothing to ask (a query
     // measures graphs)
-    int32_t pass_cap(bool ws_used, int32_t n_seqs, int32_t n_cells_end, bool media, const std::vector<int32_t> & layout, int64_t rows_left) {
-        if (!ws_used && !no_tier && rows_left > 0 && rows_left <= costs.tier_rows) {
+    int32_t pass_cap(int32_t n_seqs, int32_t n_cells_end, bool media, const std::vector<int32_t> & layout, int64_t rows_left) {
+        if (!no_tier && rows_left > 0 && rows_left <= costs.tier_rows) {
             return (int32_t) rows_left;
         }
         const server_prefill_cap cap = query(n_seqs, n_cells_end, media, layout);
@@ -255,7 +258,7 @@ struct slot_work_view {
         return std::max<int32_t>(0, end - work_done);
     }
 
-    // a pass from w0 to w1 that llama cannot run with the tier: it has media, or starts in the SWA replay
+    // a pass from w0 to w1 that llama runs in the prompt workspace whatever its rows: it has media, or starts in the SWA replay
     bool interval_no_tier(int32_t w0, int32_t w1) const {
         return w0 < swa_replay_len || interval_has_media(w0, w1);
     }
@@ -327,14 +330,15 @@ static int32_t slot_hold_tokens(const slot_work_view & v, int32_t goal) {
 
 // Compute exact CED decoder flush cost over right-aligned deferred token lengths,
 // matching dynamic active-stream chunking and contiguous span pruning in ced_flush_decoder_run().
-// The decoder runs in the workspace in place: with the tier while no CPU or STREAM pass ran (ws_used, after the pass
-// before it) and the flush is short, else in the prompt workspace, each chunk CPU or STREAM by its rows
+// The decoder runs in the workspace in place: in the decode workspace with the tier while no pass took the prompt workspace
+// (ws_used, after the pass before it) and the flush is short, else in the prompt workspace, each chunk DEC (without the
+// tier) or STREAM by its rows; ws_used is what it is after the flush
 static server_prefill_cost eval_decoder_flush_cost(
         const std::vector<int32_t> & deferred_lens,
         const std::vector<int32_t> & cells_end,
         cached_oracle              & oracle,
         bool                         dsv4_ced,
-        bool                         ws_used) {
+        bool                       & ws_used) {
     server_prefill_cost cost;
     if (!dsv4_ced) {
         return cost;
@@ -373,6 +377,7 @@ static server_prefill_cost eval_decoder_flush_cost(
     // a flush of the longest tail times the prompts is short: with the tier, in the decode workspace, in one chunk
     const auto & cs = oracle.costs;
     const bool tier = !ws_used && (int64_t) L_tot * k_tot <= cs.tier_rows;
+    ws_used = !tier;
 
     // Query dec_ub once for the merged flush (matching flush_run's single ced_dec_n_ubatch).
     const int32_t dec_ub = tier ? L_tot * k_tot : std::max<int32_t>(k_tot, oracle.query(k_tot, max_cells, false, {}).dec_ub);
@@ -406,9 +411,9 @@ static server_prefill_cost eval_decoder_flush_cost(
 
     // a chunk of rows: its kind and price
     const auto add_chunk = [&](server_prefill_cost & c, int64_t rows) {
-        const server_prefill_pass_kind kind = tier ? SERVER_PREFILL_PASS_TIER : server_prefill_pass_kind_of(rows, true, 0, cs.cpu_rows);
+        const server_prefill_pass_kind kind = tier ? SERVER_PREFILL_PASS_DEC : server_prefill_pass_kind_of(rows, true, 0, cs.cpu_rows);
         c.n_passes[kind] += 1;
-        c.est_us += (int64_t) (cs.dec_factor * (double) cs.price[kind].at(rows));
+        c.est_us += (int64_t) (cs.dec_factor * (double) cs.pass_us(kind, rows, tier));
     };
 
     if (bp.size() == 2) {
@@ -508,11 +513,6 @@ static server_prefill_cost eval_decoder_flush_cost(
     cost.total_real_tokens = real_sum;
     cost.total_padded_rows = std::max<int64_t>(0, dp.back().work - real_sum);
     return cost;
-}
-
-// a CPU or STREAM chunk of a decoder flush: the prompt workspace was used
-static bool takes_ws(const server_prefill_cost & dec) {
-    return dec.n_passes[SERVER_PREFILL_PASS_CPU] + dec.n_passes[SERVER_PREFILL_PASS_STREAM] > 0;
 }
 
 // Compute a single optimal phase plan moving active slots from start_w[i] to goal_w[i],
@@ -638,9 +638,8 @@ static server_prefill_plan solve_phase_search(
                 int64_t fin_dec = 0;
                 if (vw.dsv4_ced && end == vw.work_len()) {
                     const int32_t def_len = std::max<int32_t>(0, end - flushed_base_w[solo_idx]);
-                    const server_prefill_cost dec = eval_decoder_flush_cost({ def_len }, { vw.cells_at(end) }, oracle, true, ws_cur);
+                    const server_prefill_cost dec = eval_decoder_flush_cost({ def_len }, { vw.cells_at(end) }, oracle, true, fin_ws);
                     fin += dec;
-                    fin_ws  = fin_ws || takes_ws(dec);
                     fin_dec = dec.est_us;
                 }
                 if (!found_goal || fin < goal_best) {
@@ -663,9 +662,9 @@ static server_prefill_plan solve_phase_search(
                 const int32_t cells_cur = vw.cells_at(pos);
                 const bool m_cur = vw.interval_has_media(pos, end);
                 const int64_t left_cur = vw.work_len() - pos;
-                const int32_t ub_low  = std::min(n_batch_max, oracle.pass_cap(ws_cur, 1, cells_cur, m_cur, solo_layout, left_cur));
+                const int32_t ub_low  = std::min(n_batch_max, oracle.pass_cap(1, cells_cur, m_cur, solo_layout, left_cur));
                 const int32_t cells_hi = vw.cells_at(std::min(end, pos + ub_low));
-                const int32_t ub_hi   = std::min(n_batch_max, oracle.pass_cap(ws_cur, 1, cells_hi, m_cur, solo_layout, left_cur));
+                const int32_t ub_hi   = std::min(n_batch_max, oracle.pass_cap(1, cells_hi, m_cur, solo_layout, left_cur));
 
                 const int32_t step_hi = vw.clamp_advance(pos, std::min(end - pos, ub_hi));
                 if (step_hi > 0) {
@@ -680,8 +679,8 @@ static server_prefill_plan solve_phase_search(
                 if (step_rem > 0) {
                     cands.push_back(step_rem);
                 }
-                // as much as a TIER or CPU pass takes, the rest after it
-                for (int32_t rows : { ws_cur ? 0 : oracle.costs.tier_rows, oracle.costs.cpu_rows }) {
+                // as much as a DEC pass takes, the rest after it
+                for (int32_t rows : { oracle.costs.tier_rows, oracle.costs.cpu_rows }) {
                     const int32_t step_small = rows < end - pos ? vw.clamp_advance(pos, rows) : 0;
                     if (step_small > 0) {
                         cands.push_back(step_small);
@@ -714,7 +713,7 @@ static server_prefill_plan solve_phase_search(
                 }
                 const bool has_m = vw.interval_has_media(pos, npos);
                 const int32_t c_end = vw.cells_at(npos);
-                const int32_t enc_ub = std::min(n_batch_max, oracle.pass_cap(ws_cur, 1, c_end, has_m, solo_layout, vw.work_len() - pos));
+                const int32_t enc_ub = std::min(n_batch_max, oracle.pass_cap(1, c_end, has_m, solo_layout, vw.work_len() - pos));
                 if (step_tok > enc_ub) {
                     continue;
                 }
@@ -767,7 +766,7 @@ static server_prefill_plan solve_phase_search(
         std::vector<int32_t> done;
         int32_t prev_k  = 0;
         int32_t prev_ub = 0;     // the ubatch reserved for the last pass (pass_reserves)
-        bool    ws_used = false; // a CPU or STREAM pass ran
+        bool    ws_used = false; // a pass took the prompt workspace
 
         bool operator==(const search_state & o) const {
             return done == o.done && prev_k == o.prev_k && prev_ub == o.prev_ub && ws_used == o.ws_used;
@@ -812,9 +811,9 @@ static server_prefill_plan solve_phase_search(
     const int64_t rows_all = rows_left(start_w, by_cells);
     int32_t max_enc_ub_1   = (int32_t) std::min<int64_t>(n_batch_max, rows_all);
     int32_t max_enc_ub_any = max_enc_ub_1;
-    if (ws_before || oracle.no_tier || rows_all > oracle.costs.tier_rows) {
+    if (oracle.no_tier || rows_all > oracle.costs.tier_rows) {
         const auto bound_cap = [&](int k) {
-            return std::min(n_batch_max, oracle.pass_cap(ws_before, k, min_start_cells, false, bound_layout(k), 0) + 255);
+            return std::min(n_batch_max, oracle.pass_cap(k, min_start_cells, false, bound_layout(k), 0) + 255);
         };
         max_enc_ub_1   = bound_cap(1);
         max_enc_ub_any = max_enc_ub_1;
@@ -917,7 +916,7 @@ static server_prefill_plan solve_phase_search(
                     rem_pass.push_back(i);
                 }
             }
-            const int32_t enc_1pass = std::min(n_batch_max, oracle.pass_cap(ws_used, rs, c_goal_max, any_media_rem, layout_at(d, rem_pass),
+            const int32_t enc_1pass = std::min(n_batch_max, oracle.pass_cap(rs, c_goal_max, any_media_rem, layout_at(d, rem_pass),
                         rows_left(d, rem_pass)));
             const bool one_pass_ok = !blocked_by_non_mix && ((int64_t) rs * (int64_t) rem_max <= (int64_t) enc_1pass);
             if (!one_pass_ok) {
@@ -925,7 +924,7 @@ static server_prefill_plan solve_phase_search(
             }
         }
 
-        // a media chunk longer than a CPU pass takes a STREAM pass (a pass with media is not TIER): the STREAM passes
+        // a media chunk longer than cpu_rows takes a STREAM pass: the STREAM passes
         // that the remaining long chunks need at least, and their rows
         int64_t long_rows = 0;
         for (int i = 0; i < K; ++i) {
@@ -937,25 +936,21 @@ static server_prefill_plan solve_phase_search(
         }
         const int64_t n_long = (long_rows + max_enc_ub_any - 1) / max_enc_ub_any;
 
-        // the small kinds this state allows (TIER until the first CPU or STREAM pass); without them every pass, and
-        // every decoder chunk, is a STREAM pass
+        // without a row limit for DEC every pass, and every decoder chunk, is a STREAM pass
         const auto & cs = oracle.costs;
         const server_prefill_pass_cost & ps = cs.price[SERVER_PREFILL_PASS_STREAM];
-        const int32_t tier_rows  = ws_used ? 0 : cs.tier_rows;
-        const int32_t small_rows = std::max(tier_rows, cs.cpu_rows);
+        const int32_t small_rows = std::max(cs.tier_rows, cs.cpu_rows);
         lb.n_passes[SERVER_PREFILL_PASS_STREAM] = small_rows > 0 ? n_long : enc_lb + dec_lb;
-        lb.n_passes[SERVER_PREFILL_PASS_TIER]   = std::max<int64_t>(0, enc_lb + dec_lb - lb.n_passes[SERVER_PREFILL_PASS_STREAM]);
+        lb.n_passes[SERVER_PREFILL_PASS_DEC]    = std::max<int64_t>(0, enc_lb + dec_lb - lb.n_passes[SERVER_PREFILL_PASS_STREAM]);
         lb.total_real_tokens = rem_sum + dec_real_lb;
 
-        // the time: at least one STREAM pass and the other passes small, or all of it in small passes (their rows cost
-        // nothing extra); without small passes every token is a row of a STREAM pass
+        // the time: at least one STREAM pass and the other passes DEC (with the tier while no pass took the prompt
+        // workspace), or all of it in DEC passes (their rows cost nothing extra); without DEC every token is a row of a
+        // STREAM pass
         if (small_rows > 0) {
-            int64_t s_min = ps.fixed_us;
-            if (tier_rows > 0) {
-                s_min = std::min(s_min, cs.price[SERVER_PREFILL_PASS_TIER].fixed_us);
-            }
-            if (cs.cpu_rows > 0) {
-                s_min = std::min(s_min, cs.price[SERVER_PREFILL_PASS_CPU].fixed_us);
+            int64_t s_min = std::min(ps.fixed_us, cs.price_no_tier.fixed_us);
+            if (!ws_used) {
+                s_min = std::min(s_min, cs.price[SERVER_PREFILL_PASS_DEC].fixed_us);
             }
             const int64_t n_small = std::max<int64_t>(enc_lb, (rem_sum + small_rows - 1) / small_rows);
             lb.est_us = std::min(ps.fixed_us + (enc_lb - 1)*s_min, n_small*s_min);
@@ -1000,7 +995,7 @@ static server_prefill_plan solve_phase_search(
                 const int32_t len = views[solo_nm].span_at(st.done[solo_nm])->len;
                 search_state nst = st;
                 nst.done[solo_nm] += len;
-                const int32_t enc_ub = std::min(n_batch_max, oracle.pass_cap(ws_used, 1, views[solo_nm].cells_at(nst.done[solo_nm]), true,
+                const int32_t enc_ub = std::min(n_batch_max, oracle.pass_cap(1, views[solo_nm].cells_at(nst.done[solo_nm]), true,
                             layout_at(st.done, { solo_nm }), rows_left(st.done, { solo_nm })));
                 pass_price price = oracle.add_pass(cur_c, ws_used, 1, len, len, true);
                 oracle.reserve(cur_c, price, st.prev_k, st.prev_ub, 1, enc_ub, views[solo_nm].work_len() - st.done[solo_nm],
@@ -1013,7 +1008,6 @@ static server_prefill_plan solve_phase_search(
                     ce[solo_nm] = views[solo_nm].cells_at(nst.done[solo_nm]);
                     const server_prefill_cost dec = eval_decoder_flush_cost(fl, ce, oracle, true, ws_used);
                     cur_c += dec;
-                    ws_used = ws_used || takes_ws(dec);
                     price.dec_us = dec.est_us;
                 }
                 server_prefill_step step;
@@ -1052,7 +1046,7 @@ static server_prefill_plan solve_phase_search(
                     max_rem = std::max(max_rem, phase_end[idx] - st.done[idx]);
                     sub_m   = sub_m || views[idx].interval_has_media(st.done[idx], phase_end[idx]);
                 }
-                const int32_t enc_sub   = std::min(n_batch_max, oracle.pass_cap(ws_used, ks, max_c, sub_m, layout_at(st.done, sub), rows_left(st.done, sub)));
+                const int32_t enc_sub   = std::min(n_batch_max, oracle.pass_cap(ks, max_c, sub_m, layout_at(st.done, sub), rows_left(st.done, sub)));
                 const int32_t share_sub = std::max<int32_t>(1, enc_sub / ks);
                 const bool final_batch  = (int) act.size() == ks && max_rem <= share_sub;
 
@@ -1060,7 +1054,7 @@ static server_prefill_plan solve_phase_search(
                 std::vector<int32_t> c_adv;
                 int32_t c_max = 0;
                 int64_t c_tok = 0;
-                bool    c_nt  = false; // no TIER: media or SWA replay
+                bool    c_nt  = false; // media or SWA replay
                 bool    c_ced_end = false; // a CED prompt ends in a pass of fewer than all slots (its decoder alone)
                 for (int idx : sub) {
                     const int32_t rem = phase_end[idx] - st.done[idx];
@@ -1100,7 +1094,7 @@ static server_prefill_plan solve_phase_search(
             if (b_idxs.empty()) {
                 const int idx = act[0];
                 const int32_t rem = phase_end[idx] - st.done[idx];
-                const int32_t enc_ub_1 = std::min(n_batch_max, oracle.pass_cap(ws_used, 1, views[idx].cells_at(phase_end[idx]), any_m,
+                const int32_t enc_ub_1 = std::min(n_batch_max, oracle.pass_cap(1, views[idx].cells_at(phase_end[idx]), any_m,
                             layout_at(st.done, { idx }), rows_left(st.done, { idx })));
                 const int32_t t = std::max<int32_t>(1, views[idx].clamp_advance(st.done[idx], std::min(rem, enc_ub_1)));
                 b_idxs.push_back(idx);
@@ -1110,7 +1104,7 @@ static server_prefill_plan solve_phase_search(
             const int32_t ks_b = (int32_t) b_idxs.size();
             int32_t max_c_b = 0;
             bool any_m_b  = false;
-            bool any_nt_b = false; // no TIER: media or SWA replay
+            bool any_nt_b = false; // media or SWA replay
             for (size_t j = 0; j < b_idxs.size(); ++j) {
                 const int idx = b_idxs[j];
                 max_c_b  = std::max(max_c_b, views[idx].cells_at(st.done[idx] + b_adv[j]));
@@ -1118,7 +1112,7 @@ static server_prefill_plan solve_phase_search(
                 any_nt_b = any_nt_b || views[idx].interval_no_tier(st.done[idx], st.done[idx] + b_adv[j]);
             }
             const int64_t left_b = rows_left(st.done, b_idxs);
-            const int32_t enc_ub = std::min(n_batch_max, oracle.pass_cap(ws_used, ks_b, max_c_b, any_m_b, layout_at(st.done, b_idxs), left_b));
+            const int32_t enc_ub = std::min(n_batch_max, oracle.pass_cap(ks_b, max_c_b, any_m_b, layout_at(st.done, b_idxs), left_b));
             const int32_t share_b = std::max<int32_t>(1, enc_ub / ks_b);
 
             int32_t max_tok = 0;
@@ -1157,7 +1151,6 @@ static server_prefill_plan solve_phase_search(
                 }
                 const server_prefill_cost dec = eval_decoder_flush_cost(fl, ce, oracle, true, ws_used);
                 cur_c += dec;
-                ws_used = ws_used || takes_ws(dec);
                 price.dec_us = dec.est_us;
             }
             server_prefill_step step;
@@ -1383,7 +1376,7 @@ static server_prefill_plan solve_phase_search(
         }
         const int32_t rs = (int32_t) rem_ids.size();
         const int32_t enc_all_rem = rs > 0
-            ? std::min(n_batch_max, oracle.pass_cap(st.ws_used, rs, c_goal_all, any_media_all_rem, layout_at(st.done, rem_ids), rows_left(st.done, rem_ids)))
+            ? std::min(n_batch_max, oracle.pass_cap(rs, c_goal_all, any_media_all_rem, layout_at(st.done, rem_ids), rows_left(st.done, rem_ids)))
             : 0;
         const int32_t S_all = rs > 0 ? (enc_all_rem / rs) : 0;
 
@@ -1401,7 +1394,7 @@ static server_prefill_plan solve_phase_search(
                     oracle.n_tries++;
                     search_state nst = st;
                     nst.done[idx] += len;
-                    const int32_t enc_ub = std::min(n_batch_max, oracle.pass_cap(st.ws_used, 1, views[idx].cells_at(nst.done[idx]), true,
+                    const int32_t enc_ub = std::min(n_batch_max, oracle.pass_cap(1, views[idx].cells_at(nst.done[idx]), true,
                                 layout_at(st.done, { idx }), rows_left(st.done, { idx })));
                     const bool reach_end = (nst.done[idx] == views[idx].work_len());
                     server_prefill_cost ng = cur_g;
@@ -1414,7 +1407,6 @@ static server_prefill_plan solve_phase_search(
                         ce[idx] = views[idx].cells_at(nst.done[idx]);
                         const server_prefill_cost dec = eval_decoder_flush_cost(fl, ce, oracle, true, nst.ws_used);
                         ng += dec;
-                        nst.ws_used = nst.ws_used || takes_ws(dec);
                         price.dec_us = dec.est_us;
                     }
                     server_prefill_cost nf = ng;
@@ -1459,13 +1451,13 @@ static server_prefill_plan solve_phase_search(
 
             const std::vector<int32_t> sub_layout = layout_at(st.done, sub);
             const int64_t sub_left = rows_left(st.done, sub);
-            const int32_t enc_max = std::min(n_batch_max, oracle.pass_cap(st.ws_used, ks, max_cells_now, any_media_all, sub_layout, sub_left));
+            const int32_t enc_max = std::min(n_batch_max, oracle.pass_cap(ks, max_cells_now, any_media_all, sub_layout, sub_left));
             const int32_t share_full = enc_max / ks;
             int32_t min_cells_now = 0;
             for (int j = 0; j < ks; ++j) {
                 min_cells_now = std::max(min_cells_now, views[sub[j]].cells_at(st.done[sub[j]]));
             }
-            const int32_t enc_now = std::min(n_batch_max, oracle.pass_cap(st.ws_used, ks, min_cells_now, any_media_all, sub_layout, sub_left));
+            const int32_t enc_now = std::min(n_batch_max, oracle.pass_cap(ks, min_cells_now, any_media_all, sub_layout, sub_left));
             const int32_t share_now = enc_now / ks;
             if (share_now <= 0 && share_full <= 0) {
                 continue;
@@ -1492,8 +1484,8 @@ static server_prefill_plan solve_phase_search(
                     limits.push_back(rem_first);
                 }
             }
-            // as much as a TIER or CPU pass takes, the rest after it
-            for (int32_t rows : { st.ws_used ? 0 : oracle.costs.tier_rows, oracle.costs.cpu_rows }) {
+            // as much as a DEC pass takes, the rest after it
+            for (int32_t rows : { oracle.costs.tier_rows, oracle.costs.cpu_rows }) {
                 const int32_t lim = rows / ks;
                 if (lim > 0 && lim < std::max(share_now, share_full) && lim < *std::max_element(max_adv.begin(), max_adv.end())) {
                     limits.push_back(lim);
@@ -1547,7 +1539,7 @@ static server_prefill_plan solve_phase_search(
             auto push_transition = [&](std::vector<int32_t> adv, int32_t max_tok, int64_t sum_tok,
                                        int32_t max_cells_step, bool step_has_media) -> std::pair<bool, search_state> {
                 oracle.n_tries++;
-                const int32_t enc_step = std::min(n_batch_max, oracle.pass_cap(st.ws_used, ks, max_cells_step, step_has_media, sub_layout, sub_left));
+                const int32_t enc_step = std::min(n_batch_max, oracle.pass_cap(ks, max_cells_step, step_has_media, sub_layout, sub_left));
                 if ((int64_t) ks * (int64_t) max_tok > (int64_t) enc_step) {
                     return { false, st };
                 }
@@ -1595,7 +1587,6 @@ static server_prefill_plan solve_phase_search(
                     }
                     const server_prefill_cost dec = eval_decoder_flush_cost(fl, ce, oracle, true, nst.ws_used);
                     ng += dec;
-                    nst.ws_used = nst.ws_used || takes_ws(dec);
                     price.dec_us = dec.est_us;
                 }
 
@@ -1801,7 +1792,6 @@ static void append_ckpt(server_prefill_plan & plan, const std::vector<slot_work_
     st.dec_fit_us = fits_ready ? (int64_t) ((double) c.est_us / oracle.costs.dec_factor) : 0;
     plan.steps.push_back(std::move(st));
     plan.cost += c;
-    plan.ws_used = plan.ws_used || takes_ws(c);
 }
 
 static server_prefill_plan solve_with_sys_ckpts(
@@ -2222,8 +2212,7 @@ server_prefill_plan server_prefill_plan_solve(
 const char * server_prefill_pass_kind_name(server_prefill_pass_kind kind) {
     switch (kind) {
         case SERVER_PREFILL_PASS_STREAM: return "STREAM";
-        case SERVER_PREFILL_PASS_CPU:    return "CPU";
-        case SERVER_PREFILL_PASS_TIER:   return "TIER";
+        case SERVER_PREFILL_PASS_DEC:    return "DEC";
         default:                         return "?";
     }
 }
@@ -2233,13 +2222,7 @@ int64_t server_prefill_pass_rows(int32_t n_seqs, int32_t longest) {
 }
 
 server_prefill_pass_kind server_prefill_pass_kind_of(int64_t rows, bool no_tier, int32_t tier_rows, int32_t cpu_rows) {
-    if (!no_tier && rows <= tier_rows) {
-        return SERVER_PREFILL_PASS_TIER;
-    }
-    if (rows <= cpu_rows) {
-        return SERVER_PREFILL_PASS_CPU;
-    }
-    return SERVER_PREFILL_PASS_STREAM;
+    return rows <= cpu_rows || (!no_tier && rows <= tier_rows) ? SERVER_PREFILL_PASS_DEC : SERVER_PREFILL_PASS_STREAM;
 }
 
 // the middle value (of an even count: the mean of the two in the middle)
@@ -2378,18 +2361,19 @@ server_prefill_fit server_prefill_curve_samples(const std::vector<server_prefill
 // the samples kept: the last 8 passes of a kind in each size class (rows 1, 2-3, 4-7, ...: the many short passes of a
 // chat do not push out the few long ones the curve needs), the last 16 reservations, decoder flushes and gaps
 static const size_t PASS_PER_SIZE   = 8;
-static const size_t PASS_SAMPLES    = 64*PASS_PER_SIZE; // the most a file may hold
+static const size_t PASS_SAMPLES    = 512*PASS_PER_SIZE; // the most a file may hold
 static const size_t RESERVE_SAMPLES = 16;
 static const size_t DECODER_SAMPLES = 16;
 static const size_t GAP_SAMPLES     = 16;
 
-static int size_class(int64_t rows) {
+// (the class of the rows, the one of the tier: none, then steps of 2 GiB, so that the passes with the usual tier do not
+// push out the few with another one)
+static std::pair<int, int64_t> size_class(const server_prefill_sample & s) {
     int c = 0;
-    while (rows > 1) {
-        rows >>= 1;
+    for (int64_t rows = s.rows; rows > 1; rows >>= 1) {
         ++c;
     }
-    return c;
+    return { c, (s.tier_mib + 2047) / 2048 };
 }
 
 // a pass sample, and the oldest of its size class out when the class holds more than PASS_PER_SIZE
@@ -2397,11 +2381,11 @@ static void push_pass(std::vector<server_prefill_sample> & v, const server_prefi
     v.push_back(x);
     size_t n = 0;
     for (const auto & s : v) {
-        n += size_class(s.rows) == size_class(x.rows);
+        n += size_class(s) == size_class(x);
     }
     if (n > PASS_PER_SIZE) {
         for (auto it = v.begin(); it != v.end(); ++it) {
-            if (size_class(it->rows) == size_class(x.rows)) {
+            if (size_class(*it) == size_class(x)) {
                 v.erase(it);
                 break;
             }
@@ -2459,46 +2443,58 @@ double server_prefill_timing::dec_factor() const {
     return n % 2 ? r[n/2] : 0.5 * (r[n/2 - 1] + r[n/2]);
 }
 
-server_prefill_fit server_prefill_timing::fit(server_prefill_pass_kind kind, int64_t tier_mib, std::vector<int64_t> * used_us) const {
-    if (used_us) {
-        used_us->clear();
-        for (const auto & s : passes[kind]) {
-            used_us->push_back(s.us);
+int64_t server_prefill_timing::tier_max_mib() const {
+    int64_t m = 0;
+    for (const auto & s : passes[SERVER_PREFILL_PASS_DEC]) {
+        m = std::max(m, s.tier_mib);
+    }
+    return m;
+}
+
+// a tier never counts as saving more than this share of the time
+static const double TIER_SAVES_MAX = 0.95;
+
+double server_prefill_timing::tier_saves() const {
+    const auto & v = passes[SERVER_PREFILL_PASS_DEC];
+    const int64_t mib_max = tier_max_mib();
+    // two passes: t0*(1 - s*m0) and t0*(1 - s*m1) give s without t0. the median over the pairs whose rows are within 1.5x
+    // and whose tiers differ by at least a quarter of the largest
+    std::vector<double> est;
+    for (size_t i = 0; i < v.size(); ++i) {
+        for (size_t j = i + 1; j < v.size(); ++j) {
+            const auto & a = v[i].tier_mib <= v[j].tier_mib ? v[i] : v[j];
+            const auto & b = v[i].tier_mib <= v[j].tier_mib ? v[j] : v[i];
+            if (4*(b.tier_mib - a.tier_mib) < mib_max || b.tier_mib == a.tier_mib ||
+                    2*std::max(a.rows, b.rows) > 3*std::min(a.rows, b.rows)) {
+                continue;
+            }
+            const double den = (double) a.us * (double) b.tier_mib - (double) b.us * (double) a.tier_mib;
+            est.push_back(den > 0.0 ? (double) (a.us - b.us) / den : 0.0);
         }
     }
-    if (kind == SERVER_PREFILL_PASS_TIER) {
-        const auto is_near = [&](const server_prefill_sample & s) { return 4*std::llabs(s.tier_mib - tier_mib) <= tier_mib; };
-        std::vector<server_prefill_sample> near;
-        for (const auto & s : passes[kind]) {
-            if (is_near(s)) {
-                near.push_back(s);
-            }
-        }
-        server_prefill_fit f = server_prefill_curve_samples(near);
-        if (f.ready) {
-            for (size_t i = 0; used_us && i < used_us->size(); ++i) {
-                if (!is_near(passes[kind][i])) {
-                    (*used_us)[i] = -1;
-                }
-            }
-            return f;
-        }
-        const server_prefill_fit cpu = server_prefill_curve_samples(passes[SERVER_PREFILL_PASS_CPU]);
-        std::vector<server_prefill_sample> all = passes[kind];
-        for (auto & s : all) {
-            const int64_t saved = cpu.ready ? cpu.cost.at(s.rows) - s.us : 0;
-            if (saved > 0 && s.tier_mib > tier_mib) {
-                s.us += (int64_t) ((double) saved * (1.0 - (double) tier_mib / (double) s.tier_mib));
-            }
-        }
-        for (size_t i = 0; used_us && i < all.size(); ++i) {
-            (*used_us)[i] = all[i].us;
-        }
-        f = server_prefill_curve_samples(all);
-        f.near = false;
-        return f;
+    if (est.size() < 4) {
+        return 0.0;
     }
-    return server_prefill_curve_samples(passes[kind]);
+    return std::clamp(median_of(est), 0.0, TIER_SAVES_MAX / (double) mib_max);
+}
+
+server_prefill_fit server_prefill_timing::fit(server_prefill_pass_kind kind, int64_t tier_mib) const {
+    if (kind != SERVER_PREFILL_PASS_DEC) {
+        return server_prefill_curve_samples(passes[kind]);
+    }
+    const double saves = tier_saves();
+    std::vector<server_prefill_sample> bare = passes[kind];
+    for (auto & s : bare) {
+        s.us = (int64_t) ((double) s.us / (1.0 - saves * (double) s.tier_mib));
+    }
+    server_prefill_fit f = server_prefill_curve_samples(bare);
+    const double left = 1.0 - saves * (double) std::min(tier_mib, tier_max_mib());
+    f.cost.fixed_us = (int64_t) ((double) f.cost.fixed_us * left);
+    f.cost.row_us  *= left;
+    for (auto & k : f.cost.knots) {
+        k[1] = (int64_t) ((double) k[1] * left);
+    }
+    return f;
 }
 
 int64_t server_prefill_timing::reserve_us() const {
@@ -2522,6 +2518,7 @@ server_prefill_costs server_prefill_timing::costs(int32_t tier_rows, int32_t cpu
         c.price[k] = f.ready ? f.cost : stream.cost;
         c.ready[k] = f.ready;
     }
+    c.price_no_tier = c.ready[SERVER_PREFILL_PASS_DEC] ? fit(SERVER_PREFILL_PASS_DEC, 0).cost : stream.cost;
     c.reserve_us = reserve_us();
     c.gap_us     = gap_us();
     c.dec_factor = dec_factor();
@@ -2555,6 +2552,11 @@ std::string server_prefill_timing::describe(int64_t tier_mib) const {
         }
         res += std::string(k > 0 ? ", " : "") + buf;
     }
+    if (const double saves = tier_saves(); saves > 0.0) {
+        char buf[64];
+        snprintf(buf, sizeof(buf), ", the tier saves %.1f %% per GiB", 100.0*1024.0*saves);
+        res += buf;
+    }
     if (!gaps_us.empty()) {
         char buf[64];
         snprintf(buf, sizeof(buf), ", gap %.2f s (%zu)", gap_us()/1e6, gaps_us.size());
@@ -2575,7 +2577,7 @@ std::string server_prefill_timing::describe(int64_t tier_mib) const {
 
 // the file: a header, then per kind "<kind> <n>" and n lines "rows us tier_mib", then "reserve <n>" and n lines "us",
 // then "decoder <n>" and n lines "us fit_us", then "gap <n>" and n lines "us". A file with another header is ignored
-static const char * const TIMING_HEADER = "prefill-timing 6";
+static const char * const TIMING_HEADER = "prefill-timing 7";
 
 // a section of the file: its tag and count, then count lines of n_vals values (none negative)
 static bool read_section(std::istream & in, const char * tag, size_t n_max, size_t n_vals, std::vector<std::vector<int64_t>> & out) {
