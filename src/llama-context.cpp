@@ -1223,7 +1223,7 @@ int32_t llama_context::ubatch_measure(uint32_t n_cells, uint32_t n_ubatch, ggml_
     return n;
 }
 
-uint32_t llama_context::ubatch_prepare(uint32_t n_tokens, bool media) {
+uint32_t llama_context::ubatch_prepare(uint32_t n_tokens, bool media, bool pass) {
     const uint32_t ns = n_seqs_reserve();
     // a batch of the decode workspace has no prompt ubatch, and must not count as a small batch of the GPU tier; nor
     // has a short batch, which runs in the decode workspace with the tier (short_batch)
@@ -1235,10 +1235,10 @@ uint32_t llama_context::ubatch_prepare(uint32_t n_tokens, bool media) {
         return 0;
     }
     struct probe_scope {
-        bool & probe;
-        probe_scope(bool & probe) : probe(probe) { probe = true; }
-        ~probe_scope() { probe = false; }
-    } scope(ubatch_probe);
+        llama_context & ctx;
+        probe_scope(llama_context & ctx, uint32_t rows) : ctx(ctx) { ctx.ubatch_probe = true; ctx.ubatch_pass_rows = rows; }
+        ~probe_scope() { ctx.ubatch_probe = false; ctx.ubatch_pass_rows = 0; }
+    } scope(*this, pass ? n_tokens : 0);
     if (!sched_reserve_for_batch(n_tokens, media, false, false, ns)) {
         return 0;
     }
@@ -1369,10 +1369,13 @@ void llama_context::kv_grow(uint32_t n_tokens, bool small) {
             }
         }
         if (!any_active && !ubatch_seqs.empty()) {
+            // ubatch_prepare(): n_tokens are the rows of the pass, each prompt takes its share (with its padding, which
+            // takes cells too: split_equal_pad)
+            const uint32_t n_per = (n_tokens + (uint32_t) ubatch_seqs.size() - 1)/(uint32_t) ubatch_seqs.size();
             for (const llama_seq_id s : ubatch_seqs) {
                 if (s >= 0 && (uint32_t) s < n_seq) {
                     active[s]  = true;
-                    add[s]     = n_tokens;
+                    add[s]     = n_per;
                     any_active = true;
                 }
             }
@@ -1746,9 +1749,18 @@ bool llama_context::sched_reserve_for_batch(uint32_t n_tokens, bool media, bool 
             const uint32_t n_step = (cparams.n_seq_max > 1 && memory->seq_stream(0) >= 0)
                 ? (n_grow + ns_b - 1) / ns_b
                 : n_grow;
-            const uint64_t now   = (ubatch_hint > 0 && used <= ubatch_hint)
+            uint64_t now = (ubatch_hint > 0 && used <= ubatch_hint)
                 ? std::min<uint64_t>(used + n_step, ubatch_hint)
                 : (used + n_step);
+            if (n_grow > 0 && !ubatch_seqs.empty() && ubatch_seq_ends.size() == ubatch_seqs.size() && memory->seq_stream(ubatch_seqs[0]) >= 0) {
+                // each prompt up to its own end, as the server asks llama_ubatch_query() for a pass: the padding of a
+                // short one is not attended to
+                now = used;
+                for (size_t i = 0; i < ubatch_seqs.size(); ++i) {
+                    const uint64_t pos = (uint64_t) (memory->seq_pos_max(ubatch_seqs[i]) + 1);
+                    now = std::max(now, std::min<uint64_t>(pos + std::max(n_step, max_seq_tok), ubatch_seq_ends[i]));
+                }
+            }
             const uint64_t end   = std::max<uint64_t>(ubatch_hint, now);
             ubatch_need_tok = end;
             if (pos_cells) {
@@ -2449,13 +2461,15 @@ void llama_context::sched_reserve() {
         n_tokens = std::min(n_tokens, 512u);
     } else if (ub_sel) {
         n_tokens = ubatch_select(mctx.get(), n_seqs, ub_min, ub_max);
+        const uint32_t n_pass = std::min(n_tokens, ubatch_pass_rows);
+        const uint32_t n_sel  = n_tokens;
         uint32_t n_cells_new = n_cells_res;
         const uint32_t n_ctx_c = cparams.n_ctx;
         const uint32_t step_c  = 4096;
         auto pad_c = [&](uint64_t n) { return (uint32_t) std::min<uint64_t>(n_ctx_c, GGML_PAD(n, (uint64_t) step_c)); };
         const uint32_t u_per_seq_0 = std::max<uint32_t>(1u, n_tokens / ns_step);
         // nothing to plan when one ubatch takes all that is left
-        if (memory && n_cells_res > 0 && ubatch_need_min <= 1 && ubatch_need_tok > ubatch_need_used && !(ub_short && n_tokens == ub_max)) {
+        if (memory && n_cells_res > 0 && ubatch_need_min <= 1 && ubatch_need_tok > ubatch_need_used && !(ub_short && n_tokens >= ub_max)) {
             int n_tries = 0;
             const int64_t t0 = ggml_time_us();
             const uint64_t used = ubatch_need_used;
@@ -2587,6 +2601,10 @@ void llama_context::sched_reserve() {
                     n_cells_new = c_end >= n_ctx_c ? 0 : c_end;
                 }
             }
+        }
+        if (n_tokens < n_pass) {
+            n_tokens    = n_sel;
+            n_cells_new = n_cells_res;
         }
         // the reservation covers the next batches of the prompt as long as this ubatch fits their cells
         if (memory && n_cells_new != 0) {
@@ -3121,7 +3139,7 @@ void llama_context::sched_reserve() {
     ubatch_res_seqs  = n_seqs;
     ubatch_res_used  = ubatch_need_used;
     ubatch_res_valid = ub_sel && !ubatch_startup;
-    ubatch_res_short = ub_short && n_tokens == ub_max;
+    ubatch_res_short = ub_short && n_tokens >= ub_max;
 
     // the margin covers the small graphs that need more than the measured one, and the alignment and padding of the banks
     for (const auto & [backend, need] : borrow_need) {
@@ -8115,7 +8133,7 @@ std::vector<int64_t> llama_context::ubatch_budget(uint32_t n_cells, uint32_t n_s
         }
         for (size_t i = 0; i < backend_ptrs.size(); ++i) {
             const auto it = kv.find(ggml_backend_dev_buffer_type(ggml_backend_get_device(backend_ptrs[i])));
-            if (it != kv.end() && budget[i] != INT64_MAX) {
+            if (it != kv.end() && it->second != 0 && budget[i] != INT64_MAX) {
                 // with the chunks that the tensors start and end in
                 budget[i] -= it->second + 32*1024*1024;
             }
@@ -8299,33 +8317,21 @@ uint32_t llama_context::ubatch_select(const llama_memory_context_i * mctx, uint3
         return true;
     };
 
-    // multiples of step aligned to n_seqs, and the maximum itself (aligned down to n_seqs)
-    const uint32_t ns   = std::max<uint32_t>(1u, n_seqs);
-    const uint32_t step = GGML_PAD(256u, ns);
+    // the maximum (aligned down to n_seqs), else the ubatch that ubatch_query() reports for these cells. that one can be
+    // above the maximum: the allocator can pack the buffers of a larger ubatch into less memory
+    const uint32_t ns = std::max<uint32_t>(1u, n_seqs);
     n_max = std::max(ns, (n_max / ns) * ns);
     n_min = std::min(n_max, std::max(ns, GGML_PAD(n_min, ns)));
 
-    uint32_t res = n_min;
-    if (fits(n_max)) {
-        res = n_max;
-    } else if (n_min < n_max && fits(n_min)) {
-        // the largest fitting multiple of step in (n_min, n_max)
-        uint32_t lo = (n_min + step - 1)/step; // in units of step, lo*step may equal n_min
-        uint32_t hi = (n_max - 1)/step;        // hi*step < n_max
-        res = n_min;
-        while (lo <= hi) {
-            const uint32_t mid = (lo + hi)/2;
-            if (mid*step > n_min && fits(mid*step)) {
-                res = mid*step;
-                lo  = mid + 1;
-            } else if (mid*step <= n_min) {
-                lo  = mid + 1;
-            } else {
-                hi  = mid - 1;
+    uint32_t res = n_max;
+    if (!fits(n_max)) {
+        res = ubatch_fit(n_seqs, ubatch_need > 0 ? ubatch_need : cparams.n_ctx, std::min(ubatch_max, cparams.n_ctx), n_tries);
+        if (res < n_min) {
+            res = n_min;
+            if (!fits(n_min)) {
+                LLAMA_LOG_WARN("%s: ubatch_auto: even n_ubatch = %u does not fit in the free device memory, trying it anyway\n", __func__, n_min);
             }
         }
-    } else {
-        LLAMA_LOG_WARN("%s: ubatch_auto: even n_ubatch = %u does not fit in the free device memory, trying it anyway\n", __func__, n_min);
     }
 
     std::string mem;
@@ -10151,8 +10157,8 @@ uint32_t llama_ubatch_reserved(const llama_context * ctx, uint32_t * n_seqs) {
     return ctx->ubatch_reserved(n_seqs);
 }
 
-uint32_t llama_ubatch_prepare(llama_context * ctx, uint32_t n_tokens, bool media) {
-    return ctx->ubatch_prepare(n_tokens, media);
+uint32_t llama_ubatch_prepare(llama_context * ctx, uint32_t n_tokens, bool media, bool pass) {
+    return ctx->ubatch_prepare(n_tokens, media, pass);
 }
 
 int32_t llama_ubatch_measure(llama_context * ctx, uint32_t n_cells, uint32_t n_ubatch, ggml_backend_dev_t * devs, size_t * sizes, int32_t n_max) {

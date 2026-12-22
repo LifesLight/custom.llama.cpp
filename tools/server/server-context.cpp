@@ -1966,7 +1966,7 @@ private:
         if (!prompting) {
             return n_batch;
         }
-        const uint32_t n_ubatch = n_pending > 0 ? llama_ubatch_prepare(ctx_tgt, (uint32_t) std::min<int64_t>(n_pending, n_batch), media) : 0;
+        const uint32_t n_ubatch = n_pending > 0 ? llama_ubatch_prepare(ctx_tgt, (uint32_t) std::min<int64_t>(n_pending, n_batch), media, /*pass=*/false) : 0;
         if (n_ubatch == 0 || (int32_t) n_ubatch >= n_batch) {
             return n_batch;
         }
@@ -7010,7 +7010,7 @@ private:
                 const uint32_t ub_req   = (uint32_t) bslots.size() * (uint32_t) max_per;
                 const uint32_t n_res    = llama_n_reserves(ctx_tgt);
                 const int64_t  t_res    = ggml_time_us();
-                n_ubatch_prepared = llama_ubatch_prepare(ctx_tgt, std::min<uint32_t>(ub_req, (uint32_t) n_batch_max), step_media);
+                n_ubatch_prepared = llama_ubatch_prepare(ctx_tgt, std::min<uint32_t>(ub_req, (uint32_t) n_batch_max), step_media, /*pass=*/true);
                 if (n_ubatch_prepared > 0 && llama_n_reserves(ctx_tgt) != n_res) {
                     reserve_us = ggml_time_us() - t_res;
                     if (!prefill_ram_cold) {

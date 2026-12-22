@@ -627,6 +627,7 @@ private:
     uint64_t ubatch_need_left  = 0;     // rows left of the prompt when it is planned, 0 = unknown
     bool     ubatch_need_plan  = false; // the first reservation of a prompt: staged or for its end
     bool     ubatch_probe      = false; // reserving for ubatch_prepare(): the caller cuts its batch at the ubatch
+    uint32_t ubatch_pass_rows  = 0;     // and the rows of its planned pass, which the reservation keeps if they fit
     uint32_t ubatch_res_cells  = 0;     // cells the current prompt reservation plans for, 0 = the full context
     uint64_t ubatch_res_used   = 0;     // cells in use when it was planned: fewer is a new prompt, planned again
     bool     ubatch_res_valid  = false; // the prompt workspace is reserved with these
@@ -719,7 +720,7 @@ public:
         }
     }
     uint32_t n_ubatch_max() const { return ubatch_auto ? ubatch_max : cparams.n_ubatch; }
-    uint32_t ubatch_prepare(uint32_t n_tokens, bool media);
+    uint32_t ubatch_prepare(uint32_t n_tokens, bool media, bool pass);
     uint32_t ubatch_reserved(uint32_t * n_seqs) const;
     int32_t  ubatch_measure(uint32_t n_cells, uint32_t n_ubatch, ggml_backend_dev_t * devs, size_t * sizes, int32_t n_max);
     int32_t  ubatch_query(uint32_t n_seqs, uint32_t n_cells_end, bool media, const llama_seq_id * other_seqs,

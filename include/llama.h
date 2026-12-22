@@ -633,8 +633,10 @@ extern "C" {
     LLAMA_API uint32_t llama_n_ubatch_cur(const struct llama_context * ctx);
     // reserves the prompt compute buffers for a prompt batch of n_tokens before it is built, so that the caller can
     // cut its batches at multiples of the ubatch (every ubatch costs a pass over the streamed experts)
+    // pass: the caller planned the passes of the prompt itself (llama_ubatch_query) and n_tokens are the rows of the next
+    // one: they are not reduced for a reservation that also covers the rest of the prompt
     // returns the ubatch, or 0 when nothing was reserved (ubatch_auto off, or a batch of the decode workspace)
-    LLAMA_API uint32_t llama_ubatch_prepare(struct llama_context * ctx, uint32_t n_tokens, bool media);
+    LLAMA_API uint32_t llama_ubatch_prepare(struct llama_context * ctx, uint32_t n_tokens, bool media, bool pass);
     // the reservations of the compute buffers the context made so far: a call that made one changes it
     LLAMA_API uint32_t llama_n_reserves(const struct llama_context * ctx);
     // the time those reservations took so far (us): the part of a llama_decode that went to reserving buffers

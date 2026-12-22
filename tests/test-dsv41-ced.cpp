@@ -1125,8 +1125,8 @@ static void run_suite_for_device(ggml_backend_dev_t dev, const char * dev_name, 
         {
             auto ctx_ref = make_ctx(model.get(), false, 128, 256, 1, 0, true);
             auto ctx_ced = make_ctx(model.get(), true,  128, 256, 1, 0, true);
-            llama_ubatch_prepare(ctx_ref.get(), 200, false);
-            llama_ubatch_prepare(ctx_ced.get(), 200, false);
+            llama_ubatch_prepare(ctx_ref.get(), 200, false, false);
+            llama_ubatch_prepare(ctx_ced.get(), 200, false, false);
             std::vector<float> l_ref, l_ced;
             feed_tokens_split(ctx_ref.get(), toks200, 0, 0, { 128, 200 }, true, l_ref, n_vocab);
             feed_tokens_split(ctx_ced.get(), toks200, 0, 0, { 128, 200 }, true, l_ced, n_vocab);
@@ -1220,7 +1220,7 @@ static void run_suite_for_device(ggml_backend_dev_t dev, const char * dev_name, 
 
             const uint32_t end_short = 32;
             llama_set_prompt_hint(ctx_q.get(), &seq0, &end_short, 1, end_short);
-            const uint32_t ub_short = llama_ubatch_prepare(ctx_q.get(), end_short, false);
+            const uint32_t ub_short = llama_ubatch_prepare(ctx_q.get(), end_short, false, false);
             GGML_ASSERT(ub_short == 32 && llama_n_ubatch_cur(ctx_q.get()) == 32);
 
             uint32_t enc_u = 0;
@@ -1230,7 +1230,7 @@ static void run_suite_for_device(ggml_backend_dev_t dev, const char * dev_name, 
 
             const uint32_t end_full = 200;
             llama_set_prompt_hint(ctx_q.get(), &seq0, &end_full, 1, end_full);
-            const uint32_t ub_full = llama_ubatch_prepare(ctx_q.get(), 128, false);
+            const uint32_t ub_full = llama_ubatch_prepare(ctx_q.get(), 128, false, false);
             GGML_ASSERT(ub_full > 32 && ub_full <= 128);
             GGML_ASSERT(llama_ubatch_query(ctx_q.get(), 1, 128, false, nullptr, nullptr, 0, 0, &enc_u, nullptr, &dec_u) == 0);
             GGML_ASSERT(enc_u <= llama_n_ubatch_cur(ctx_q.get()) && dec_u > 0);
