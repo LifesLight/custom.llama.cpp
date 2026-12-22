@@ -22,9 +22,11 @@
 #include <cassert>
 #include <cmath>
 #include <algorithm>
+#include <atomic>
 #include <array>
 #include <cstring>
 #include <numeric>
+#include <tuple>
 #include <random>
 #include <sstream>
 #include <stdexcept>
@@ -2707,6 +2709,85 @@ ggml_tensor * llm_graph_context::build_moe_ffn(
     );
 }
 
+ggml_tensor * llm_graph_context::build_moe_next_inp(
+        ggml_tensor * x,
+        ggml_tensor * residual,
+        ggml_tensor * post,
+        ggml_tensor * comb,
+               bool   ffn_pre_attn,
+                int   il) const {
+    if (il + 1 >= n_layer || !model.layers[il + 1].ffn_gate_inp) {
+        return nullptr;
+    }
+    // the weights of the next layer on another device would pull ops of this layer there
+    if (model.dev_layer(il) != model.dev_layer(il + 1)) {
+        return nullptr;
+    }
+    if (!cparams.fused_dsv4_hc_pre || !cparams.fused_dsv4_hc_post || !cparams.fused_dsv4_hc_comb) {
+        static std::atomic<bool> warned { false };
+        if (!warned.exchange(true)) {
+            LLAMA_LOG_WARN("%s: needs the fused hyper-connection ops, the trained routers of the prefetch are not used\n", __func__);
+        }
+        return nullptr;
+    }
+    const auto & next = model.layers[il + 1];
+
+    const int64_t n_hc = residual->ne[1];
+    const int64_t nt   = residual->ne[2];
+
+    // these ops are not added to the fused nodes of the result: the weights can be on the device of the next layer
+    auto build_mixes = [&](ggml_tensor * inp, ggml_tensor * hc_fn) {
+        ggml_tensor * flat = ggml_reshape_2d(ctx0, inp, n_embd*n_hc, nt);
+        ggml_tensor * mixes = ggml_mul_mat(ctx0, hc_fn, ggml_rms_norm(ctx0, flat, norm_rms_eps));
+        ggml_prec_set_acc(mixes, GGML_PREC_F32);
+        return mixes;
+    };
+    auto build_pre = [&](ggml_tensor * mixes, ggml_tensor * scale, ggml_tensor * base) {
+        ggml_tensor * pre = ggml_cont(ctx0, ggml_view_2d(ctx0, mixes, n_hc, nt, mixes->nb[1], 0));
+        pre = ggml_mul(ctx0, pre, ggml_view_1d(ctx0, scale, 1, 0));
+        pre = ggml_add(ctx0, pre, ggml_view_1d(ctx0, base, n_hc, 0));
+        return ggml_scale_bias(ctx0, ggml_sigmoid(ctx0, pre), 1.0f, hparams.dsv4_hc_eps);
+    };
+
+    // the output of layer il
+    ggml_tensor * h = ggml_dsv4_hc_post(ctx0, x, residual, post, comb);
+
+    // the attention of the next layer, without its output
+    ggml_tensor * attn_mixes = build_mixes(h, next.hc_attn_fn);
+    ggml_tensor * attn_comb  = ggml_dsv4_hc_comb(ctx0, attn_mixes, next.hc_attn_scale, next.hc_attn_base,
+            hparams.dsv4_hc_eps, (int32_t) hparams.dsv4_hc_sinkhorn_iters);
+    ggml_tensor * attn_pre   = build_pre(attn_mixes, next.hc_attn_scale, next.hc_attn_base);
+    h = ggml_dsv4_hc_post(ctx0, ggml_scale(ctx0, x, 0.0f), h, attn_pre, attn_comb);
+
+    ggml_tensor * pre = ffn_pre_attn ? attn_pre : build_pre(build_mixes(h, next.hc_ffn_fn), next.hc_ffn_scale, next.hc_ffn_base);
+
+    ggml_tensor * cur = ggml_dsv4_hc_pre(ctx0, h, pre);
+    cur = ggml_rms_norm(ctx0, cur, norm_rms_eps);
+    return ggml_mul(ctx0, cur, next.ffn_norm);
+}
+
+bool llm_graph_context::moe_next_inp_used(int il, int64_t n_rows) const {
+    llama_moe_stream_prefetch pf;
+    return moe_router_record() ||
+        (moe_stream != nullptr && moe_stream->prefetch_info(il, n_rows, pf, moe_stream_next_n_tokens) && pf.adapter);
+}
+
+bool llm_graph_context::moe_router_record() {
+    static const bool on = llama_env_uint("LLAMA_MOE_ROUTER_RECORD", 0, 0, 1) != 0;
+    return on;
+}
+
+void llm_graph_context::record_moe_next_inp(ggml_tensor * est, const char * name, bool logits, int il) const {
+    if (est == nullptr || !moe_router_record()) {
+        return;
+    }
+    if (logits) {
+        est = ggml_mul_mat(ctx0, model.layers[il + 1].ffn_gate_inp, est);
+    }
+    cb(est, name, il);
+    ggml_build_forward_expand(gf, est);
+}
+
 ggml_tensor * llm_graph_context::build_moe_ffn(
          ggml_tensor * cur,
          ggml_tensor * gate_inp,
@@ -2907,7 +2988,10 @@ ggml_tensor * llm_graph_context::build_moe_ffn(
     // the next layer, which the MoE stream starts reading while this layer is computed. with the router (before the
     // slots), so that it is computed with it
     // for the batches computed on the GPU (prefill), the same prediction is a forecast that orders the reads ahead
-    ggml_tensor * pf_ids = nullptr;
+    ggml_tensor * pf_ids     = nullptr;
+    ggml_tensor * pf_scores  = nullptr;
+    ggml_tensor * pf_ids2    = nullptr; // the ones of the layer after the next one
+    ggml_tensor * pf_scores2 = nullptr;
     llama_moe_stream_prefetch pf;
     // the input of the router: cur, unless the experts run in a latent space (Muse Spark, Nemotron-H, ...) and the
     // router logits were computed from the full stream by the caller, which then is the src of the logits
@@ -2944,26 +3028,47 @@ ggml_tensor * llm_graph_context::build_moe_ffn(
     }
     if (pf_cpu || pf_gpu) {
         ggml_tensor * x = pf_inp; // [n_embd, n_tokens]
-        if (pf.norm) {
+        const bool adapter = pf_cpu && pf.adapter != nullptr && moe_stream_next_inp != nullptr;
+        if (adapter) {
+            x = moe_stream_next_inp;
+        } else if (pf.norm) {
             x = ggml_mul(ctx0, x, pf.norm);
         }
-        ggml_tensor * pf_logits = build_lora_mm(pf.gate_inp, x); // [n_expert, n_tokens]
-        if (pf.gate_inp_b) {
-            pf_logits = ggml_add(ctx0, pf_logits, pf.gate_inp_b);
+        // the top k of a router (ids), with their scores if asked
+        auto predict = [&](ggml_tensor * gate, ggml_tensor * bias, ggml_tensor * probs_b, int k, int ahead, bool with_scores) {
+            ggml_tensor * pf_logits = build_lora_mm(gate, x); // [n_expert, n_tokens]
+            if (bias) {
+                pf_logits = ggml_add(ctx0, pf_logits, bias);
+            }
+            ggml_tensor * pf_probs = pf_logits;
+            switch (gating_op) {
+                case LLAMA_EXPERT_GATING_FUNC_TYPE_SOFTMAX:       pf_probs = ggml_soft_max(ctx0, pf_logits); break;
+                case LLAMA_EXPERT_GATING_FUNC_TYPE_SIGMOID:       pf_probs = ggml_sigmoid(ctx0, pf_logits);  break;
+                case LLAMA_EXPERT_GATING_FUNC_TYPE_SQRT_SOFTPLUS: pf_probs = ggml_sqrt(ctx0, ggml_softplus(ctx0, pf_logits)); break;
+                default: break;
+            }
+            if (probs_b) {
+                pf_probs = add_router_bias(hparams.router_bias_on_logits ? pf_logits : pf_probs, probs_b, il + ahead);
+            }
+            ggml_tensor * ids    = ggml_argsort_top_k(ctx0, pf_probs, k); // [k, n_tokens]
+            ggml_tensor * scores = nullptr;
+            if (with_scores) {
+                scores = ggml_get_rows(ctx0, ggml_reshape_3d(ctx0, pf_probs, 1, pf_probs->ne[0], pf_probs->ne[1]), ids); // [1, k, n_tokens]
+                cb(scores, "ffn_moe_prefetch_scores", il);
+                ggml_build_forward_expand(gf, scores);
+            }
+            cb(ids, "ffn_moe_prefetch_topk", il);
+            ggml_build_forward_expand(gf, ids);
+            return std::make_pair(ids, scores);
+        };
+        if (adapter) {
+            std::tie(pf_ids, pf_scores) = predict(pf.adapter, pf.adapter_b, pf.exp_probs_b, 2*n_expert_used, 1, true);
+            if (pf.adapter2) {
+                std::tie(pf_ids2, pf_scores2) = predict(pf.adapter2, pf.adapter2_b, pf.exp_probs2_b, 2*n_expert_used, 2, true);
+            }
+        } else {
+            std::tie(pf_ids, pf_scores) = predict(pf.gate_inp, pf.gate_inp_b, pf.exp_probs_b, pf.k, 1, false);
         }
-        ggml_tensor * pf_probs = pf_logits;
-        switch (gating_op) {
-            case LLAMA_EXPERT_GATING_FUNC_TYPE_SOFTMAX:       pf_probs = ggml_soft_max(ctx0, pf_logits); break;
-            case LLAMA_EXPERT_GATING_FUNC_TYPE_SIGMOID:       pf_probs = ggml_sigmoid(ctx0, pf_logits);  break;
-            case LLAMA_EXPERT_GATING_FUNC_TYPE_SQRT_SOFTPLUS: pf_probs = ggml_sqrt(ctx0, ggml_softplus(ctx0, pf_logits)); break;
-            default: break;
-        }
-        if (pf.exp_probs_b) {
-            pf_probs = add_router_bias(hparams.router_bias_on_logits ? pf_logits : pf_probs, pf.exp_probs_b, il + 1);
-        }
-        pf_ids = ggml_argsort_top_k(ctx0, pf_probs, pf.k); // [k, n_tokens]
-        cb(pf_ids, "ffn_moe_prefetch_topk", il);
-        ggml_build_forward_expand(gf, pf_ids);
 
         if (pf_gpu) {
             if (ggml_tensor * op = moe_stream->build_forecast(ctx0, pf_ids, il)) {
@@ -2986,9 +3091,15 @@ ggml_tensor * llm_graph_context::build_moe_ffn(
     ggml_tensor * slots = hot_full ? nullptr : build_moe_stream_slots(selected_experts, up_exps, gate_exps, down_exps, gate_up_exps, il);
 
     if (pf_ids != nullptr && slots != nullptr) {
-        if (ggml_tensor * op = moe_stream->build_prefetch(ctx0, pf_ids, slots, il)) {
+        if (ggml_tensor * op = moe_stream->build_prefetch(ctx0, pf_ids, pf_scores, slots, il)) {
             ggml_backend_sched_set_tensor_backend(sched, op, backend_cpu);
             cb(op, "ffn_moe_prefetch", il);
+            ggml_build_forward_expand(gf, op);
+        }
+        if (pf_ids2 != nullptr) {
+            ggml_tensor * op = moe_stream->build_prefetch(ctx0, pf_ids2, pf_scores2, slots, il, 2);
+            ggml_backend_sched_set_tensor_backend(sched, op, backend_cpu);
+            cb(op, "ffn_moe_prefetch2", il);
             ggml_build_forward_expand(gf, op);
         }
     }

@@ -1230,6 +1230,9 @@ struct llm_graph_context {
     // Optional next-layer token count hint for llama_moe_stream prefetch/forecast (-1 = use cur n_tokens, 0 = none)
     mutable int32_t moe_stream_next_n_tokens = -1;
 
+    // Optional estimate of the router input of the next layer (see build_moe_next_inp), for the llama_moe_stream prefetch
+    mutable ggml_tensor * moe_stream_next_inp = nullptr;
+
     ggml_context * ctx0 = nullptr;
     ggml_cgraph  * gf   = nullptr;
 
@@ -1237,6 +1240,26 @@ struct llm_graph_context {
     virtual ~llm_graph_context() = default;
 
     void cb(ggml_tensor * cur, const char * name, int il) const;
+
+    // hyper-connection models: the input of the router of layer il + 1 as far as it is known before the experts of
+    // layer il are computed. residual [n_embd, hc, n_tokens], post and comb are the ones of the FFN of layer il, x is
+    // the known part of its output. the attention of layer il + 1 is left out, its mixing of the streams is not
+    // ffn_pre_attn: the FFN reads the streams with the pre weights of the attention (DeepSeek-V4.1)
+    // nullptr if there is no such router, or on another device
+    ggml_tensor * build_moe_next_inp(
+            ggml_tensor * x,
+            ggml_tensor * residual,
+            ggml_tensor * post,
+            ggml_tensor * comb,
+                   bool   ffn_pre_attn,
+                    int   il) const;
+
+    // true if build_moe_next_inp is used for the prefetch of layer il + 1
+    bool moe_next_inp_used(int il, int64_t n_rows) const;
+
+    // LLAMA_MOE_ROUTER_RECORD=1: the tensors that llama-moe-router-record writes
+    static bool moe_router_record();
+    void record_moe_next_inp(ggml_tensor * est, const char * name, bool logits, int il) const;
 
     // true when the last layer must be narrowed to the output rows before the nextn hidden state is captured
     bool crop_before_nextn(const ggml_tensor * inp_out_ids) const {

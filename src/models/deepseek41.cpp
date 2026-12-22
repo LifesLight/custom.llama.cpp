@@ -1277,6 +1277,19 @@ llama_model_deepseek41::graph::graph(const llm_graph_params & params) :
             moe_stream_next_n_tokens = -1;
         }
 
+        ggml_tensor * ffn_shexp = build_ffn(cur,
+                layer.ffn_up_shexp, nullptr,
+                layer.ffn_gate_shexp, nullptr,
+                layer.ffn_down_shexp, nullptr,
+                nullptr, LLM_FFN_SILU, LLM_FFN_PAR, il);
+        cb(ffn_shexp, "ffn_shexp", il);
+
+        // the streams, the mixing and the shared experts are known before the experts are computed
+        if (moe_next_inp_used(il, n_tokens)) {
+            moe_stream_next_inp = build_moe_next_inp(ffn_shexp, residual, ffn_mix.post, ffn_mix.comb, true, il);
+            record_moe_next_inp(moe_stream_next_inp, "moe_next_inp", false, il);
+        }
+
         // the reference normalizes only when it routes to more than one expert
         ggml_tensor * moe_out = build_moe_ffn(cur,
                 layer.ffn_gate_inp,
@@ -1292,16 +1305,15 @@ llama_model_deepseek41::graph::graph(const llm_graph_params & params) :
         cb(moe_out, "ffn_moe_out", il);
 
         moe_stream_next_n_tokens = -1;
-
-        ggml_tensor * ffn_shexp = build_ffn(cur,
-                layer.ffn_up_shexp, nullptr,
-                layer.ffn_gate_shexp, nullptr,
-                layer.ffn_down_shexp, nullptr,
-                nullptr, LLM_FFN_SILU, LLM_FFN_PAR, il);
-        cb(ffn_shexp, "ffn_shexp", il);
+        moe_stream_next_inp      = nullptr;
 
         cur = ggml_add(ctx0, moe_out, ffn_shexp);
         cb(cur, "ffn_out", il);
+
+        if (moe_router_record()) { // without the shared experts, with all the experts
+            record_moe_next_inp(build_moe_next_inp(ggml_scale(ctx0, cur, 0.0f), residual, ffn_mix.post, ffn_mix.comb, true, il), "moe_next_log_streams", true, il);
+            record_moe_next_inp(build_moe_next_inp(cur, residual, ffn_mix.post, ffn_mix.comb, true, il), "moe_next_log_ffn", true, il);
+        }
 
         inpL = build_hc_post(cur, residual, ffn_mix.post, ffn_mix.comb, il);
         inpL = build_cvec(inpL, il);

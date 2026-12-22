@@ -42,6 +42,14 @@ struct llama_moe_stream_prefetch {
     ggml_tensor * exp_probs_b = nullptr;
     ggml_tensor * norm        = nullptr; // [n_embd] multiplies the input: norm weights of the next layer / of this layer
     int           k           = 0;       // number of experts to predict
+    // LLAMA_MOE_STREAM_PREFETCH_ADAPTER: the trained router of the next layer for the estimate of its input
+    // (build_moe_next_inp), or nullptr. its op also needs the scores of the 2*n_expert_used most likely experts
+    ggml_tensor * adapter      = nullptr;
+    ggml_tensor * adapter_b    = nullptr;
+    // the one of the layer after the next one, for the same input, or nullptr
+    ggml_tensor * adapter2     = nullptr;
+    ggml_tensor * adapter2_b   = nullptr;
+    ggml_tensor * exp_probs2_b = nullptr;
 };
 
 class llama_moe_stream {
@@ -165,8 +173,10 @@ public:
     ggml_tensor * build_forecast(ggml_context * ctx, ggml_tensor * ids, int il) const;
 
     // the op that reads the experts predicted by ids (top-k of the router of the next layer) into the cache, computed
-    // after `after` (the slots of layer il) so that the reads of layer il go first
-    ggml_tensor * build_prefetch(ggml_context * ctx, ggml_tensor * ids, ggml_tensor * after, int il) const;
+    // after `after` (the slots of layer il) so that the reads of layer il go first. scores [1, k, n_tokens]: the ones of
+    // the ids, to read the experts that are likely enough, or nullptr to read them all
+    // ahead 2: the ids are of the layer after the next one
+    ggml_tensor * build_prefetch(ggml_context * ctx, ggml_tensor * ids, ggml_tensor * scores, ggml_tensor * after, int il, int ahead = 1) const;
 
     // with overlap: the cached experts also go through down before the wait (LLAMA_MOE_STREAM_OVERLAP_DOWN=1, default off)
     bool overlap_down() const;

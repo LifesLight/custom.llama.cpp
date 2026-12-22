@@ -6,6 +6,7 @@
 #include "llama-monitor.h"
 
 #include <algorithm>
+#include <array>
 #include <atomic>
 #include <cerrno>
 #include <chrono>
@@ -149,6 +150,7 @@ struct llama_moe_stream::impl {
         // prefetch: the slots prefetched for the next batch of this layer, and the experts predicted for it
         std::vector<int32_t> pf_slots;
         std::vector<int32_t> pf_pred;
+        bool                 pf_ahead = false; // predicted by the layer before the previous one only
 
         // prefill forecast: how many tokens of the batch the router of this layer is predicted to send to each
         // expert (the router of this layer applied to the input of the previous one), valid when fc_gen == graph_gen
@@ -264,6 +266,7 @@ struct llama_moe_stream::impl {
         impl * self;
         int    li;
         int    src_li = -1; // prefetch: the layer whose input predicts the experts of li
+        int    ahead  = 1;  // prefetch: li is the next layer, or the one after it
     };
 
     bool is_active = false;
@@ -436,16 +439,31 @@ struct llama_moe_stream::impl {
     int  n_slots_env     = 3; // staging buffers (LLAMA_MOE_STREAM_SLOTS)
     bool pin_env         = false; // LLAMA_MOE_STREAM_PIN
     bool pf_norm         = true;
+    // LLAMA_MOE_STREAM_PREFETCH_ADAPTER=FILE: trained routers for the prediction (tools/moe-router)
+    std::string pf_adapter_path;
+    double pf_prob = 0.5; // LLAMA_MOE_STREAM_PREFETCH_PROB: with an adapter, read the experts that are at least this likely
+    double pf_prob2 = 0.6; // LLAMA_MOE_STREAM_PREFETCH_PROB2: the same for the layer after the next one, 1 = no reads for it
 
+    struct pf_adapter {
+        ggml_tensor * gate  = nullptr;
+        ggml_tensor * bias  = nullptr;
+        // the probability of an expert whose score is m above the predicted cut is
+        // sigmoid(cal[0]*m + cal[1]*min(m, 0) + cal[2])
+        std::array<float, 3> cal = { 0.0f, 0.0f, 0.0f };
+    };
     struct pf_target {
         int           next_li     = -1;
         ggml_tensor * gate_inp    = nullptr;
         ggml_tensor * gate_inp_b  = nullptr;
         ggml_tensor * exp_probs_b = nullptr;
         ggml_tensor * ratio       = nullptr;
+        int           next2_li    = -1;      // the layer after the next one, with an adapter for it
+        pf_adapter    adapter;               // for the next layer
+        pf_adapter    adapter2;              // for the layer after it
     };
     std::vector<pf_target>             pf_targets; // [layers.size()]
-    std::vector<op_ctx>                pf_op_ctxs; // [layers.size()]
+    std::vector<op_ctx>                pf_op_ctxs;  // [layers.size()]
+    std::vector<op_ctx>                pf_op_ctxs2; // [layers.size()]
     std::vector<ggml_context *>        pf_ctxs;
     std::vector<ggml_backend_buffer_t> pf_bufs;
     std::deque<job>                    pf_jobs;     // guarded by mtx
@@ -458,6 +476,7 @@ struct llama_moe_stream::impl {
     std::vector<std::pair<int, int32_t>> busy_list;  // (pool, slot) of the busy slots
     std::vector<std::pair<int, int32_t>> pf_pending; // (pool, slot) of the selected experts whose prefetch is not done
     std::vector<int32_t>               pf_cnt;      // [max n_expert]
+    std::vector<float>                 pf_miss;     // [max n_expert]
     std::vector<int32_t>               pf_order;
     std::vector<int32_t>               pf_all;
 
@@ -576,6 +595,11 @@ struct llama_moe_stream::impl {
         }
         pf_k              = (int) llama_env_uint("LLAMA_MOE_STREAM_PREFETCH", pf_k, 0, 1024);
         pf_norm           = llama_env_uint("LLAMA_MOE_STREAM_PREFETCH_NORM", pf_norm, 0, 1) != 0;
+        pf_prob           = llama_env_double("LLAMA_MOE_STREAM_PREFETCH_PROB", pf_prob, 0.0, 1.0);
+        pf_prob2          = llama_env_double("LLAMA_MOE_STREAM_PREFETCH_PROB2", pf_prob2, 0.0, 1.0);
+        if (const char * path = getenv("LLAMA_MOE_STREAM_PREFETCH_ADAPTER")) {
+            pf_adapter_path = path;
+        }
         fc_on             = llama_env_uint("LLAMA_MOE_STREAM_FORECAST", fc_on, 0, 1) != 0;
         overlap_down_mode = llama_env_uint("LLAMA_MOE_STREAM_OVERLAP_DOWN", overlap_down_mode, 0, 1) != 0;
         alloc_min         = llama_env_double("LLAMA_MOE_STREAM_ALLOC_MIN", alloc_min, 0.0, 1.0);
@@ -2755,6 +2779,101 @@ struct llama_moe_stream::impl {
     // cross-layer prefetch
     //
 
+    // the trained routers of LLAMA_MOE_STREAM_PREFETCH_ADAPTER, next to the routers that they replace
+    void load_prefetch_adapter(const llama_model & model) {
+        const char * path = pf_adapter_path.c_str();
+
+        ggml_context * ctx_file = nullptr;
+        gguf_init_params ip_file = { /*.no_alloc =*/ false, /*.ctx =*/ &ctx_file };
+        gguf_context_ptr file { gguf_init_from_file(path, ip_file) };
+        ggml_context_ptr ctx_data { ctx_file };
+        if (!file) {
+            throw std::runtime_error(format("moe_stream: failed to read the prefetch adapter %s", path));
+        }
+        auto get_str = [&](const char * key) {
+            const int64_t id = gguf_find_key(file.get(), key);
+            if (id < 0 || gguf_get_kv_type(file.get(), id) != GGUF_TYPE_STRING) {
+                throw std::runtime_error(format("moe_stream: %s is not a prefetch adapter: no %s", path, key));
+            }
+            return std::string(gguf_get_val_str(file.get(), id));
+        };
+        const std::string arch  = get_str("moe_router_adapter.model_arch");
+        const std::string input = get_str("moe_router_adapter.input");
+        if (arch != model.arch_name() || input != "next") {
+            throw std::runtime_error(format("moe_stream: the prefetch adapter %s is for %s (input %s), the model is %s",
+                    path, arch.c_str(), input.c_str(), model.arch_name().c_str()));
+        }
+
+        std::map<ggml_backend_buffer_type_t, ggml_context *> ctx_of;
+        std::vector<std::pair<ggml_tensor *, const ggml_tensor *>> copies;
+        size_t size = 0;
+        int    n    = 0;
+        int    n2   = 0;
+        auto load = [&](size_t li, const char * name, const pf_target & t, int target, pf_adapter & out) {
+            const std::string prefix = format("blk.%d.%s", layers[li].il, name);
+            const ggml_tensor * w = ggml_get_tensor(ctx_file, (prefix + ".weight").c_str());
+            const ggml_tensor * b = ggml_get_tensor(ctx_file, (prefix + ".bias").c_str());
+            const ggml_tensor * c = ggml_get_tensor(ctx_file, (prefix + ".cal").c_str());
+            if (!w || !b || !c) {
+                return false;
+            }
+            if (w->ne[0] != t.gate_inp->ne[0] || w->ne[1] != layers[target].n_expert || ggml_nelements(b) != w->ne[1] || b->type != GGML_TYPE_F32 ||
+                    ggml_nelements(c) != (int64_t) out.cal.size() || c->type != GGML_TYPE_F32 || w->ne[1] < 2*n_expert_used) {
+                throw std::runtime_error(format("moe_stream: the prefetch adapter %s does not fit layer %d of the model", path, layers[li].il));
+            }
+            memcpy(out.cal.data(), c->data, ggml_nbytes(c));
+            ggml_backend_buffer_type_t buft = ggml_backend_buffer_get_type(t.gate_inp->buffer);
+            if (ggml_backend_buft_is_host(buft)) {
+                buft = ggml_backend_cpu_buffer_type(); // the router can be in the mapped model file
+            }
+            ggml_context *& ctx = ctx_of[buft];
+            if (!ctx) {
+                ggml_init_params ip = {
+                    /*.mem_size   =*/ ggml_tensor_overhead()*(4*layers.size() + 1),
+                    /*.mem_buffer =*/ nullptr,
+                    /*.no_alloc   =*/ true,
+                };
+                ctx = ggml_init(ip);
+                pf_ctxs.push_back(ctx);
+            }
+            out.gate = ggml_dup_tensor(ctx, w);
+            out.bias = ggml_dup_tensor(ctx, b);
+            ggml_set_name(out.gate, w->name);
+            ggml_set_name(out.bias, b->name);
+            copies.emplace_back(out.gate, w);
+            copies.emplace_back(out.bias, b);
+            size += ggml_nbytes(w) + ggml_nbytes(b);
+            return true;
+        };
+        for (size_t li = 0; li < layers.size(); ++li) {
+            auto & t = pf_targets[li];
+            if (t.next_li < 0) {
+                continue;
+            }
+            n += load(li, "moe_next_gate", t, t.next_li, t.adapter);
+            const int next2 = pf_targets[t.next_li].next_li;
+            if (pf_prob2 < 1.0 && next2 >= 0 && load(li, "moe_next2_gate", t, next2, t.adapter2)) {
+                t.next2_li      = next2;
+                pf_op_ctxs2[li] = { this, next2, (int) li, 2 };
+                n2++;
+            }
+        }
+        for (auto & [buft, ctx] : ctx_of) {
+            ggml_backend_buffer_t buf = ggml_backend_alloc_ctx_tensors_from_buft(ctx, buft);
+            if (!buf) {
+                throw std::runtime_error(format("moe_stream: failed to allocate the prefetch adapter in %s", ggml_backend_buft_name(buft)));
+            }
+            ggml_backend_buffer_set_usage(buf, GGML_BACKEND_BUFFER_USAGE_WEIGHTS);
+            pf_bufs.push_back(buf);
+        }
+        for (auto & [dst, src] : copies) {
+            ggml_backend_tensor_set(dst, src->data, 0, ggml_nbytes(src));
+        }
+
+        LLAMA_LOG_INFO("moe_stream: prefetch: trained routers (%.1f MiB): the experts of the next layer from a probability of %.2f for %d layers, the ones of the layer after it from %.2f for %d layers, from %s\n",
+                size/1024.0/1024.0, pf_prob, n, pf_prob2, n2, path);
+    }
+
     // the routers of the next layers, and the ratios of the norm weights that turn the input of the router of a
     // layer into an estimate of the input of the next one
     void setup_prefetch(const llama_model & model) {
@@ -2769,8 +2888,10 @@ struct llama_moe_stream::impl {
         pf_max_inflight = pf_inflight_env;
 
         pf_cnt.assign(max_n_expert, 0);
+        pf_miss.assign(max_n_expert, 1.0f);
         pf_targets.assign(layers.size(), pf_target());
-        pf_op_ctxs.resize(layers.size());
+        pf_op_ctxs .resize(layers.size());
+        pf_op_ctxs2.resize(layers.size());
 
         const int n_layer = (int) model.hparams.n_layer(); // without the MTP layers, which the graph does not compute
 
@@ -2857,6 +2978,10 @@ struct llama_moe_stream::impl {
             }
         }
 
+        if (pf_k > 0 && !pf_adapter_path.empty()) {
+            load_prefetch_adapter(model);
+        }
+
         if (pf_k > 0) {
             LLAMA_LOG_INFO("moe_stream: prefetch: the %d most likely experts of the next layer for %d layers (%d with norm correction), up to %d reads in flight\n",
                     pf_k, n_targets, n_ratios, pf_max_inflight);
@@ -2931,6 +3056,52 @@ struct llama_moe_stream::impl {
         rekey(p, s);
     }
 
+    // drop the queued reads of a prefetch that replaced an expert, if none started. the replaced expert can be cached
+    // again (a batch of its layer between the prediction and its use), then the reads go on
+    // call with mtx locked, then pf_restore
+    bool pf_cancel(pool & p, int32_t s) {
+        if (p.pf_started[s] || layers[p.pf_vl[s]].slot_of[p.pf_ve[s]] >= 0) {
+            return false;
+        }
+        std::vector<job> dropped;
+        take_pf_jobs(&p.slot_wg[s], dropped);
+        p.slot_wg[s].pending -= (int) dropped.size();
+        GGML_ASSERT(p.slot_wg[s].pending == 0);
+        pf_cancelled++;
+        return true;
+    }
+
+    // a better prediction of layer li (the experts with pf_cnt): the prefetches that it does not confirm are cancelled if
+    // none of their reads started
+    void revise_prefetch(int li) {
+        auto & l = layers[li];
+        auto & p = pools[l.pool];
+        std::vector<int32_t> restore;
+        {
+            std::lock_guard<std::mutex> lk(mtx);
+            size_t w = 0;
+            for (int32_t s : l.pf_slots) {
+                if (!pf_cnt[p.slot_expert[s]] && p.pf_vl[s] >= 0 && pf_cancel(p, s)) {
+                    p.pf[s] = 0;
+                    restore.push_back(s);
+                } else {
+                    l.pf_slots[w++] = s;
+                }
+            }
+            l.pf_slots.resize(w);
+        }
+        for (int32_t s : restore) {
+            pf_restore(p, s);
+        }
+        // the predicted experts: the new ones, and the ones whose reads go on
+        l.pf_pred.clear();
+        for (int32_t s : l.pf_slots) {
+            if (!pf_cnt[p.slot_expert[s]]) {
+                l.pf_pred.push_back(p.slot_expert[s]);
+            }
+        }
+    }
+
     // the prefetches of layer li are no longer pending: the selected ones (marked) are used, the others are cancelled
     // if none of their reads started, otherwise they stay in the cache (busy until their reads are done)
     void consume_prefetch(int li, bool count) {
@@ -2962,13 +3133,8 @@ struct llama_moe_stream::impl {
                     pf_ready += p.slot_wg[s].pending == 0;
                 } else if (p.pf_vl[s] < 0) {
                     // in a free slot: its reads go on, nothing to give back
-                } else if (!p.pf_started[s]) {
-                    std::vector<job> dropped;
-                    take_pf_jobs(&p.slot_wg[s], dropped);
-                    p.slot_wg[s].pending -= (int) dropped.size();
-                    GGML_ASSERT(p.slot_wg[s].pending == 0);
+                } else if (pf_cancel(p, s)) {
                     restore.push_back(s);
-                    pf_cancelled++;
                 } else {
                     pf_wasted++;
                     mon_wasted += mon_graph ? expert_bytes(l) : 0;
@@ -3040,8 +3206,9 @@ struct llama_moe_stream::impl {
     }
 
     // a slot that a prefetch of layer li can take while layer src_li is computed: not busy, not an expert that
-    // src_li is computing, and if it is of another layer, one that has more than its least slots
-    bool pf_can_evict(const pool & p, int li, int src_li, int32_t s) const {
+    // src_li is computing, and if it is of another layer, one that has more than its least slots. mid_li: the layer
+    // between them, whose predicted experts stay, or -1
+    bool pf_can_evict(const pool & p, int li, int src_li, int mid_li, int32_t s) const {
         if (p.busy[s] || p.pf[s] || held(p, s)) {
             return false;
         }
@@ -3053,11 +3220,16 @@ struct llama_moe_stream::impl {
         if (lo == li) {
             return !pf_cnt[p.slot_expert[s]]; // not a predicted expert
         }
+        if (lo == mid_li && std::find(lv.pf_pred.begin(), lv.pf_pred.end(), p.slot_expert[s]) != lv.pf_pred.end()) {
+            return false;
+        }
         return lv.n_cached > lv.n_min;
     }
 
-    // read the experts of layer li predicted by ids into the cache, at a low priority
-    void prefetch(int li, int src_li, const ggml_tensor * ids) {
+    // read the experts of layer li predicted by ids into the cache, at a low priority. with the scores of the ids: the
+    // ones that at least one token of the batch selects with a probability of pf_prob
+    // ahead 2: li is not the next layer, but the one after it. its own prediction by the next layer comes later
+    void prefetch(int li, int src_li, int ahead, const ggml_tensor * ids, const ggml_tensor * scores) {
         auto & l = layers[li];
         auto & p = pools[l.pool];
 
@@ -3080,7 +3252,40 @@ struct llama_moe_stream::impl {
                 }
             }
         }
-        std::stable_sort(pf_all.begin(), pf_all.end(), [&](int32_t a, int32_t b) { return pf_cnt[a] > pf_cnt[b]; });
+        if (scores) {
+            GGML_ASSERT(scores->type == GGML_TYPE_F32 && scores->ne[1] == k && scores->ne[2] == n && k > n_expert_used);
+            const auto & cal  = ahead == 1 ? pf_targets[src_li].adapter.cal : pf_targets[src_li].adapter2.cal;
+            const double prob = ahead == 1 ? pf_prob : pf_prob2;
+            auto score = [&](int64_t i0, int64_t i1) { return *(const float *) ((const char *) scores->data + i0*scores->nb[1] + i1*scores->nb[2]); };
+            for (int32_t e : pf_all) {
+                pf_miss[e] = 1.0f; // the probability that no token selects it
+            }
+            for (int64_t i1 = 0; i1 < n; ++i1) {
+                if (pad_row(i1, n)) {
+                    continue;
+                }
+                // the predicted cut is between the last selected expert and the next one
+                const float cut = 0.5f*(score(n_expert_used - 1, i1) + score(n_expert_used, i1));
+                for (int64_t i0 = 0; i0 < k; ++i0) {
+                    const int32_t e = *(const int32_t *) ((const char *) ids->data + i0*ids->nb[0] + i1*ids->nb[1]);
+                    if (e >= 0 && e < l.n_expert && pf_cnt[e] > 0) {
+                        const float m = score(i0, i1) - cut;
+                        pf_miss[e] *= 1.0f - 1.0f/(1.0f + std::exp(-(cal[0]*m + cal[1]*std::min(m, 0.0f) + cal[2])));
+                    }
+                }
+            }
+            std::stable_sort(pf_all.begin(), pf_all.end(), [&](int32_t a, int32_t b) { return pf_miss[a] < pf_miss[b]; });
+            size_t n_likely = 0;
+            while (n_likely < pf_all.size() && 1.0f - pf_miss[pf_all[n_likely]] >= prob) {
+                n_likely++;
+            }
+            for (size_t i = n_likely; i < pf_all.size(); ++i) {
+                pf_cnt[pf_all[i]] = 0;
+            }
+            pf_all.resize(n_likely);
+        } else {
+            std::stable_sort(pf_all.begin(), pf_all.end(), [&](int32_t a, int32_t b) { return pf_cnt[a] > pf_cnt[b]; });
+        }
         // every predicted expert (including RAM-cached ones) is protected from eviction (pf_cnt as a flag until the end)
         for (int32_t e : pf_all) {
             pf_cnt[e] = 1;
@@ -3095,13 +3300,17 @@ struct llama_moe_stream::impl {
             }
         } clear { pf_cnt, pf_all };
 
-        // leftovers of an earlier prediction of this layer (normally consumed by its batch)
-        if (!l.pf_slots.empty() || !l.pf_pred.empty()) {
+        if (ahead == 1 && l.pf_ahead && !l.pf_pred.empty()) {
+            revise_prefetch(li); // the prediction made one layer earlier
+        } else if (!l.pf_slots.empty() || !l.pf_pred.empty()) {
+            // leftovers of an earlier prediction of this layer (normally consumed by its batch)
             consume_prefetch(li, false);
         }
         refresh_busy();
 
-        l.pf_pred = pf_all;
+        l.pf_pred.insert(l.pf_pred.end(), pf_all.begin(), pf_all.end());
+        l.pf_ahead = ahead == 2;
+        const int mid_li = ahead == 2 ? pf_targets[src_li].next_li : -1;
         const int64_t cap = std::max<int64_t>(pf_k, l.n_cached / 2);
         for (int32_t e : pf_all) {
             if (l.slot_of[e] < 0) {
@@ -3126,7 +3335,7 @@ struct llama_moe_stream::impl {
             cand.clear();
             for (int64_t e = 0; e < l.n_expert; ++e) {
                 const int32_t s = l.slot_of[e];
-                if (s >= 0 && l.mark[e] != l.mark_gen && pf_can_evict(p, li, src_li, s)) {
+                if (s >= 0 && l.mark[e] != l.mark_gen && pf_can_evict(p, li, src_li, mid_li, s)) {
                     cand.push_back(s);
                 }
             }
@@ -3150,12 +3359,12 @@ struct llama_moe_stream::impl {
                 p.pf_vl[s] = -1;
             } else {
                 if (steal) {
-                    while (it != p.order.end() && !pf_can_evict(p, li, src_li, it->slot)) {
+                    while (it != p.order.end() && !pf_can_evict(p, li, src_li, mid_li, it->slot)) {
                         ++it;
                     }
                     s = it != p.order.end() ? it->slot : -1;
                 } else {
-                    while (ci < cand.size() && !pf_can_evict(p, li, src_li, cand[ci])) {
+                    while (ci < cand.size() && !pf_can_evict(p, li, src_li, mid_li, cand[ci])) {
                         ci++;
                     }
                     s = ci < cand.size() ? cand[ci] : -1;
@@ -3252,7 +3461,7 @@ struct llama_moe_stream::impl {
             return;
         }
         auto * c = (op_ctx *) userdata;
-        c->self->prefetch(c->li, c->src_li, dst->src[0]);
+        c->self->prefetch(c->li, c->src_li, c->ahead, dst->src[0], dst->src[2]);
     }
 
     // the padding rows of the ubatch of the current graph (llama_ubatch::pad), empty if none
@@ -3397,10 +3606,18 @@ struct llama_moe_stream::impl {
         out.exp_probs_b = t.exp_probs_b;
         out.norm        = t.ratio;
         out.k           = (int) std::min<int64_t>(pf_k, layers[t.next_li].n_expert);
+        out.adapter     = t.adapter.gate;
+        out.adapter_b   = t.adapter.bias;
+        // the layer after the next one: a batch of all the tokens, like the next one
+        if (t.next2_li >= 0 && nn == n && cpu_path(layers[t.next2_li].il, n) && layers[t.next2_li].streamed() && layers[t.next2_li].window) {
+            out.adapter2     = t.adapter2.gate;
+            out.adapter2_b   = t.adapter2.bias;
+            out.exp_probs2_b = pf_targets[t.next_li].exp_probs_b;
+        }
         return true;
     }
 
-    ggml_tensor * build_prefetch(ggml_context * ctx, ggml_tensor * ids, ggml_tensor * after, int il) const {
+    ggml_tensor * build_prefetch(ggml_context * ctx, ggml_tensor * ids, ggml_tensor * scores, ggml_tensor * after, int il, int ahead) const {
         if (pf_k <= 0 || il < 0 || il >= (int) layer_of_il.size() || layer_of_il[il] < 0) {
             return nullptr;
         }
@@ -3408,8 +3625,8 @@ struct llama_moe_stream::impl {
         if (pf_targets[li].next_li < 0) {
             return nullptr;
         }
-        ggml_tensor * args[] = { ids, after };
-        return ggml_custom_4d(ctx, GGML_TYPE_I32, 1, 1, 1, 1, args, 2, prefetch_op, 1, const_cast<op_ctx *>(&pf_op_ctxs[li]));
+        ggml_tensor * args[] = { ids, after, scores };
+        return ggml_custom_4d(ctx, GGML_TYPE_I32, 1, 1, 1, 1, args, scores ? 3 : 2, prefetch_op, 1, const_cast<op_ctx *>(ahead == 1 ? &pf_op_ctxs[li] : &pf_op_ctxs2[li]));
     }
 
     // expert e was selected cnt[e] times by the batch: its scores and its place in the eviction order
@@ -5602,9 +5819,9 @@ bool llama_moe_stream::prefetch_info(int il, int64_t n_tokens, llama_moe_stream_
 #endif
 }
 
-ggml_tensor * llama_moe_stream::build_prefetch(ggml_context * ctx, ggml_tensor * ids, ggml_tensor * after, int il) const {
+ggml_tensor * llama_moe_stream::build_prefetch(ggml_context * ctx, ggml_tensor * ids, ggml_tensor * scores, ggml_tensor * after, int il, int ahead) const {
 #ifdef __linux__
-    return pimpl->is_active ? pimpl->build_prefetch(ctx, ids, after, il) : nullptr;
+    return pimpl->is_active ? pimpl->build_prefetch(ctx, ids, scores, after, il, ahead) : nullptr;
 #else
     GGML_UNUSED(ctx);
     GGML_UNUSED(ids);
