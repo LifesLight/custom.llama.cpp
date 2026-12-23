@@ -69,10 +69,36 @@ llama_kv_cache_dsa_iswa::llama_kv_cache_dsa_iswa(
 
     LLAMA_LOG_INFO("%s: creating SWA KV cache, size = %u cells\n", __func__, size_swa);
 
+    const llama_memory_sparse_scope sparse_scope(false);
+
     kv_swa = std::make_unique<llama_kv_cache>(
             model, no_alloc, hparams, type_k, type_v,
             v_trans, offload, unified, size_swa, n_seq_max,
             hparams.n_swa, hparams.swa_type, nullptr, filter_swa, reuse, nullptr);
+}
+
+bool llama_kv_cache_dsa_iswa::is_sparse() const {
+    return kv_dsa->is_sparse();
+}
+
+uint32_t llama_kv_cache_dsa_iswa::get_cap() const {
+    return kv_dsa->get_cap();
+}
+
+bool llama_kv_cache_dsa_iswa::get_can_cap() const {
+    return kv_dsa->get_can_cap();
+}
+
+bool llama_kv_cache_dsa_iswa::set_cap(uint32_t n_cells) {
+    return kv_dsa->set_cap(n_cells);
+}
+
+uint32_t llama_kv_cache_dsa_iswa::get_cells_end() const {
+    return kv_dsa->get_cells_end();
+}
+
+void llama_kv_cache_dsa_iswa::get_cell_bytes(std::map<ggml_backend_buffer_type_t, size_t> & out) const {
+    kv_dsa->get_cell_bytes(out);
 }
 
 void llama_kv_cache_dsa_iswa::clear(bool data) {

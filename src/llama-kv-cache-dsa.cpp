@@ -63,6 +63,39 @@ llama_kv_cache_dsa::llama_kv_cache_dsa(
             n_swa, swa_type, nullptr, filter_lid, nullptr, nullptr, "", true);
 }
 
+bool llama_kv_cache_dsa::is_sparse() const {
+    return kv_mla->is_sparse();
+}
+
+uint32_t llama_kv_cache_dsa::get_cap() const {
+    return kv_mla->get_max_stream_cap();
+}
+
+bool llama_kv_cache_dsa::get_can_cap() const {
+    return kv_mla->get_can_cap() && kv_lid->get_can_cap();
+}
+
+bool llama_kv_cache_dsa::set_cap(uint32_t n_cells) {
+    const uint32_t cap = get_cap();
+    if (!kv_mla->set_cap(n_cells)) {
+        return false;
+    }
+    if (!kv_lid->set_cap(n_cells)) {
+        kv_mla->set_cap(cap);
+        return false;
+    }
+    return true;
+}
+
+uint32_t llama_kv_cache_dsa::get_cells_end() const {
+    return kv_mla->get_cells_end();
+}
+
+void llama_kv_cache_dsa::get_cell_bytes(std::map<ggml_backend_buffer_type_t, size_t> & out) const {
+    kv_mla->get_cell_bytes(out);
+    kv_lid->get_cell_bytes(out);
+}
+
 void llama_kv_cache_dsa::clear(bool data) {
     kv_mla->clear(data);
     kv_lid->clear(data);

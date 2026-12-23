@@ -45,6 +45,14 @@ public:
 
     bool get_can_shift() const override;
 
+    // LLAMA_KV_GROW: the cache of the full-attention layers grows, the small one of the SWA layers is always mapped
+    bool     is_sparse() const override;
+    uint32_t get_cap() const override;
+    bool     get_can_cap() const override;
+    bool     set_cap(uint32_t n_cells) override;
+    uint32_t get_cells_end() const override;
+    void     get_cell_bytes(std::map<ggml_backend_buffer_type_t, size_t> & out) const override;
+
     void clear(bool data) override;
 
     bool seq_rm  (llama_seq_id seq_id,                              llama_pos p0, llama_pos p1) override;
