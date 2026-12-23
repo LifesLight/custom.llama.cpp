@@ -4352,6 +4352,46 @@ private:
         return llama_dsv4_swa_rollback_window(ctx_tgt) == 0 && ctx_tgt_seq_rm_type == COMMON_CONTEXT_SEQ_RM_TYPE_RS;
     }
 
+    // a window cache that still holds the cells of the last pass (GLM-5.4) writes the checkpoints inside of the pass after it. a
+    // cut of the batch for each of them would be a pass of its own over the streamed experts
+    bool late_checkpoints() const {
+        return ctx_dft == nullptr && llama_memory_seq_state_end(llama_get_memory(ctx_tgt), 0, -1);
+    }
+
+    // the places where the other models cut the batch: the user messages, and 4 tokens before the end of the prompt
+    void create_late_checkpoints(server_slot & slot) {
+        if (params_base.n_ctx_checkpoints <= 0 || slot.task->type != SERVER_TASK_TYPE_COMPLETION || !late_checkpoints()) {
+            return;
+        }
+
+        auto * mem = llama_get_memory(ctx_tgt);
+        const auto  & msgs   = slot.task->params.message_spans;
+        const int32_t n_tail = slot.task->n_tokens() - 4;
+
+        std::vector<int32_t> cuts;
+        for (const auto & span : msgs.spans) {
+            if (span.role == COMMON_CHAT_ROLE_USER) {
+                cuts.push_back((int32_t) span.pos);
+            }
+        }
+        cuts.push_back(n_tail);
+
+        for (const int32_t n : cuts) {
+            const int64_t last = slot.prompt.checkpoints.empty() ? 0 : slot.prompt.checkpoints.back()->n_tokens;
+            const bool    want = n == n_tail || n == msgs.first_user_message_pos() || n == msgs.last_user_message_pos() ||
+                                 n > last + params_base.checkpoint_min_step;
+            if (!want || n <= last || n <= sys_ckpt_after() || n > slot.prompt.n_tokens() || slot.task->tokens[n] == LLAMA_TOKEN_NULL) {
+                continue;
+            }
+
+            const llama_pos pos = slot.prompt.tokens.pos_next(n);
+            if (llama_memory_seq_state_end(mem, slot.id, pos)) {
+                create_checkpoint(slot, slot.prompt.n_tokens() - n, llama_memory_seq_pos_min(mem, slot.id), pos - 1);
+                llama_memory_seq_state_end(mem, slot.id, -1);
+            }
+        }
+    }
+
     void create_free_checkpoint(server_slot & slot) {
         if (params_base.n_ctx_checkpoints <= 0 || (llama_dsv4_swa_rollback_window(ctx_tgt) == 0 && !rs_free_checkpoints())) {
             return;
@@ -7612,6 +7652,10 @@ private:
                             ctx_tgt_seq_rm_type == COMMON_CONTEXT_SEQ_RM_TYPE_FULL ||
                             ctx_tgt_seq_rm_type == COMMON_CONTEXT_SEQ_RM_TYPE_RS ||
                             n_swa > 0);
+                    if (do_checkpoint && late_checkpoints()) {
+                        create_late_checkpoints(slot); // of the passes before this one
+                        do_checkpoint = false;
+                    }
                     const bool dsv4_swa = llama_dsv4_swa_rollback_window(ctx_tgt) > 0;
 
                     // TODO: do the same for all models, then remove process_mtmd_chunk()
@@ -8316,6 +8360,8 @@ private:
                 if (slot.can_speculate()) {
                     common_speculative_begin(spec.get(), slot.id, slot.prompt.tokens.get_text_tokens());
                 }
+
+                create_late_checkpoints(slot);
 
                 // the end of the prompt, unless the checkpoint before its last tokens is there (a prompt that
                 // continues other than the reply resumes there, the few tokens run as a decode step)

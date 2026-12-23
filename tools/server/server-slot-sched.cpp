@@ -30,7 +30,13 @@ server_prompt_reuse server_prompt::get_reuse(int32_t n_prefix, bool has_new_toke
     // a state or a checkpoint is useful when its pos_min is below this threshold
     const auto pos_min_thold = std::max(0, n_swa > 0 ? pos_eval - n_swa + 2 : pos_eval);
 
-    if (pos_min < pos_min_thold) {
+    // the tokens of an M-RoPE image share one position, so the window of a state can start inside of an image. its pos_min is then
+    // the position after the image, maybe above the threshold, but the state can still be continued at its end
+    const auto can_continue = [&](int64_t n_end) {
+        return n_swa > 0 && n_end <= n_prefix && tokens.pos_next(n_end) != n_end;
+    };
+
+    if (pos_min < pos_min_thold || can_continue(tokens.size())) {
         return res;
     }
 
@@ -46,7 +52,7 @@ server_prompt_reuse server_prompt::get_reuse(int32_t n_prefix, bool has_new_toke
             if (cur.pos_max > res.pos_next) {
                 return false;
             }
-            return cur.pos_min < pos_min_thold || cur.pos_min == 0;
+            return cur.pos_min < pos_min_thold || cur.pos_min == 0 || can_continue(cur.n_tokens);
         }
     );
 
