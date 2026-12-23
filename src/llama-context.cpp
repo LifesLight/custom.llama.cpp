@@ -2146,6 +2146,28 @@ void llama_context::workspace_shrink() {
     }
 }
 
+void llama_context::prompt_workspace_release() {
+    if (sched_decode_workspace == 0 || sched_workspace_small || cparams.training) {
+        return;
+    }
+    synchronize();
+    prefill_end();
+    sched_workspace_small    = true;
+    sched_small_seqs         = 1;
+    sched_small_tokens       = 0;
+    sched_large_seqs         = 1;
+    sched_workspace_recreate = true;
+    sched_need_reserve       = true;
+    ubatch_query_cache_clear();
+    try {
+        sched_reserve();
+    } catch (const std::exception & e) {
+        sched_need_reserve       = true;
+        sched_workspace_recreate = true;
+        LLAMA_LOG_ERROR("workspace_switch: reservation failed: %s\n", e.what());
+    }
+}
+
 bool llama_context::device_room(ggml_backend_dev_t dev, size_t bytes) {
     ubatch_query_mem.reset();
     const auto fits = [&]() {
@@ -2158,24 +2180,7 @@ bool llama_context::device_room(ggml_backend_dev_t dev, size_t bytes) {
     }
     if (hot_ctx() && !cparams.training) {
         // the prompt workspace first. its tier is not in use (moe_hot_graph), so this reservation does not let it grow
-        if (sched_decode_workspace > 0 && !sched_workspace_small) {
-            synchronize();
-            prefill_end();
-            sched_workspace_small    = true;
-            sched_small_seqs         = 1;
-            sched_small_tokens       = 0;
-            sched_large_seqs         = 1;
-            sched_workspace_recreate = true;
-            sched_need_reserve       = true;
-            ubatch_query_cache_clear();
-            try {
-                sched_reserve();
-            } catch (const std::exception & e) {
-                sched_need_reserve       = true;
-                sched_workspace_recreate = true;
-                LLAMA_LOG_ERROR("workspace_switch: reservation failed: %s\n", e.what());
-            }
-        }
+        prompt_workspace_release();
         const size_t before = moe_hot_bytes();
         moe_hot_room({ { ggml_backend_dev_buffer_type(dev), (int64_t) bytes } });
         if (fits()) {
@@ -9626,17 +9631,26 @@ size_t llama_context::state_seq_read_data(llama_io_read_i & io, llama_seq_id seq
         // a sparse KV cache maps the cells it restores: the GPU tier gives back its memory first (a prompt follows), a
         // shrinkable one the share of the state that the cells of each device hold
         if ((kv_grow_step > 0 || kv_lead) && !(flags & LLAMA_STATE_SEQ_FLAGS_PARTIAL_ONLY)) {
+            std::map<ggml_backend_buffer_type_t, size_t> cell_bytes;
+            memory->get_cell_bytes(cell_bytes);
+            size_t total = 0;
+            for (const auto & [buft, n] : cell_bytes) {
+                total += n;
+            }
+            std::map<ggml_backend_buffer_type_t, int64_t> kv;
+            for (const auto & [buft, n] : cell_bytes) {
+                kv[buft] = total > 0 ? (int64_t) ((double) n_state*n/total) : 0;
+            }
+            // the prompt workspace may still hold the memory for them (a prompt that was cancelled)
+            const bool fits = std::all_of(kv.begin(), kv.end(), [](const auto & it) {
+                size_t dev_free = 0, dev_total = 0;
+                ggml_backend_dev_memory(ggml_backend_buft_get_device(it.first), &dev_free, &dev_total);
+                return it.second == 0 || it.second + 32*1024*1024 <= (int64_t) dev_free;
+            });
+            if (!fits) {
+                prompt_workspace_release();
+            }
             if (hot_ctx() && n_state > 0) {
-                std::map<ggml_backend_buffer_type_t, size_t> cell_bytes;
-                memory->get_cell_bytes(cell_bytes);
-                size_t total = 0;
-                for (const auto & [buft, n] : cell_bytes) {
-                    total += n;
-                }
-                std::map<ggml_backend_buffer_type_t, int64_t> kv;
-                for (const auto & [buft, n] : cell_bytes) {
-                    kv[buft] = total > 0 ? (int64_t) ((double) n_state*n/total) : 0;
-                }
                 moe_hot_room(kv);
             } else if (kv_grow_step > 0) {
                 moe_hot_release();

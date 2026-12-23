@@ -68,6 +68,7 @@ struct llama_context {
     // free the GPU expert tier, rebuilt by the next small batch
     void moe_hot_release();
     void workspace_shrink();
+    void prompt_workspace_release();
     bool device_room(ggml_backend_dev_t dev, size_t bytes);
     // the decode workspace drops the tokens it grew to for short batches (llama_short_workspace_release)
     void short_workspace_release();
