@@ -136,6 +136,7 @@ struct llama_moe_hot::impl {
 
     std::deque<device> devices; // stable addresses, for the threads
     std::vector<layer> layers;  // [il]
+    std::vector<uint32_t> reuse; // llama_model::layer_reuse
 
     size_t n_cached = 0;
 
@@ -168,6 +169,12 @@ struct llama_moe_hot::impl {
     std::atomic<size_t> upload_bytes { 0 }, download_bytes { 0 }, file_bytes { 0 };
     std::atomic<size_t> seed_upload_bytes { 0 }; // part of upload_bytes
     double   tick_ms = 0.0;
+
+    // the layer of a pass: a looped model computes some layers twice, the second time with an il after the last layer
+    int layer_of(int il) const {
+        const int k = il - (int) layers.size();
+        return k >= 0 && k < (int) reuse.size() ? (int) reuse[k] : il;
+    }
 
     // the layout of a set of expert tensors: the role (the name without the block prefix), type, shape and stride
     static std::string layout(const std::vector<const ggml_tensor *> & refs) {
@@ -213,7 +220,8 @@ struct llama_moe_hot::impl {
 
     impl(const llama_model & model, const std::vector<ggml_backend_t> & backends, llama_moe_stream & stream,
             const llama_moe_hot_params & params) :
-        stream(stream), layers(model.layers.size()), update_interval(params.update_interval), update_bytes(params.update_bytes),
+        stream(stream), layers(model.layers.size() - model.layer_reuse.size()), reuse(model.layer_reuse),
+        update_interval(params.update_interval), update_bytes(params.update_bytes),
         inflight_cap(params.inflight_bytes), verify(params.verify), spill(params.spill), whole_layers(params.layers) {
         t_seed_start = ggml_time_us();
         shrinkable   = params.shrinkable;
@@ -1444,6 +1452,7 @@ ggml_backend_t llama_moe_hot::backend(int device) const {
 }
 
 ggml_backend_t llama_moe_hot::home_backend(int il) const {
+    il = pimpl->layer_of(il);
     if (il < 0 || il >= (int) pimpl->layers.size()) {
         return nullptr;
     }
@@ -1452,6 +1461,7 @@ ggml_backend_t llama_moe_hot::home_backend(int il) const {
 }
 
 bool llama_moe_hot::has_layer(int il, int device) const {
+    il = pimpl->layer_of(il);
     if (il < 0 || il >= (int) pimpl->layers.size()) {
         return false;
     }
@@ -1480,10 +1490,12 @@ ggml_tensor * llama_moe_hot::bank(const ggml_tensor * w, int device) const {
 }
 
 bool llama_moe_hot::complete(int il) const {
+    il = pimpl->layer_of(il);
     return il >= 0 && il < (int) pimpl->layers.size() && pimpl->layers[il].full;
 }
 
 int llama_moe_hot::n_held(int il, int device) const {
+    il = pimpl->layer_of(il);
     if (il < 0 || il >= (int) pimpl->layers.size() || pimpl->layers[il].n_owned.empty()) {
         return 0;
     }
@@ -1492,7 +1504,7 @@ int llama_moe_hot::n_held(int il, int device) const {
 
 ggml_tensor * llama_moe_hot::build_ids(ggml_context * ctx, ggml_tensor * selected, int il, int device) const {
     GGML_ASSERT(ggml_is_contiguous(selected));
-    ggml_tensor * map = pimpl->layers.at(il).map.at(device);
+    ggml_tensor * map = pimpl->layers.at(pimpl->layer_of(il)).map.at(device);
     GGML_ASSERT(map != nullptr);
     // the rows of the map: [1, n_expert] -> [1, k*n]
     ggml_tensor * ids = ggml_get_rows(ctx, map, ggml_reshape_1d(ctx, selected, ggml_nelements(selected)));

@@ -779,11 +779,7 @@ llama_context::llama_context(
         }
 
         // the GPU expert tier of the MoE stream (LLAMA_MOE_HOT=1), in the VRAM that decode workspace switching frees
-        bool hot_requested = moe_stream && cparams.ctx_type == LLAMA_CONTEXT_TYPE_DEFAULT && llama_env_uint("LLAMA_MOE_HOT", 0, 0, 1) != 0;
-        if (hot_requested && !model.layer_reuse.empty()) {
-            LLAMA_LOG_WARN("moe_hot: disabled: a model with looped layers is not supported\n");
-            hot_requested = false;
-        }
+        const bool hot_requested = moe_stream && cparams.ctx_type == LLAMA_CONTEXT_TYPE_DEFAULT && llama_env_uint("LLAMA_MOE_HOT", 0, 0, 1) != 0;
         {
             uint64_t value = llama_env_uint("LLAMA_DECODE_WORKSPACE", hot_requested ? 32 : 0, 0, UINT32_MAX);
             // a small ubatch holds the rollback tail of a sequence (n_rs_seq + 1 tokens) and more (split_equal)
