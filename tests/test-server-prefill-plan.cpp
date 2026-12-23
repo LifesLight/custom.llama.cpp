@@ -1395,6 +1395,60 @@ static void test_priced_optimal() {
 }
 
 // the tier is trusted only until the first pass of the prompts in the prompt workspace (notes/planner-v2.md), the owner's logs
+// three prompts of a recurrent model at the prices of GLM: the search ends without running out of its budget, so the plan
+// costs the same in whatever slots the prompts are, and never more than the greedy passes
+static void test_search_ends() {
+    std::printf("Running search tests (three prompts in every order of the slots)...\n");
+    std::mt19937 rng(20261223);
+    auto oracle = [](int32_t k, int32_t cells_end, bool /*media*/, const std::vector<int32_t> & layout, int32_t /*n_rows*/) -> server_prefill_cap {
+        int64_t cells = (int64_t) k * ((cells_end + 4095) / 4096);
+        for (int32_t c : layout) {
+            cells += c > 0 ? (c + 4095) / 4096 : 0;
+        }
+        const int32_t ub = std::max<int32_t>(1024, 8192 - 256*(int32_t) (cells / 6));
+        const int32_t eu = std::max(k, ub / k * k);
+        return { eu, eu };
+    };
+    server_prefill_pass_cost stream;
+    server_prefill_pass_cost dec;
+    stream.knots    = {{ 512, 21590000 }, { 1024, 22410000 }, { 2048, 23920000 }, { 4096, 28940000 }, { 8192, 39090000 }};
+    stream.fixed_us = 19900000;
+    stream.row_us   = 1470.0;
+    dec.knots       = {{ 1, 390000 }, { 8, 1120000 }, { 32, 4530000 }, { 128, 10150000 }, { 512, 16940000 }, { 1024, 32870000 }};
+    dec.fixed_us    = 370000;
+    dec.row_us      = 17680.0;
+    int n_better = 0;
+    for (int c = 0; c < 20; ++c) {
+        std::vector<server_prefill_slot_desc> prompts;
+        for (int i = 0; i < 3; ++i) {
+            const int32_t cached = rng() % 2 ? (int32_t) (rng() % 20000) : 0;
+            const int32_t n_new  = rng() % 2 ? 30 + (int32_t) (rng() % 1000) : 1000 + (int32_t) (rng() % 9000);
+            prompts.push_back(make_slot(i, cached + n_new, cached));
+        }
+        std::vector<int> order = { 0, 1, 2 };
+        int64_t est = -1;
+        do {
+            server_prefill_plan_input in;
+            in.n_batch_max = 8192;
+            in.costs       = priced(stream, dec, dec, 640, 640);
+            in.costs.reserve_us = 450000;
+            in.costs.gap_us     = 260000;
+            in.with_greedy = true;
+            for (int i = 0; i < 3; ++i) {
+                in.slots.push_back(prompts[order[i]]);
+                in.slots.back().slot_idx = i;
+            }
+            const auto plan = server_prefill_plan_solve(in, oracle);
+            verify_plan_invariants(in, plan, oracle);
+            CHECK_COND(!(plan.greedy_cost < plan.cost));
+            CHECK_COND(est < 0 || plan.cost.est_us == est);
+            est = plan.cost.est_us;
+            n_better += plan.cost.est_us < plan.greedy_cost.est_us;
+        } while (std::next_permutation(order.begin(), order.end()));
+    }
+    std::printf("  [PASS] 20 cases cost the same in every order (%d of 120 plans are cheaper than the greedy passes)\n", n_better);
+}
+
 static void test_tier_rule() {
     std::printf("Running tier rule tests (the owner's GLM and DS logs)...\n");
     auto oracle = [](int32_t k, int32_t /*cells_end*/, bool /*media*/, const std::vector<int32_t> & /*layout*/, int32_t /*n_rows*/) -> server_prefill_cap {
@@ -2210,6 +2264,7 @@ int main() {
     test_glm5_planner_features();
     test_fit();
     test_priced_optimal();
+    test_search_ends();
     test_tier_rule();
     test_kv_layout();
     test_server_loop_fuzz();

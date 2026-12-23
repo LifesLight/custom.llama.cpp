@@ -22,6 +22,14 @@ namespace {
 static const int64_t SEARCH_STATES = 3000;
 static const int64_t SOLVE_STATES  = 20000;
 static const int64_t SOLVE_TRIES   = 150000;
+static const int64_t SEARCH_TRIES  = 6000; // of a phase search: the strategies solved last get their share
+// a phase search takes the states by their cost + this x the bound of the rest: above 1 it reaches ends early, which cut
+// the states whose cost + bound is no better (a search that ends without running out is exact at any weight)
+static const double  BOUND_WEIGHT  = 1.5;
+// a phase search completes every so many states it expands with the greedy passes: a better plan found early cuts more
+static const int64_t GREEDY_EVERY  = 24;
+// the most steps of a table of the least times by rows (rows_cover)
+static const int64_t COVER_STEPS   = 2048;
 
 static size_t hash_ints(size_t h, int64_t v) {
     return h ^ ((size_t) v + 0x9e3779b97f4a7c15ull + (h << 6) + (h >> 2));
@@ -523,6 +531,40 @@ struct pass_res {
     int32_t ub = 0;
 };
 
+// the least time of passes that compute rows [0 .. n] in all, by n / step: least(rows) is at most the time of any pass of
+// that many rows or more, rows_max the most rows of a pass. every plan computes at least its tokens as rows, so it takes
+// at least that time (the lower bound of the search)
+struct rows_cover {
+    int64_t step = 16;
+    std::vector<int64_t> us;
+
+    template <typename F>
+    void init(int64_t n, int64_t rows_max, const F & least) {
+        // (long prompts: larger steps, at most COVER_STEPS of them)
+        while (n / step > COVER_STEPS) {
+            step *= 2;
+        }
+        us.assign(n / step + 1, 0);
+        const int64_t n_max = std::min<int64_t>(us.size() - 1, (rows_max + step - 1) / step);
+        // a pass that covers i steps has more than (i - 1) x step rows
+        std::vector<int64_t> pass(n_max + 1, 0);
+        for (int64_t i = 1; i <= n_max; ++i) {
+            pass[i] = least((i - 1)*step + 1);
+        }
+        for (int64_t k = 1; k < (int64_t) us.size(); ++k) {
+            int64_t best = std::numeric_limits<int64_t>::max();
+            for (int64_t i = 1; i <= std::min(k, n_max); ++i) {
+                best = std::min(best, us[k - i] + pass[i]);
+            }
+            us[k] = best;
+        }
+    }
+
+    int64_t at(int64_t rows) const {
+        return us[rows / step];
+    }
+};
+
 static server_prefill_plan solve_phase_search(
         const std::vector<slot_work_view> & views,
         const std::vector<int32_t>        & start_w,
@@ -825,6 +867,7 @@ static server_prefill_plan solve_phase_search(
     // Precompute per-slot decoder lower bounds (zero allocation inside lower_bound).
     std::vector<int32_t> slot_dec_dl(K, 0);
     std::vector<int64_t> slot_dec_lb_max(K, 0);
+    int32_t max_dec_ub = std::max(K, oracle.costs.tier_rows); // the most rows of a decoder chunk (eval_decoder_flush_cost)
     if (any_ced) {
         for (int i = 0; i < K; ++i) {
             if (views[i].dsv4_ced && phase_end[i] == views[i].work_len()) {
@@ -837,12 +880,38 @@ static server_prefill_plan solve_phase_search(
                     int32_t du_per_s = 1;
                     const int32_t c_end = views[i].cells_at(phase_end[i]);
                     for (int k = 1; k <= K; ++k) {
-                        du_per_s = std::max(du_per_s, oracle.query(k, c_end, false, {}).dec_ub / k);
+                        const int32_t dec_ub = oracle.query(k, c_end, false, {}).dec_ub;
+                        du_per_s   = std::max(du_per_s, dec_ub / k);
+                        max_dec_ub = std::max(max_dec_ub, dec_ub);
                     }
                     slot_dec_lb_max[i] = (dl + du_per_s - 1) / du_per_s;
                 }
             }
         }
+    }
+
+    // the least time of the tokens left: of the prompt passes, each with its gap, and of the decoder chunks
+    rows_cover enc_cover;
+    rows_cover dec_cover;
+    if (oracle.costs.priced) {
+        const auto & cs = oracle.costs;
+        const int32_t small_rows = std::max(cs.tier_rows, cs.cpu_rows);
+        // of a pass of that many rows or more: no curve falls
+        const auto least = [&](int64_t rows) {
+            int64_t us = cs.price[SERVER_PREFILL_PASS_STREAM].at(rows);
+            if (rows <= small_rows) {
+                us = std::min({ us, cs.price[SERVER_PREFILL_PASS_DEC].at(rows), cs.price_no_tier.at(rows) });
+            }
+            return us;
+        };
+        int64_t n_enc = 0;
+        int64_t n_dec = 0;
+        for (int i = 0; i < K; ++i) {
+            n_enc += std::max<int32_t>(0, phase_end[i] - start_w[i]);
+            n_dec += slot_dec_dl[i];
+        }
+        enc_cover.init(n_enc, std::max(max_enc_ub_any, small_rows), [&](int64_t rows) { return least(rows) + cs.gap_us; });
+        dec_cover.init(n_dec, max_dec_ub, [&](int64_t rows) { return (int64_t) (cs.dec_factor * (double) least(rows)); });
     }
 
     // Admissible lower bound on the cost from the state (d, ws_used): each part of it at most what any plan from there
@@ -964,6 +1033,9 @@ static server_prefill_plan solve_phase_search(
         }
         // every plan from here runs at least enc_lb passes, each with its gap
         lb.est_us += enc_lb*cs.gap_us;
+        if (cs.priced) {
+            lb.est_us = std::max(lb.est_us, enc_cover.at(rem_sum) + dec_cover.at(dec_real_lb));
+        }
         return lb;
     };
 
@@ -1187,6 +1259,7 @@ static server_prefill_plan solve_phase_search(
         int32_t             parent = -1;
         int32_t             enc_ub = 0;
         pass_price          price;
+        server_prefill_cost f; // g + the lower bound of the rest
     };
     std::vector<search_node> nodes;
     std::unordered_map<search_state, int32_t, search_state_hash> node_of;
@@ -1197,6 +1270,11 @@ static server_prefill_plan solve_phase_search(
     };
     using multi_pq_item = std::pair<server_prefill_cost, int32_t>;
     std::priority_queue<multi_pq_item, std::vector<multi_pq_item>, decltype(pq_cmp)> pq(pq_cmp);
+    const auto push = [&](int32_t id) {
+        server_prefill_cost order = nodes[id].f;
+        order.est_us = nodes[id].g.est_us + (int64_t) (BOUND_WEIGHT * (double) (nodes[id].f.est_us - nodes[id].g.est_us));
+        pq.push({ order, id });
+    };
 
     // a pass from the state of node from to nst at cost ng: a new state, or a better way to one seen
     auto relax = [&](int32_t from, search_state && nst, const server_prefill_cost & ng, const server_prefill_cost & nf, int32_t enc_ub,
@@ -1209,28 +1287,25 @@ static server_prefill_plan solve_phase_search(
                 n.parent = from;
                 n.enc_ub = enc_ub;
                 n.price  = price;
-                pq.push({ nf, it_n->second });
+                n.f      = nf;
+                push(it_n->second);
             }
             return;
         }
         const int32_t id = (int32_t) nodes.size();
         node_of.emplace(nst, id);
-        nodes.push_back({ std::move(nst), ng, from, enc_ub, price });
-        pq.push({ nf, id });
+        nodes.push_back({ std::move(nst), ng, from, enc_ub, price, nf });
+        push(id);
     };
 
-    nodes.push_back({ init_st, {}, -1, 0, {} });
+    nodes.push_back({ init_st, {}, -1, 0, {}, lower_bound(start_w, ws_before) });
     node_of.emplace(init_st, 0);
-    {
-        const server_prefill_cost f0 = lower_bound(start_w, ws_before);
-        if (!have_ub || f0 < best_end_cost) {
-            pq.push({ f0, 0 });
-        }
-    }
+    push(0);
 
     // the search is bounded (the server plans again before every pass, its main loop waits): by the states it sees,
-    // SEARCH_STATES and what is left of SOLVE_STATES of the solve, and by the passes the solve tries, SOLVE_TRIES. cut
-    // short, the plan is the best first pass the search made and then the greedy passes (see below)
+    // SEARCH_STATES and what is left of SOLVE_STATES of the solve, and by the passes it tries, SEARCH_TRIES and SOLVE_TRIES.
+    // cut short, the plan is the best one found, at least the best first pass the search made and then the greedy passes
+    const int64_t max_tries = std::min<int64_t>(SOLVE_TRIES, oracle.n_tries + SEARCH_TRIES);
     const size_t max_states = (size_t) std::max<int64_t>(1, std::min<int64_t>(SEARCH_STATES, SOLVE_STATES - oracle.n_states));
 
     auto generate_subsets = [&](const std::vector<int32_t> & d, int32_t S_all) {
@@ -1339,18 +1414,30 @@ static server_prefill_plan solve_phase_search(
 
     int32_t best_end_id = -1;
     bool    cut         = false; // the search ran out of its budget
+    // the best plan so far, when that is the passes to a state (tail_id) and the greedy passes from there (tail)
+    int32_t             tail_id = -1;
+    server_prefill_plan tail;
+    const auto complete = [&](int32_t id) {
+        server_prefill_plan gp = build_greedy_plan(nodes[id].st, nodes[id].g);
+        if (!have_ub || gp.cost < best_end_cost) {
+            have_ub       = true;
+            best_end_cost = gp.cost;
+            tail_id       = id;
+            tail          = std::move(gp);
+        }
+    };
+    int64_t n_expanded = 0;
     while (!pq.empty()) {
-        if (nodes.size() >= max_states || oracle.n_tries >= SOLVE_TRIES) {
+        if (nodes.size() >= max_states || oracle.n_tries >= max_tries) {
             cut = true;
             break;
         }
-        const server_prefill_cost f_val = pq.top().first;
         const int32_t cur_id = pq.top().second;
         pq.pop();
         const search_state st = nodes[cur_id].st;
         const server_prefill_cost cur_g = nodes[cur_id].g;
-        if (have_ub && !(f_val < best_end_cost)) {
-            break;
+        if (have_ub && !(nodes[cur_id].f < best_end_cost)) {
+            continue;
         }
         if (is_phase_done(st.done)) {
             if (!have_ub || cur_g < best_end_cost) {
@@ -1358,8 +1445,13 @@ static server_prefill_plan solve_phase_search(
                 have_ub = true;
                 best_end_cost = cur_g;
                 best_end_id = cur_id;
+                tail_id = -1;
+                tail    = {};
             }
             continue;
+        }
+        if (++n_expanded % GREEDY_EVERY == 0) {
+            complete(cur_id);
         }
 
         std::vector<int> rem_ids;
@@ -1675,21 +1767,15 @@ static server_prefill_plan solve_phase_search(
 
     // cut short: each first pass the search made, then the greedy passes (the plan from the next state, solved again,
     // costs no more than the greedy passes from there: the passes run cost no more than the first plan)
-    int32_t             tail_id = -1;
-    server_prefill_plan tail;
     if (cut) {
         for (int32_t id = 1; id < (int32_t) nodes.size(); ++id) {
-            if (nodes[id].parent != 0) {
-                continue;
-            }
-            server_prefill_plan gp = build_greedy_plan(nodes[id].st, nodes[id].g);
-            if (!have_ub || gp.cost < best_end_cost) {
-                have_ub       = true;
-                best_end_cost = gp.cost;
-                tail_id       = id;
-                tail          = std::move(gp);
+            if (nodes[id].parent == 0) {
+                complete(id);
             }
         }
+    }
+    if (tail_id >= 0) {
+        complete(tail_id); // a cheaper way to that state may have been found since
     }
     if (tail_id < 0 && !found_astar) {
         return greedy_plan;
