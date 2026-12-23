@@ -2063,7 +2063,7 @@ static void test_disk_cache(testing & t) {
 // server_slot_sched
 //
 
-static void test_server_slot_sched(testing & t) {
+static void test_server_slot_sched_swa(testing & t) {
     auto make_tokens_vec = [](size_t shared, size_t total, llama_token diverge_base) {
         llama_tokens toks(total);
         for (size_t i = 0; i < total; i++) {
@@ -2307,7 +2307,7 @@ int main(int argc, char ** argv) {
     t.test("json_helpers",                    test_json_helpers);
     t.test("lora_helpers",                    test_lora_helpers);
     t.test("server_prompt_reuse",             test_server_prompt_reuse);
-    t.test("server_slot_sched",               test_server_slot_sched);
+    t.test("server_slot_sched_swa",           test_server_slot_sched_swa);
     t.test("server_pipe",                     test_server_pipe);
     t.test("server_response_terminate",       test_server_response_terminate);
     t.test("decision_escape",                 test_decision_escape);

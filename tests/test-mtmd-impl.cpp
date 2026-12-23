@@ -126,6 +126,8 @@ MAKE_TEST(test_video_image_token_limits) {
     t.assert_equal("low video max", 128, low_max.preprocess(large).entries[0].nx());
     t.assert_equal("low video max clamps min", 128, low_max.preprocess(small).entries[0].nx());
     t.assert_equal("image min unchanged by low video max", 256, image.preprocess(small).entries[0].nx());
+}
+
 MAKE_TEST(test_pixtral_resize_opencv) {
     mtmd_model model = {};
     auto & hp = model.hparams;
