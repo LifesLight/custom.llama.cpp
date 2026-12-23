@@ -269,10 +269,10 @@ class Glm4VVisionModel(Qwen3VLVisionModel):
         yield from super().modify_tensors(data_torch, name, bid)
 
 
-@ModelBase.register("Glm5NextForConditionalGeneration")
-@ModelBase.example("zai-org/GLM-5.3-Flash")
+@ModelBase.register("Glm5NextForConditionalGeneration", "GlmLoopForConditionalGeneration")
+@ModelBase.example("zai-org/GLM-5.3-Flash", "zai-org/GLM-5.4")
 class Glm5NextVisionModel(Glm4VVisionModel):
-    # GLM-5.3-Flash vision tower. glm4v layout with per-head qk-norm, no post-conv norm and no learned position embeddings.
+    # GLM-5.3-Flash and GLM-5.4 vision tower. glm4v layout with per-head qk-norm, no post-conv norm and no learned position embeddings.
     # Images are placed on a ceil aligned canvas with padding.
 
     projector_type = gguf.VisionProjectorType.GLM5V

@@ -524,6 +524,11 @@ public:
     ggml_tensor * get_k_idxs_mla() const { return self_k_idxs_mla; }
     ggml_tensor * get_k_idxs_lid() const { return self_k_idxs_lid; }
 
+    // Both masks index the same cells. Reuse the indexer mask when the types match.
+    ggml_tensor * get_mask_mla() const {
+        return self_attn_mask_lid.raw->type == self_attn_mask_mla.raw->type ? self_attn_mask_lid.raw : self_attn_mask_mla.raw;
+    }
+
     ggml_tensor * self_k_idxs_mla = nullptr; // I64 [n_batch]
     ggml_tensor * self_k_idxs_lid = nullptr; // I64 [n_batch]
 
@@ -1553,6 +1558,13 @@ struct llm_graph_context {
 
     // kq_mask with only the cells named by top_k left visible, for sparse attention
     ggml_tensor * build_top_k_mask(
+            ggml_tensor * kq_mask, // [n_kv, n_tokens/n_stream, 1, n_stream]
+            ggml_tensor * top_k,   // [n_top, n_tokens]
+                    int   il) const;
+
+    // a single query: replaces k by its rows named by top_k. several: k stays. returns the mask for k
+    ggml_tensor * build_attn_select_k(
+            ggml_tensor *& k,      // [n_embd_k, n_head, n_kv, n_stream]
             ggml_tensor * kq_mask, // [n_kv, n_tokens/n_stream, 1, n_stream]
             ggml_tensor * top_k,   // [n_top, n_tokens]
                     int   il) const;

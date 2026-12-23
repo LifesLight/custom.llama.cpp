@@ -4094,6 +4094,9 @@ ggml_tensor * llm_graph_context::build_attn_mha(
 #else
             // It's preferable to do the calculation as a matrix-matrix multiplication with n_tokens in dimension 1.
             // The permutations are noops and only change how the tensor data is interpreted.
+            if (cur->ne[3] > 1) { // the tokens of all streams in one dimension
+                cur = ggml_reshape_3d(ctx0, cur, cur->ne[0], cur->ne[1], cur->ne[2]*cur->ne[3]);
+            }
             cur = ggml_permute(ctx0, cur, 0, 2, 1, 3);
             cur = build_lora_mm(v_mla, cur);
             cb(cur, "fattn_mla", il);
@@ -4533,6 +4536,44 @@ ggml_tensor * llm_graph_context::build_top_k_mask(
     return ggml_add(ctx0, kq_mask_top_k, kq_mask);
 }
 
+ggml_tensor * llm_graph_context::build_attn_select_k(
+        ggml_tensor *& k,
+        ggml_tensor *  kq_mask,
+        ggml_tensor *  top_k,
+                int    il) const {
+    const size_t row = k->nb[2];
+
+    // the queries of a batch select different rows
+    if (n_tokens != 1 || k->ne[3] != 1 || top_k->ne[0] >= k->ne[2] ||
+            row % sizeof(float) != 0 || row != ggml_row_size(k->type, k->ne[0]*k->ne[1])) {
+        return build_top_k_mask(kq_mask, top_k, il);
+    }
+
+    const int64_t n_sel = top_k->ne[0];
+
+    // ggml_top_k returns the rows in no fixed order: sort them so that the sums of the attention are deterministic
+    GGML_ASSERT(k->ne[2] <= (INT64_C(1) << 24)); // row ids are exact in F32
+    ggml_tensor * rows = ggml_reshape_1d(ctx0, top_k, n_sel);
+    ggml_tensor * ord  = ggml_argsort(ctx0, ggml_cast(ctx0, rows, GGML_TYPE_F32), GGML_SORT_ORDER_ASC);
+    rows = ggml_reshape_1d(ctx0, ggml_get_rows(ctx0, ggml_reshape_2d(ctx0, rows, 1, n_sel), ord), n_sel);
+
+    // copy the bytes of the rows, whatever their type: as F32 columns
+    const auto view_as = [&](ggml_tensor * t, ggml_type type, int64_t ne0, int64_t ne1) {
+        ggml_tensor * r = ggml_new_tensor_2d(ctx0, type, ne0, ne1);
+        GGML_ASSERT(r->nb[1] == row);
+        r->view_src  = t->view_src ? t->view_src : t;
+        r->view_offs = t->view_src ? t->view_offs : 0;
+        r->op        = GGML_OP_VIEW;
+        r->src[0]    = t;
+        return r;
+    };
+    ggml_tensor * sel = ggml_get_rows(ctx0, view_as(k, GGML_TYPE_F32, row/sizeof(float), k->ne[2]), rows);
+    k = ggml_reshape_3d(ctx0, view_as(sel, k->type, k->ne[0]*k->ne[1], n_sel), k->ne[0], k->ne[1], n_sel);
+
+    ggml_tensor * mask = ggml_get_rows(ctx0, ggml_reshape_2d(ctx0, kq_mask, 1, kq_mask->ne[0]), rows);
+    return ggml_cast(ctx0, ggml_reshape_1d(ctx0, mask, n_sel), kq_mask->type);
+}
+
 ggml_tensor * llm_graph_context::build_attn(
         llm_graph_input_attn_k_dsa * inp,
         ggml_tensor * wo,
@@ -4569,17 +4610,13 @@ ggml_tensor * llm_graph_context::build_attn(
         ggml_build_forward_expand(gf, mctx_cur->cpy_k(ctx0, k_cur, k_idxs, il));
     }
 
-    // top_k indexes the cells, and the indexer mask of the same type is built the same way
-    // let's use it, so when no other layer reads the MLA mask is not allocated
-    ggml_tensor * kq_mask = inp->self_attn_mask_mla.raw;
-    if (inp->self_attn_mask_lid.raw->type == kq_mask->type) {
-        kq_mask = inp->self_attn_mask_lid.raw;
-    }
-
-    ggml_tensor * kq_mask_top_k = build_top_k_mask(kq_mask, top_k, il);
-
     ggml_tensor * q = q_cur;
     ggml_tensor * k = mctx_cur->get_k(ctx0, il);
+
+    // top_k indexes the cells, when no other layer reads the MLA mask it is not allocated
+    // the attention converts a K that is not F16: pass it the selected rows only
+    ggml_tensor * kq_mask_top_k = k->type == GGML_TYPE_F16 ?
+        build_top_k_mask(inp->get_mask_mla(), top_k, il) : build_attn_select_k(k, inp->get_mask_mla(), top_k, il);
 
     // MLA: V is a view of the first n_embd_v elements of K
     const int64_t n_embd_v = v_cur ? v_cur->ne[0] : v_mla->ne[0];
