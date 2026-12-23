@@ -3684,7 +3684,7 @@ struct llama_moe_stream::impl {
         }
         graph_cached = true;
         if (hot_observer) {
-            hot_observer->record_routes(l.il, ids, n_pad, true);
+            hot_observer->record_routes(l.il, ids, n_pad);
         }
         auto id_at = [&](int64_t i0, int64_t i1) {
             return *(const int32_t *) ((const char *) ids->data + i0*ids->nb[0] + i1*ids->nb[1]);

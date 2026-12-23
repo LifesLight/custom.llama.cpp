@@ -118,8 +118,8 @@ struct llama_moe_hot::impl {
         bool                 full = false; // all the experts are in the tier
         bool                 was_full = false; // complete before a shrink took experts: regrow completes it first
 
-        // the slots of the device for its experts (-1 for the others) on the device, for the complete layers:
-        // [1, n_expert] I32, nullptr without a group. written from the compute stream when they change
+        // the slots of the device for its experts (-1 for the others) on the device: [1, n_expert] I32, nullptr
+        // without a group. written from the compute stream when they change
         std::vector<ggml_tensor *>        map;       // [n_devices]
         std::vector<uint8_t>              map_dirty; // [n_devices]
         std::vector<std::vector<int32_t>> map_host;  // [n_devices]
@@ -128,17 +128,10 @@ struct llama_moe_hot::impl {
         uint32_t generation = 0;
     };
 
-    struct op_ctx {
-        impl * self;
-        int    il;
-        int    device;
-    };
-
     llama_moe_stream & stream;
 
-    std::deque<device>               devices; // stable addresses, for the threads
-    std::vector<layer>               layers;  // [il]
-    std::vector<std::vector<op_ctx>> ops;     // [il][device]
+    std::deque<device> devices; // stable addresses, for the threads
+    std::vector<layer> layers;  // [il]
 
     size_t n_cached = 0;
 
@@ -549,14 +542,6 @@ struct llama_moe_hot::impl {
         n_seed = plan.size();
         n_warming += n_seed;
 
-        ops.resize(layers.size());
-        for (size_t il = 0; il < layers.size(); ++il) {
-            ops[il].resize(n_dev);
-            for (size_t id = 0; id < n_dev; ++id) {
-                ops[il][id] = { this, (int) il, (int) id };
-            }
-        }
-
         for (const auto & d : devices) {
             int32_t n_slots = 0;
             for (const auto & [key, g] : d.groups) {
@@ -737,6 +722,7 @@ struct llama_moe_hot::impl {
             d.used = committed(d);
         }
         if (any) {
+            write_maps();
             stream.hot_changed();
         }
         return freed;
@@ -998,30 +984,7 @@ struct llama_moe_hot::impl {
     // between batches
     //
 
-    // the bank slots on a device of the selected experts
-    static void map_op(ggml_tensor * dst, int ith, int nth, void * user_data) {
-        GGML_UNUSED(nth);
-        if (ith != 0) {
-            return;
-        }
-        const auto & c = *static_cast<const op_ctx *>(user_data);
-        auto & d = c.self->devices[c.device];
-        const auto & l = c.self->layers[c.il];
-
-        const ggml_tensor * selected = dst->src[0];
-        int32_t * out = static_cast<int32_t *>(dst->data);
-        for (int64_t i1 = 0; i1 < selected->ne[1]; ++i1) {
-            for (int64_t i0 = 0; i0 < selected->ne[0]; ++i0) {
-                const int32_t e = *(const int32_t *) ((const char *) selected->data + i0*selected->nb[0] + i1*selected->nb[1]);
-                GGML_ASSERT(e >= 0 && e < (int32_t) l.owner.size());
-                const bool hit = l.owner[e] == c.device;
-                out[i1*selected->ne[0] + i0] = hit ? l.slot[e] : -1;
-                d.hits += hit;
-            }
-        }
-    }
-
-    void record(int il, const ggml_tensor * selected, int64_t n_pad, bool complete) {
+    void record(int il, const ggml_tensor * selected, int64_t n_pad) {
         if (il < 0 || il >= (int) layers.size() || layers[il].owner.empty()) {
             return;
         }
@@ -1035,8 +998,8 @@ struct llama_moe_hot::impl {
             for (int64_t i0 = 0; i0 < selected->ne[0]; ++i0) {
                 const int32_t e = *(const int32_t *) ((const char *) selected->data + i0*selected->nb[0] + i1*selected->nb[1]);
                 GGML_ASSERT(e >= 0 && e < (int32_t) l.owner.size());
-                if (complete && l.owner[e] >= 0) {
-                    devices[l.owner[e]].hits++; // as the map op counts them
+                if (l.owner[e] >= 0) {
+                    devices[l.owner[e]].hits++;
                 }
                 if (l.seen[e] == l.generation) {
                     continue;
@@ -1178,6 +1141,26 @@ struct llama_moe_hot::impl {
         d.cv.notify_one();
     }
 
+    // the maps that changed, from the compute stream: the next graphs read them
+    void write_maps() {
+        for (auto & l : layers) {
+            for (size_t id = 0; id < devices.size(); ++id) {
+                if (l.map_dirty.empty() || !l.map_dirty[id]) {
+                    continue;
+                }
+                l.map_dirty[id] = 0;
+                if (l.map[id] == nullptr) {
+                    continue;
+                }
+                auto & h = l.map_host[id];
+                for (size_t e = 0; e < h.size(); ++e) {
+                    h[e] = l.owner[e] == (int32_t) id ? l.slot[e] : -1;
+                }
+                ggml_backend_tensor_set_async(devices[id].backend, l.map[id], h.data(), 0, h.size()*sizeof(int32_t));
+            }
+        }
+    }
+
     bool tick() {
         const int64_t t_start = ggml_time_us();
         bool changed = false;
@@ -1247,23 +1230,8 @@ struct llama_moe_hot::impl {
             }
         }
 
-        // the maps that changed, from the compute stream: the graphs after this tick read them, and the slots retired
-        // above are written after the event below
-        for (auto & l : layers) {
-            for (size_t id = 0; id < devices.size(); ++id) {
-                if (!l.map_dirty.empty() && l.map_dirty[id]) {
-                    l.map_dirty[id] = 0;
-                    if (l.map[id] == nullptr) {
-                        continue;
-                    }
-                    auto & h = l.map_host[id];
-                    for (size_t e = 0; e < h.size(); ++e) {
-                        h[e] = l.owner[e] == (int32_t) id ? l.slot[e] : -1;
-                    }
-                    ggml_backend_tensor_set_async(devices[id].backend, l.map[id], h.data(), 0, h.size()*sizeof(int32_t));
-                }
-            }
-        }
+        // before the event below: the slots retired above are written after it
+        write_maps();
 
         for (size_t id = 0; id < devices.size(); ++id) {
             if (retired[id]) {
@@ -1492,13 +1460,6 @@ ggml_tensor * llama_moe_hot::bank(const ggml_tensor * w, int device) const {
     return it == bindings.end() ? nullptr : it->second;
 }
 
-ggml_tensor * llama_moe_hot::build_ids(ggml_context * ctx, ggml_tensor * selected, int il, int device) const {
-    GGML_ASSERT(has_layer(il, device));
-    ggml_tensor * args[] = { selected };
-    return ggml_custom_4d(ctx, GGML_TYPE_I32, selected->ne[0], selected->ne[1], 1, 1, args, 1,
-            impl::map_op, 1, &pimpl->ops[il][device]);
-}
-
 bool llama_moe_hot::complete(int il) const {
     return il >= 0 && il < (int) pimpl->layers.size() && pimpl->layers[il].full;
 }
@@ -1510,7 +1471,7 @@ int llama_moe_hot::n_held(int il, int device) const {
     return pimpl->layers[il].n_owned.at(device);
 }
 
-ggml_tensor * llama_moe_hot::build_ids_device(ggml_context * ctx, ggml_tensor * selected, int il, int device) const {
+ggml_tensor * llama_moe_hot::build_ids(ggml_context * ctx, ggml_tensor * selected, int il, int device) const {
     GGML_ASSERT(ggml_is_contiguous(selected));
     ggml_tensor * map = pimpl->layers.at(il).map.at(device);
     GGML_ASSERT(map != nullptr);
@@ -1530,8 +1491,8 @@ void llama_moe_hot::begin_batch() {
     }
 }
 
-void llama_moe_hot::record_routes(int il, const ggml_tensor * selected, int64_t n_pad, bool complete) {
-    pimpl->record(il, selected, n_pad, complete);
+void llama_moe_hot::record_routes(int il, const ggml_tensor * selected, int64_t n_pad) {
+    pimpl->record(il, selected, n_pad);
 }
 
 void llama_moe_hot::record_ram_hits(int64_t routes) {

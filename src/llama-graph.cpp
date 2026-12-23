@@ -3090,7 +3090,20 @@ ggml_tensor * llm_graph_context::build_moe_ffn(
     // or, without a MoE cache, from the expert cache of the MoE stream (see build_moe_stream_slots)
     ggml_tensor * slots = hot_full ? nullptr : build_moe_stream_slots(selected_experts, up_exps, gate_exps, down_exps, gate_up_exps, il);
 
-    if (pf_ids != nullptr && slots != nullptr) {
+    // the experts of the GPU tier are computed on their devices below, the slot op of the stream gives them zero
+    // rows on the CPU
+    const bool hot = slots != nullptr && moe_cache == nullptr && moe_hot != nullptr && moe_hot->has_layer(il) && !moe_hot_prompt;
+
+    // the ops of the stream on the CPU, after the experts of the devices: what they compute needs no result of the CPU
+    // and is queued before the CPU waits for the selected experts
+    auto expand_stream_ops = [&]() {
+        if (slots == nullptr) {
+            return;
+        }
+        ggml_build_forward_expand(gf, slots);
+        if (pf_ids == nullptr) {
+            return;
+        }
         if (ggml_tensor * op = moe_stream->build_prefetch(ctx0, pf_ids, pf_scores, slots, il)) {
             ggml_backend_sched_set_tensor_backend(sched, op, backend_cpu);
             cb(op, "ffn_moe_prefetch", il);
@@ -3102,11 +3115,10 @@ ggml_tensor * llm_graph_context::build_moe_ffn(
             cb(op, "ffn_moe_prefetch2", il);
             ggml_build_forward_expand(gf, op);
         }
+    };
+    if (!hot) {
+        expand_stream_ops();
     }
-
-    // the experts of the GPU tier are computed on their devices below, the slot op of the stream gives them zero
-    // rows on the CPU
-    const bool hot = slots != nullptr && moe_cache == nullptr && moe_hot != nullptr && moe_hot->has_layer(il) && !moe_hot_prompt;
 
     cur = ggml_reshape_3d(ctx0, cur, n_embd, 1, n_tokens);
 
@@ -3414,52 +3426,41 @@ ggml_tensor * llm_graph_context::build_moe_ffn(
             ggml_build_forward_expand(gf, cur);
         }
 
-        // build all devices' hot_ids on the CPU up front so they share one CPU split with ensure_op/prefetch_op;
-        // routes for experts not held by a device are mapped to -1 and skipped directly in mul_mat_id (zero output)
-        // a complete layer: the ids are mapped on each device that holds experts of the layer, and read back after
-        // the graph for the usage of the experts (see llama_moe_stream::observe_hot; a prompt only for the monitor)
-        const int n_dev = moe_hot->n_devices();
-        std::vector<ggml_tensor *> hot_ids_dev(n_dev, nullptr);
-        ggml_tensor * routes = nullptr;
+        // the routes of a complete layer are read back after the graph for the usage of the experts (see
+        // llama_moe_stream::observe_hot; a prompt only for the monitor), the CPU part of the other layers counts them
+        ggml_tensor * routes = ggml_cont(ctx0, selected_experts);
         if (hot_full) {
-            routes = ggml_cont(ctx0, selected_experts);
             ggml_set_output(routes);
             res->t_hot_routes.emplace_back(il, routes);
-            ggml_build_forward_expand(gf, routes);
         }
-        for (int device = 0; device < n_dev; ++device) {
-            if (hot_full) {
-                if (moe_hot->n_held(il, device) == 0) {
-                    continue;
-                }
-                ggml_tensor * hot_ids = moe_hot->build_ids_device(ctx0, routes, il, device);
-                ggml_backend_sched_set_tensor_backend(sched, hot_ids->view_src ? hot_ids->view_src : hot_ids, moe_hot->backend(device));
-                ggml_build_forward_expand(gf, hot_ids);
-                hot_ids_dev[device] = hot_ids;
-                continue;
-            }
-            if (!moe_hot->has_layer(il, device)) {
-                continue;
-            }
-            ggml_tensor * hot_ids = moe_hot->build_ids(ctx0, selected_experts, il, device);
-            ggml_backend_sched_set_tensor_backend(sched, hot_ids, backend_cpu);
-            ggml_build_forward_expand(gf, hot_ids);
-            hot_ids_dev[device] = hot_ids;
-        }
+        ggml_build_forward_expand(gf, routes);
 
-        // launch every active GPU branch (and its local reduction) before the CPU part so they overlap with it
+        // queue every active GPU branch (and its local reduction) before the CPU part so they overlap with it, the ones
+        // of the other devices first: their inputs are copied from the home GPU before its branch keeps it busy
+        // routes for experts not held by a device are mapped to -1 and skipped directly in mul_mat_id (zero output)
+        const int n_dev = moe_hot->n_devices();
         ggml_backend_t merge_backend = moe_hot->home_backend(il);
-        std::vector<ggml_tensor *> hot_parts(n_dev, nullptr);
-        for (int device = 0; device < n_dev; ++device) {
-            if (hot_ids_dev[device] == nullptr) {
-                continue;
+        std::vector<int> order;
+        for (int pass = 0; pass < 2; ++pass) {
+            for (int device = 0; device < n_dev; ++device) {
+                const bool used = hot_full ? moe_hot->n_held(il, device) > 0 : moe_hot->has_layer(il, device);
+                if (used && (moe_hot->backend(device) == merge_backend) == (pass == 1)) {
+                    order.push_back(device);
+                }
             }
+        }
+        std::vector<ggml_tensor *> hot_parts(n_dev, nullptr);
+        for (int device : order) {
             ggml_backend_t backend = moe_hot->backend(device);
             if (merge_backend == nullptr) {
                 merge_backend = backend;
             }
 
-            ggml_tensor * part = build_experts(cur, selected_experts, hot_ids_dev[device], true, device);
+            ggml_tensor * hot_ids = moe_hot->build_ids(ctx0, routes, il, device);
+            ggml_backend_sched_set_tensor_backend(sched, hot_ids->view_src ? hot_ids->view_src : hot_ids, backend);
+            ggml_build_forward_expand(gf, hot_ids);
+
+            ggml_tensor * part = build_experts(cur, selected_experts, hot_ids, true, device);
             if (hot_reduce) {
                 part = reduce_experts(part, backend);
             }
@@ -3480,7 +3481,17 @@ ggml_tensor * llm_graph_context::build_moe_ffn(
             hot_parts[device] = part;
         }
 
+        // merge directly on merge_backend (the layer's home GPU): local GPU part first (0 copies), then any remote, then CPU
+        // the parts of the GPUs are merged before the CPU part, so that only the latter is copied when the CPU is done
+        ggml_tensor * merged = hot_parts[order.back()];
+        for (size_t i = 0; i + 1 < order.size(); ++i) {
+            merged = ggml_add(ctx0, merged, hot_parts[order[i]]);
+            ggml_backend_sched_set_tensor_backend(sched, merged, merge_backend);
+        }
+        ggml_build_forward_expand(gf, merged);
+
         // expand the CPU part (and its profile mark) after the GPU branches were queued, then reduce on CPU
+        expand_stream_ops();
         if (slots != nullptr && moe_cache == nullptr && moe_stream != nullptr) {
             if (ggml_tensor * mark = moe_stream->build_profile_mark(ctx0, experts_cpu, il)) {
                 ggml_backend_sched_set_tensor_backend(sched, mark, backend_cpu);
@@ -3496,25 +3507,6 @@ ggml_tensor * llm_graph_context::build_moe_ffn(
             }
         }
 
-        // merge directly on merge_backend (the layer's home GPU): local GPU part first (0 copies), then any remote, then CPU
-        ggml_tensor * merged = nullptr;
-        for (int pass = 0; pass < 2; ++pass) {
-            for (int device = 0; device < n_dev; ++device) {
-                if (hot_parts[device] == nullptr) {
-                    continue;
-                }
-                const bool is_home = moe_hot->backend(device) == merge_backend;
-                if ((pass == 0) != is_home) {
-                    continue;
-                }
-                if (merged == nullptr) {
-                    merged = hot_parts[device];
-                } else {
-                    merged = ggml_add(ctx0, merged, hot_parts[device]);
-                    ggml_backend_sched_set_tensor_backend(sched, merged, merge_backend);
-                }
-            }
-        }
         if (cpu_part != nullptr) {
             merged = ggml_add(ctx0, merged, cpu_part);
             ggml_backend_sched_set_tensor_backend(sched, merged, merge_backend);
@@ -3624,7 +3616,6 @@ ggml_tensor * llm_graph_context::build_moe_stream_slots(
     }
     ggml_backend_sched_set_tensor_backend(sched, slots, backend_cpu);
     cb(slots, "ffn_moe_slots", il);
-    ggml_build_forward_expand(gf, slots);
     return slots;
 }
 

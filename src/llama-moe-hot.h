@@ -55,7 +55,8 @@ public:
     // the bank of the device with the layout of the expert tensor w, nullptr if none
     ggml_tensor * bank(const ggml_tensor * w, int device) const;
 
-    // the bank slots on the device of the selected experts [k, n]: the slot of the experts it holds, -1 for the others
+    // the bank slots on the device of the selected experts [k, n] (contiguous): the slot of the experts it holds, -1 for
+    // the others. computed on the device, so that its experts do not wait for the CPU
     ggml_tensor * build_ids(ggml_context * ctx, ggml_tensor * selected, int il, int device) const;
 
     // all the experts of the layer are in the tier (on any devices): the layer needs no CPU part. it changes only in
@@ -63,14 +64,11 @@ public:
     bool complete(int il) const;
     // the experts of the layer that the device holds
     int  n_held(int il, int device) const;
-    // build_ids computed on the device, from its copy of the slots of the layer: selected [k, n] must be contiguous
-    ggml_tensor * build_ids_device(ggml_context * ctx, ggml_tensor * selected, int il, int device) const;
 
     // routing observations from the CPU path of the stream
     void begin_batch();
     // n_pad: rows of selected that are padding (llama_ubatch::pad), they count as no routes
-    // complete: the routes of a complete layer, which no map op counts: the GPU hits are counted here
-    void record_routes(int il, const ggml_tensor * selected, int64_t n_pad = 0, bool complete = false);
+    void record_routes(int il, const ggml_tensor * selected, int64_t n_pad = 0);
     void record_ram_hits(int64_t routes); // routes of the CPU path that found their expert in RAM
     void abort_batch();
     void end_batch(int64_t tokens, int64_t interval);
