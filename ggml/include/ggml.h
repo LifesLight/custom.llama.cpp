@@ -1347,7 +1347,7 @@ extern "C" {
             struct ggml_tensor  * b);
 
 #define GGML_FP8_BLOCK_SIZE 128 // the largest block size, the one of GLM-5 checkpoints
-    // a: contiguous E4M3 [K, N, B], b: contiguous F32 [K, T, B], result F32 [N, T, B].
+    // a: contiguous E4M3 [K, N, B], b: F32 [K, T, B] with contiguous rows (e.g. permuted per head), result F32 [N, T, B].
     // scale: contiguous F32 [K/bk, N/bn, B], in GGML dimension order, one per bn x bk block (bn rows, bk columns):
     // bk = K/scale->ne[0], a multiple of 32 up to GGML_FP8_BLOCK_SIZE (128 for GLM-5, 32 for DeepSeek-V4.1);
     // bn = N/scale->ne[1], up to GGML_FP8_BLOCK_SIZE (bn = bk for GLM-5 and DeepSeek-V4.1, 1 for NemoChonk MXFP8).

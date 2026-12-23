@@ -2092,6 +2092,9 @@ ggml_tensor * llm_graph_context::build_weight_mm(ggml_tensor * w, ggml_tensor * 
     if (w->type == GGML_TYPE_F8_E4M3) {
         const auto scale = model.fp8_block_scales.find(w);
         if (scale != model.fp8_block_scales.end()) {
+            if (w->ne[2] > 1) { // one matrix per head
+                return ggml_mul_mat_fp8_block(ctx0, w, cur, scale->second);
+            }
             ggml_tensor * input = ggml_is_contiguous(cur) ? cur : ggml_cont(ctx0, cur);
             if (ggml_is_matrix(cur)) {
                 return ggml_mul_mat_fp8_block(ctx0, w, input, scale->second);

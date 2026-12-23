@@ -3501,7 +3501,7 @@ struct ggml_tensor * ggml_mul_mat_fp8_block(
     GGML_ASSERT(a->type == GGML_TYPE_F8_E4M3);
     GGML_ASSERT(b->type == GGML_TYPE_F32 && scale->type == GGML_TYPE_F32);
     GGML_ASSERT(a->ne[3] == 1 && b->ne[3] == 1 && scale->ne[3] == 1);
-    GGML_ASSERT(ggml_is_contiguous(a) && ggml_is_contiguous(b) && ggml_is_contiguous(scale));
+    GGML_ASSERT(ggml_is_contiguous(a) && ggml_is_contiguous_rows(b) && ggml_is_contiguous(scale));
     // Empty token batches produce an empty result, like ggml_mul_mat.
     GGML_ASSERT(a->ne[0] > 0 && a->ne[1] > 0 && a->ne[2] > 0);
     GGML_ASSERT(a->ne[0] == b->ne[0]);

@@ -17,7 +17,8 @@ static float decode(uint8_t code) {
 }
 
 // bs x bs blocks (128: GLM-5, 32: DeepSeek-V4.1), batch > 1: grouped projections (DeepSeek-V4.1 wo_a)
-static bool check(ggml_backend_t backend, int tokens, bool unit_vectors, int bs = 128, int batch = 1) {
+// heads: the input is a permuted [k, batch, tokens] tensor (GLM-5 wk_b and wv_b)
+static bool check(ggml_backend_t backend, int tokens, bool unit_vectors, int bs = 128, int batch = 1, bool heads = false) {
     const int k = 3 * bs;
     const int n = 5 * bs;
     const int blocks_k = k / bs;
@@ -26,9 +27,10 @@ static bool check(ggml_backend_t backend, int tokens, bool unit_vectors, int bs 
     ggml_init_params params = { 64 * 1024, nullptr, true };
     ggml_context_ptr ctx(ggml_init(params));
     ggml_tensor * w = ggml_new_tensor_3d(ctx.get(), GGML_TYPE_F8_E4M3, k, n, batch);
-    ggml_tensor * x = ggml_new_tensor_3d(ctx.get(), GGML_TYPE_F32, k, tokens, batch);
+    ggml_tensor * x = ggml_new_tensor_3d(ctx.get(), GGML_TYPE_F32, k, heads ? batch : tokens, heads ? tokens : batch);
     ggml_tensor * s = ggml_new_tensor_3d(ctx.get(), GGML_TYPE_F32, blocks_k, blocks_n, batch);
-    ggml_tensor * y = ggml_mul_mat_fp8_block(ctx.get(), w, x, s);
+    ggml_tensor * y = ggml_mul_mat_fp8_block(ctx.get(), w, heads ? ggml_permute(ctx.get(), x, 0, 2, 1, 3) : x, s);
+    const auto row_of = [&](int b, int t) { return heads ? t*batch + b : b*tokens + t; };
     if (y->ne[0] != n || y->ne[1] != tokens || y->ne[2] != batch) {
         std::fprintf(stderr, "unexpected FP8 matmul output shape\n");
         return false;
@@ -59,7 +61,7 @@ static bool check(ggml_backend_t backend, int tokens, bool unit_vectors, int bs 
         const int columns[] = { bs - 1, bs, 2*bs - 1, 3*bs - 1 };
         for (int b = 0; b < batch; ++b) {
             for (int t = 0; t < tokens; ++t) {
-                input[(b*tokens + t)*k + columns[t]] = 1.0f;
+                input[row_of(b, t)*k + columns[t]] = 1.0f;
             }
         }
     } else {
@@ -88,21 +90,21 @@ static bool check(ggml_backend_t backend, int tokens, bool unit_vectors, int bs 
                 for (int col = 0; col < k; ++col) {
                     const float weight = decode(weights[(b*n + row)*k + col]) *
                                          scales[(b*blocks_n + row/bs)*blocks_k + col/bs];
-                    expected += double(weight) * input[(b*tokens + t)*k + col];
-                    magnitude += std::abs(double(weight) * input[(b*tokens + t)*k + col]);
+                    expected += double(weight) * input[row_of(b, t)*k + col];
+                    magnitude += std::abs(double(weight) * input[row_of(b, t)*k + col]);
                 }
                 const double actual = output[(b*tokens + t)*n + row];
                 // above 8 tokens CUDA runs cuBLAS, whose handles use TF32 (10-bit mantissa inputs)
                 const double tolerance = unit_vectors ? 0.0 : tokens > 8 ? 0.001 * (1 + magnitude) : 0.0002 * (1 + std::abs(expected));
                 if (!std::isfinite(actual) || std::abs(actual - expected) > tolerance) {
-                    std::fprintf(stderr, "%s: bs=%d batch=%d tokens=%d b=%d t=%d row=%d got %.9g expected %.9g\n",
-                                 ggml_backend_name(backend), bs, batch, tokens, b, t, row, actual, expected);
+                    std::fprintf(stderr, "%s: bs=%d batch=%d heads=%d tokens=%d b=%d t=%d row=%d got %.9g expected %.9g\n",
+                                 ggml_backend_name(backend), bs, batch, heads, tokens, b, t, row, actual, expected);
                     return false;
                 }
             }
         }
     }
-    std::printf("%s: bs=%d batch=%d %d tokens passed\n", ggml_backend_name(backend), bs, batch, tokens);
+    std::printf("%s: bs=%d batch=%d heads=%d %d tokens passed\n", ggml_backend_name(backend), bs, batch, heads, tokens);
     return true;
 }
 
@@ -124,6 +126,11 @@ int main() {
                 !check(backend.get(), 40, false, 32, batch) || !check(backend.get(), 13, false, 128, batch) ||
                 !check(backend.get(), 1, false, 32, batch) || !check(backend.get(), 7, false, 32, batch) ||
                 !check(backend.get(), 8, false, 128, batch)) {
+                return 1;
+            }
+        }
+        for (int tokens : { 1, 3, 19, 40 }) {
+            if (!check(backend.get(), tokens, false, 64, 6, true)) {
                 return 1;
             }
         }

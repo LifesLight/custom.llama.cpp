@@ -1325,7 +1325,7 @@ static void ggml_compute_forward_mul_mat_fp8_block(
         const int64_t b = ir / n;
         const int64_t row = ir % n;
         const uint8_t * weights = (const uint8_t *) weight->data + (b*n + row)*k;
-        const float * inputs = (const float *) input->data + b*tokens*k;
+        const char * inputs = (const char *) input->data + b*input->nb[2];
         const float * scales = (const float *) scale->data + (b*blocks_n + row/bn)*blocks_k;
         float * out = (float *) dst->data + b*tokens*n;
 
@@ -1341,7 +1341,7 @@ static void ggml_compute_forward_mul_mat_fp8_block(
                 decoded[i] *= d;
             }
             for (int64_t t = 0; t < tokens; ++t) {
-                const float * x = inputs + t*k + col;
+                const float * x = (const float *) (inputs + t*input->nb[1]) + col;
                 float sum = 0.0f;
                 for (int i = 0; i < bs; ++i) {
                     sum += decoded[i] * x[i];

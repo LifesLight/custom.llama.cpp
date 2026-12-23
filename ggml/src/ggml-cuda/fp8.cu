@@ -16,7 +16,7 @@
 template <int ntokens>
 static __global__ void mul_mat_vec_fp8_block(
         const uint8_t * weights, const float * inputs, const float * scales, float * out,
-        int k, int n, int bk, int bn, int in_batch_stride, int out_batch_stride) {
+        int k, int n, int bk, int bn, int64_t in_stride, int64_t in_batch_stride, int out_batch_stride) {
     constexpr int nrows = 8;
 
     const int lane = threadIdx.x % WARP_SIZE;
@@ -25,7 +25,7 @@ static __global__ void mul_mat_vec_fp8_block(
     const int batch = blockIdx.z;
 
     const uint8_t * w = weights + ((int64_t) batch*n + row0)*k;
-    const float * x = inputs + (int64_t) batch*in_batch_stride;
+    const float * x = inputs + batch*in_batch_stride;
     const float * s = scales + (int64_t) batch*(n/bn)*(k/bk);
     float sum[nrows][ntokens] = {};
     for (int col = 16*lane; col < k; col += 16*WARP_SIZE) {
@@ -49,7 +49,7 @@ static __global__ void mul_mat_vec_fp8_block(
             }
 #pragma unroll
             for (int t = 0; t < ntokens; ++t) {
-                const float4 xv = *(const float4 *) (x + (int64_t) t*k + col + 4*i);
+                const float4 xv = *(const float4 *) (x + t*in_stride + col + 4*i);
 #pragma unroll
                 for (int r = 0; r < nrows; ++r) {
                     sum[r][t] = fmaf(wf[r][0], xv.x, sum[r][t]);
@@ -99,6 +99,8 @@ void ggml_cuda_mul_mat_fp8_block(ggml_backend_cuda_context & ctx, ggml_tensor * 
     const int tokens = input->ne[1];
     const int bk = k / scale->ne[0];
     const int bn = n / scale->ne[1];
+    const int64_t in_stride       = input->nb[1] / sizeof(float);
+    const int64_t in_batch_stride = input->nb[2] / sizeof(float);
 
     if (tokens == 0) {
         return;
@@ -106,14 +108,14 @@ void ggml_cuda_mul_mat_fp8_block(ggml_backend_cuda_context & ctx, ggml_tensor * 
 
     // the vector kernel reads 16-byte words; up to 32 tokens in passes of at most 16
     // to avoid the FP32 dequantize + cuBLAS fallback on batched decode (-np > 1)
-    if (tokens <= 32 && ((uintptr_t) inputs | (uintptr_t) weights) % 16 == 0) {
+    if (tokens <= 32 && ((uintptr_t) inputs | (uintptr_t) weights | input->nb[1] | input->nb[2]) % 16 == 0) {
         constexpr int threads = 128;
         constexpr int rows_per_block = threads/WARP_SIZE*8;
         const dim3 grid((n + rows_per_block - 1)/rows_per_block, 1, n_batch);
         for (int off = 0; off < tokens; off += 16) {
 #define LAUNCH(t) \
             case t: mul_mat_vec_fp8_block<t><<<grid, threads, 0, ctx.stream()>>>( \
-                    weights, inputs + (int64_t) off*k, scales, out + (int64_t) off*n, k, n, bk, bn, tokens*k, tokens*n); break
+                    weights, inputs + off*in_stride, scales, out + (int64_t) off*n, k, n, bk, bn, in_stride, in_batch_stride, tokens*n); break
             switch (std::min(16, tokens - off)) {
                 LAUNCH(1);
                 LAUNCH(2);
@@ -150,7 +152,7 @@ void ggml_cuda_mul_mat_fp8_block(ggml_backend_cuda_context & ctx, ggml_tensor * 
     for (int b = 0; b < n_batch; ++b) {
         const uint8_t * w = weights + (int64_t) b*n*k;
         const float * s = scales + (int64_t) b*(n/bn)*(k/bk);
-        const float * x = inputs + (int64_t) b*tokens*k;
+        const float * x = inputs + b*in_batch_stride;
         float * y = out + (int64_t) b*tokens*n;
         for (int row = 0; row < n; row += chunk) {
             const int rows = std::min(chunk, n - row);
@@ -159,11 +161,11 @@ void ggml_cuda_mul_mat_fp8_block(ggml_backend_cuda_context & ctx, ggml_tensor * 
             CUDA_CHECK(cudaGetLastError());
 #if !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA)
             CUBLAS_CHECK(cublasGemmEx(handle, CUBLAS_OP_T, CUBLAS_OP_N, rows, tokens, k, &alpha,
-                    scratch.ptr, CUDA_R_32F, k, x, CUDA_R_32F, k,
+                    scratch.ptr, CUDA_R_32F, k, x, CUDA_R_32F, in_stride,
                     &beta, y + row, CUDA_R_32F, n, CUBLAS_COMPUTE_32F_PEDANTIC, CUBLAS_GEMM_DEFAULT));
 #else
             CUBLAS_CHECK(cublasGemmEx(handle, CUBLAS_OP_T, CUBLAS_OP_N, rows, tokens, k, &alpha,
-                    scratch.ptr, CUDA_R_32F, k, x, CUDA_R_32F, k,
+                    scratch.ptr, CUDA_R_32F, k, x, CUDA_R_32F, in_stride,
                     &beta, y + row, CUDA_R_32F, n, CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT));
 #endif
         }
