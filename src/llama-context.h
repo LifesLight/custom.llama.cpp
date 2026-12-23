@@ -415,11 +415,22 @@ private:
     // each sequence of the pass. false (all 0) without per-sequence streams
     bool kv_pass_growth(uint32_t n_cells, uint32_t ns, const ubatch_pass_layout * layout, int64_t & d_cells,
             int64_t & d_seqs, uint64_t & per) const;
+    // what a budget starts from: the memory the compute buffers may take per backend with the KV as it is (INT64_MAX for
+    // the host), and the bytes of a KV cell and of the recurrent state of a sequence
+    struct ubatch_memory {
+        std::vector<int64_t> free;
+        std::map<ggml_backend_buffer_type_t, size_t> cell_bytes;
+        std::map<ggml_backend_buffer_type_t, size_t> seq_bytes;
+        uint64_t kv_mapped = 0; // the KV cells and recurrent states mapped then
+    };
+    uint64_t kv_mapped() const;
+    ubatch_memory ubatch_memory_read(bool include_moe_hot);
     // ubatch_auto: the memory the compute buffers may take per backend (INT64_MAX for the host), for graphs attending
     // to n_cells: a sparse KV cache maps these cells as the prompt reaches them, their memory stays free. layout: of a
-    // planned pass (null: the sequences of the prompt hint are the batch, the others hold what they hold now)
+    // planned pass (null: the sequences of the prompt hint are the batch, the others hold what they hold now). mem: what
+    // was read before (null: read now)
     std::vector<int64_t> ubatch_budget(uint32_t n_cells, uint32_t n_seqs_override = 0, bool include_moe_hot = false,
-            const ubatch_pass_layout * layout = nullptr);
+            const ubatch_pass_layout * layout = nullptr, const ubatch_memory * mem = nullptr);
     // ubatch_auto: the largest cell count from `from` up to `end` (0 = the full context) for which the graphs of
     // n_ubatch tokens still fit, so that one reservation covers the next batches of the prompt
     uint32_t ubatch_extend(uint32_t n_seqs, uint32_t n_ubatch, uint32_t from, uint32_t end);
@@ -430,7 +441,7 @@ private:
     // the rows the prompts have left, ubatch_select), one more measurement when they are between two multiples of 256
     uint32_t ubatch_fit(uint32_t n_seqs, uint32_t n_cells, uint32_t n_max, int & n_tries, uint32_t n_seqs_budget = 0, bool include_moe_hot = false,
             const ubatch_pass_layout * layout = nullptr, ubatch_sizes_map * sizes_cache = nullptr, uint32_t n_rows = 0,
-            bool * rows_fit = nullptr);
+            bool * rows_fit = nullptr, const ubatch_memory * mem = nullptr);
     // ubatch_auto: compute buffer sizes per backend of the prompt graph of n_ubatch tokens, without allocating them
     void ubatch_sizes(const llama_memory_context_i * mctx, uint32_t n_seqs, uint32_t n_ubatch, std::vector<size_t> & sizes);
     void ubatch_add_cuda_scratch(ggml_cgraph * gf, std::vector<size_t> & out_sizes) const;
@@ -639,15 +650,22 @@ private:
     // the rows left, decoder) ubatch
     std::map<std::tuple<uint32_t, uint32_t, uint32_t, bool, int64_t, int64_t, uint32_t>, std::tuple<uint32_t, uint32_t, uint32_t>> ubatch_query_cache;
     ubatch_sizes_map ubatch_query_sizes;
+    ubatch_sizes_map ubatch_query_dec_sizes; // of the CED decoder
+    // a solve of the server's planner asks thousands of times in a row: the memory is read once for all of them, again
+    // after a decode or device_room() and when the KV maps other cells
+    std::unique_ptr<ubatch_memory> ubatch_query_mem;
     // the memory or the workspace changed: the queries measure again
     void ubatch_query_cache_clear() {
         ubatch_query_cache.clear();
         ubatch_query_sizes.clear();
+        ubatch_query_dec_sizes.clear();
+        ubatch_query_mem.reset();
     }
     // the KV cells mapped or the reserves changed: the budgets and so the ubatches change, not the graph sizes measured
     // (by sequences, cells and ubatch)
     void ubatch_query_budget_changed() {
         ubatch_query_cache.clear();
+        ubatch_query_mem.reset();
     }
 
     // LLAMA_KV_GROW: the sparse KV cache maps the cells in use and those of the batch (with kv_grow_ahead more) in
