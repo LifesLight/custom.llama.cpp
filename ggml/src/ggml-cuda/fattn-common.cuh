@@ -828,16 +828,24 @@ void launch_fattn(
 
         GGML_ASSERT(f16_extra.K != 0);
         half * K_f16 = (half *) f16_extra.K;
-        if (ggml_is_contiguously_allocated(K)) {
-            // the row lists index one K/V stream: with several streams (separate slots) convert all of it
-            const to_fp16_rows_cuda_t to_fp16_rows = rows && (kv_rows || K->ne[3] == 1) && nb12*bs == K->ne[0]*ts && nb11 == K->ne[2]*nb12 ?
-                ggml_get_to_fp16_rows_cuda(K->type) : nullptr;
-            if (to_fp16_rows) {
-                to_fp16_rows(K_data, K_f16, K->ne[0]*K->ne[2], K->ne[1], rows, n_rows, main_stream);
-            } else {
-                to_fp16_cuda_t to_fp16 = ggml_get_to_fp16_cuda(K->type);
-                to_fp16(K_data, K_f16, ggml_nelements(K), main_stream);
+        const to_fp16_rows_cuda_t to_fp16_rows = rows && nb12*bs == K->ne[0]*ts && nb11 == K->ne[2]*nb12 ?
+            ggml_get_to_fp16_rows_cuda(K->type) : nullptr;
+        if (to_fp16_rows) {
+            // the row lists index one K/V stream: with several streams (separate slots) each has lists of its own, like its mask
+            const int64_t n_streams = kv_rows ? 1 : K->ne[3];
+            const int64_t n_masks   = kv_rows ? 1 : mask->ne[3];
+            const int64_t n_row     = K->ne[0]*K->ne[2];
+            for (int64_t s = 0; s < n_streams; ++s) {
+                to_fp16_rows(K_data + s*nb13, K_f16 + s*n_row*K->ne[1], n_row, K->ne[1],
+                    rows + (s % n_masks)*(n_rows/n_masks), n_rows/n_masks, main_stream);
             }
+
+            nb12 = K->ne[0] * sizeof(half);
+            nb11 = K->ne[2] * nb12;
+            nb13 = K->ne[1] * nb11;
+        } else if (ggml_is_contiguously_allocated(K)) {
+            to_fp16_cuda_t to_fp16 = ggml_get_to_fp16_cuda(K->type);
+            to_fp16(K_data, K_f16, ggml_nelements(K), main_stream);
 
             nb11 = nb11*bs*sizeof(half)/ts;
             nb12 = nb12*bs*sizeof(half)/ts;
