@@ -148,6 +148,14 @@ struct server_monitor::impl {
         char buf[256] = { 0 };
         llama_model_meta_val_str(model, "general.architecture", buf, sizeof(buf));
         append(r, "\"arch\":%s,", json_str(buf).c_str());
+        // the layers [start, end) that a looped model computes count times per token
+        const std::string loop = std::string(buf) + ".loop.";
+        char beg[16], end[16], cnt[16];
+        if (llama_model_meta_val_str(model, (loop + "start").c_str(), beg, sizeof(beg)) > 0 &&
+            llama_model_meta_val_str(model, (loop + "end").c_str(),   end, sizeof(end)) > 0 &&
+            llama_model_meta_val_str(model, (loop + "count").c_str(), cnt, sizeof(cnt)) > 0) {
+            append(r, "\"loop\":[%d,%d,%d],", atoi(beg), atoi(end), atoi(cnt));
+        }
         buf[0] = 0;
         llama_model_desc(model, buf, sizeof(buf));
         append(r, "\"model\":%s,", json_str(buf).c_str());

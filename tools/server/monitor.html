@@ -2236,6 +2236,13 @@ function drawLayers() {
       g.strokeStyle = css("--sel"); g.strokeRect(x0 - 0.5, y - 0.5, w - x0 - 4, Math.max(RH, 3));
     }
   }
+  // a bracket around the looped layers
+  const r0 = L.loop ? rows.indexOf(L.loop[0]) : -1, r1 = L.loop ? rows.indexOf(L.loop[1] - 1) : -1;
+  if (r0 >= 0 && r1 >= r0) {
+    const x = x0 - 4.5, y0 = Math.round(LY_HDR + r0 * RH) + 0.5, y1 = Math.round(LY_HDR + (r1 + 1) * RH) - 0.5;
+    g.strokeStyle = css("--dim");
+    g.beginPath(); g.moveTo(x + 3, y0); g.lineTo(x, y0); g.lineTo(x, y1); g.lineTo(x + 3, y1); g.stroke();
+  }
   c._meta = { RH, x0, sw, bx, barW, ne, rows };
   drawLayerDetail();
 }
@@ -2718,8 +2725,8 @@ lyC.addEventListener("mousemove", (e) => {
   if (!m || !L) return;
   const il = layerAt(e.offsetY);
   if (il < 0) { hideTip(); return; }
-  const s = sourceOf(il);
-  const src = s ? `read from: GPU tier ${pct(s[0], s[3])} · RAM ${pct(s[1], s[3])} · file ${pct(s[2], s[3])}` : "not computed in this phase";
+  const s = sourceOf(il), loop = L.loop && il >= L.loop[0] && il < L.loop[1] ? `looped: computed ${L.loop[2]}× per token\n` : "";
+  const src = loop + (s ? `read from: GPU tier ${pct(s[0], s[3])} · RAM ${pct(s[1], s[3])} · file ${pct(s[2], s[3])}` : "not computed in this phase");
   if (e.offsetX >= m.x0 && e.offsetX <= m.x0 + m.sw) {
     const ex = clamp(Math.floor(((e.offsetX - m.x0) / m.sw) * m.ne), 0, m.ne - 1);
     const val = S.heat[il] ? S.heat[il][ex] : 0;
