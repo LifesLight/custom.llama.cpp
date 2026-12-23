@@ -128,10 +128,6 @@ struct llama_moe_stream::impl {
         std::vector<uint32_t> mark;     // [n_expert] selected by the current batch
         uint32_t              mark_gen = 0;
 
-        // the experts selected in the current graph, for the batches computed on the GPU
-        std::vector<int32_t> counts;
-        uint32_t             counts_gen = 0;
-
         bool dirty = false; // the cached experts changed since the staging buffers were filled
 
         // when each expert was last evicted (n_evict at the time), 0 = never
@@ -152,12 +148,33 @@ struct llama_moe_stream::impl {
         std::vector<int32_t> pf_pred;
         bool                 pf_ahead = false; // predicted by the layer before the previous one only
 
-        // prefill forecast: how many tokens of the batch the router of this layer is predicted to send to each
-        // expert (the router of this layer applied to the input of the previous one), valid when fc_gen == graph_gen
-        std::vector<int32_t> fc_counts;
-        uint32_t             fc_gen = 0;
+        std::vector<int> visits; // its visits, in the order of the graph
 
         bool streamed() const { return n_uniform < n_expert; }
+    };
+
+    // a pass through a layer. a looped model computes some layers twice per graph, the second time with an il of its own
+    // (llama_model::layer_reuse): the visit li is the first one of layer li, the others follow
+    struct visit {
+        int li;
+        int il;
+
+        // the experts selected in the current graph, for the batches computed on the GPU
+        std::vector<int32_t> counts     = {};
+        uint32_t             counts_gen = 0;
+
+        // prefill forecast: how many tokens of the batch the router of this layer is predicted to send to each
+        // expert (the router of this layer applied to the input of the previous one), valid when fc_gen == graph_gen
+        std::vector<int32_t> fc_counts = {};
+        uint32_t             fc_gen    = 0;
+    };
+
+    // the experts of tensor t in visit vi
+    struct use {
+        int t;
+        int vi;
+
+        bool operator==(const use & o) const { return t == o.t && vi == o.vi; }
     };
 
     // the eviction order of a cache slot: slru: the probation segment first; lfu: the least used first; then
@@ -229,6 +246,7 @@ struct llama_moe_stream::impl {
         uint8_t * data = nullptr;
 
         int    tensor   = -1;    // the tensor held by the staging buffer
+        int    visit    = -1;    // for this visit of its layer
         bool   consumed = false; // the tensor was uploaded since it was assigned
         bool   selected = false; // the router selected the experts of the tensor since it was assigned
         size_t fill     = 0;     // bytes of the buffer that are used
@@ -265,8 +283,14 @@ struct llama_moe_stream::impl {
     struct op_ctx {
         impl * self;
         int    li;
-        int    src_li = -1; // prefetch: the layer whose input predicts the experts of li
-        int    ahead  = 1;  // prefetch: li is the next layer, or the one after it
+    };
+
+    // user data of the prefetch and forecast ops
+    struct pf_ctx {
+        impl * self;
+        int    vi;          // the visit whose experts are predicted, -1 if none
+        int    src_vi = -1; // the visit whose input predicts them
+        int    ahead  = 1;  // vi is the next visit, or the one after it
     };
 
     bool is_active = false;
@@ -278,7 +302,9 @@ struct llama_moe_stream::impl {
     std::vector<layer>  layers;
     std::vector<pool>   pools;
     std::vector<int32_t> cand; // victim candidates
+    std::vector<visit>  visits;
     std::vector<int>    layer_of_il; // [il] index in layers, -1 if not streamed
+    std::vector<int>    visit_of_il; // [il] index in visits, -1 if not streamed
     std::vector<op_ctx> op_ctxs;     // [layers.size()]
     std::unordered_map<const ggml_tensor *, int> tensor_idx;
     std::unordered_map<std::string, int>         name_idx;
@@ -412,8 +438,12 @@ struct llama_moe_stream::impl {
     std::atomic<bool>        warned_dio_fallback { false };
 
     // graph state
-    std::vector<int> order;     // the tensors streamed by the current graph, in the order of their matmuls
-    std::vector<int> order_pos; // [tensors.size()] position of a tensor in order, -1 if not streamed
+    std::vector<use> order; // the tensors streamed by the current graph, in the order of their matmuls
+    struct copy_info {
+        int vi;
+        int pos; // in order, -1 if not streamed
+    };
+    std::unordered_map<const ggml_tensor *, copy_info> copies; // by the copy of a tensor on the device
     bool     expect_more   = false;
     bool     last_streamed = false;
     int64_t  n_tokens      = 0;
@@ -452,18 +482,18 @@ struct llama_moe_stream::impl {
         std::array<float, 3> cal = { 0.0f, 0.0f, 0.0f };
     };
     struct pf_target {
-        int           next_li     = -1;
+        int           next        = -1;      // the next visit
         ggml_tensor * gate_inp    = nullptr;
         ggml_tensor * gate_inp_b  = nullptr;
         ggml_tensor * exp_probs_b = nullptr;
         ggml_tensor * ratio       = nullptr;
-        int           next2_li    = -1;      // the layer after the next one, with an adapter for it
+        int           next2       = -1;      // the visit after the next one, with an adapter for it
         pf_adapter    adapter;               // for the next layer
         pf_adapter    adapter2;              // for the layer after it
     };
-    std::vector<pf_target>             pf_targets; // [layers.size()]
-    std::vector<op_ctx>                pf_op_ctxs;  // [layers.size()]
-    std::vector<op_ctx>                pf_op_ctxs2; // [layers.size()]
+    std::vector<pf_target>             pf_targets; // [visits.size()]
+    std::vector<pf_ctx>                pf_op_ctxs;  // [visits.size()]
+    std::vector<pf_ctx>                pf_op_ctxs2; // [visits.size()]
     std::vector<ggml_context *>        pf_ctxs;
     std::vector<ggml_backend_buffer_t> pf_bufs;
     std::deque<job>                    pf_jobs;     // guarded by mtx
@@ -931,6 +961,23 @@ struct llama_moe_stream::impl {
         op_ctxs.resize(layers.size());
         for (size_t li = 0; li < layers.size(); ++li) {
             op_ctxs[li] = { this, (int) li };
+            visits.push_back({ (int) li, layers[li].il });
+            layers[li].visits = { (int) li };
+        }
+        visit_of_il = layer_of_il;
+        const int n_layer_all = (int) model.hparams.n_layer_all;
+        const int n_reuse     = (int) model.layer_reuse.size();
+        for (int k = 0; k < n_reuse; ++k) {
+            const int il  = n_layer_all - n_reuse + k;
+            const int src = (int) model.layer_reuse[k];
+            layer_of_il.resize(il + 1, -1);
+            visit_of_il.resize(il + 1, -1);
+            if (layer_of_il[src] >= 0) {
+                layer_of_il[il] = layer_of_il[src];
+                visit_of_il[il] = (int) visits.size();
+                layers[layer_of_il[il]].visits.push_back((int) visits.size());
+                visits.push_back({ layer_of_il[il], il });
+            }
         }
 
         return true;
@@ -1189,7 +1236,6 @@ struct llama_moe_stream::impl {
             l.score    .assign(l.n_expert, 0.0);
             l.rscore   .assign(l.n_expert, 0.0);
             l.mark     .assign(l.n_expert, 0);
-            l.counts   .assign(l.n_expert, 0);
             l.evicted_at.assign(l.n_expert, 0);
             l.last_use  .assign(l.n_expert, 0);
             l.sd_hist   .assign(l.n_expert + 1, 0);
@@ -2632,7 +2678,8 @@ struct llama_moe_stream::impl {
 
     // the order in which the experts of a layer that are not cached are read: most used first, or with a forecast
     // of this batch, the most predicted first, then the others most used first
-    void ranked(const layer & l, std::vector<int32_t> & out) const {
+    void ranked(const visit & v, std::vector<int32_t> & out) const {
+        const auto & l = layers[v.li];
         out.clear();
         // the experts that the batches copy from the GPU tier are not read ahead
         ggml_backend_dev_t hot_dev = hot_source ? ggml_backend_get_device(target_backend) : nullptr;
@@ -2641,10 +2688,10 @@ struct llama_moe_stream::impl {
                 out.push_back((int32_t) e);
             }
         }
-        if (l.fc_gen == graph_gen && (int64_t) l.fc_counts.size() == l.n_expert) {
+        if (v.fc_gen == graph_gen && (int64_t) v.fc_counts.size() == l.n_expert) {
             std::stable_sort(out.begin(), out.end(), [&](int32_t a, int32_t b) {
-                if (l.fc_counts[a] != l.fc_counts[b]) {
-                    return l.fc_counts[a] > l.fc_counts[b];
+                if (v.fc_counts[a] != v.fc_counts[b]) {
+                    return v.fc_counts[a] > v.fc_counts[b];
                 }
                 return l.rscore[a] > l.rscore[b];
             });
@@ -2810,17 +2857,17 @@ struct llama_moe_stream::impl {
         size_t size = 0;
         int    n    = 0;
         int    n2   = 0;
-        auto load = [&](size_t li, const char * name, const pf_target & t, int target, pf_adapter & out) {
-            const std::string prefix = format("blk.%d.%s", layers[li].il, name);
+        auto load = [&](size_t vi, const char * name, const pf_target & t, int target, pf_adapter & out) {
+            const std::string prefix = format("blk.%d.%s", visits[vi].il, name);
             const ggml_tensor * w = ggml_get_tensor(ctx_file, (prefix + ".weight").c_str());
             const ggml_tensor * b = ggml_get_tensor(ctx_file, (prefix + ".bias").c_str());
             const ggml_tensor * c = ggml_get_tensor(ctx_file, (prefix + ".cal").c_str());
             if (!w || !b || !c) {
                 return false;
             }
-            if (w->ne[0] != t.gate_inp->ne[0] || w->ne[1] != layers[target].n_expert || ggml_nelements(b) != w->ne[1] || b->type != GGML_TYPE_F32 ||
+            if (w->ne[0] != t.gate_inp->ne[0] || w->ne[1] != layers[visits[target].li].n_expert || ggml_nelements(b) != w->ne[1] || b->type != GGML_TYPE_F32 ||
                     ggml_nelements(c) != (int64_t) out.cal.size() || c->type != GGML_TYPE_F32 || w->ne[1] < 2*n_expert_used) {
-                throw std::runtime_error(format("moe_stream: the prefetch adapter %s does not fit layer %d of the model", path, layers[li].il));
+                throw std::runtime_error(format("moe_stream: the prefetch adapter %s does not fit layer %d of the model", path, visits[vi].il));
             }
             memcpy(out.cal.data(), c->data, ggml_nbytes(c));
             ggml_backend_buffer_type_t buft = ggml_backend_buffer_get_type(t.gate_inp->buffer);
@@ -2830,7 +2877,7 @@ struct llama_moe_stream::impl {
             ggml_context *& ctx = ctx_of[buft];
             if (!ctx) {
                 ggml_init_params ip = {
-                    /*.mem_size   =*/ ggml_tensor_overhead()*(4*layers.size() + 1),
+                    /*.mem_size   =*/ ggml_tensor_overhead()*(4*visits.size() + 1),
                     /*.mem_buffer =*/ nullptr,
                     /*.no_alloc   =*/ true,
                 };
@@ -2846,16 +2893,16 @@ struct llama_moe_stream::impl {
             size += ggml_nbytes(w) + ggml_nbytes(b);
             return true;
         };
-        for (size_t li = 0; li < layers.size(); ++li) {
-            auto & t = pf_targets[li];
-            if (t.next_li < 0) {
+        for (size_t vi = 0; vi < visits.size(); ++vi) {
+            auto & t = pf_targets[vi];
+            if (t.next < 0) {
                 continue;
             }
-            n += load(li, "moe_next_gate", t, t.next_li, t.adapter);
-            const int next2 = pf_targets[t.next_li].next_li;
-            if (pf_prob2 < 1.0 && next2 >= 0 && load(li, "moe_next2_gate", t, next2, t.adapter2)) {
-                t.next2_li      = next2;
-                pf_op_ctxs2[li] = { this, next2, (int) li, 2 };
+            n += load(vi, "moe_next_gate", t, t.next, t.adapter);
+            const int next2 = pf_targets[t.next].next;
+            if (pf_prob2 < 1.0 && next2 >= 0 && load(vi, "moe_next2_gate", t, next2, t.adapter2)) {
+                t.next2         = next2;
+                pf_op_ctxs2[vi] = { this, next2, (int) vi, 2 };
                 n2++;
             }
         }
@@ -2890,35 +2937,34 @@ struct llama_moe_stream::impl {
 
         pf_cnt.assign(max_n_expert, 0);
         pf_miss.assign(max_n_expert, 1.0f);
-        pf_targets.assign(layers.size(), pf_target());
-        pf_op_ctxs .resize(layers.size());
-        pf_op_ctxs2.resize(layers.size());
-
-        const int n_layer = (int) model.hparams.n_layer(); // without the MTP layers, which the graph does not compute
+        pf_targets.assign(visits.size(), pf_target());
+        pf_op_ctxs .resize(visits.size());
+        pf_op_ctxs2.resize(visits.size());
 
         std::map<ggml_backend_buffer_type_t, ggml_context *> ctx_of;
         std::vector<std::pair<ggml_tensor *, std::vector<float>>> ratios;
         int n_targets = 0;
         int n_ratios  = 0;
 
-        for (size_t li = 0; li < layers.size(); ++li) {
-            const int il = layers[li].il;
-            pf_op_ctxs[li] = { this, -1, (int) li };
-            if (il + 1 >= n_layer || il + 1 >= (int) layer_of_il.size() || layer_of_il[il + 1] < 0) {
+        for (size_t vi = 0; vi < visits.size(); ++vi) {
+            const int il      = visits[vi].il;
+            const int il_next = model.layer_next(il);
+            pf_op_ctxs[vi] = { this, -1, (int) vi };
+            if (il_next < 0 || il_next >= (int) visit_of_il.size() || visit_of_il[il_next] < 0) {
                 continue;
             }
-            const int next = layer_of_il[il + 1];
+            const int next = visit_of_il[il_next];
             const auto & cl = model.layers[il];
-            const auto & nl = model.layers[il + 1];
-            if (!nl.ffn_gate_inp || nl.ffn_gate_inp->ne[1] != layers[next].n_expert) {
+            const auto & nl = model.layers[il_next];
+            if (!nl.ffn_gate_inp || nl.ffn_gate_inp->ne[1] != layers[visits[next].li].n_expert) {
                 continue;
             }
-            auto & t = pf_targets[li];
-            t.next_li     = next;
+            auto & t = pf_targets[vi];
+            t.next        = next;
             t.gate_inp    = nl.ffn_gate_inp;
             t.gate_inp_b  = nl.ffn_gate_inp_b;
             t.exp_probs_b = nl.ffn_exp_probs_b;
-            pf_op_ctxs[li].li = next;
+            pf_op_ctxs[vi].vi = next;
             n_targets++;
 
             const int64_t ne = nl.ffn_gate_inp->ne[0];
@@ -2945,7 +2991,7 @@ struct llama_moe_stream::impl {
             ggml_context *& ctx = ctx_of[buft];
             if (!ctx) {
                 ggml_init_params ip = {
-                    /*.mem_size   =*/ ggml_tensor_overhead()*(layers.size() + 1),
+                    /*.mem_size   =*/ ggml_tensor_overhead()*(visits.size() + 1),
                     /*.mem_buffer =*/ nullptr,
                     /*.no_alloc   =*/ true,
                 };
@@ -3227,10 +3273,12 @@ struct llama_moe_stream::impl {
         return lv.n_cached > lv.n_min;
     }
 
-    // read the experts of layer li predicted by ids into the cache, at a low priority. with the scores of the ids: the
+    // read the experts of visit vi predicted by ids into the cache, at a low priority. with the scores of the ids: the
     // ones that at least one token of the batch selects with a probability of pf_prob
-    // ahead 2: li is not the next layer, but the one after it. its own prediction by the next layer comes later
-    void prefetch(int li, int src_li, int ahead, const ggml_tensor * ids, const ggml_tensor * scores) {
+    // ahead 2: vi is not the next visit, but the one after it. its own prediction by the next one comes later
+    void prefetch(int vi, int src_vi, int ahead, const ggml_tensor * ids, const ggml_tensor * scores) {
+        const int li     = visits[vi].li;
+        const int src_li = visits[src_vi].li;
         auto & l = layers[li];
         auto & p = pools[l.pool];
 
@@ -3255,7 +3303,7 @@ struct llama_moe_stream::impl {
         }
         if (scores) {
             GGML_ASSERT(scores->type == GGML_TYPE_F32 && scores->ne[1] == k && scores->ne[2] == n && k > n_expert_used);
-            const auto & cal  = ahead == 1 ? pf_targets[src_li].adapter.cal : pf_targets[src_li].adapter2.cal;
+            const auto & cal  = ahead == 1 ? pf_targets[src_vi].adapter.cal : pf_targets[src_vi].adapter2.cal;
             const double prob = ahead == 1 ? pf_prob : pf_prob2;
             auto score = [&](int64_t i0, int64_t i1) { return *(const float *) ((const char *) scores->data + i0*scores->nb[1] + i1*scores->nb[2]); };
             for (int32_t e : pf_all) {
@@ -3311,7 +3359,7 @@ struct llama_moe_stream::impl {
 
         l.pf_pred.insert(l.pf_pred.end(), pf_all.begin(), pf_all.end());
         l.pf_ahead = ahead == 2;
-        const int mid_li = ahead == 2 ? pf_targets[src_li].next_li : -1;
+        const int mid_li = ahead == 2 ? visits[pf_targets[src_vi].next].li : -1;
         const int64_t cap = std::max<int64_t>(pf_k, l.n_cached / 2);
         for (int32_t e : pf_all) {
             if (l.slot_of[e] < 0) {
@@ -3461,8 +3509,8 @@ struct llama_moe_stream::impl {
         if (ith != 0) {
             return;
         }
-        auto * c = (op_ctx *) userdata;
-        c->self->prefetch(c->li, c->src_li, c->ahead, dst->src[0], dst->src[2]);
+        auto * c = (pf_ctx *) userdata;
+        c->self->prefetch(c->vi, c->src_vi, c->ahead, dst->src[0], dst->src[2]);
     }
 
     // the padding rows of the ubatch of the current graph (llama_ubatch::pad), empty if none
@@ -3498,10 +3546,11 @@ struct llama_moe_stream::impl {
         return row_pad[(i1/per)*L + (L - per) + i1%per] != 0;
     }
 
-    // the forecast of layer li (the next one) for this batch: the experts its router is predicted to select
-    void forecast(int li, const ggml_tensor * ids) {
-        auto & l = layers[li];
-        l.fc_counts.assign(l.n_expert, 0);
+    // the forecast of visit vi (the next one) for this batch: the experts its router is predicted to select
+    void forecast(int vi, const ggml_tensor * ids) {
+        auto & v = visits[vi];
+        const auto & l = layers[v.li];
+        v.fc_counts.assign(l.n_expert, 0);
         const int64_t k = ids->ne[0];
         const int64_t n = ids->ne[1];
         for (int64_t i1 = 0; i1 < n; ++i1) {
@@ -3511,15 +3560,15 @@ struct llama_moe_stream::impl {
             for (int64_t i0 = 0; i0 < k; ++i0) {
                 const int32_t e = *(const int32_t *) ((const char *) ids->data + i0*ids->nb[0] + i1*ids->nb[1]);
                 if (e >= 0 && e < l.n_expert) {
-                    l.fc_counts[e]++;
+                    v.fc_counts[e]++;
                 }
             }
         }
-        l.fc_gen = graph_gen;
+        v.fc_gen = graph_gen;
 
-        // the staging buffers that already read ahead for this layer: their queued reads follow the forecast now
+        // the staging buffers that already read ahead for this visit: their queued reads follow the forecast now
         for (size_t s = 0; s < slots.size(); ++s) {
-            if (slots[s].tensor >= 0 && tensors[slots[s].tensor].layer == li && !slots[s].selected) {
+            if (slots[s].tensor >= 0 && slots[s].visit == vi && !slots[s].selected) {
                 respec((int) s);
             }
         }
@@ -3530,7 +3579,7 @@ struct llama_moe_stream::impl {
     void respec(int s) {
         auto & sl = slots[s];
         const auto & l = layers[tensors[sl.tensor].layer];
-        ranked(l, rank);
+        ranked(visits[sl.visit], rank);
         std::vector<int32_t> pos(l.n_expert, (int32_t) rank.size());
         for (size_t r = 0; r < rank.size(); ++r) {
             pos[rank[r]] = (int32_t) r;
@@ -3555,8 +3604,8 @@ struct llama_moe_stream::impl {
         if (ith != 0) {
             return;
         }
-        auto * c = (op_ctx *) userdata;
-        c->self->forecast(c->li, dst->src[0]);
+        auto * c = (pf_ctx *) userdata;
+        c->self->forecast(c->vi, dst->src[0]);
     }
 
     // for a batch of n tokens of layer il computed on the GPU: the router of the next layer, false if its experts are
@@ -3565,16 +3614,16 @@ struct llama_moe_stream::impl {
         if (!fc_on || next_n == 0 || il < 0 || il >= (int) layer_of_il.size() || layer_of_il[il] < 0) {
             return false;
         }
-        const auto & t = pf_targets[layer_of_il[il]];
+        const auto & t = pf_targets[visit_of_il[il]];
         const int64_t nn = next_n < 0 ? n : next_n;
-        if (t.next_li < 0 || cpu_path(il, n) || cpu_path(layers[t.next_li].il, nn) || !layers[t.next_li].streamed()) {
+        if (t.next < 0 || cpu_path(il, n) || cpu_path(visits[t.next].il, nn) || !layers[visits[t.next].li].streamed()) {
             return false;
         }
         out.gate_inp    = t.gate_inp;
         out.gate_inp_b  = t.gate_inp_b;
         out.exp_probs_b = t.exp_probs_b;
         out.norm        = t.ratio;
-        out.k           = (int) std::min<int64_t>(std::max<int64_t>(n_expert_used, 1), layers[t.next_li].n_expert);
+        out.k           = (int) std::min<int64_t>(std::max<int64_t>(n_expert_used, 1), layers[visits[t.next].li].n_expert);
         return true;
     }
 
@@ -3582,39 +3631,41 @@ struct llama_moe_stream::impl {
         if (!fc_on || il < 0 || il >= (int) layer_of_il.size() || layer_of_il[il] < 0) {
             return nullptr;
         }
-        const int li = layer_of_il[il];
-        if (pf_targets[li].next_li < 0) {
+        const int vi = visit_of_il[il];
+        if (pf_targets[vi].next < 0) {
             return nullptr;
         }
         ggml_tensor * args[] = { ids };
-        return ggml_custom_4d(ctx, GGML_TYPE_I32, 1, 1, 1, 1, args, 1, forecast_op, 1, const_cast<op_ctx *>(&pf_op_ctxs[li]));
+        return ggml_custom_4d(ctx, GGML_TYPE_I32, 1, 1, 1, 1, args, 1, forecast_op, 1, const_cast<pf_ctx *>(&pf_op_ctxs[vi]));
     }
 
     bool prefetch_info(int il, int64_t n, llama_moe_stream_prefetch & out, int64_t next_n = -1) const {
         if (pf_k <= 0 || next_n == 0 || il < 0 || il >= (int) layer_of_il.size() || layer_of_il[il] < 0) {
             return false;
         }
-        const auto & t = pf_targets[layer_of_il[il]];
+        const auto & t = pf_targets[visit_of_il[il]];
         const int64_t nn = next_n < 0 ? n : next_n;
-        if (t.next_li < 0 || !cpu_path(il, n) || !cpu_path(layers[t.next_li].il, nn)) {
+        if (t.next < 0 || !cpu_path(il, n) || !cpu_path(visits[t.next].il, nn)) {
             return false;
         }
         // all its experts are cached, or the busy slots could leave a batch without room (no overflow window)
-        if (!layers[t.next_li].streamed() || !layers[t.next_li].window) {
+        const auto & l = layers[visits[t.next].li];
+        if (!l.streamed() || !l.window) {
             return false;
         }
         out.gate_inp    = t.gate_inp;
         out.gate_inp_b  = t.gate_inp_b;
         out.exp_probs_b = t.exp_probs_b;
         out.norm        = t.ratio;
-        out.k           = (int) std::min<int64_t>(pf_k, layers[t.next_li].n_expert);
+        out.k           = (int) std::min<int64_t>(pf_k, l.n_expert);
         out.adapter     = t.adapter.gate;
         out.adapter_b   = t.adapter.bias;
         // the layer after the next one: a batch of all the tokens, like the next one
-        if (t.next2_li >= 0 && nn == n && cpu_path(layers[t.next2_li].il, n) && layers[t.next2_li].streamed() && layers[t.next2_li].window) {
+        const layer * l2 = t.next2 >= 0 ? &layers[visits[t.next2].li] : nullptr;
+        if (l2 && nn == n && cpu_path(l2->il, n) && l2->streamed() && l2->window) {
             out.adapter2     = t.adapter2.gate;
             out.adapter2_b   = t.adapter2.bias;
-            out.exp_probs2_b = pf_targets[t.next_li].exp_probs_b;
+            out.exp_probs2_b = pf_targets[t.next].exp_probs_b;
         }
         return true;
     }
@@ -3623,12 +3674,12 @@ struct llama_moe_stream::impl {
         if (pf_k <= 0 || il < 0 || il >= (int) layer_of_il.size() || layer_of_il[il] < 0) {
             return nullptr;
         }
-        const int li = layer_of_il[il];
-        if (pf_targets[li].next_li < 0) {
+        const int vi = visit_of_il[il];
+        if (pf_targets[vi].next < 0) {
             return nullptr;
         }
         ggml_tensor * args[] = { ids, after, scores };
-        return ggml_custom_4d(ctx, GGML_TYPE_I32, 1, 1, 1, 1, args, scores ? 3 : 2, prefetch_op, 1, const_cast<op_ctx *>(ahead == 1 ? &pf_op_ctxs[li] : &pf_op_ctxs2[li]));
+        return ggml_custom_4d(ctx, GGML_TYPE_I32, 1, 1, 1, 1, args, scores ? 3 : 2, prefetch_op, 1, const_cast<pf_ctx *>(ahead == 1 ? &pf_op_ctxs[vi] : &pf_op_ctxs2[vi]));
     }
 
     // expert e was selected cnt[e] times by the batch: its scores and its place in the eviction order
@@ -3980,7 +4031,7 @@ struct llama_moe_stream::impl {
                 for (int idx : l.tensors) {
                     const int s = tensors[idx].role;
                     release(s);
-                    reset(s, -1);
+                    reset(s, { -1, -1 });
                 }
                 for (size_t j = 0; j < overflow.size(); ++j) {
                     const int32_t e = overflow[j];
@@ -4431,13 +4482,14 @@ struct llama_moe_stream::impl {
         });
     }
 
-    // give a staging buffer to tensor t (-1 = none), after release()
-    void reset(int s, int t) {
+    // give a staging buffer to the tensor of u (-1 = none), after release()
+    void reset(int s, const use & u) {
         auto & sl = slots[s];
-        if (sl.tensor >= 0 && !sl.consumed && t >= 0) {
+        if (sl.tensor >= 0 && !sl.consumed && u.t >= 0) {
             n_wasted++;
         }
-        sl.tensor   = t;
+        sl.tensor   = u.t;
+        sl.visit    = u.vi;
         sl.consumed = false;
         sl.selected = false;
         sl.fill     = 0;
@@ -4493,9 +4545,8 @@ struct llama_moe_stream::impl {
     // all: needed now (the router did not give the selection)
     void speculate(int s, bool all = false) {
         auto & sl = slots[s];
-        const auto & l = layers[tensors[sl.tensor].layer];
 
-        ranked(l, rank);
+        ranked(visits[sl.visit], rank);
 
         std::vector<job> head;
         std::lock_guard<std::mutex> lk(mtx);
@@ -4552,9 +4603,9 @@ struct llama_moe_stream::impl {
         cv_jobs.notify_all();
     }
 
-    int find_slot(int t) const {
+    int find_slot(const use & u) const {
         for (size_t s = 0; s < slots.size(); ++s) {
-            if (slots[s].tensor == t) {
+            if (slots[s].tensor == u.t && slots[s].visit == u.vi) {
                 return (int) s;
             }
         }
@@ -4562,12 +4613,12 @@ struct llama_moe_stream::impl {
     }
 
     // the staging buffer to give to a new tensor: not one of the wanted tensors, preferably empty or already uploaded
-    int pick_slot(const std::vector<int> & wanted) const {
+    int pick_slot(const std::vector<use> & wanted) const {
         int best = -1;
         int best_score = -1;
         for (size_t s = 0; s < slots.size(); ++s) {
             const auto & sl = slots[s];
-            if (std::find(wanted.begin(), wanted.end(), sl.tensor) != wanted.end()) {
+            if (std::find(wanted.begin(), wanted.end(), use { sl.tensor, sl.visit }) != wanted.end()) {
                 continue;
             }
             const int score = sl.tensor < 0 ? 2 : sl.consumed ? 1 : 0;
@@ -4579,25 +4630,24 @@ struct llama_moe_stream::impl {
         return best;
     }
 
-    // give a staging buffer to tensor t and start its reads
-    void assign(int s, int t) {
+    // give a staging buffer to the tensor of u and start its reads
+    void assign(int s, const use & u) {
         release(s);
-        reset(s, t);
-        const auto & l = layers[tensors[t].layer];
-        if (l.counts_gen == graph_gen) {
-            fill(s, l.counts); // the router of this layer already selected the experts
+        reset(s, u);
+        const auto & v = visits[u.vi];
+        if (v.counts_gen == graph_gen) {
+            fill(s, v.counts); // the router of this layer already selected the experts
         } else {
             speculate(s);
         }
     }
 
-    // make sure tensor t has a staging buffer, and start the reads of the next tensors of the graph in the others
-    // the buffers of the tensors already uploaded are reused once their uploads are done, which in the steady
-    // state is the previous tensor, whose upload is queued before the upload of t anyway
-    int prepare(int t) {
-        // the tensors wanted in the buffers: t and the next ones, wrapping to the next ubatch if one is expected
-        std::vector<int> wanted = { t };
-        int p = t < (int) order_pos.size() ? order_pos[t] : -1;
+    // make sure that u, at position p of the order, has a staging buffer, and start the reads of the next tensors of the
+    // graph in the others. the buffers of the tensors already uploaded are reused once their uploads are done, which in the
+    // steady state is the previous tensor, whose upload is queued before the upload of u anyway
+    int prepare(const use & u, int p) {
+        // the tensors wanted in the buffers: u and the next ones, wrapping to the next ubatch if one is expected
+        std::vector<use> wanted = { u };
         while (p >= 0 && wanted.size() < slots.size()) {
             p = p + 1 < (int) order.size() ? p + 1 : expect_more ? 0 : -1;
             if (p < 0 || std::find(wanted.begin(), wanted.end(), order[p]) != wanted.end()) {
@@ -4606,7 +4656,7 @@ struct llama_moe_stream::impl {
             wanted.push_back(order[p]);
         }
 
-        int s = find_slot(t);
+        int s = find_slot(u);
         if (s < 0) {
             // not prefetched: the first tensor of a prompt, or the tensors are copied in an unexpected order
             n_misses++;
@@ -4614,7 +4664,7 @@ struct llama_moe_stream::impl {
             if (s < 0) {
                 s = 0;
             }
-            assign(s, t);
+            assign(s, u);
         }
 
         for (size_t i = 1; i < wanted.size(); ++i) {
@@ -4646,21 +4696,26 @@ struct llama_moe_stream::impl {
         auto       & l  = layers[ti.layer];
         const size_t es = ti.expert_size;
 
-        // the router selected the experts of this layer: record their usage, once per graph
-        if (counts && l.counts_gen != graph_gen) {
-            if (l.fc_gen == graph_gen && (int64_t) l.fc_counts.size() == l.n_expert) {
+        const auto      it = copies.find(dst);
+        const copy_info ci = it != copies.end() ? it->second : copy_info { ti.layer, -1 };
+        const use       u  = { t, ci.vi };
+        auto          & v  = visits[ci.vi];
+
+        // the router selected the experts of this visit: record their usage, once
+        if (counts && v.counts_gen != graph_gen) {
+            if (v.fc_gen == graph_gen && (int64_t) v.fc_counts.size() == l.n_expert) {
                 for (int64_t e = 0; e < l.n_expert; ++e) {
                     if (l.slot_of[e] < 0) {
                         const bool sel  = (*counts)[e] > 0;
-                        const bool pred = l.fc_counts[e] > 0;
+                        const bool pred = v.fc_counts[e] > 0;
                         fc_sel  += sel;
                         fc_pred += pred;
                         fc_tp   += sel && pred;
                     }
                 }
             }
-            l.counts_gen = graph_gen;
-            l.counts     = *counts;
+            v.counts_gen = graph_gen;
+            v.counts     = *counts;
             mon_gpu_layers += mon_graph;
             if (mon && mon->on(LLAMA_MONITOR_TOPIC_EXPERTS)) {
                 // an expert the GPU tier holds on the device of the batch is copied from the tier (see below)
@@ -4682,12 +4737,12 @@ struct llama_moe_stream::impl {
             // itself does not change during prompt processing)
             const double w = weight();
             for (int64_t e = 0; e < l.n_expert; ++e) {
-                l.rscore[e] += l.counts[e]*w;
+                l.rscore[e] += v.counts[e]*w;
             }
             if (prompt_weight > 0.0) {
                 const double gw = prompt_weight*gweight();
                 for (int64_t e = 0; e < l.n_expert; ++e) {
-                    l.score[e] += l.counts[e]*gw;
+                    l.score[e] += v.counts[e]*gw;
                 }
                 pools[l.pool].order_valid = false;
                 state_dirty = true;
@@ -4729,7 +4784,7 @@ struct llama_moe_stream::impl {
 
             if (counts) {
                 // count how many of the selected experts that are not cached were already being read
-                const int s0 = find_slot(t);
+                const int s0 = find_slot(u);
                 std::lock_guard<std::mutex> lk(mtx);
                 for (int64_t e = 0; e < l.n_expert; ++e) {
                     if ((*rd)[e] > 0 && l.slot_of[e] < 0) {
@@ -4748,12 +4803,12 @@ struct llama_moe_stream::impl {
                 }
             }
 
-            s = prepare(t);
+            s = prepare(u, ci.pos);
 
             if (rd) {
-                // this tensor and the other tensors of the layer that already have a buffer
+                // this tensor and the other tensors of the visit that already have a buffer
                 for (size_t o = 0; o < slots.size(); ++o) {
-                    if (slots[o].tensor >= 0 && tensors[slots[o].tensor].layer == ti.layer) {
+                    if (slots[o].tensor >= 0 && slots[o].visit == u.vi) {
                         fill((int) o, *rd);
                     }
                 }
@@ -4901,7 +4956,8 @@ struct llama_moe_stream::impl {
         }
 
         order.clear();
-        order_pos.assign(tensors.size(), -1);
+        copies.clear();
+        std::vector<size_t> n_seen(tensors.size(), 0); // the matmuls of a tensor so far
 
         graph_gen++;
         advance(n_tok);
@@ -4924,16 +4980,22 @@ struct llama_moe_stream::impl {
             if (it == name_idx.end()) {
                 it = name_idx.find(std::string(beg + 1, end));
             }
-            if (it == name_idx.end() || !layers[tensors[it->second].layer].streamed()) {
+            if (it == name_idx.end()) {
                 continue;
             }
             ggml_backend_t backend = ggml_backend_sched_get_tensor_backend(sched, node);
             if (!backend || ggml_backend_dev_type(ggml_backend_get_device(backend)) == GGML_BACKEND_DEVICE_TYPE_CPU) {
                 continue;
             }
-            if (order_pos[it->second] < 0) {
-                order_pos[it->second] = (int) order.size();
-                order.push_back(it->second);
+            if (copies.count(node->src[0])) {
+                continue;
+            }
+            const int    t = it->second;
+            const auto & l = layers[tensors[t].layer];
+            const use    u = { t, l.visits[std::min(n_seen[t]++, l.visits.size() - 1)] };
+            copies[node->src[0]] = { u.vi, l.streamed() ? (int) order.size() : -1 };
+            if (l.streamed()) {
+                order.push_back(u);
             }
         }
 
@@ -4951,7 +5013,7 @@ struct llama_moe_stream::impl {
                     const int st = slots[s].tensor;
                     if (st >= 0 && tensors[st].layer == (int) li) {
                         release((int) s);
-                        reset((int) s, -1);
+                        reset((int) s, { -1, -1 });
                     }
                 }
                 l.dirty = false;

@@ -987,6 +987,9 @@ struct llama_model {
 
     std::vector<llama_layer> layers;
 
+    // Trailing KV slots share the weights and device of these layers.
+    std::vector<uint32_t> layer_reuse;
+
     //Dense linear projections for SentenceTransformers models like embeddinggemma
     // For Sentence Transformers models structure see
     // https://sbert.net/docs/sentence_transformer/usage/custom_models.html#structure-of-sentence-transformer-models
@@ -1067,6 +1070,9 @@ struct llama_model {
     bool has_tensor_overrides() const;
 
     const struct ggml_tensor * get_tensor(const char * name) const;
+
+    // the layer that the graph computes after layer il, -1 after the last one
+    virtual int layer_next(int il) const;
 
     // the RoPE of a layer, used by both the model graph and the K-shift
     virtual llama_rope_params get_rope_params(const llama_cparams & cparams, int il) const;

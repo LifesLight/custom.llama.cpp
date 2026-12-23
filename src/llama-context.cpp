@@ -189,7 +189,7 @@ llama_context::llama_context(
     // TODO warning when creating llama_context with awkward ctx size that is not a power of 2,
     //     may need to be backend-dependent
     LLAMA_LOG_INFO("%s: constructing llama_context\n", __func__);
-    monitor = std::make_unique<llama_monitor>((int32_t) model.hparams.n_layer(), (int32_t) model.hparams.n_expert, (int32_t) model.hparams.n_expert_used_max());
+    monitor = std::make_unique<llama_monitor>((int32_t) (model.hparams.n_layer() - model.layer_reuse.size()), (int32_t) model.hparams.n_expert, (int32_t) model.hparams.n_expert_used_max());
 
     t_start_us = model.t_start_us;
     t_load_us  = model.t_load_us;
@@ -718,7 +718,7 @@ llama_context::llama_context(
         // enabling pipeline parallelism in the scheduler increases memory usage, so it is only done when necessary
         bool pipeline_parallel =
             model.n_devices() > 1 &&
-            model.n_gpu_layers() > model.hparams.n_layer_all &&
+            model.n_gpu_layers() > llama_model_n_layer_offload(&model) &&
             model.split_mode() == LLAMA_SPLIT_MODE_LAYER &&
             cparams.offload_kqv &&
             !model.has_tensor_overrides() &&
@@ -779,7 +779,11 @@ llama_context::llama_context(
         }
 
         // the GPU expert tier of the MoE stream (LLAMA_MOE_HOT=1), in the VRAM that decode workspace switching frees
-        const bool hot_requested = moe_stream && cparams.ctx_type == LLAMA_CONTEXT_TYPE_DEFAULT && llama_env_uint("LLAMA_MOE_HOT", 0, 0, 1) != 0;
+        bool hot_requested = moe_stream && cparams.ctx_type == LLAMA_CONTEXT_TYPE_DEFAULT && llama_env_uint("LLAMA_MOE_HOT", 0, 0, 1) != 0;
+        if (hot_requested && !model.layer_reuse.empty()) {
+            LLAMA_LOG_WARN("moe_hot: disabled: a model with looped layers is not supported\n");
+            hot_requested = false;
+        }
         {
             uint64_t value = llama_env_uint("LLAMA_DECODE_WORKSPACE", hot_requested ? 32 : 0, 0, UINT32_MAX);
             // a small ubatch holds the rollback tail of a sequence (n_rs_seq + 1 tokens) and more (split_equal)
@@ -8627,7 +8631,7 @@ llm_graph_cb llama_context::graph_get_cb() const {
         // - norm may be automatically assigned to the backend of the previous layer, increasing data transfer between backends
         // - force the last op of the layer on the specified backend to avoid running it on the backend of the next layer due to scheduling
         // FIXME: fix in ggml_backend_sched
-        const bool full_offload = model.n_gpu_layers() > model.hparams.n_layer_all;
+        const bool full_offload = model.n_gpu_layers() > llama_model_n_layer_offload(&model);
         if (ubatch.n_tokens < 32 || full_offload) {
             if (il != -1 && (strcmp(name, "norm") == 0 || strcmp(name, "l_last") == 0)) {
                 const auto & dev_layer = model.dev_layer(il);
