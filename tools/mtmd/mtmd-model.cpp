@@ -609,6 +609,7 @@ struct mtmd_model_loader {
                     {
                         hparams.image_resize_algo = RESIZE_ALGO_BICUBIC;
                         hparams.image_pad_color   = {127, 127, 127};
+                        model.compute_f32 = true;
                         hparams.rope_theta = 10000.0f;
                         get_u32(KEY_PROJ_SCALE_FACTOR, hparams.n_merge);
                         get_u32(KEY_IMAGE_MIN_PIXELS,  hparams.image_min_pixels);
@@ -635,6 +636,7 @@ struct mtmd_model_loader {
                         // ref: load_image in inference/image_processor.py (V4.1), PIL ImageOps.pad on gray 127
                         hparams.image_resize_algo = RESIZE_ALGO_BICUBIC;
                         hparams.image_pad_color   = {127, 127, 127};
+                        model.compute_f32 = true;
                         hparams.rope_theta = 10000.0f;
                         get_u32(KEY_PROJ_SCALE_FACTOR, hparams.n_merge);
                         get_u32(KEY_IMAGE_MIN_PIXELS,  hparams.image_min_pixels);
@@ -973,6 +975,7 @@ struct mtmd_model_loader {
                         hparams.image_resize_algo = RESIZE_ALGO_BICUBIC;
                         get_u32(KEY_SPATIAL_MERGE_SIZE, hparams.n_merge, false);
                         get_f32(KEY_SWIGLU_CLAMP, hparams.swiglu_clamp, false); // GLM-5.4 has none
+                        model.compute_f32 = true;
                         get_u32(KEY_IMAGE_MIN_PIXELS, hparams.image_min_pixels);
                         get_u32(KEY_IMAGE_MAX_PIXELS, hparams.image_max_pixels);
                         hparams.set_limit_image_tokens();
