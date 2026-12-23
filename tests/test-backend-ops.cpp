@@ -7401,6 +7401,38 @@ struct test_mul_mat_prec_src1_f32 : public test_mul_mat {
     }
 };
 
+// accuracy GGML_PREC_F32 with BF16 weights: the sums are computed in F32 for any number of columns
+struct test_mul_mat_prec_acc_f32 : public test_mul_mat {
+    test_mul_mat_prec_acc_f32(int64_t m = 64, int64_t n = 32, int64_t k = 256)
+        : test_mul_mat(GGML_TYPE_BF16, GGML_TYPE_F32, m, n, k, {1, 1}, {1, 1}) {}
+    double max_nmse_err() override {
+        return 1e-11;
+    }
+    ggml_tensor * build_graph(ggml_context * ctx, ggml_context * ctx_weights) override {
+        ggml_tensor * out = test_mul_mat::build_graph(ctx, ctx_weights);
+        ggml_prec_set_acc(out, GGML_PREC_F32);
+        return out;
+    }
+    void initialize_tensors(ggml_context * ctx) override {
+        for (ggml_tensor * t = ggml_get_first_tensor(ctx); t != NULL; t = ggml_get_next_tensor(ctx, t)) {
+            init_tensor_uniform(t);
+            if (strcmp(t->name, "b") == 0) {
+                // BF16 values: the CPU backend rounds src1 to BF16
+                std::vector<float>       v(ggml_nelements(t));
+                std::vector<ggml_bf16_t> r(v.size());
+                ggml_backend_tensor_get(t, v.data(), 0, ggml_nbytes(t));
+                ggml_fp32_to_bf16_row(v.data(), r.data(), v.size());
+                ggml_bf16_to_fp32_row(r.data(), v.data(), v.size());
+                ggml_backend_tensor_set(t, v.data(), 0, ggml_nbytes(t));
+            }
+        }
+    }
+    std::string op_desc(ggml_tensor * t) override {
+        GGML_UNUSED(t);
+        return "MUL_MAT_PREC_ACC_F32";
+    }
+};
+
 // src1 GGML_PREC_BF16 with src0 values outside the F16 range: the F32 src0 tiles must not be downcast to F16
 struct test_mul_mat_prec_src1_bf16_src0 : public test_mul_mat_prec_src1_bf16 {
     test_mul_mat_prec_src1_bf16_src0(ggml_type type_a = GGML_TYPE_F32, int64_t m = 64, int64_t n = 32, int64_t k = 256,
@@ -15437,6 +15469,12 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
         test_cases.emplace_back(new test_mul_mat_prec_src1_f32(type_a, 128, 512, 512));
         test_cases.emplace_back(new test_mul_mat_prec_src1_f32(type_a,  67,  33, 100));
         test_cases.emplace_back(new test_mul_mat_prec_src1_f32(type_a,  64,  32, 256, {2, 3}, {2, 1}));
+    }
+
+    // F32 accuracy with BF16 weights, below, at and above the columns per pass of the CUDA kernel
+    for (int64_t n : {1, 2, 7, 12, 13, 30, 48, 49}) {
+        test_cases.emplace_back(new test_mul_mat_prec_acc_f32(128, n, 256));
+        test_cases.emplace_back(new test_mul_mat_prec_acc_f32( 67, n, 264));
     }
 
     // src0 range: an F32 src0 must not be downcast to F16 when src1 requests BF16

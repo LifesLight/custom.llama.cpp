@@ -8,6 +8,7 @@
 #include "getrows.cuh"
 #include "mmq-few.cuh"
 #include "mmvf.cuh"
+#include "mmvf-f32.cuh"
 #include "mmvq.cuh"
 
 #include <cctype>
@@ -473,6 +474,14 @@ static bool ggml_cuda_mul_mat(ggml_backend_cuda_context & ctx, const ggml_tensor
 
     const int cc        = ggml_cuda_info().devices[ctx.device].cc;
     const int warp_size = ggml_cuda_info().devices[ctx.device].warp_size;
+
+    // F32 accuracy for BF16 weights (e.g. the output matrix of DeepSeek V4.1): cuBLAS needs them converted to F32, which takes longer
+    // than a few passes over them
+    if (ggml_prec_get_acc(dst) == GGML_PREC_F32 && ne11 <= 4*MMVF_F32_MAX_COLS &&
+            ggml_cuda_can_mul_mat_vec_f32(src0, src1, dst, warp_size)) {
+        ggml_cuda_mul_mat_vec_f32(ctx, src0, src1, dst);
+        return false;
+    }
 
     // from a per-type number of src1 columns up to 24, few-row MMQ is faster than MMVF (F8_E4M3), MMVQ and MMQ
     const bool use_mmq_few = ggml_cuda_should_use_mmq_few(src0, src1, nullptr, dst, cc);
