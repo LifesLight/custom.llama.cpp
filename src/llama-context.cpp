@@ -3149,6 +3149,7 @@ void llama_context::sched_reserve() {
     ubatch_res_seqs  = n_seqs;
     ubatch_res_used  = ubatch_need_used;
     ubatch_res_valid = ub_sel && !ubatch_startup;
+    ubatch_res_kind  = 1;
     ubatch_res_short = ub_short && n_tokens >= ub_max;
 
     // the margin covers the small graphs that need more than the measured one, and the alignment and padding of the banks
@@ -5651,6 +5652,22 @@ bool llama_context::set_adapter_cvec(
     return res;
 }
 
+// the allocator keeps the layout of the prompt reservation for smaller graphs of the same kind. a graph of another kind (without outputs,
+// or with image rows) gets a layout at its own size, and that is not monotonic: a GLM-5.4 pass at 5k to 9k cells takes 420 MiB more than
+// the same pass at 12k. so a pass of another kind is laid out at the size of the reservation first
+void llama_context::ubatch_reserved_layout(const llama_ubatch & ubatch) {
+    const int kind = (n_outputs > 0 ? 1 : 0) + (ubatch.embd ? 2 : 0);
+    if (model.arch != LLM_ARCH_GLM_LOOP || !ubatch_res_valid || sched_workspace_small || kind == ubatch_res_kind) {
+        return;
+    }
+    llama_memory_reserve_scope scope(ubatch_res_cells);
+    const auto mctx = memory->init_full();
+    if (!mctx || !graph_reserve(cparams.n_ubatch, ubatch_res_seqs, n_outputs, mctx.get(), false, nullptr, true, ubatch.embd)) {
+        LLAMA_LOG_WARN("%s: no layout of the pass at the reserved size\n", __func__);
+    }
+    ubatch_res_kind = kind;
+}
+
 llm_graph_result * llama_context::process_ubatch(const llama_ubatch & ubatch, llm_graph_type gtype, llama_memory_context_i * mctx, ggml_status & ret) {
     const int64_t mon_t0 = monitor->on(LLAMA_MONITOR_TOPIC_TIMELINE) ? ggml_time_us() : 0;
     bool mon_reused = false;
@@ -6950,6 +6967,7 @@ int llama_context::decode(const llama_batch_ext & batch_inp, bool startup_probe)
 
         ggml_status status;
 
+        ubatch_reserved_layout(ubatch);
         const auto * res = process_ubatch(ubatch, ctx_type_to_graph_type(cparams.ctx_type), mctx.get(), status);
 
         if (!res) {
@@ -7610,7 +7628,7 @@ static void ubatch_prepare_reserve(
 
 ggml_cgraph * llama_context::graph_reserve(
         uint32_t n_tokens, uint32_t n_seqs, uint32_t n_outputs, const llama_memory_context_i * mctx, bool split_only, size_t * sizes,
-        bool no_outputs) {
+        bool no_outputs, float * embd) {
     LLAMA_LOG_DEBUG("%s: reserving a graph for ubatch with n_tokens = %4u, n_seqs = %2u, n_outputs = %4u\n", __func__, n_tokens, n_seqs, n_outputs);
     GGML_ASSERT(n_outputs >= 1 || no_outputs);
 
@@ -7635,6 +7653,7 @@ ggml_cgraph * llama_context::graph_reserve(
 
     llama_batch_allocr balloc(model.hparams.n_pos_per_embd());
     llama_ubatch ubatch = balloc.ubatch_reserve(n_tokens/n_seqs, n_seqs);
+    ubatch.embd = embd;
 
     ubatch_prepare_reserve(ubatch, n_outputs, sampling.samplers, cparams.n_outputs_max_per_seq);
 
@@ -7735,7 +7754,16 @@ void llama_context::ubatch_sizes(const llama_memory_context_i * mctx, uint32_t n
         gf = mctx_enc ? graph_reserve(n_ubatch, n_seqs, 1, mctx_enc.get(), true, sizes.data()) : nullptr;
     } else {
         const uint32_t n_outputs = std::min(n_ubatch, cparams.n_outputs_max);
+        // a pass with image rows can need more (GLM-5.4: +23 % on the second GPU from 14k cells on)
+        std::vector<size_t> sizes_embd(backend_ptrs.size(), 0);
+        if (model.arch == LLM_ARCH_GLM_LOOP) {
+            float embd = 0.0f;
+            graph_reserve(n_ubatch, n_seqs, n_outputs, mctx, true, sizes_embd.data(), false, &embd);
+        }
         gf = graph_reserve(n_ubatch, n_seqs, n_outputs, mctx, true, sizes.data());
+        for (size_t i = 0; i < sizes.size(); ++i) {
+            sizes[i] = std::max(sizes[i], sizes_embd[i]);
+        }
     }
     if (!gf) {
         return;

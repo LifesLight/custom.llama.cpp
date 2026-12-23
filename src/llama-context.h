@@ -204,6 +204,9 @@ struct llama_context {
             llama_memory_context_i * mctx,
                        ggml_status & ret);
 
+    // before process_ubatch: the allocator gets the layout of the prompt reservation for this kind of graph
+    void ubatch_reserved_layout(const llama_ubatch & ubatch);
+
     int encode(const llama_batch_ext & batch_inp);
     int decode(const llama_batch_ext & batch_inp, bool startup_probe = false);
 
@@ -333,10 +336,10 @@ public:
     // returns the result of ggml_backend_sched_graph_compute_async execution
     ggml_status graph_compute(ggml_cgraph * gf, bool batched);
 
-    // reserve a graph with a dummy ubatch of the specified size
+    // reserve a graph with a dummy ubatch of the specified size (embd: with image rows, the pointer is not read)
     ggml_cgraph * graph_reserve(
         uint32_t n_tokens, uint32_t n_seqs, uint32_t n_outputs, const llama_memory_context_i * mctx, bool split_only = false, size_t * sizes = nullptr,
-        bool no_outputs = false);
+        bool no_outputs = false, float * embd = nullptr);
 
     bool set_sampler(llama_seq_id seq_id, llama_sampler * sampler);
 
@@ -643,6 +646,7 @@ private:
     uint32_t ubatch_res_cells  = 0;     // cells the current prompt reservation plans for, 0 = the full context
     uint64_t ubatch_res_used   = 0;     // cells in use when it was planned: fewer is a new prompt, planned again
     bool     ubatch_res_valid  = false; // the prompt workspace is reserved with these
+    int      ubatch_res_kind   = 0;     // the kind of graph that the allocator holds a layout of (ubatch_reserved_layout)
     bool     ubatch_res_short  = false; // its ubatch is the tokens that were left, a longer batch reserves again
     bool     ubatch_startup    = false; // the provisional reservation at load
     std::map<ggml_backend_dev_t, size_t> ubatch_dev_reserve; // llama_set_device_reserve
