@@ -1747,8 +1747,8 @@ bool llama_context::sched_reserve_for_batch(uint32_t n_tokens, bool media, bool 
         if (memory) {
             used = cells_used(true);
             // with several positions per embedding (M-RoPE), the positions can count fewer cells than the tokens: only
-            // the hint of the whole prompt bounds them
-            const bool pos_cells = model.hparams.n_pos_per_embd() == 1;
+            // the hint of the whole prompt bounds them. of one sequence, cells_used() counts the cells
+            const bool pos_cells = model.hparams.n_pos_per_embd() == 1 || cparams.n_seq_max == 1;
             const uint32_t ns_b  = std::max<uint32_t>(1, std::max(n_seqs, n_seqs_reserve()));
             const uint32_t n_step = (cparams.n_seq_max > 1 && memory->seq_stream(0) >= 0)
                 ? (n_grow + ns_b - 1) / ns_b

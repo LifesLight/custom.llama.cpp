@@ -4398,6 +4398,19 @@ private:
         }
     }
 
+    // the passes of the prompts are planned (add_planned_prefill_step). a prompt needs cells of its own for it (a stream per
+    // sequence, or the only slot) and checkpoints that the plan knows: DS4.1 CED, recurrent, or written after the pass
+    bool planned_prefill() const {
+        if (use_mixed_batch()) {
+            return false;
+        }
+        if (llama_dsv4_swa_rollback_window(ctx_tgt) > 0) {
+            return true;
+        }
+        const bool own_cells = slots.size() == 1 || llama_memory_seq_stream(llama_get_memory(ctx_tgt), 0) >= 0;
+        return own_cells && (rs_free_checkpoints() || late_checkpoints());
+    }
+
     void create_free_checkpoint(server_slot & slot) {
         if (params_base.n_ctx_checkpoints <= 0 || (llama_dsv4_swa_rollback_window(ctx_tgt) == 0 && !rs_free_checkpoints())) {
             return;
@@ -6592,15 +6605,13 @@ private:
         return true;
     }
 
-    // Optimal prefill planner step execution (DS4.1 CED and per-stream recurrent GLM-5.3).
+    // Optimal prefill planner step execution (the models of planned_prefill()).
     // Returns true when handled (caller ends pre_decode for this step), false to use generic path.
     bool add_planned_prefill_step(const std::vector<server_slot *> & prompting_in) {
-        const bool is_dsv4_ced = llama_dsv4_swa_rollback_window(ctx_tgt) > 0;
-        const bool is_rs_np    = !is_dsv4_ced && ctx_tgt_seq_rm_type == COMMON_CONTEXT_SEQ_RM_TYPE_RS &&
-            llama_memory_seq_stream(llama_get_memory(ctx_tgt), 0) >= 0;
-        if (prompting_in.empty() || use_mixed_batch() || (!is_dsv4_ced && !is_rs_np)) {
+        if (prompting_in.empty() || !planned_prefill()) {
             return false;
         }
+        const bool is_dsv4_ced = llama_dsv4_swa_rollback_window(ctx_tgt) > 0;
         for (const auto * s : prompting_in) {
             if (!s->task || s->state != SLOT_STATE_PROCESSING_PROMPT ||
                     s->task->type != SERVER_TASK_TYPE_COMPLETION ||
@@ -6614,7 +6625,7 @@ private:
         const int32_t n_batch_max = llama_n_batch(ctx_tgt);
         const int32_t n_ubatch_fixed = llama_n_ubatch(ctx_tgt);
         const int32_t sys_min = sys_ckpt_after();
-        const bool rs_ckpt = is_rs_np && params_base.n_ctx_checkpoints > 0 && rs_free_checkpoints();
+        const bool rs_ckpt = params_base.n_ctx_checkpoints > 0 && rs_free_checkpoints();
 
         for (int iter = 0; iter < 16; ++iter) {
             std::vector<server_slot *> active;
@@ -6686,7 +6697,7 @@ private:
                 d.can_split       = slot.can_split();
                 d.has_media       = input_tokens.has_mtmd;
                 d.dsv4_ced        = is_dsv4_ced;
-                d.free_ckpt       = is_rs_np && ckpt_on;
+                d.free_ckpt       = !is_dsv4_ced && ckpt_on;
 
                 // Collect media spans in work coordinates [0 .. rp_len + (total - cached)).
                 if (input_tokens.has_mtmd) {
@@ -7090,6 +7101,7 @@ private:
                         create_checkpoint(slot, /* n_tokens_cur = */ 0, pmin, pmax);
                     }
                 }
+                create_late_checkpoints(slot); // of the passes before this one
 
                 int32_t rem = step.n_tokens_per[j];
                 if (per_slot_cap > 0 && rem > per_slot_cap && slot.can_split()) {
@@ -7461,9 +7473,7 @@ private:
             slot.handle_last_sampled_token(batch);
         });
 
-        const bool use_planned_prefill = !use_mixed_batch() &&
-            (llama_dsv4_swa_rollback_window(ctx_tgt) > 0 ||
-             (ctx_tgt_seq_rm_type == COMMON_CONTEXT_SEQ_RM_TYPE_RS && llama_memory_seq_stream(llama_get_memory(ctx_tgt), 0) >= 0));
+        const bool use_planned_prefill = planned_prefill();
         const bool skip_pre_reserve  = use_planned_prefill && !prompting.empty();
         if (!skip_pre_reserve) {
             update_ubatch_hints();
