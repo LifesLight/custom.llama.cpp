@@ -14084,6 +14084,11 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
     }
 
     test_cases.emplace_back(new test_get_rows(GGML_TYPE_F32, 1, 8, 2, 1, 1, false));
+    // the probabilities of a vocabulary in sorted order (top-p sampling)
+    test_cases.emplace_back(new test_get_rows(GGML_TYPE_F32, 1, 154880, 154880, 1, 1, false));
+    for (ggml_type type : { GGML_TYPE_F32, GGML_TYPE_F16, GGML_TYPE_I32 }) {
+        test_cases.emplace_back(new test_get_rows(type, 1, 1000, 700, 3, 2, true, true, 4));
+    }
     // many short rows: one work-group per row pushes the launch range above INT_MAX work-items;
     // keep rows minimal (2 cols for float, one block for quants) so dst stays small
     test_cases.emplace_back(new test_get_rows(GGML_TYPE_F32,  2, 64, 8500000, 1, 1, false));
