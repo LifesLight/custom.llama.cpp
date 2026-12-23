@@ -1885,6 +1885,15 @@ static void ggml_compute_forward_mul_mat_id(
 #endif
     }
 
+    // the rows without a matrix, e.g. of the experts that another backend computes
+    for (int64_t ir = ith; ir < n_ids*ids->ne[1]; ir += nth) {
+        const int64_t id   = ir % n_ids;
+        const int64_t iid1 = ir / n_ids;
+        if (*(const int32_t *) ((const char *) ids->data + iid1*ids->nb[1] + id*ids->nb[0]) == -1) {
+            memset((char *) dst->data + id*nb1 + iid1*nb2, 0, ne0*nb0);
+        }
+    }
+
     if (ith == 0) {
         // only the selected experts are initialized and visited, so that the cost does not grow with n_as
         for (int64_t iid1 = 0; iid1 < ids->ne[1]; ++iid1) {
@@ -1907,7 +1916,6 @@ static void ggml_compute_forward_mul_mat_id(
                 GGML_ASSERT(i02 == -1 || (i02 >= 0 && i02 < n_as));
 
                 if (i02 == -1) {
-                    memset((char *) dst->data + id*nb1 + iid1*nb2, 0, ne0*nb0);
                     continue;
                 }
 
