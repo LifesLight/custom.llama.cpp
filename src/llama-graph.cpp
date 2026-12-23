@@ -3094,31 +3094,27 @@ ggml_tensor * llm_graph_context::build_moe_ffn(
     // rows on the CPU
     const bool hot = slots != nullptr && moe_cache == nullptr && moe_hot != nullptr && moe_hot->has_layer(il) && !moe_hot_prompt;
 
-    // the ops of the stream on the CPU, after the experts of the devices: what they compute needs no result of the CPU
-    // and is queued before the CPU waits for the selected experts
-    auto expand_stream_ops = [&]() {
-        if (slots == nullptr) {
-            return;
-        }
+    if (slots != nullptr && !hot) {
         ggml_build_forward_expand(gf, slots);
-        if (pf_ids == nullptr) {
-            return;
-        }
-        if (ggml_tensor * op = moe_stream->build_prefetch(ctx0, pf_ids, pf_scores, slots, il)) {
-            ggml_backend_sched_set_tensor_backend(sched, op, backend_cpu);
-            cb(op, "ffn_moe_prefetch", il);
-            ggml_build_forward_expand(gf, op);
-        }
-        if (pf_ids2 != nullptr) {
-            ggml_tensor * op = moe_stream->build_prefetch(ctx0, pf_ids2, pf_scores2, slots, il, 2);
-            ggml_backend_sched_set_tensor_backend(sched, op, backend_cpu);
-            cb(op, "ffn_moe_prefetch2", il);
-            ggml_build_forward_expand(gf, op);
+    }
+
+    // the prefetches of the experts of the next layers, after the experts of the CPU: they are computed beside them as soon
+    // as the prediction arrives, which comes later than the selected experts
+    auto expand_prefetch = [&]() {
+        for (int ahead : { 1, 2 }) {
+            ggml_tensor * ids    = ahead == 1 ? pf_ids    : pf_ids2;
+            ggml_tensor * scores = ahead == 1 ? pf_scores : pf_scores2;
+            if (ids == nullptr) {
+                continue;
+            }
+            if (ggml_tensor * op = moe_stream->build_prefetch(ctx0, ids, scores, slots, il, ahead)) {
+                op->flags |= GGML_TENSOR_FLAG_SIDE;
+                ggml_backend_sched_set_tensor_backend(sched, op, backend_cpu);
+                cb(op, ahead == 1 ? "ffn_moe_prefetch" : "ffn_moe_prefetch2", il);
+                ggml_build_forward_expand(gf, op);
+            }
         }
     };
-    if (!hot) {
-        expand_stream_ops();
-    }
 
     cur = ggml_reshape_3d(ctx0, cur, n_embd, 1, n_tokens);
 
@@ -3491,7 +3487,9 @@ ggml_tensor * llm_graph_context::build_moe_ffn(
         ggml_build_forward_expand(gf, merged);
 
         // expand the CPU part (and its profile mark) after the GPU branches were queued, then reduce on CPU
-        expand_stream_ops();
+        if (slots != nullptr) {
+            ggml_build_forward_expand(gf, slots);
+        }
         if (slots != nullptr && moe_cache == nullptr && moe_stream != nullptr) {
             if (ggml_tensor * mark = moe_stream->build_profile_mark(ctx0, experts_cpu, il)) {
                 ggml_backend_sched_set_tensor_backend(sched, mark, backend_cpu);
@@ -3502,9 +3500,8 @@ ggml_tensor * llm_graph_context::build_moe_ffn(
         ggml_tensor * cpu_part = nullptr;
         if (!hot_full) {
             cpu_part = hot_reduce ? reduce_experts(experts_cpu, backend_cpu) : experts_cpu;
-            if (hot_reduce) {
-                ggml_build_forward_expand(gf, cpu_part);
-            }
+            ggml_build_forward_expand(gf, cpu_part);
+            expand_prefetch();
         }
 
         if (cpu_part != nullptr) {
@@ -3525,6 +3522,8 @@ ggml_tensor * llm_graph_context::build_moe_ffn(
             ggml_backend_sched_set_tensor_backend(sched, mark, backend_cpu);
             ggml_build_forward_expand(gf, mark);
         }
+        ggml_build_forward_expand(gf, experts_cpu);
+        expand_prefetch();
     }
 
     ggml_tensor * moe_out = hot_moe_out;
