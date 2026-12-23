@@ -50,7 +50,12 @@ static __device__ __forceinline__ float ggml_cuda_ue4m3_to_fp32(uint8_t x) {
 }
 
 static __host__ __device__ __forceinline__ float ggml_cuda_f8_e4m3_to_fp32(uint8_t x) {
-#if defined(FP8_AVAILABLE) && !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA)
+#if defined(FP8_AVAILABLE) && defined(__CUDA_ARCH__) && __CUDA_ARCH__ < 890
+    // GPUs before Ada convert F8 in software, slowly. the same exponent and mantissa in an F16 are the value / 256,
+    // subnormals included, and F16 is converted in hardware
+    const float v = __half2float(__ushort_as_half((uint16_t) (((x & 0x80) << 8) | ((x & 0x7F) << 7))));
+    return (x & 0x7F) == 0x7F ? NAN : 256.0f*v;
+#elif defined(FP8_AVAILABLE) && !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA)
     __nv_fp8_e4m3 xf;
     xf.__x = x;
     return static_cast<float>(xf);
