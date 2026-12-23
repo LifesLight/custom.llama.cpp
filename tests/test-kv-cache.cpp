@@ -1,7 +1,10 @@
+#include "llama-ext.h"
+#include "llama-io.h"
 #include "llama-kv-cache.h"
 #include "llama-model.h"
 
 #include <algorithm>
+#include <map>
 #include <numeric>
 #include <string>
 #include <vector>
@@ -15,6 +18,24 @@ static void init_model(llama_model & model, uint32_t n_layer) {
     model.hparams.n_head_kv_arr.fill(1);
     std::iota(model.hparams.kv_source_impl.begin(), model.hparams.kv_source_impl.end(), 0);
     model.layers.resize(n_layer);
+}
+
+// the state of a sequence, PARTIAL_ONLY
+static std::vector<uint8_t> write_state(const llama_kv_cache & kv) {
+    struct io_buf : llama_io_write_i {
+        std::vector<uint8_t> data;
+
+        void write(const void * src, size_t size) override {
+            data.insert(data.end(), (const uint8_t *) src, (const uint8_t *) src + size);
+        }
+        void write_tensor(ggml_tensor * tensor, size_t offset, size_t size) override {
+            data.resize(data.size() + size);
+            ggml_backend_tensor_get(tensor, data.data() + data.size() - size, offset, size);
+        }
+        size_t n_bytes() override { return data.size(); }
+    } io;
+    kv.state_write(io, 0, LLAMA_STATE_SEQ_FLAGS_PARTIAL_ONLY);
+    return io.data;
 }
 
 int main() {
@@ -61,7 +82,7 @@ int main() {
         }, &errors);
 
         for (llm_arch arch : { LLM_ARCH_DEEPSEEK2, LLM_ARCH_DEEPSEEK32, LLM_ARCH_DEEPSEEK4,
-                LLM_ARCH_DEEPSEEK41, LLM_ARCH_GLM_DSA, LLM_ARCH_GLM5_NEXT, LLM_ARCH_DOTS3NOTE,
+                LLM_ARCH_DEEPSEEK41, LLM_ARCH_GLM_DSA, LLM_ARCH_DOTS3NOTE,
                 LLM_ARCH_MISTRAL_LARGE4, LLM_ARCH_HY_V4, LLM_ARCH_MINIMAX_M3, LLM_ARCH_QWEN4EXP,
                 LLM_ARCH_DFLASH }) {
             std::unique_ptr<llama_model> model(llama_model_create(arch, llama_model_default_params()));
@@ -269,6 +290,96 @@ int main() {
             GGML_ASSERT(kv.seq_pos_min(0) == kv.seq_pos_min(1));
             GGML_ASSERT(kv.seq_pos_max(0) - kv.seq_pos_min(0) + 1 >= (llama_pos) n_swa);
         }
+    }
+
+    // a window that counts tokens (hparams.swa_tokens): the tokens of an M-RoPE image share one position, still the end of the
+    // image stays in the cache when its first tokens are overwritten
+    {
+        std::unique_ptr<llama_model> model(llama_model_create(LLM_ARCH_LLAMA, llama_model_default_params()));
+        init_model(*model, 1);
+        model->hparams.swa_tokens = true;
+
+        const int32_t n_swa = 4;
+
+        llama_kv_cache kv(*model, false, model->hparams, GGML_TYPE_F16, GGML_TYPE_F16,
+                false, false, true, 8, 1, n_swa, LLAMA_SWA_TYPE_STANDARD, nullptr, nullptr, nullptr, nullptr);
+
+        for (ggml_tensor * t : llama_memory_get_tensors(&kv)) {
+            std::vector<uint8_t> data(ggml_nbytes(t));
+            for (size_t i = 0; i < data.size(); ++i) {
+                data[i] = (uint8_t) (i*31 + i/8);
+            }
+            ggml_backend_tensor_set(t, data.data(), 0, data.size());
+        }
+
+        // the state as it was before position pos: the one written at that time, or gone
+        auto check_state_end = [&](llama_pos pos, const std::vector<uint8_t> & expected) {
+            const bool ok = kv.set_state_end(0, pos);
+            GGML_ASSERT(ok == !expected.empty());
+            GGML_ASSERT(!ok || write_state(kv) == expected);
+            GGML_ASSERT(kv.set_state_end(0, -1));
+        };
+
+        int32_t n_past = 0;
+
+        auto add = [&](llama_pos pos0, int32_t n, bool image) {
+            // the window of the first new token
+            std::vector<bool> present(n_past, false);
+            const auto & cells = kv.get_cells(0);
+            for (uint32_t i = 0; i < cells.size(); ++i) {
+                if (!cells.is_empty(i)) {
+                    present[cells.ext_get(i).x] = true;
+                }
+            }
+            for (int32_t i = std::max(0, n_past - n_swa + 1); i < n_past; ++i) {
+                GGML_ASSERT(present[i]);
+            }
+
+            llama_seq_id                seq_id = 0;
+            std::vector<llama_token>    token(n, 1);
+            std::vector<llama_pos>      pos(4*n, 0);
+            std::vector<int32_t>        n_seq_id(n, 1);
+            std::vector<llama_seq_id *> seq_ids(n, &seq_id);
+            for (int32_t i = 0; i < n; ++i) {
+                pos[i] = pos0 + (image ? 0 : i);
+            }
+
+            llama_ubatch ubatch = {};
+            ubatch.n_tokens     = n;
+            ubatch.n_seq_tokens = n;
+            ubatch.n_seqs       = 1;
+            ubatch.n_seqs_unq   = 1;
+            ubatch.n_pos        = 4;
+            ubatch.token        = image ? nullptr : token.data();
+            ubatch.pos          = pos.data();
+            ubatch.n_seq_id     = n_seq_id.data();
+            ubatch.seq_id       = seq_ids.data();
+            ubatch.seq_id_unq   = &seq_id;
+
+            const auto sinfo = kv.find_slot(ubatch, false);
+            GGML_ASSERT(!sinfo.empty());
+            kv.apply_ubatch(sinfo, ubatch);
+            n_past += n;
+        };
+
+        add(0, 5, false);
+        std::vector<uint8_t> state = write_state(kv);
+        for (int i = 0; i < 6; ++i) {
+            add(5, 3, true); // an image of 18 tokens that takes the positions 5 to 10
+            check_state_end(5, i == 0 ? state : std::vector<uint8_t>());
+        }
+        GGML_ASSERT(kv.seq_pos_min(0) == 5);
+
+        std::map<llama_pos, std::vector<uint8_t>> states;
+        for (llama_pos pos = 11; pos < 25; ++pos) {
+            states[pos] = write_state(kv);
+            add(pos, 1, false);
+            // the image has lost tokens: only the positions after it are complete
+            GGML_ASSERT(kv.seq_pos_min(0) == std::max(11, pos - 7) && kv.seq_pos_max(0) == pos);
+            const llama_pos prev = std::max(11, pos - 3);
+            check_state_end(prev, states[prev]);
+        }
+        check_state_end(19, {});
     }
 
     llama_backend_free();

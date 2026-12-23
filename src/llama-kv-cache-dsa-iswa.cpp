@@ -269,6 +269,10 @@ void llama_kv_cache_dsa_iswa::state_read(llama_io_read_i & io, llama_seq_id seq_
     kv_swa->state_read(io, seq_id, flags);
 }
 
+bool llama_kv_cache_dsa_iswa::set_state_end(llama_seq_id seq_id, llama_pos p1) {
+    return kv_swa->set_state_end(seq_id, p1);
+}
+
 llama_kv_cache_dsa * llama_kv_cache_dsa_iswa::get_dsa() const {
     return kv_dsa.get();
 }

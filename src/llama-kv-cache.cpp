@@ -6,6 +6,7 @@
 #include "llama-context.h"
 
 #include <algorithm>
+#include <array>
 #include <cassert>
 #include <cmath>
 #include <cstring>
@@ -88,6 +89,8 @@ llama_kv_cache::llama_kv_cache(
     other(static_cast<llama_kv_cache *>(mem_other)),
     v_cells_impl(other ? other->v_cells_impl : std::make_shared<llama_kv_cells_vec>()),
     v_cells(*v_cells_impl) {
+
+    swa_tokens = hparams.swa_tokens && swa_type != LLAMA_SWA_TYPE_NONE;
 
     // shared cells view the source cache's K/V tensors, so the cell count
     // follows the source allocation: a fitted target can be smaller than the
@@ -870,7 +873,7 @@ llama_pos llama_kv_cache::seq_pos_min(llama_seq_id seq_id) const {
 
     const auto & cells = v_cells[seq_to_stream[seq_id]];
 
-    return cells.seq_pos_min(seq_id);
+    return swa_tokens ? cells.seq_pos_min_whole(seq_id) : cells.seq_pos_min(seq_id);
 }
 
 llama_pos llama_kv_cache::seq_pos_max(llama_seq_id seq_id) const {
@@ -1226,6 +1229,14 @@ bool llama_kv_cache::update(llama_context * lctx, bool do_shift, const stream_co
     return updated;
 }
 
+llama_pos llama_kv_cache::swa_pos(const llama_kv_cells & cells, uint32_t i) const {
+    return swa_tokens ? cells.ext_get(i).x : cells.pos_get(i);
+}
+
+llama_pos llama_kv_cache::swa_pos_last(const llama_kv_cells & cells, llama_seq_id seq_id) const {
+    return swa_tokens ? cells.seq_ext_x_max(seq_id) : cells.seq_pos_max(seq_id);
+}
+
 llama_kv_cache::slot_info llama_kv_cache::find_slot(const llama_ubatch & ubatch, bool cont) const {
 
     if (debug > 0) {
@@ -1332,6 +1343,15 @@ llama_kv_cache::slot_info llama_kv_cache::find_slot(const llama_ubatch & ubatch,
 
         uint32_t head_cur = v_heads[seq_to_stream[seq_id]];
 
+        std::array<llama_pos, LLAMA_MAX_SEQ> pos_last;
+        pos_last.fill(-1);
+        const auto swa_can_use = [&](uint32_t idx, llama_seq_id seq_id_cell) {
+            if (pos_last[seq_id_cell] < 0) {
+                pos_last[seq_id_cell] = swa_pos_last(cells, seq_id_cell);
+            }
+            return llama_hparams::is_masked_swa(n_swa, swa_type, swa_pos(cells, idx), pos_last[seq_id_cell] + 1);
+        };
+
         // a sparse cache uses the mapped cells of this stream only
         const uint32_t n_cells = std::min(cells.size(), sparse ? v_cap[seq_to_stream[seq_id]] : n_cap);
 
@@ -1381,8 +1401,6 @@ llama_kv_cache::slot_info llama_kv_cache::find_slot(const llama_ubatch & ubatch,
                 bool can_use = cells.is_empty(idx);
 
                 if (!can_use && cells.seq_count(idx) == 1) {
-                    const llama_pos pos_cell = cells.pos_get(idx);
-
                     // (disabled) causal mask
                     // note: it's better to purge any "future" tokens beforehand
                     //if (cells.seq_has(idx, seq_id)) {
@@ -1393,20 +1411,18 @@ llama_kv_cache::slot_info llama_kv_cache::find_slot(const llama_ubatch & ubatch,
                         const llama_seq_id seq_id_cell = cells.seq_get(idx);
 
                         // SWA mask
-                        if (llama_hparams::is_masked_swa(n_swa, swa_type, pos_cell, cells.seq_pos_max(seq_id_cell) + 1)) {
+                        if (swa_can_use(idx, seq_id_cell)) {
                             can_use = true;
                         }
                     }
                 } else if (!can_use && n_swa > 0 && swa_type != LLAMA_SWA_TYPE_NONE) {
-                    const llama_pos pos_cell = cells.pos_get(idx);
-                    const auto &    seq_set  = cells.seq_get_all(idx);
+                    const auto & seq_set = cells.seq_get_all(idx);
 
                     // SWA mask
                     can_use = true;
 
                     for (uint32_t seq_id_cell = 0; seq_id_cell < LLAMA_MAX_SEQ; ++seq_id_cell) {
-                        if (seq_set.test(seq_id_cell) &&
-                            !llama_hparams::is_masked_swa(n_swa, swa_type, pos_cell, cells.seq_pos_max(seq_id_cell) + 1)) {
+                        if (seq_set.test(seq_id_cell) && !swa_can_use(idx, seq_id_cell)) {
                             can_use = false;
                             break;
                         }
@@ -1453,7 +1469,7 @@ void llama_kv_cache::apply_ubatch(const slot_info & sinfo, const llama_ubatch & 
         return;
     }
 
-    // keep track of the max sequence position that we would overwrite with this ubatch
+    // keep track of the max sequence position (see swa_pos) that we would overwrite with this ubatch
     // for non-SWA cache, this would be always empty
     llama_seq_id seq_pos_max_rm[LLAMA_MAX_SEQ];
     for (uint32_t s = 0; s < LLAMA_MAX_SEQ; ++s) {
@@ -1461,6 +1477,15 @@ void llama_kv_cache::apply_ubatch(const slot_info & sinfo, const llama_ubatch & 
     }
 
     assert(ubatch.n_tokens == sinfo.n_stream()*sinfo.size());
+
+    // the index of the next token of each sequence
+    std::map<llama_seq_id, llama_pos> idx_next;
+    if (swa_tokens) {
+        for (uint32_t s = 0; s < ubatch.n_seqs_unq; ++s) {
+            const llama_seq_id seq_id = ubatch.seq_id_unq[s];
+            idx_next[seq_id] = v_cells[seq_to_stream[seq_id]].seq_ext_x_max(seq_id) + 1;
+        }
+    }
 
     for (uint32_t s = 0; s < sinfo.n_stream(); ++s) {
         for (uint32_t ii = 0; ii < sinfo.size(); ++ii) {
@@ -1473,7 +1498,7 @@ void llama_kv_cache::apply_ubatch(const slot_info & sinfo, const llama_ubatch & 
             if (!cells.is_empty(idx)) {
                 // the cell can be shared by several sequences (see find_slot)
                 const auto &    seq_set = cells.seq_get_all(idx);
-                const llama_pos pos     = cells.pos_get(idx);
+                const llama_pos pos     = swa_pos(cells, idx);
 
                 for (uint32_t seq_id = 0; seq_id < LLAMA_MAX_SEQ; ++seq_id) {
                     if (seq_set.test(seq_id)) {
@@ -1497,6 +1522,10 @@ void llama_kv_cache::apply_ubatch(const slot_info & sinfo, const llama_ubatch & 
                 if (ubatch.is_pos_2d()) {
                     ext.x = ubatch.pos[i + ubatch.n_tokens*2];
                     ext.y = ubatch.pos[i + ubatch.n_tokens];
+                }
+                if (swa_tokens) {
+                    ext.x = idx_next[ubatch.seq_id[i][0]]++;
+                    ext.y = 0;
                 }
 
                 const bool is_embd = !ubatch.token || (ubatch.is_mixed() && ubatch.type[i]);
@@ -1529,6 +1558,16 @@ void llama_kv_cache::apply_ubatch(const slot_info & sinfo, const llama_ubatch & 
         GGML_ASSERT(s < seq_to_stream.size());
 
         auto & cells = v_cells[seq_to_stream[s]];
+
+        if (swa_tokens) {
+            // not by position: the end of an image stays in the window when its first tokens go
+            for (uint32_t i = 0; i < cells.size(); ++i) {
+                if (cells.seq_has(i, s) && cells.ext_get(i).x <= seq_pos_max_rm[s]) {
+                    cells.seq_rm(i, s);
+                }
+            }
+            continue;
+        }
 
         if (cells.seq_pos_min(s) <= seq_pos_max_rm[s]) {
             LLAMA_LOG_DEBUG("%s: purging positions [%d, %d] of sequence %d from KV cache\n",
@@ -2016,6 +2055,9 @@ struct args_set_input_attn_mask {
 
     // every token of a sequence reuses the mask row of the first one (dspark draft blocks)
     bool block_uniform;
+
+    // llama_kv_cache::swa_tokens
+    bool swa_tokens;
 };
 
 template<typename T, bool causal, bool swa, bool is_2d, bool alibi>
@@ -2053,6 +2095,20 @@ static void set_input_attn_mask_impl(const args_set_input_attn_mask & args, T * 
         seq_first[seq_id]   = std::min(seq_first[seq_id],   i);
     }
 
+    // the index of each token in its sequence: the cells already hold the ubatch, its tokens are the last ones
+    std::vector<llama_pos> tok_idx;
+    if (args.swa_tokens) {
+        std::map<llama_seq_id, llama_pos> idx_last;
+        tok_idx.resize(ubatch->n_tokens);
+        for (uint32_t i = ubatch->n_tokens; i-- > 0; ) {
+            const llama_seq_id seq_id = ubatch->seq_id[i][0];
+            if (idx_last.find(seq_id) == idx_last.end()) {
+                idx_last[seq_id] = v_cells.at(seq_to_stream[seq_id]).seq_ext_x_max(seq_id);
+            }
+            tok_idx[i] = idx_last[seq_id]--;
+        }
+    }
+
     for (uint32_t s = 0; s < n_stream; ++s) {
         // bookkeeping of the KQ mask cells that could change for other tokens of the same sequence
         std::unordered_map<llama_seq_id, uint32_t>              seq_srct;
@@ -2074,8 +2130,8 @@ static void set_input_attn_mask_impl(const args_set_input_attn_mask & args, T * 
             const llama_pos p1 = ubatch->pos[iq];
 
             // for M-RoPE
-            const llama_pos p1_x = is_2d ? ubatch->pos[iq + ubatch->n_tokens*2] : 0;
-            const llama_pos p1_y = is_2d ? ubatch->pos[iq + ubatch->n_tokens]   : 0;
+            const llama_pos p1_x = !is_2d ? 0 : args.swa_tokens ? tok_idx[iq] : ubatch->pos[iq + ubatch->n_tokens*2];
+            const llama_pos p1_y = !is_2d ? 0 : args.swa_tokens ? 0           : ubatch->pos[iq + ubatch->n_tokens];
 
             const uint64_t idst = n_kv*i;
 
@@ -2166,7 +2222,9 @@ static void set_input_attn_mask_impl(const args_set_input_attn_mask & args, T * 
                 if (swa) {
                     // see llama_non_causal_type
                     const bool in_span = !causal && args.hparams.non_causal_type == LLAMA_NON_CAUSAL_TYPE_SWA_FULL && p0 >= seq_pos_min[seq_id];
-                    if (!in_span && llama_hparams::is_masked_swa(n_swa, swa_type, p0, p1)) {
+                    if (!in_span && (args.swa_tokens ?
+                            llama_hparams::is_masked_swa(n_swa, swa_type, cells.ext_get(j).x, p1_x) :
+                            llama_hparams::is_masked_swa(n_swa, swa_type, p0, p1))) {
                         goto skip;
                     }
                 }
@@ -2283,6 +2341,7 @@ void llama_kv_cache::set_input_attn_mask(const llm_attn_mask & attn_mask, const 
             /*.n_tps            =*/ n_tps,
             /*.rows             =*/ rows,
             /*.block_uniform    =*/ attn_mask.block_uniform,
+            /*.swa_tokens       =*/ swa_tokens,
         };
 
         if (dst->type == GGML_TYPE_F16) {
@@ -2730,6 +2789,8 @@ void llama_kv_cache::state_write(llama_io_write_i & io, llama_seq_id seq_id, lla
 
         const auto & cells = v_cells[s];
 
+        const llama_pos pos_last = seq_id == -1 ? -1 : state_end >= 0 ? cells.seq_ext_x_max(seq_id, state_end) : swa_pos_last(cells, seq_id);
+
         // Count the number of cells with the specified seq_id
         // Find all the ranges of cells with this seq id (or all, when -1)
         uint32_t cell_range_begin = cells.size();
@@ -2742,9 +2803,9 @@ void llama_kv_cache::state_write(llama_io_write_i & io, llama_seq_id seq_id, lla
 
             // check the cell is not SWA-masked
             if (add_cell && seq_id != -1) {
-                const bool is_masked = llama_hparams::is_masked_swa(n_swa, swa_type, cells.pos_get(i), cells.seq_pos_max(seq_id));
+                const bool is_masked = llama_hparams::is_masked_swa(n_swa, swa_type, swa_pos(cells, i), pos_last);
 
-                add_cell = !is_masked;
+                add_cell = !is_masked && (state_end < 0 || cells.pos_get(i) < state_end);
             }
 
             if (add_cell) {
@@ -2781,6 +2842,30 @@ void llama_kv_cache::state_write(llama_io_write_i & io, llama_seq_id seq_id, lla
         state_write_meta(io, cr, seq_id);
         state_write_data(io, cr);
     }
+}
+
+bool llama_kv_cache::set_state_end(llama_seq_id seq_id, llama_pos p1) {
+    state_end = -1;
+
+    if (!swa_tokens) {
+        return false;
+    }
+    if (p1 < 0) {
+        return true;
+    }
+
+    // the tokens leave the cache in their order: the window before p1 is complete if its first token is there
+    const auto & cells = v_cells[seq_to_stream[seq_id]];
+    const llama_pos last  = cells.seq_ext_x_max(seq_id, p1);
+    const llama_pos first = std::max<llama_pos>(0, last - (llama_pos) n_swa + 1);
+    for (uint32_t i = 0; last >= 0 && i < cells.size(); ++i) {
+        if (cells.seq_has(i, seq_id) && cells.ext_get(i).x == first) {
+            state_end = p1;
+            return true;
+        }
+    }
+
+    return false;
 }
 
 void llama_kv_cache::state_read(llama_io_read_i & io, llama_seq_id seq_id, llama_state_seq_flags flags) {

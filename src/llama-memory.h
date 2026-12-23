@@ -200,6 +200,9 @@ struct llama_memory_i {
 
     virtual void state_write(llama_io_write_i & io, llama_seq_id seq_id = -1, llama_state_seq_flags flags = 0) const = 0;
     virtual void state_read (llama_io_read_i  & io, llama_seq_id seq_id = -1, llama_state_seq_flags flags = 0) = 0;
+
+    // see llama_memory_seq_state_end
+    virtual bool set_state_end(llama_seq_id seq_id, llama_pos p1) { GGML_UNUSED(seq_id); GGML_UNUSED(p1); return false; }
 };
 
 using llama_memory_ptr = std::unique_ptr<llama_memory_i>;

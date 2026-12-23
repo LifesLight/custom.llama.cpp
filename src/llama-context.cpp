@@ -10812,6 +10812,10 @@ llama_pos llama_memory_seq_pos_max(
     return mem->seq_pos_max(seq_id);
 }
 
+bool llama_memory_seq_state_end(llama_memory_t mem, llama_seq_id seq_id, llama_pos p1) {
+    return mem && mem->set_state_end(seq_id, p1);
+}
+
 int32_t llama_memory_seq_stream(
         llama_memory_t mem,
           llama_seq_id seq_id) {

@@ -176,6 +176,9 @@ public:
     void state_write(llama_io_write_i & io, llama_seq_id seq_id = -1, llama_state_seq_flags flags = 0) const override;
     void state_read (llama_io_read_i  & io, llama_seq_id seq_id = -1, llama_state_seq_flags flags = 0) override;
 
+    // implemented for a window that counts tokens (swa_tokens)
+    bool set_state_end(llama_seq_id seq_id, llama_pos p1) override;
+
     //
     // llama_kv_cache specific API
     //
@@ -351,6 +354,15 @@ private:
 
     // this is the SWA type of the cache - not to be confused with the model SWA type
     const llama_swa_type swa_type = LLAMA_SWA_TYPE_NONE;
+
+    // llama_hparams::swa_tokens, in the SWA cache: the 2D position (x, y) of a cell is (index of the token in its sequence, 0)
+    bool swa_tokens = false;
+
+    // the position of a cell and the last one of a sequence, as the SWA compares them
+    llama_pos swa_pos     (const llama_kv_cells & cells, uint32_t i) const;
+    llama_pos swa_pos_last(const llama_kv_cells & cells, llama_seq_id seq_id) const;
+
+    llama_pos state_end = -1; // see set_state_end
 
     // ggml contexts for the KV cache along with the allocated backend buffers:
     llama_memory_bufs ctxs_bufs;

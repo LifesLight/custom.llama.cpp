@@ -193,6 +193,8 @@ struct llama_hparams {
 
     // Sliding Window Attention (SWA)
     llama_swa_type swa_type = LLAMA_SWA_TYPE_NONE;
+    // the window counts tokens instead of positions: an M-RoPE image has many tokens at one position
+    bool swa_tokens = false;
     // the size of the sliding window (0 - no SWA)
     uint32_t n_swa = 0;
 

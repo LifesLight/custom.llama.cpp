@@ -552,6 +552,37 @@ public:
         return seq_pos[seq_id].rbegin()->first;
     }
 
+    // seq_pos_min() for a cache that drops tokens one by one (see llama_kv_cache::swa_tokens): the tokens of an M-RoPE
+    // image share one position, so an image at the start counts only if no token of it can be missing
+    llama_pos seq_pos_min_whole(llama_seq_id seq_id) const {
+        const llama_pos res = seq_pos_min(seq_id);
+
+        for (const auto & [p, i] : seq_pos[seq_id]) {
+            if (p != res) {
+                return p;
+            }
+            if (ext[i].tok != LLAMA_TOKEN_NULL || ext[i].x == 0) {
+                break;
+            }
+        }
+
+        return res;
+    }
+
+    // the largest ext.x of the cells of a sequence (before position p1), -1 if there are none (see llama_kv_cache::swa_tokens:
+    // it grows with the position)
+    llama_pos seq_ext_x_max(llama_seq_id seq_id, llama_pos p1 = -1) const {
+        llama_pos res = -1;
+
+        const auto & sp = seq_pos[seq_id];
+        const auto beg = p1 < 0 ? sp.rbegin() : std::make_reverse_iterator(sp.lower_bound({ p1, 0 }));
+        for (auto it = beg; it != sp.rend() && it->first == beg->first; ++it) {
+            res = std::max(res, ext[it->second].x);
+        }
+
+        return res;
+    }
+
     // note: call only if the cell is not empty
     llama_pos pos_get(uint32_t i) const {
         assert(i < pos.size());
