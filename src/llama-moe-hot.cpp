@@ -23,14 +23,18 @@
 #include <unordered_map>
 
 // the usage of an expert is the one of the stream: its decayed selections, the order of its lfu policy. a candidate
-// replaces a victim if it is used more by this factor and by this many selections: routing noise does not churn
+// replaces a victim if it is used more by this factor and by this many selections: routing noise does not churn, and
+// the swap saves more than its copies cost the experts on the CPU, which use the same memory bandwidth
 static constexpr double HOT_MARGIN   = 1.25;
-static constexpr double HOT_MIN_GAIN = 2.0;
+static constexpr double HOT_MIN_GAIN = 4.0;
 
 static constexpr double MiB = 1024.0*1024.0;
 
 // copy threads per GPU, each with its own stream: one reads or copies while the other waits for its transfer
 static constexpr int HOT_COPIERS = 2;
+
+// bytes of the pinned buffer of a copy thread: the transfers of the decode wait at most for one such copy
+static constexpr size_t HOT_STAGING = 256*1024;
 
 struct llama_moe_hot::impl {
     // the slots of one weight layout on one device: a bank per weight tensor of the layout, [ne0, ne1, n_slots + 1],
@@ -908,6 +912,8 @@ struct llama_moe_hot::impl {
     //
 
     void copy_thread(device & d, ggml_backend_t copy) {
+        const ggml_backend_buffer_ptr staging { ggml_backend_buft_alloc_buffer(ggml_backend_dev_host_buffer_type(d.dev), HOT_STAGING) };
+        GGML_ASSERT(staging);
         for (;;) {
             transfer * t = nullptr;
             {
@@ -921,7 +927,7 @@ struct llama_moe_hot::impl {
             }
             const int64_t t0 = ggml_time_us();
             try {
-                run(d, copy, *t);
+                run(d, copy, ggml_backend_buffer_get_base(staging.get()), *t);
             } catch (const std::exception & e) {
                 LLAMA_LOG_WARN("moe_hot: transfer of expert %d of layer %d failed: %s\n", t->e, t->il, e.what());
                 t->st = FAILED;
@@ -932,15 +938,33 @@ struct llama_moe_hot::impl {
         }
     }
 
-    void run(device & d, ggml_backend_t copy, transfer & t) {
+    // copies an expert between its bank slot and host memory, through the pinned buffer of the thread: a copy to or from
+    // pageable memory is made inside the driver, which blocks the calls of the compute thread for the GPU meanwhile
+    void copy_slot(device & d, ggml_backend_t copy, void * staging, int32_t slot, const std::vector<llama_moe_stream::expert_part> & parts, bool upload) {
+        for (const auto & p : parts) {
+            ggml_tensor * bank = d.bindings.at(p.t);
+            GGML_ASSERT(p.size == bank->nb[2]);
+            for (size_t o = 0; o < p.size; o += HOT_STAGING) {
+                char * host = (char *) p.data + o;
+                const size_t n    = std::min(HOT_STAGING, p.size - o);
+                const size_t offs = slot*bank->nb[2] + o;
+                if (upload) {
+                    memcpy(staging, host, n);
+                    ggml_backend_tensor_set_async(copy, bank, staging, offs, n);
+                    ggml_backend_synchronize(copy);
+                } else {
+                    ggml_backend_tensor_get_async(copy, bank, staging, offs, n);
+                    ggml_backend_synchronize(copy);
+                    memcpy(host, staging, n);
+                }
+            }
+        }
+    }
+
+    void run(device & d, ggml_backend_t copy, void * staging, transfer & t) {
         if (t.st == QUEUED && t.vhold.pool >= 0) {
             // the old expert is still published: its slot is only read meanwhile
-            for (const auto & p : t.vparts) {
-                ggml_tensor * bank = d.bindings.at(p.t);
-                GGML_ASSERT(p.size == bank->nb[2]);
-                ggml_backend_tensor_get_async(copy, bank, p.data, t.slot*bank->nb[2], p.size);
-            }
-            ggml_backend_synchronize(copy);
+            copy_slot(d, copy, staging, t.slot, t.vparts, false);
             download_bytes += layers[t.vil].bytes;
             t.st = DOWNLOADED;
             return;
@@ -957,12 +981,7 @@ struct llama_moe_hot::impl {
             }
             file_bytes += layers[t.il].bytes;
         }
-        for (const auto & p : t.parts) {
-            ggml_tensor * bank = d.bindings.at(p.t);
-            GGML_ASSERT(p.size == bank->nb[2]);
-            ggml_backend_tensor_set_async(copy, bank, p.data, t.slot*bank->nb[2], p.size);
-        }
-        ggml_backend_synchronize(copy);
+        copy_slot(d, copy, staging, t.slot, t.parts, true);
         if (verify) {
             std::vector<uint8_t> back;
             for (const auto & p : t.parts) {

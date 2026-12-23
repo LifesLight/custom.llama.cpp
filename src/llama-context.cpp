@@ -807,8 +807,8 @@ llama_context::llama_context(
             } else {
                 moe_hot_enabled = true;
                 moe_hot_params.headroom        = llama_env_uint("LLAMA_MOE_HOT_HEADROOM_MIB", 256, 0, SIZE_MAX/MiB)*MiB;
-                moe_hot_params.update_interval = llama_env_uint("LLAMA_MOE_HOT_UPDATE",       32, 0, UINT32_MAX);
-                moe_hot_params.update_bytes    = llama_env_uint("LLAMA_MOE_HOT_UPDATE_MIB",   256, 0, SIZE_MAX/MiB)*MiB;
+                moe_hot_params.update_interval = llama_env_uint("LLAMA_MOE_HOT_UPDATE",       16, 0, UINT32_MAX);
+                moe_hot_params.update_bytes    = llama_env_uint("LLAMA_MOE_HOT_UPDATE_MIB",   SIZE_MAX/MiB, 0, SIZE_MAX/MiB)*MiB;
                 moe_hot_params.inflight_bytes  = llama_env_uint("LLAMA_MOE_HOT_INFLIGHT_MIB", 2048, 0, SIZE_MAX/MiB)*MiB;
                 moe_hot_params.verify          = llama_env_uint("LLAMA_MOE_HOT_VERIFY",       0, 0, 1) != 0;
                 moe_hot_params.spill           = llama_env_uint("LLAMA_MOE_HOT_SPILL",        1, 0, 1) != 0;
