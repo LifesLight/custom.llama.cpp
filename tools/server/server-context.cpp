@@ -1737,11 +1737,17 @@ private:
         return slot.has_swa_replay() ? (size_t) slot.swa_replay_idx : (size_t) slot.prompt.n_tokens();
     }
 
-    // with the GPU expert tier, the device memory of the vision projector goes to the tier while no active slot has a
-    // media chunk to process: already before the tail of a prompt, whose small batch builds the tier. it is read again
-    // before the next media encode
+    // the vision projector is on its device only while it encodes: with the GPU expert tier, or with streamed experts and
+    // ubatch_auto, where a prompt needs the memory more (every pass reads the experts again)
+    bool mmproj_on_demand() const {
+        return llama_moe_hot_enabled(ctx_tgt) || (params_base.ubatch_auto && params_base.moe_stream_threads > 0);
+    }
+
+    // with mmproj_on_demand(), the device memory of the vision projector is free while no active slot has a media chunk
+    // to process: already before the tail of a prompt, whose small batch builds the tier. it is read again before the
+    // next media encode
     void release_mmproj_if_unused() {
-        if (mctx == nullptr || mmproj_resident || !llama_moe_hot_enabled(ctx_tgt) || mtmd_device_memory_released(mctx) ||
+        if (mctx == nullptr || mmproj_resident || !mmproj_on_demand() || mtmd_device_memory_released(mctx) ||
                 std::any_of(slots.begin(), slots.end(), slot_has_media_ahead)) {
             return;
         }
@@ -2363,8 +2369,8 @@ private:
             }
             SRV_INF("loaded multimodal model, '%s'\n", mmproj_path.c_str());
 
-            // with the GPU expert tier the projector comes and goes: measure what it takes, the tier gives it no more
-            if (llama_moe_hot_enabled(ctx_tgt) && !mtmd_measure_device_memory(mctx)) {
+            // the projector comes and goes: measure what it takes, the tier gives it no more
+            if (mmproj_on_demand() && !mtmd_measure_device_memory(mctx)) {
                 SRV_INF("%s", "the device memory of the projector is not measured (host memory, or audio)\n");
             }
 
