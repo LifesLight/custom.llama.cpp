@@ -4358,13 +4358,25 @@ private:
         return llama_dsv4_swa_rollback_window(ctx_tgt) == 0 && ctx_tgt_seq_rm_type == COMMON_CONTEXT_SEQ_RM_TYPE_RS;
     }
 
+    // the checkpoint near the end of a prompt, for a regenerate: 4 tokens before it, at most as many as the decode workspace takes. a
+    // picture that ends the last message has fewer tokens behind it (GLM: 3): then right after the picture
+    static int32_t ckpt_tail(const server_tokens & tokens) {
+        const int32_t n_tokens = (int32_t) tokens.size();
+        int32_t res = n_tokens - 4;
+        while (res > 0 && res < n_tokens && tokens[res] == LLAMA_TOKEN_NULL) {
+            res++;
+        }
+        return res < n_tokens ? res : n_tokens - 4;
+    }
+
     // a window cache that still holds the cells of the last pass (GLM-5.4) writes the checkpoints inside of the pass after it. a
     // cut of the batch for each of them would be a pass of its own over the streamed experts
     bool late_checkpoints() const {
         return ctx_dft == nullptr && llama_memory_seq_state_end(llama_get_memory(ctx_tgt), 0, -1);
     }
 
-    // the places where the other models cut the batch: the user messages, and 4 tokens before the end of the prompt
+    // the places where the other models cut the batch: the user messages, 4 tokens before the end of the prompt, and in a long
+    // message the end of the last pass
     void create_late_checkpoints(server_slot & slot) {
         if (params_base.n_ctx_checkpoints <= 0 || slot.task->type != SERVER_TASK_TYPE_COMPLETION || !late_checkpoints()) {
             return;
@@ -4372,7 +4384,8 @@ private:
 
         auto * mem = llama_get_memory(ctx_tgt);
         const auto  & msgs   = slot.task->params.message_spans;
-        const int32_t n_tail = slot.task->n_tokens() - 4;
+        const auto  & tokens = slot.task->tokens;
+        const int32_t n_tail = ckpt_tail(tokens);
 
         std::vector<int32_t> cuts;
         for (const auto & span : msgs.spans) {
@@ -4380,13 +4393,18 @@ private:
                 cuts.push_back((int32_t) span.pos);
             }
         }
+        if (slot.prompt.n_tokens() < n_tail) {
+            cuts.push_back(slot.prompt.n_tokens());
+        }
         cuts.push_back(n_tail);
+        std::sort(cuts.begin(), cuts.end());
 
         for (const int32_t n : cuts) {
             const int64_t last = slot.prompt.checkpoints.empty() ? 0 : slot.prompt.checkpoints.back()->n_tokens;
             const bool    want = n == n_tail || n == msgs.first_user_message_pos() || n == msgs.last_user_message_pos() ||
                                  n > last + params_base.checkpoint_min_step;
-            if (!want || n <= last || n <= sys_ckpt_after() || n > slot.prompt.n_tokens() || slot.task->tokens[n] == LLAMA_TOKEN_NULL) {
+            if (!want || n <= last || n <= (n == n_tail ? 16 : sys_ckpt_after()) || n > slot.prompt.n_tokens() ||
+                    n >= slot.task->n_tokens() || tokens[n] == LLAMA_TOKEN_NULL) {
                 continue;
             }
 
@@ -6688,11 +6706,12 @@ private:
                 }
                 // a recurrent model cuts 4 tokens before the end, as with one slot: a regenerate resumes there (the 4
                 // tokens run as a decode step), and the prompt splits as it does with -np 1
+                const int32_t n_tail = ckpt_tail(input_tokens);
                 if (!is_dsv4_ced && ckpt_on && (has_sys_ckpt || first_user_pos <= sys_min || n_total <= first_user_pos) &&
-                        n_total - 4 > 16 && cached < n_total - 4) {
-                    d.first_user_pos = n_total - 4;
+                        n_tail > 16 && cached < n_tail) {
+                    d.first_user_pos = n_tail;
                     d.has_sys_ckpt   = std::any_of(slot.prompt.checkpoints.begin(), slot.prompt.checkpoints.end(),
-                        [&](const auto & ckpt) { return ckpt->n_tokens == n_total - 4; });
+                        [&](const auto & ckpt) { return ckpt->n_tokens == n_tail; });
                 }
                 d.can_split       = slot.can_split();
                 d.has_media       = input_tokens.has_mtmd;
@@ -7094,7 +7113,7 @@ private:
                         slot.prompt.n_tokens() > 0 &&
                         (slot.prompt.checkpoints.empty() ||
                          slot.prompt.n_tokens() > slot.prompt.checkpoints.back()->n_tokens + params_base.checkpoint_min_step ||
-                         slot.prompt.n_tokens() == slot.task->n_tokens() - 4)) {
+                         slot.prompt.n_tokens() == ckpt_tail(input_tokens))) {
                     const llama_pos pmin = llama_memory_seq_pos_min(llama_get_memory(ctx_tgt), slot.id);
                     const llama_pos pmax = llama_memory_seq_pos_max(llama_get_memory(ctx_tgt), slot.id);
                     if (pmin >= 0) {
@@ -7751,7 +7770,7 @@ private:
                     const auto last_user_pos = spans.last_user_message_pos();
                     const auto first_user_pos = spans.first_user_message_pos();
                     const bool dsv4_sys_ckpt  = dsv4_swa && do_checkpoint && first_user_pos > sys_ckpt_after();
-                    const int32_t n_tail_start   = slot.task->n_tokens() - 4;
+                    const int32_t n_tail_start   = ckpt_tail(input_tokens);
 
                     // recurrent models checkpoint at the start of the prompt batches, where it is free, and break a batch
                     // for it only at the end of the system prompt (as DS4.1), once: the next chat resumes there
@@ -7802,6 +7821,9 @@ private:
                                 send_error(slot, "failed to process mtmd chunk", ERROR_TYPE_SERVER);
                                 slot.release();
                                 return; // the slot is done, skip it entirely
+                            }
+                            if (rs_ckpt && slot.prompt.n_tokens() == n_tail_start) {
+                                break;
                             }
                             continue;
                         }
