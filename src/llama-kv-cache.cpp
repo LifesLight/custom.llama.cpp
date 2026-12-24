@@ -2097,7 +2097,9 @@ static void set_input_attn_mask_impl(const args_set_input_attn_mask & args, T * 
 
     // the index of each token in its sequence: the cells already hold the ubatch, its tokens are the last ones
     std::vector<llama_pos> tok_idx;
+    llama_pos seq_tok_min[LLAMA_MAX_SEQ];
     if (args.swa_tokens) {
+        std::fill(seq_tok_min, seq_tok_min + LLAMA_MAX_SEQ, INT32_MAX);
         std::map<llama_seq_id, llama_pos> idx_last;
         tok_idx.resize(ubatch->n_tokens);
         for (uint32_t i = ubatch->n_tokens; i-- > 0; ) {
@@ -2106,6 +2108,7 @@ static void set_input_attn_mask_impl(const args_set_input_attn_mask & args, T * 
                 idx_last[seq_id] = v_cells.at(seq_to_stream[seq_id]).seq_ext_x_max(seq_id);
             }
             tok_idx[i] = idx_last[seq_id]--;
+            seq_tok_min[seq_id] = std::min(seq_tok_min[seq_id], tok_idx[i]);
         }
     }
 
@@ -2193,8 +2196,11 @@ static void set_input_attn_mask_impl(const args_set_input_attn_mask & args, T * 
 
                 if (!alibi) {
                     if (!prev) {
-                        // record all cells for which: p0 >= seq_pos_min[seq_id] - n_swa - 32
-                        if (p0 + (int32_t) (n_swa + 32) >= seq_pos_min[seq_id]) {
+                        // record all cells that could change for later tokens of this sequence:
+                        // token index with swa_tokens (an M-RoPE image shares one position), else position
+                        if (args.swa_tokens ?
+                                cells.ext_get(j).x + (int32_t) (n_swa + 32) >= seq_tok_min[seq_id] :
+                                p0 + (int32_t) (n_swa + 32) >= seq_pos_min[seq_id]) {
                             idxs.push_back(c);
                         }
                     }
