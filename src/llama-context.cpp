@@ -2474,6 +2474,9 @@ void llama_context::sched_reserve() {
         const uint32_t step_c  = 4096;
         auto pad_c = [&](uint64_t n) { return (uint32_t) std::min<uint64_t>(n_ctx_c, GGML_PAD(n, (uint64_t) step_c)); };
         const uint32_t u_per_seq_0 = std::max<uint32_t>(1u, n_tokens / ns_step);
+        // GLM-5.4: more rows can fit with more cells. a reservation for the next passes too would hold them to the rows of this one: a
+        // pass more (73 s and up) to save a reservation (0.5 s)
+        const bool this_pass = model.arch == LLM_ARCH_GLM_LOOP;
         // nothing to plan when one ubatch takes all that is left
         if (memory && n_cells_res > 0 && ubatch_need_min <= 1 && ubatch_need_tok > ubatch_need_used && !(ub_short && n_tokens >= ub_max)) {
             int n_tries = 0;
@@ -2492,7 +2495,7 @@ void llama_context::sched_reserve() {
             }
             const uint32_t u_per_seq = std::max<uint32_t>(1u, n_tokens / ns_step);
             // exact 1D plateau DP over cell buckets [c_start .. c_end] minimizing (n_ubatches, n_reservations)
-            if (end > used + u_per_seq) {
+            if (end > used + u_per_seq && !this_pass) {
                 const uint32_t c_end   = pad_c(end);
                 const uint32_t c_start = std::min(c_end, pad_c(std::min<uint64_t>(end, used + u_per_seq)));
                 std::map<uint32_t, uint32_t> fit_at;
@@ -2613,7 +2616,7 @@ void llama_context::sched_reserve() {
             n_cells_new = n_cells_res;
         }
         // the reservation covers the next batches of the prompt as long as this ubatch fits their cells
-        if (memory && n_cells_new != 0) {
+        if (memory && n_cells_new != 0 && !this_pass) {
             n_cells_new = ubatch_extend(n_seqs, n_tokens, n_cells_new, ubatch_need_end);
         }
         if (n_cells_new != n_cells_res) {
