@@ -204,7 +204,7 @@ struct llama_context {
             llama_memory_context_i * mctx,
                        ggml_status & ret);
 
-    // before process_ubatch: the allocator gets the layout of the prompt reservation for this kind of graph
+    // before process_ubatch: the allocator gets the layout of the prompt reservation for this pass
     void ubatch_reserved_layout(const llama_ubatch & ubatch);
 
     int encode(const llama_batch_ext & batch_inp);
@@ -646,7 +646,6 @@ private:
     uint32_t ubatch_res_cells  = 0;     // cells the current prompt reservation plans for, 0 = the full context
     uint64_t ubatch_res_used   = 0;     // cells in use when it was planned: fewer is a new prompt, planned again
     bool     ubatch_res_valid  = false; // the prompt workspace is reserved with these
-    int      ubatch_res_kind   = 0;     // the kind of graph that the allocator holds a layout of (ubatch_reserved_layout)
     bool     ubatch_res_short  = false; // its ubatch is the tokens that were left, a longer batch reserves again
     bool     ubatch_startup    = false; // the provisional reservation at load
     std::map<ggml_backend_dev_t, size_t> ubatch_dev_reserve; // llama_set_device_reserve

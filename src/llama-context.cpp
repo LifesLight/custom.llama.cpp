@@ -3145,7 +3145,6 @@ void llama_context::sched_reserve() {
     ubatch_res_seqs  = n_seqs;
     ubatch_res_used  = ubatch_need_used;
     ubatch_res_valid = ub_sel && !ubatch_startup;
-    ubatch_res_kind  = 1;
     ubatch_res_short = ub_short && n_tokens >= ub_max;
 
     // the margin covers the small graphs that need more than the measured one, and the alignment and padding of the banks
@@ -5648,12 +5647,12 @@ bool llama_context::set_adapter_cvec(
     return res;
 }
 
-// the allocator keeps the layout of the prompt reservation for smaller graphs of the same kind. a graph of another kind (without outputs,
-// or with image rows) gets a layout at its own size, and that is not monotonic: a GLM-5.4 pass at 5k to 9k cells takes 420 MiB more than
-// the same pass at 12k. so a pass of another kind is laid out at the size of the reservation first
+// the allocator keeps the layout of the prompt reservation only for smaller graphs with the same nodes. any other graph (a short pass on the
+// CPU, no outputs, image rows) gets a layout at its own size, which the next pass then finds instead, and what a pass needs is not monotonic
+// in its size: at 5k to 9k cells a GLM-5.4 pass takes 420 MiB more than the same pass at 12k. so each pass is laid out at the size of the
+// reservation first (0.1 s, a pass takes more than a minute)
 void llama_context::ubatch_reserved_layout(const llama_ubatch & ubatch) {
-    const int kind = (n_outputs > 0 ? 1 : 0) + (ubatch.embd ? 2 : 0);
-    if (model.arch != LLM_ARCH_GLM_LOOP || !ubatch_res_valid || sched_workspace_small || kind == ubatch_res_kind) {
+    if (model.arch != LLM_ARCH_GLM_LOOP || !ubatch_res_valid || sched_workspace_small) {
         return;
     }
     llama_memory_reserve_scope scope(ubatch_res_cells);
@@ -5661,7 +5660,6 @@ void llama_context::ubatch_reserved_layout(const llama_ubatch & ubatch) {
     if (!mctx || !graph_reserve(cparams.n_ubatch, ubatch_res_seqs, n_outputs, mctx.get(), false, nullptr, true, ubatch.embd)) {
         LLAMA_LOG_WARN("%s: no layout of the pass at the reserved size\n", __func__);
     }
-    ubatch_res_kind = kind;
 }
 
 llm_graph_result * llama_context::process_ubatch(const llama_ubatch & ubatch, llm_graph_type gtype, llama_memory_context_i * mctx, ggml_status & ret) {
