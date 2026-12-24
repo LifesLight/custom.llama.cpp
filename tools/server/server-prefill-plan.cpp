@@ -153,7 +153,7 @@ struct cached_oracle {
     // the pass runs, -1 for the slots of the pass (empty: not known, the oracle counts the others as they are now)
     server_prefill_cap query(int32_t n_seqs, int32_t n_cells_end, bool media, const std::vector<int32_t> & layout, int32_t rows = 0) {
         const int32_t k = std::max<int32_t>(1, n_seqs);
-        const int32_t c = std::max<int32_t>(0, n_cells_end);
+        const int32_t c = std::max<int32_t>(1, n_cells_end); // an empty prompt: not 0, which is the full context (llama_ubatch_query)
         lookup.k     = k;
         lookup.c     = c;
         lookup.media = media;
@@ -728,9 +728,13 @@ static server_prefill_plan solve_phase_search(
                         cands.push_back(step_small);
                     }
                 }
-                for (int32_t mult = (cells_cur / 4096 + 1) * 4096; mult <= cells_hi; mult += 4096) {
+                // the most that fits a pass which ends in each of the next steps of 4096 cells: what fits does not always fall with the
+                // cells (GLM-5.4 takes more tokens at 12k cells than at 8k)
+                const int32_t cells_max = vw.cells_at(std::min(end, pos + n_batch_max));
+                for (int32_t mult = (cells_cur / 4096 + 1) * 4096; mult < cells_max + 4096; mult += 4096) {
                     const int32_t w_cliff = mult - vw.cached_tokens + vw.swa_replay_len;
-                    const int32_t d_cliff = vw.clamp_advance(pos, std::min(end - pos, w_cliff - pos));
+                    const int32_t ub      = std::min(n_batch_max, oracle.pass_cap(1, std::min(mult, cells_max), m_cur, solo_layout, left_cur));
+                    const int32_t d_cliff = vw.clamp_advance(pos, std::min({ end - pos, w_cliff - pos, ub }));
                     if (d_cliff > 0) {
                         cands.push_back(d_cliff);
                     }
