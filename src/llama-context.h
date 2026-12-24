@@ -428,6 +428,9 @@ private:
         uint64_t kv_mapped = 0; // the KV cells and recurrent states mapped then
     };
     uint64_t kv_mapped() const;
+    uint64_t kv_step_cells(uint32_t n) const {
+        return kv_grow_step > 0 ? std::min<uint64_t>(cparams.n_ctx_seq, GGML_PAD((uint64_t) n + kv_grow_ahead, (uint64_t) kv_grow_step)) : 0;
+    }
     ubatch_memory ubatch_memory_read(bool include_moe_hot);
     // ubatch_auto: the memory the compute buffers may take per backend (INT64_MAX for the host), for graphs attending
     // to n_cells: a sparse KV cache maps these cells as the prompt reaches them, their memory stays free. layout: of a
@@ -445,7 +448,7 @@ private:
     // the rows the prompts have left, ubatch_select), one more measurement when they are between two multiples of 256
     uint32_t ubatch_fit(uint32_t n_seqs, uint32_t n_cells, uint32_t n_max, int & n_tries, uint32_t n_seqs_budget = 0, bool include_moe_hot = false,
             const ubatch_pass_layout * layout = nullptr, ubatch_sizes_map * sizes_cache = nullptr, uint32_t n_rows = 0,
-            bool * rows_fit = nullptr, const ubatch_memory * mem = nullptr);
+            bool * rows_fit = nullptr, const ubatch_memory * mem = nullptr, uint32_t n_cells_kv = 0);
     // ubatch_auto: compute buffer sizes per backend of the prompt graph of n_ubatch tokens, without allocating them
     void ubatch_sizes(const llama_memory_context_i * mctx, uint32_t n_seqs, uint32_t n_ubatch, std::vector<size_t> & sizes);
     void ubatch_add_cuda_scratch(ggml_cgraph * gf, std::vector<size_t> & out_sizes) const;
@@ -635,6 +638,7 @@ private:
     std::vector<uint32_t> ubatch_seq_ends; // and where each of their prompts ends (empty: unknown)
     uint32_t ubatch_res_seqs   = 0;     // the sequences the prompt workspace is reserved for
     uint32_t ubatch_need       = 0;     // cells the next prompt reservation plans for, 0 = the full context
+    uint32_t ubatch_need_kv    = 0;     // GLM-5.4: real end of this pass for KV budgeting (0 = use ubatch_need)
     uint32_t ubatch_need_end   = 0;     // cells at the end of the prompt: how far that reservation may cover
     uint32_t ubatch_need_min   = 0;     // smallest ubatch of the next prompt reservation
     uint64_t ubatch_need_used  = 0;     // cells in use when it is planned
@@ -644,6 +648,7 @@ private:
     bool     ubatch_probe      = false; // reserving for ubatch_prepare(): the caller cuts its batch at the ubatch
     uint32_t ubatch_pass_rows  = 0;     // and the rows of its planned pass, which the reservation keeps if they fit
     uint32_t ubatch_res_cells  = 0;     // cells the current prompt reservation plans for, 0 = the full context
+    uint32_t ubatch_res_kv     = 0;     // GLM-5.4: KV end this prompt reservation was charged for (0 = use ubatch_res_cells)
     uint64_t ubatch_res_used   = 0;     // cells in use when it was planned: fewer is a new prompt, planned again
     bool     ubatch_res_valid  = false; // the prompt workspace is reserved with these
     bool     ubatch_res_short  = false; // its ubatch is the tokens that were left, a longer batch reserves again

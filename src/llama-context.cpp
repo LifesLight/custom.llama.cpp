@@ -1771,6 +1771,7 @@ bool llama_context::sched_reserve_for_batch(uint32_t n_tokens, bool media, bool 
                 need_end = need;
             }
         }
+        const uint32_t need_kv = model.arch == LLM_ARCH_GLM_LOOP ? std::min<uint32_t>(need, cparams.n_ctx) : 0;
         const uint32_t step = 4096;
         auto pad_cells = [&](uint32_t n) {
             return n >= cparams.n_ctx || GGML_PAD(n, step) >= cparams.n_ctx ? 0 : GGML_PAD(n, step);
@@ -1792,6 +1793,7 @@ bool llama_context::sched_reserve_for_batch(uint32_t n_tokens, bool media, bool 
             ubatch_need_tok <= used + 2*(uint64_t) cparams.n_ubatch;
         const bool covered = ubatch_res_valid && used >= ubatch_res_used && !tail && ubatch_res_seqs == n_seqs_reserve() &&
             (ubatch_res_cells == 0 || (need > 0 && need <= ubatch_res_cells)) &&
+            (ubatch_res_kv == 0 || (need_kv > 0 && kv_step_cells(need_kv) <= kv_step_cells(ubatch_res_kv))) &&
             cparams.n_ubatch >= std::min(need_min, ubatch_max) &&
             (!ubatch_res_short || std::max<uint64_t>(rows_left(used), n_tokens) <= cparams.n_ubatch);
         if (sched_need_reserve || !covered) {
@@ -1804,6 +1806,7 @@ bool llama_context::sched_reserve_for_batch(uint32_t n_tokens, bool media, bool 
                 sched_need_reserve = true;
             }
             ubatch_need      = need;
+            ubatch_need_kv   = need_kv;
             ubatch_need_end  = need_end;
             ubatch_need_min  = need_min;
             ubatch_need_plan = !ubatch_res_valid || used < ubatch_res_used;
@@ -2308,6 +2311,7 @@ void llama_context::sched_reserve() {
 
     // ubatch_auto: the graphs of the prompt workspace attend to the cells the prompt needs, not to the full context
     uint32_t n_cells_res = ub_sel ? ubatch_need : 0;
+    uint32_t n_cells_kv_res = (ub_sel && model.arch == LLM_ARCH_GLM_LOOP && ubatch_need_kv > 0) ? ubatch_need_kv : 0;
     // the other workspaces (decode, a draft context) attend to the cells a sparse KV cache maps (LLAMA_KV_GROW), and
     // are reserved again when it maps more: -c costs them nothing until the context is used.
     // never pass 0 to reserve_scope at startup when multi-stream sparse caches have max_cap == 0 (0 means full -c)
@@ -2491,6 +2495,9 @@ void llama_context::sched_reserve() {
                 if (u > n_tokens && 2*u > cparams.n_batch) {
                     n_tokens    = u;
                     n_cells_new = c_batch;
+                    if (n_cells_kv_res > 0) {
+                        n_cells_kv_res = c_batch;
+                    }
                 }
             }
             const uint32_t u_per_seq = std::max<uint32_t>(1u, n_tokens / ns_step);
@@ -2992,7 +2999,7 @@ void llama_context::sched_reserve() {
                 }
             }
             ubatch_hot_free = true;
-            moe_hot_fit(need, ubatch_need > 0 ? ubatch_need : cparams.n_ctx_seq);
+            moe_hot_fit(need, n_cells_kv_res > 0 ? n_cells_kv_res : (ubatch_need > 0 ? ubatch_need : cparams.n_ctx_seq));
         }
 
         // reserve pp (prompt processing) graph first so that buffers are only allocated once
@@ -3145,6 +3152,7 @@ void llama_context::sched_reserve() {
     }
 
     ubatch_res_cells = n_cells_res;
+    ubatch_res_kv    = n_cells_kv_res;
     ubatch_res_seqs  = n_seqs;
     ubatch_res_used  = ubatch_need_used;
     ubatch_res_valid = ub_sel && !ubatch_startup;
@@ -3214,7 +3222,7 @@ void llama_context::sched_reserve() {
     // budget of ubatch_auto (after the KV cells it plans to map) and the free memory after it
     const bool log_prefill = ub_sel && !ubatch_startup;
     if (log_prefill || switching) {
-        const uint32_t n_cells_kv = n_cells_res > 0 ? n_cells_res : cparams.n_ctx_seq;
+        const uint32_t n_cells_kv = n_cells_kv_res > 0 ? n_cells_kv_res : (n_cells_res > 0 ? n_cells_res : cparams.n_ctx_seq);
         const std::vector<int64_t> budget = log_prefill ? ubatch_budget(n_cells_kv) : std::vector<int64_t>();
         std::map<ggml_backend_buffer_type_t, int64_t> kv;
         if (log_prefill && kv_grow_step > 0 && memory) {
@@ -7958,6 +7966,9 @@ int32_t llama_context::ubatch_query(uint32_t n_seqs, uint32_t n_cells_end, bool 
     const uint32_t ns = std::max<uint32_t>(1u, std::min(n_seqs, cparams.n_seq_max));
     const uint32_t cb = (n_cells_end == 0 || n_cells_end >= cparams.n_ctx || GGML_PAD(n_cells_end, 4096u) >= cparams.n_ctx)
         ? cparams.n_ctx : GGML_PAD(n_cells_end, 4096u);
+    const uint32_t cb_kv = model.arch == LLM_ARCH_GLM_LOOP
+        ? (n_cells_end == 0 || n_cells_end >= cparams.n_ctx ? cparams.n_ctx : n_cells_end)
+        : cb;
     // An active prompt reservation keeps the workspace locked up to ubatch_res_cells; cap queries within it
     // at cparams.n_ubatch so non-monotonic allocator cliffs never raise planned batches above the active ubatch.
     const bool res_covers = ubatch_auto && !cparams.training &&
@@ -7966,6 +7977,7 @@ int32_t llama_context::ubatch_query(uint32_t n_seqs, uint32_t n_cells_end, bool 
         cells_used(true) >= ubatch_res_used &&
         cb >= ubatch_res_used &&
         (ubatch_res_cells == 0 || cb <= ubatch_res_cells) &&
+        (ubatch_res_kv == 0 || kv_step_cells(cb_kv) <= kv_step_cells(ubatch_res_kv)) &&
         (!media || cparams.n_ubatch >= std::min(ubatch_min_embd, ubatch_max));
     const uint32_t enc_cap     = res_covers ? std::min(ubatch_max, cparams.n_ubatch) : ubatch_max;
     const uint32_t dec_cap_res = (res_covers && ced_dec_n_ubatch > 0) ? ced_dec_n_ubatch : 0u;
@@ -7978,7 +7990,11 @@ int32_t llama_context::ubatch_query(uint32_t n_seqs, uint32_t n_cells_end, bool 
     int64_t  kv_d_cells = 0;
     int64_t  kv_d_seqs  = 0;
     uint64_t kv_per     = 0;
-    kv_pass_growth(cb, ns, &layout, kv_d_cells, kv_d_seqs, kv_per);
+    if (!kv_pass_growth(cb_kv, ns, &layout, kv_d_cells, kv_d_seqs, kv_per) &&
+            model.arch == LLM_ARCH_GLM_LOOP && kv_grow_step > 0 && memory) {
+        // without per-sequence streams, GLM-5.4 can hit different KV steps within the same 4096-cell bucket
+        kv_d_cells = (int64_t) std::min<uint64_t>(cparams.n_ctx_seq, GGML_PAD((uint64_t) cb_kv + kv_grow_ahead, (uint64_t) kv_grow_step));
+    }
 
     auto cached = [&](const std::tuple<uint32_t, uint32_t, uint32_t> & v) {
         if (enc_ub_out)   { *enc_ub_out   = std::get<0>(v); }
@@ -8025,7 +8041,7 @@ int32_t llama_context::ubatch_query(uint32_t n_seqs, uint32_t n_cells_end, bool 
             }
         }
         enc_ub = ubatch_fit(ns, cb, ub_max_a, tries, ns, /*include_moe_hot=*/true, &layout, &ubatch_query_sizes,
-                exact ? n_rows : 0, exact ? &rows_fit : nullptr, ubatch_query_mem.get());
+                exact ? n_rows : 0, exact ? &rows_fit : nullptr, ubatch_query_mem.get(), cb_kv);
         enc_left = rows_fit ? n_rows : 0;
         if (enc_ub == 0) {
             const uint32_t ub_min = std::min(ub_max_a, std::max(ns, GGML_PAD(media ? std::max(256u, ubatch_min_embd) : 256u, ns)));
@@ -8050,7 +8066,7 @@ int32_t llama_context::ubatch_query(uint32_t n_seqs, uint32_t n_cells_end, bool 
         const uint32_t dec_max      = std::max<uint32_t>(ns, (uint32_t) (std::min<uint64_t>(dec_cap, UINT32_MAX) / ns) * ns);
         if (ubatch_auto) {
             llama_memory_reserve_scope scope_dec(cb >= cparams.n_ctx ? 0 : cb);
-            const std::vector<int64_t> budget_dec = ubatch_budget(cb, ns, /*include_moe_hot=*/true, &layout, ubatch_query_mem.get());
+            const std::vector<int64_t> budget_dec = ubatch_budget(cb_kv, ns, /*include_moe_hot=*/true, &layout, ubatch_query_mem.get());
             // (the memory context of the measurements: made for the first size not measured yet)
             llama_memory_context_ptr mctx_dec;
             auto dec_fits = [&](uint32_t u) -> bool {
@@ -8254,7 +8270,7 @@ std::vector<int64_t> llama_context::ubatch_budget(uint32_t n_cells, uint32_t n_s
 }
 
 uint32_t llama_context::ubatch_fit(uint32_t n_seqs, uint32_t n_cells, uint32_t n_max, int & n_tries, uint32_t n_seqs_budget, bool include_moe_hot,
-        const ubatch_pass_layout * layout, ubatch_sizes_map * sizes_cache, uint32_t n_rows, bool * rows_fit, const ubatch_memory * mem) {
+        const ubatch_pass_layout * layout, ubatch_sizes_map * sizes_cache, uint32_t n_rows, bool * rows_fit, const ubatch_memory * mem, uint32_t n_cells_kv) {
     llama_memory_reserve_scope scope(n_cells >= cparams.n_ctx ? 0 : n_cells);
     // (the memory context of the measurements: made for the first size not measured yet)
     llama_memory_context_ptr mctx;
@@ -8264,7 +8280,7 @@ uint32_t llama_context::ubatch_fit(uint32_t n_seqs, uint32_t n_cells, uint32_t n
             return 0;
         }
     }
-    const std::vector<int64_t> budget = ubatch_budget(n_cells, n_seqs_budget, include_moe_hot, layout, mem);
+    const std::vector<int64_t> budget = ubatch_budget(n_cells_kv > 0 ? n_cells_kv : n_cells, n_seqs_budget, include_moe_hot, layout, mem);
     std::vector<size_t> sizes;
     bool no_mctx = false;
     auto fits = [&](uint32_t n_ubatch) {
@@ -8393,7 +8409,10 @@ uint32_t llama_context::ubatch_extend(uint32_t n_seqs, uint32_t n_ubatch, uint32
 uint32_t llama_context::ubatch_select(const llama_memory_context_i * mctx, uint32_t n_seqs, uint32_t n_min, uint32_t n_max) {
     const int64_t t_start_us = ggml_time_us();
 
-    const std::vector<int64_t> budget = ubatch_budget(ubatch_need > 0 ? ubatch_need : cparams.n_ctx_seq);
+    const uint32_t n_cells_kv = (model.arch == LLM_ARCH_GLM_LOOP && ubatch_need_kv > 0)
+        ? ubatch_need_kv
+        : (ubatch_need > 0 ? ubatch_need : cparams.n_ctx_seq);
+    const std::vector<int64_t> budget = ubatch_budget(n_cells_kv);
 
     std::vector<size_t> sizes;
     int n_tries = 0;
@@ -8416,7 +8435,8 @@ uint32_t llama_context::ubatch_select(const llama_memory_context_i * mctx, uint3
 
     uint32_t res = n_max;
     if (!fits(n_max)) {
-        res = ubatch_fit(n_seqs, ubatch_need > 0 ? ubatch_need : cparams.n_ctx, std::min(ubatch_max, cparams.n_ctx), n_tries);
+        res = ubatch_fit(n_seqs, ubatch_need > 0 ? ubatch_need : cparams.n_ctx, std::min(ubatch_max, cparams.n_ctx), n_tries,
+                0, false, nullptr, nullptr, 0, nullptr, nullptr, n_cells_kv);
         if (res < n_min) {
             res = n_min;
             if (!fits(n_min)) {
