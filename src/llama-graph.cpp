@@ -2821,6 +2821,12 @@ ggml_tensor * llm_graph_context::build_moe_ffn(
     const int64_t n_tokens = cur->ne[1];
     const bool weight_before_ffn = arch == LLM_ARCH_LLAMA4; // for llama4, we apply the sigmoid-ed weights before the FFN
 
+    // the last layer of a batch without outputs has no rows. on the CPU path of the MoE stream (a short pass inside of a prompt) it
+    // would take the GPU path, which moves whole expert tensors there: more than the decode workspace has
+    if (n_tokens == 0 && moe_stream != nullptr && moe_stream->cpu_path(il, ubatch.n_tokens)) {
+        return cur;
+    }
+
     ggml_tensor * logits = nullptr;
 
     if (probs_in == nullptr) {
