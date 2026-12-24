@@ -337,6 +337,7 @@ const T = {
 };
 const TRIG = ["output needed", "state read (checkpoint/save)", "full-model batch"];
 const STK  = ["context checkpoint saved", "context checkpoint restored", "slot file saved", "slot file restored", "prompt cache saved"];
+const STKP = ["context checkpoints saved", "context checkpoints restored", "slot files saved", "slot files restored", "prompt caches saved"];
 const $    = (id) => document.getElementById(id);
 const CSSV = {};
 const css  = (n) => CSSV[n] || (CSSV[n] = getComputedStyle(document.documentElement).getPropertyValue(n).trim());
@@ -567,10 +568,26 @@ function onEvent(e) {
       S.hot.push({ t: ok ? g.t : e.t, d: ok ? g.d : 0, promoted: e.n[0], failed: e.n[1], seeded: e.n[2], seed: e.n[3] * 2**20, up: e.x[0], down: e.x[1], file: e.x[2] });
       return;
     }
-    case T.STATE:
+    case T.STATE: {
       if (e.fl > 0) S.nSlots = Math.max(S.nSlots, e.fl);
-      S.marks.push(e);
+      const et = markT(e);
+      let grp = null;
+      for (let i = S.marks.length - 1; i >= 0; i--) {
+        const m = S.marks[i];
+        if (et - markT(m) >= 20) break;
+        if (m.fl === e.fl && m.k === e.k && Math.abs(et - markT(m)) < 20) { grp = m; break; }
+      }
+      if (grp) {
+        if (!grp.toks) grp.toks = [grp.n[0]];
+        grp.toks.push(e.n[0]);
+        grp.x[0] += e.x[0];
+        const t0 = Math.min(grp.t, e.t), t1 = Math.max(grp.t + grp.d, e.t + e.d);
+        grp.t = t0; grp.d = t1 - t0;
+      } else {
+        S.marks.push(e);
+      }
       return;
+    }
     case T.KV_GROW: {
       if (e.k === 2) {
         const sid = e.fl;
@@ -1959,7 +1976,10 @@ function blockTitle(e, parentRun) {
     case T.UBATCH:    return parentRun ? "Decode step" : ["Prefill ubatch", "CED encoder ubatch", "CED decoder chunk", "Encode ubatch", "SWA rollback replay", "Fused SWA replay + prefill"][e.k] || "Ubatch";
     case T.RUN:       return "Decode";
     case T.CED_DEC:   return "CED decoder pass";
-    case T.STATE:     return (e.fl > 0 && S.nSlots > 1 ? `Slot ${e.fl - 1} · ` : "") + (STK[e.k] || "State");
+    case T.STATE: {
+      const pre = e.fl > 0 && S.nSlots > 1 ? `Slot ${e.fl - 1} · ` : "";
+      return pre + (e.toks ? `${e.toks.length} ${STKP[e.k] || "States"}: ${e.toks.join(", ")} tokens` : (STK[e.k] || "State"));
+    }
     case T.WORKSPACE: return "GPU buffers for " + (e.k ? "prefill" : "decode");
     case T.KV_GROW:   return e.k ? "KV cells unmapped" : "KV cells mapped";
     case T.MEDIA:     return (["Image", "Video", "Audio"][e.k] || "Media") + " encoded";
@@ -2034,7 +2054,8 @@ function inspectEvent(e, parentRun = null) {
       break;
     case T.STATE:
       if (e.fl > 0) rows.push(["slot", String(e.fl - 1)]);
-      rows.push(["size", fmtB(e.x[0])], ["rate", d > 0 ? fmtB(e.x[0] / (d / 1000)) + "/s" : "-"], ["tokens", String(e.n[0])]);
+      if (e.toks) rows.push(["count", String(e.toks.length)]);
+      rows.push(["size", fmtB(e.x[0])], ["rate", d > 0 ? fmtB(e.x[0] / (d / 1000)) + "/s" : "-"], ["tokens", e.toks ? e.toks.join(", ") : String(e.n[0])]);
       break;
     case T.WORKSPACE:
       rows.push(["batch size", `${e.n[0]} tok`]);
@@ -2367,7 +2388,7 @@ function formatBlockTip(e, parentRun) {
     head += ` · ${e.n[0]} rows`;
     lines.push(`${e.n[1]} chunks · ${TRIG[e.k] || e.k}` + (e.n[2] > 1 ? ` · ${e.n[2]} seqs` : ""));
   } else if (e.ty === T.STATE) {
-    lines.push(`${e.n[0]} tok  ·  ${fmtB(e.x[0])}`);
+    lines.push(`${e.toks ? e.toks.join(", ") : e.n[0]} tok  ·  ${fmtB(e.x[0])}`);
   } else if (e.ty === T.WORKSPACE) {
     lines.push(`batch ${e.n[0]} tok`);
   } else if (e.ty === T.KV_GROW) {
