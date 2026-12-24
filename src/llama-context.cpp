@@ -7701,6 +7701,13 @@ ggml_cgraph * llama_context::graph_reserve(
     return gf;
 }
 
+// what the scratch pool of a CUDA backend holds
+static size_t cuda_pool_held(ggml_backend_t backend) {
+    ggml_backend_reg_t reg = ggml_backend_dev_backend_reg(ggml_backend_get_device(backend));
+    auto pool_size = reg ? (ggml_backend_cuda_pool_size_t) ggml_backend_reg_get_proc_address(reg, "ggml_backend_cuda_pool_size") : nullptr;
+    return pool_size ? pool_size(backend) : 0;
+}
+
 void llama_context::ubatch_add_cuda_scratch(ggml_cgraph * gf, std::vector<size_t> & out_sizes) const {
     if (!gf) {
         return;
@@ -7734,12 +7741,8 @@ void llama_context::ubatch_add_cuda_scratch(ggml_cgraph * gf, std::vector<size_t
         if (scratch[b] == 0) {
             continue;
         }
-        ggml_backend_reg_t reg = ggml_backend_dev_backend_reg(ggml_backend_get_device(backend_ptrs[b]));
-        auto pool_size = reg ? (ggml_backend_cuda_pool_size_t) ggml_backend_reg_get_proc_address(reg, "ggml_backend_cuda_pool_size") : nullptr;
-        if (pool_size) {
-            const size_t held = pool_size(backend_ptrs[b]);
-            out_sizes[b] += scratch[b] > held ? scratch[b] - held : 0;
-        }
+        const size_t held = cuda_pool_held(backend_ptrs[b]);
+        out_sizes[b] += scratch[b] > held ? scratch[b] - held : 0;
     }
 }
 
@@ -8009,6 +8012,17 @@ int32_t llama_context::ubatch_query(uint32_t n_seqs, uint32_t n_cells_end, bool 
         const bool exact = sched_decode_workspace > 0 && n_rows > 0 && n_rows <= ub_max_a;
         if (!ubatch_query_mem || ubatch_query_mem->kv_mapped != kv_mapped()) {
             ubatch_query_mem = std::make_unique<ubatch_memory>(ubatch_memory_read(/*include_moe_hot=*/true));
+            // the sizes contain what the scratch pools have to grow: once they grew, that is no longer free either
+            size_t pool = 0;
+            for (auto * backend : backend_ptrs) {
+                pool += cuda_pool_held(backend);
+            }
+            if (pool != ubatch_query_pool) {
+                ubatch_query_pool = pool;
+                ubatch_query_cache.clear();
+                ubatch_query_sizes.clear();
+                ubatch_query_dec_sizes.clear();
+            }
         }
         enc_ub = ubatch_fit(ns, cb, ub_max_a, tries, ns, /*include_moe_hot=*/true, &layout, &ubatch_query_sizes,
                 exact ? n_rows : 0, exact ? &rows_fit : nullptr, ubatch_query_mem.get());

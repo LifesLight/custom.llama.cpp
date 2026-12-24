@@ -655,6 +655,7 @@ private:
     std::map<std::tuple<uint32_t, uint32_t, uint32_t, bool, int64_t, int64_t, uint32_t>, std::tuple<uint32_t, uint32_t, uint32_t>> ubatch_query_cache;
     ubatch_sizes_map ubatch_query_sizes;
     ubatch_sizes_map ubatch_query_dec_sizes; // of the CED decoder
+    size_t           ubatch_query_pool = 0;  // what the CUDA scratch pools held when these sizes were measured
     // a solve of the server's planner asks thousands of times in a row: the memory is read once for all of them, again
     // after a decode or device_room() and when the KV maps other cells
     std::unique_ptr<ubatch_memory> ubatch_query_mem;
