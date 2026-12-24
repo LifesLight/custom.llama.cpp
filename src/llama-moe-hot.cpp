@@ -423,8 +423,10 @@ struct llama_moe_hot::impl {
                 }
             }
         }
-        std::stable_sort(seeds.begin(), seeds.end(), [](const seed & a, const seed & b) {
-            return a.usage != b.usage ? a.usage > b.usage : a.cached > b.cached;
+        std::stable_sort(seeds.begin(), seeds.end(), [&](const seed & a, const seed & b) {
+            const double da = a.usage / (double) std::max<size_t>(1, layers[a.il].bytes);
+            const double db = b.usage / (double) std::max<size_t>(1, layers[b.il].bytes);
+            return da != db ? da > db : a.cached > b.cached;
         });
         for (const auto & sd : seeds) {
             size_t cost = 0;

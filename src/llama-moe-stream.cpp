@@ -681,12 +681,13 @@ struct llama_moe_stream::impl {
 
         const int n_threads = std::max(1, params.n_threads);
 
-        plan(params.resident, params.reserve, n_threads);
-        ram_reserve = params.reserve;
-
         if (params.state != "none") {
             state_path = params.state.empty() ? files[0].path + ".moe-stream" : params.state;
         }
+
+        plan(params.resident, params.reserve, n_threads);
+        ram_reserve = params.reserve;
+
         if (const char * env = getenv("LLAMA_MOE_STREAM_STATS")) {
             const std::string v = env;
             if (v == "1") {
@@ -1186,8 +1187,60 @@ struct llama_moe_stream::impl {
         return slots.size()*res;
     }
 
-    // every layer caches the same fraction of its experts
-    // all the experts of a layer have the same size, so the same fraction of experts is the same fraction of bytes
+    // saved per-expert usage scores only (used by plan() before cache allocation)
+    int load_scores(std::vector<std::vector<double>> & scores) const {
+        if (state_path.empty()) {
+            return 0;
+        }
+        std::ifstream in(state_path);
+        if (!in) {
+            return 0;
+        }
+        std::string line;
+        if (!std::getline(in, line) || line != "moe-stream-state 3") {
+            return 0;
+        }
+
+        scores.resize(layers.size());
+        for (size_t li = 0; li < layers.size(); ++li) {
+            scores[li].assign(layers[li].n_expert, 0.0);
+        }
+        while (std::getline(in, line)) {
+            if (line.rfind("s ", 0) != 0) {
+                continue;
+            }
+            std::istringstream ss(line);
+            std::string tag;
+            int il = -1;
+            int64_t n_expert = 0;
+            if (!(ss >> tag >> il >> n_expert) || il < 0 || il >= (int) layer_of_il.size() || layer_of_il[il] < 0) {
+                continue;
+            }
+            const int li = layer_of_il[il];
+            const auto & l = layers[li];
+            if (n_expert != l.n_expert) {
+                continue;
+            }
+            for (int64_t e = 0; e < l.n_expert; ++e) {
+                double v = 0.0;
+                if (!(ss >> v)) {
+                    break;
+                }
+                scores[li][e] = std::isfinite(v) && v > 0.0 ? v : 0.0;
+            }
+        }
+
+        int n_scored = 0;
+        for (const auto & sc : scores) {
+            if (std::any_of(sc.begin(), sc.end(), [](double v) { return v > 0.0; })) {
+                n_scored++;
+            }
+        }
+        return n_scored;
+    }
+
+    // every layer caches the same fraction of its experts by default; with multiple shared pools and saved
+    // scores, redistribute the same byte budget greedily by score / expert_bytes above each layer's pool_min
     void plan(size_t resident, size_t reserve, int n_threads) {
         size_t total = 0;
         for (const auto & ti : tensors) {
@@ -1224,12 +1277,98 @@ struct llama_moe_stream::impl {
             p.n_slots = 0;
         }
 
-        size_t total_res = 0;
+        size_t budget = 0;
         for (auto & l : layers) {
             l.n_uniform = (int64_t) (frac * (double) l.n_expert);
             l.n_min     = min_slots(l, l.n_uniform);
             pools[l.pool].n_slots += l.n_uniform;
+            budget += (size_t) l.n_uniform * expert_bytes(l);
+        }
 
+        bool learned_split = false;
+        if (pools.size() > 1 && pool_min >= 0.0 && frac > 0.0 && frac < 1.0 && !state_path.empty()) {
+            std::vector<std::vector<double>> scores;
+            if (load_scores(scores) == (int) layers.size()) {
+                for (auto & sc : scores) {
+                    std::sort(sc.begin(), sc.end(), std::greater<double>());
+                }
+                std::vector<int64_t> c(layers.size());
+                size_t used = 0;
+                for (size_t li = 0; li < layers.size(); ++li) {
+                    c[li] = layers[li].n_min;
+                    used += (size_t) c[li] * expert_bytes(layers[li]);
+                }
+                size_t rem = used < budget ? budget - used : 0;
+
+                // pass 1: greedy by highest saved score per byte
+                while (rem > 0) {
+                    int64_t bl = -1;
+                    double  bv = 0.0;
+                    for (size_t li = 0; li < layers.size(); ++li) {
+                        const auto & l = layers[li];
+                        const size_t eb = expert_bytes(l);
+                        if (c[li] >= l.n_expert || eb == 0 || eb > rem) {
+                            continue;
+                        }
+                        const double v = scores[li][c[li]] / (double) eb;
+                        if (v > bv) {
+                            bl = (int64_t) li;
+                            bv = v;
+                        }
+                    }
+                    if (bl < 0) {
+                        break;
+                    }
+                    c[bl]++;
+                    rem -= expert_bytes(layers[bl]);
+                }
+
+                // pass 2: spend leftover budget balancing fill ratios if positive scores ran out
+                while (rem > 0) {
+                    int64_t bl = -1;
+                    double  br = 2.0;
+                    for (size_t li = 0; li < layers.size(); ++li) {
+                        const auto & l = layers[li];
+                        const size_t eb = expert_bytes(l);
+                        if (c[li] >= l.n_expert || eb == 0 || eb > rem) {
+                            continue;
+                        }
+                        const double r = (double) c[li] / (double) l.n_expert;
+                        if (bl < 0 || r < br) {
+                            bl = (int64_t) li;
+                            br = r;
+                        }
+                    }
+                    if (bl < 0) {
+                        break;
+                    }
+                    c[bl]++;
+                    rem -= expert_bytes(layers[bl]);
+                }
+
+                for (auto & p : pools) {
+                    int64_t ns = 0;
+                    for (int li : p.layers) {
+                        ns += c[li];
+                    }
+                    p.n_slots = ns;
+                    const int64_t m = (int64_t) p.layers.size();
+                    const int64_t n_exp = layers[p.layers[0]].n_expert;
+                    const int64_t per = ns >= m * n_exp ? n_exp : std::min(n_exp - 1, ns / m);
+                    for (int li : p.layers) {
+                        layers[li].n_uniform = per;
+                        layers[li].n_min     = min_slots(layers[li], per);
+                    }
+                }
+                learned_split = true;
+            }
+        }
+
+        size_t total_res = 0;
+        for (const auto & p : pools) {
+            total_res += (size_t) p.n_slots * expert_bytes(layers[p.layers[0]]);
+        }
+        for (auto & l : layers) {
             l.slot_of  .assign(l.n_expert, -1);
             l.stamp    .assign(l.n_expert, 0);
             l.prot     .assign(l.n_expert, 0);
@@ -1242,9 +1381,7 @@ struct llama_moe_stream::impl {
             l.picks     .assign(l.n_expert, 0);
 
             for (int idx : l.tensors) {
-                auto & ti = tensors[idx];
-                total_res += (size_t) l.n_uniform * ti.expert_size;
-                slot_size = std::max(slot_size, max_slot_bytes(ti, l.n_min));
+                slot_size = std::max(slot_size, max_slot_bytes(tensors[idx], l.n_min));
             }
         }
         for (auto & p : pools) {
@@ -1286,6 +1423,21 @@ struct llama_moe_stream::impl {
                 ", " + std::to_string(n_own) + " layers with a unique layout keep their own cache";
             LLAMA_LOG_INFO("moe_stream: pooled cache: %d pool%s (%s layers), each layer keeps >= %.0f%% of its share%s\n",
                     n_shared, n_shared == 1 ? "" : "s", sizes.empty() ? "0" : sizes.c_str(), 100.0*pool_min, own.c_str());
+            if (learned_split) {
+                std::string split_desc;
+                for (const auto & p : pools) {
+                    const auto & l0 = layers[p.layers[0]];
+                    const int64_t max_slots = (int64_t) p.layers.size() * l0.n_expert;
+                    const double gib = (double) p.n_slots * (double) expert_bytes(l0) / GiB;
+                    if (!split_desc.empty()) {
+                        split_desc += ", ";
+                    }
+                    split_desc += std::to_string(p.layers.size()) + "L " +
+                        std::to_string(p.n_slots) + "/" + std::to_string(max_slots) +
+                        " (" + std::to_string(gib).substr(0, std::to_string(gib).find('.') + 3) + " GiB)";
+                }
+                LLAMA_LOG_INFO("moe_stream: pool split from %s: %s\n", state_path.c_str(), split_desc.c_str());
+            }
         }
     }
 
