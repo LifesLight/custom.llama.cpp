@@ -4307,13 +4307,16 @@ private:
         }
 
         while (slot.prompt.checkpoints.size() >= (size_t) params_base.n_ctx_checkpoints) {
-            // make room for the new checkpoint, if needed
-            const auto & cur = *slot.prompt.checkpoints.front();
+            // make room for the new checkpoint, if needed; keep the oldest (end of the system prompt) when limit > 1
+            auto it = params_base.n_ctx_checkpoints > 1 && slot.prompt.checkpoints.size() > 1
+                ? std::next(slot.prompt.checkpoints.begin())
+                : slot.prompt.checkpoints.begin();
+            const auto & cur = **it;
 
             SLT_WRN(slot, "erasing old context checkpoint (pos_min = %d, pos_max = %d, n_tokens = %" PRId64 ", size = %.3f MiB)\n",
                     cur.pos_min, cur.pos_max, cur.n_tokens, (float) cur.size() / 1024 / 1024);
 
-            slot.prompt.checkpoints.erase(slot.prompt.checkpoints.begin());
+            slot.prompt.checkpoints.erase(it);
         }
 
         auto ckpt = std::make_shared<common_prompt_checkpoint>();
