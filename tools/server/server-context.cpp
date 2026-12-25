@@ -275,7 +275,8 @@ struct server_batch {
         if ((int32_t)tokens.size() >= n_tokens_alloc) {
             return false;
         }
-        tokens.push_back({ id_slot, token, { pos, 0, 0, 0 }, output, is_prompt, 0, -1, is_swa_replay });
+        tokens.push_back({ id_slot, token, { pos, 0, 0, 0 }, output, is_prompt });
+        tokens.back().is_swa_replay = is_swa_replay;
         return true;
     }
 
@@ -284,8 +285,9 @@ struct server_batch {
         if ((int32_t)tokens.size() >= n_tokens_alloc) {
             return false;
         }
-        tokens.push_back({ id_slot, LLAMA_TOKEN_NULL, { pos[0], pos[1], pos[2], pos[3] }, output, is_prompt, 0, -1, is_swa_replay });
-        tokens.back().i_embd = (int32_t) (embd.size() / n_embd);
+        tokens.push_back({ id_slot, LLAMA_TOKEN_NULL, { pos[0], pos[1], pos[2], pos[3] }, output, is_prompt });
+        tokens.back().i_embd        = (int32_t) (embd.size() / n_embd);
+        tokens.back().is_swa_replay = is_swa_replay;
         embd.insert(embd.end(), embd_in, embd_in + n_embd);
         return true;
     }
