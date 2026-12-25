@@ -2478,8 +2478,8 @@ void llama_context::sched_reserve() {
         const uint32_t step_c  = 4096;
         auto pad_c = [&](uint64_t n) { return (uint32_t) std::min<uint64_t>(n_ctx_c, GGML_PAD(n, (uint64_t) step_c)); };
         const uint32_t u_per_seq_0 = std::max<uint32_t>(1u, n_tokens / ns_step);
-        // GLM-5.4: more rows can fit with more cells. a reservation for the next passes too would hold them to the rows of this one: a
-        // pass more (73 s and up) to save a reservation (0.5 s)
+        // GLM-5.4: a reservation of its own for every pass (0.5 s). one for the next passes too would hold this one to the rows that fit
+        // with their cells, and that can take a pass more (65 s and up)
         const bool this_pass = model.arch == LLM_ARCH_GLM_LOOP;
         // nothing to plan when one ubatch takes all that is left
         if (memory && n_cells_res > 0 && ubatch_need_min <= 1 && ubatch_need_tok > ubatch_need_used && !(ub_short && n_tokens >= ub_max)) {
@@ -4176,138 +4176,90 @@ int llama_context::ced_flush_decoder_run(const std::vector<ced_flush_req> & reqs
         std::vector<llama_ubatch>        ubatches;
         std::vector<llama_dsv4_ced_plan> ced_plans;
 
-        // the chunks are pruned, each a graph of its own shape, and the allocator lays each out on its own: a chunk must
-        // fit what the prompt workspace may take (the dec_ub of the reservation is measured on one unpruned shape; DS4.1
-        // at 176k cells: a 1536-row chunk needed 9.2 GB with 6.9 GB reserved). measured at the cells of the reservation,
-        // as the chunks are laid out below; a chunk that does not fit lowers the chunk size by 256 rows.
-        std::vector<int64_t> fit_budget;
-        const auto chunks_fit = [&]() -> bool {
-            if (!ubatch_res_valid || sched_workspace_small) {
-                return true;
+        const uint32_t rem = n_tail % n_ub;
+        for (uint32_t cbeg = 0; cbeg < n_tail; ) {
+            const uint32_t nc   = (cbeg == 0 && rem > 0) ? rem : std::min(n_ub, n_tail - cbeg);
+            const uint32_t cend = cbeg + nc;
+
+            llama_ubatch ub = {};
+            auto data = std::make_shared<llama_ubatch::data_t>();
+            data->pos.assign(tail_pos.begin() + cbeg, tail_pos.begin() + cend);
+            data->n_seq_id.assign(nc, 1);
+            data->seq_id_data.assign(nc, s);
+            data->seq_id.resize(nc);
+            for (uint32_t k = 0; k < nc; ++k) {
+                data->seq_id[k] = &data->seq_id_data[k];
             }
-            if (fit_budget.empty()) {
-                fit_budget = ubatch_budget(ubatch_res_cells);
-                for (size_t i = 0; i < backend_ptrs.size() && i < fit_budget.size(); ++i) {
-                    if (fit_budget[i] != INT64_MAX && sched) {
-                        fit_budget[i] = std::max<int64_t>(fit_budget[i],
-                                (int64_t) ggml_backend_sched_get_buffer_size(sched.get(), backend_ptrs[i]));
-                    }
+            data->seq_id_unq = { s };
+            data->seq_idx.assign(LLAMA_MAX_SEQ, -1);
+            data->seq_idx[s] = 0;
+            data->output.assign(nc, 0);
+            if (req.out_pos >= 0 && cend == n_tail && tail_pos.back() == req.out_pos) {
+                data->output[nc - 1] = 1;
+            }
+            data->batch_idxs.resize(nc);
+            for (uint32_t k = 0; k < nc; ++k) {
+                data->batch_idxs[k] = (int32_t) k;
+            }
+
+            ub.b_equal_seqs   = 1;
+            ub.n_tokens       = nc;
+            ub.n_seq_tokens   = nc;
+            ub.n_seqs         = 1;
+            ub.n_seqs_unq     = 1;
+            ub.n_pos          = 1;
+            ub.token          = nullptr;
+            ub.embd           = nullptr;
+            ub.embd_state     = nullptr;
+            ub.embd_row       = nullptr;
+            ub.pos            = data->pos.data();
+            ub.n_seq_id       = data->n_seq_id.data();
+            ub.seq_id         = data->seq_id.data();
+            ub.seq_id_unq     = data->seq_id_unq.data();
+            ub.seq_idx        = data->seq_idx.data();
+            ub.output         = data->output.data();
+            ub.type           = nullptr;
+            ub.span           = nullptr;
+            ub.span_type      = nullptr;
+            ub.attn_scope     = nullptr;
+            ub.data           = std::move(data);
+
+            llama_dsv4_ced_plan plan;
+            plan.mode = LLAMA_DSV4_CED_DEC_ONLY;
+            kv_dsv4->ced_map_chunk_bounds(tail_pos.data() + cbeg, nc, K_min, O_min, plan.k_start, plan.o_start);
+            plan.dec_h_enc    = tail_h.data()   + (size_t) cbeg * h_stride;
+            plan.dec_pre_prev = tail_pre.data() + (size_t) cbeg * hc;
+            plan.dec_is_embd  = tail_is_embd.data() + cbeg;
+
+            bool has_vl = false;
+            bool all_vl = true;
+            for (uint32_t k = 0; k < nc; ++k) {
+                if (tail_is_embd[cbeg + k] != 0) {
+                    has_vl = true;
+                } else {
+                    all_vl = false;
                 }
             }
-            llama_memory_reserve_scope scope(ubatch_res_cells);
-            for (size_t u = 0; u < ubatches.size(); ++u) {
-                const auto & ub = ubatches[u];
-                const uint32_t n_out = (req.out_pos >= 0 && ub.output[ub.n_tokens - 1] != 0) ? 1 : 0;
-                const auto mctx_res = kv_dsv4->init_dec_only(s, { ub }, { ced_plans[u] });
-                std::vector<size_t> sizes(backend_ptrs.size(), 0);
-                if (!mctx_res || mctx_res->get_status() != LLAMA_MEMORY_STATUS_SUCCESS ||
-                        !graph_reserve(ub.n_tokens, 1, n_out, mctx_res.get(), true, sizes.data(), true)) {
-                    return false;
-                }
-                for (size_t i = 0; i < backend_ptrs.size(); ++i) {
-                    if ((int64_t) sizes[i] > fit_budget[i]) {
-                        return false;
-                    }
-                }
-            }
-            return true;
-        };
+            plan.dec_has_vl = has_vl;
+            plan.dec_all_vl = all_vl;
 
-        while (true) {
-            ubatches.clear();
-            ced_plans.clear();
-            const uint32_t rem = n_tail % n_ub;
-            for (uint32_t cbeg = 0; cbeg < n_tail; ) {
-                const uint32_t nc   = (cbeg == 0 && rem > 0) ? rem : std::min(n_ub, n_tail - cbeg);
-                const uint32_t cend = cbeg + nc;
-
-                llama_ubatch ub = {};
-                auto data = std::make_shared<llama_ubatch::data_t>();
-                data->pos.assign(tail_pos.begin() + cbeg, tail_pos.begin() + cend);
-                data->n_seq_id.assign(nc, 1);
-                data->seq_id_data.assign(nc, s);
-                data->seq_id.resize(nc);
-                for (uint32_t k = 0; k < nc; ++k) {
-                    data->seq_id[k] = &data->seq_id_data[k];
-                }
-                data->seq_id_unq = { s };
-                data->seq_idx.assign(LLAMA_MAX_SEQ, -1);
-                data->seq_idx[s] = 0;
-                data->output.assign(nc, 0);
-                if (req.out_pos >= 0 && cend == n_tail && tail_pos.back() == req.out_pos) {
-                    data->output[nc - 1] = 1;
-                }
-                data->batch_idxs.resize(nc);
-                for (uint32_t k = 0; k < nc; ++k) {
-                    data->batch_idxs[k] = (int32_t) k;
-                }
-
-                ub.b_equal_seqs   = 1;
-                ub.n_tokens       = nc;
-                ub.n_seq_tokens   = nc;
-                ub.n_seqs         = 1;
-                ub.n_seqs_unq     = 1;
-                ub.n_pos          = 1;
-                ub.token          = nullptr;
-                ub.embd           = nullptr;
-                ub.embd_state     = nullptr;
-                ub.embd_row       = nullptr;
-                ub.pos            = data->pos.data();
-                ub.n_seq_id       = data->n_seq_id.data();
-                ub.seq_id         = data->seq_id.data();
-                ub.seq_id_unq     = data->seq_id_unq.data();
-                ub.seq_idx        = data->seq_idx.data();
-                ub.output         = data->output.data();
-                ub.type           = nullptr;
-                ub.span           = nullptr;
-                ub.span_type      = nullptr;
-                ub.attn_scope     = nullptr;
-                ub.data           = std::move(data);
-
-                llama_dsv4_ced_plan plan;
-                plan.mode = LLAMA_DSV4_CED_DEC_ONLY;
-                kv_dsv4->ced_map_chunk_bounds(tail_pos.data() + cbeg, nc, K_min, O_min, plan.k_start, plan.o_start);
-                plan.dec_h_enc    = tail_h.data()   + (size_t) cbeg * h_stride;
-                plan.dec_pre_prev = tail_pre.data() + (size_t) cbeg * hc;
-                plan.dec_is_embd  = tail_is_embd.data() + cbeg;
-
-                bool has_vl = false;
-                bool all_vl = true;
-                for (uint32_t k = 0; k < nc; ++k) {
-                    if (tail_is_embd[cbeg + k] != 0) {
-                        has_vl = true;
-                    } else {
-                        all_vl = false;
-                    }
-                }
-                plan.dec_has_vl = has_vl;
-                plan.dec_all_vl = all_vl;
-
-                if (want_li && li_pos_beg <= p_enc) {
-                    const int32_t li_s = (int32_t) (std::lower_bound(tail_pos.data() + cbeg, tail_pos.data() + cend, li_pos_beg) - (tail_pos.data() + cbeg));
-                    if (li_s < (int32_t) nc) {
-                        plan.li_start      = li_s;
-                        plan.li_dst_offset = req.li_row_base + (int64_t) (tail_pos[cbeg + li_s] - li_pos_beg);
-                    } else {
-                        plan.li_start      = (int32_t) nc;
-                        plan.li_dst_offset = 0;
-                    }
+            if (want_li && li_pos_beg <= p_enc) {
+                const int32_t li_s = (int32_t) (std::lower_bound(tail_pos.data() + cbeg, tail_pos.data() + cend, li_pos_beg) - (tail_pos.data() + cbeg));
+                if (li_s < (int32_t) nc) {
+                    plan.li_start      = li_s;
+                    plan.li_dst_offset = req.li_row_base + (int64_t) (tail_pos[cbeg + li_s] - li_pos_beg);
                 } else {
                     plan.li_start      = (int32_t) nc;
                     plan.li_dst_offset = 0;
                 }
+            } else {
+                plan.li_start      = (int32_t) nc;
+                plan.li_dst_offset = 0;
+            }
 
-                ubatches.push_back(std::move(ub));
-                ced_plans.push_back(std::move(plan));
-                cbeg = cend;
-            }
-            if (n_ub <= 256 || chunks_fit()) {
-                break;
-            }
-            n_ub = std::max<uint32_t>(256, (n_ub - 1)/256*256);
-            ced_dec_n_ubatch = n_ub;
-            LLAMA_LOG_INFO("%s: CED: decoder chunks of %u rows (the workspace does not hold larger ones at %u cells)\n",
-                    __func__, n_ub, ubatch_res_cells);
+            ubatches.push_back(std::move(ub));
+            ced_plans.push_back(std::move(plan));
+            cbeg = cend;
         }
 
         auto mctx_dec = kv_dsv4->init_dec_only(s, std::move(ubatches), std::move(ced_plans));
@@ -4318,19 +4270,6 @@ int llama_context::ced_flush_decoder_run(const std::vector<ced_flush_req> & reqs
         do {
             const auto & ub = mctx_dec->get_ubatch();
             n_outputs = (req.out_pos >= 0 && ub.output[ub.n_tokens - 1] != 0) ? 1 : 0;
-
-            // the chunk (pruned: a shape of its own) is laid out at the cells of the prompt reservation first, so that the
-            // allocator reuses that layout for it. otherwise it lays the new graph out at the current sizes, and that
-            // layout is not monotonic in them: DS4.1 at 176k cells, a 1536-row chunk took 8.7 GB with 6.9 GB reserved
-            if (ubatch_res_valid && !sched_workspace_small) {
-                const auto & plan = static_cast<const llama_kv_cache_dsv4_context *>(mctx_dec.get())->get_ced_plan();
-                llama_memory_reserve_scope scope(ubatch_res_cells);
-                const auto mctx_res = kv_dsv4->init_dec_only(s, { ub }, { plan });
-                if (!mctx_res || mctx_res->get_status() != LLAMA_MEMORY_STATUS_SUCCESS ||
-                        !graph_reserve(ub.n_tokens, 1, n_outputs, mctx_res.get(), false, nullptr, true)) {
-                    LLAMA_LOG_WARN("%s: CED: no layout of the decoder chunk at the reserved cells\n", __func__);
-                }
-            }
 
             ggml_status status;
             monitor_ub_kind = LLAMA_MONITOR_UB_DECODER;
@@ -4459,10 +4398,11 @@ int llama_context::ced_flush_decoder_run(const std::vector<ced_flush_req> & reqs
         std::vector<uint32_t>            chunk_lo;
         std::vector<uint32_t>            chunk_hi;
 
-        // as in the decoder flush of one sequence: the budget is taken before the first measurement
+        // a chunk of no more sequences and rows than the reservation fits in the prompt workspace. one of more sequences can take more
+        // (DS4.1 at 262k cells: up to 1.5 GB), so it is measured, and the chunks get smaller until they fit in the memory that is there
         std::vector<int64_t> fit_budget;
         const auto chunks_fit = [&]() -> bool {
-            if (!ubatch_res_valid || sched_workspace_small) {
+            if (!ubatch_res_valid || sched_workspace_small || k <= ubatch_res_seqs) {
                 return true;
             }
             if (fit_budget.empty()) {
@@ -4750,17 +4690,6 @@ int llama_context::ced_flush_decoder_run(const std::vector<ced_flush_req> & reqs
             n_outputs = 0;
             for (uint32_t r = 0; r < ub.n_tokens; ++r) {
                 n_outputs += ub.output[r] != 0;
-            }
-
-            // laid out at the cells of the prompt reservation first (as flush_one)
-            if (ubatch_res_valid && !sched_workspace_small) {
-                const auto & plan = static_cast<const llama_kv_cache_dsv4_context *>(mctx_dec.get())->get_ced_plan();
-                llama_memory_reserve_scope scope(ubatch_res_cells);
-                const auto mctx_res = kv_dsv4->init_dec_only(st[0].req.seq_id, { ub }, { plan });
-                if (!mctx_res || mctx_res->get_status() != LLAMA_MEMORY_STATUS_SUCCESS ||
-                        !graph_reserve(ub.n_tokens, ub.n_seqs, n_outputs, mctx_res.get(), false, nullptr, true)) {
-                    LLAMA_LOG_WARN("%s: CED: no layout of the decoder chunk at the reserved cells\n", __func__);
-                }
             }
 
             ggml_status status;
@@ -5656,21 +5585,6 @@ bool llama_context::set_adapter_cvec(
     sched_need_reserve = true;
 
     return res;
-}
-
-// the allocator keeps the layout of the prompt reservation only for smaller graphs with the same nodes. any other graph (a short pass on the
-// CPU, no outputs, image rows) gets a layout at its own size, which the next pass then finds instead, and what a pass needs is not monotonic
-// in its size: at 5k to 9k cells a GLM-5.4 pass takes 420 MiB more than the same pass at 12k. so each pass is laid out at the size of the
-// reservation first (0.1 s, a pass takes more than a minute)
-void llama_context::ubatch_reserved_layout(const llama_ubatch & ubatch) {
-    if (model.arch != LLM_ARCH_GLM_LOOP || !ubatch_res_valid || sched_workspace_small) {
-        return;
-    }
-    llama_memory_reserve_scope scope(ubatch_res_cells);
-    const auto mctx = memory->init_full();
-    if (!mctx || !graph_reserve(cparams.n_ubatch, ubatch_res_seqs, n_outputs, mctx.get(), false, nullptr, true, ubatch.embd)) {
-        LLAMA_LOG_WARN("%s: no layout of the pass at the reserved size\n", __func__);
-    }
 }
 
 llm_graph_result * llama_context::process_ubatch(const llama_ubatch & ubatch, llm_graph_type gtype, llama_memory_context_i * mctx, ggml_status & ret) {
@@ -6972,7 +6886,6 @@ int llama_context::decode(const llama_batch_ext & batch_inp, bool startup_probe)
 
         ggml_status status;
 
-        ubatch_reserved_layout(ubatch);
         const auto * res = process_ubatch(ubatch, ctx_type_to_graph_type(cparams.ctx_type), mctx.get(), status);
 
         if (!res) {
@@ -7633,7 +7546,7 @@ static void ubatch_prepare_reserve(
 
 ggml_cgraph * llama_context::graph_reserve(
         uint32_t n_tokens, uint32_t n_seqs, uint32_t n_outputs, const llama_memory_context_i * mctx, bool split_only, size_t * sizes,
-        bool no_outputs, float * embd) {
+        bool no_outputs) {
     LLAMA_LOG_DEBUG("%s: reserving a graph for ubatch with n_tokens = %4u, n_seqs = %2u, n_outputs = %4u\n", __func__, n_tokens, n_seqs, n_outputs);
     GGML_ASSERT(n_outputs >= 1 || no_outputs);
 
@@ -7658,7 +7571,6 @@ ggml_cgraph * llama_context::graph_reserve(
 
     llama_batch_allocr balloc(model.hparams.n_pos_per_embd());
     llama_ubatch ubatch = balloc.ubatch_reserve(n_tokens/n_seqs, n_seqs);
-    ubatch.embd = embd;
 
     ubatch_prepare_reserve(ubatch, n_outputs, sampling.samplers, cparams.n_outputs_max_per_seq);
 
@@ -7762,16 +7674,7 @@ void llama_context::ubatch_sizes(const llama_memory_context_i * mctx, uint32_t n
         gf = mctx_enc ? graph_reserve(n_ubatch, n_seqs, 1, mctx_enc.get(), true, sizes.data()) : nullptr;
     } else {
         const uint32_t n_outputs = std::min(n_ubatch, cparams.n_outputs_max);
-        // a pass with image rows can need more (GLM-5.4: +23 % on the second GPU from 14k cells on)
-        std::vector<size_t> sizes_embd(backend_ptrs.size(), 0);
-        if (model.arch == LLM_ARCH_GLM_LOOP) {
-            float embd = 0.0f;
-            graph_reserve(n_ubatch, n_seqs, n_outputs, mctx, true, sizes_embd.data(), false, &embd);
-        }
         gf = graph_reserve(n_ubatch, n_seqs, n_outputs, mctx, true, sizes.data());
-        for (size_t i = 0; i < sizes.size(); ++i) {
-            sizes[i] = std::max(sizes[i], sizes_embd[i]);
-        }
     }
     if (!gf) {
         return;
@@ -7969,8 +7872,7 @@ int32_t llama_context::ubatch_query(uint32_t n_seqs, uint32_t n_cells_end, bool 
     const uint32_t cb_kv = model.arch == LLM_ARCH_GLM_LOOP
         ? (n_cells_end == 0 || n_cells_end >= cparams.n_ctx ? cparams.n_ctx : n_cells_end)
         : cb;
-    // An active prompt reservation keeps the workspace locked up to ubatch_res_cells; cap queries within it
-    // at cparams.n_ubatch so non-monotonic allocator cliffs never raise planned batches above the active ubatch.
+    // An active prompt reservation keeps the workspace locked up to ubatch_res_cells: a pass within it takes at most cparams.n_ubatch rows.
     const bool res_covers = ubatch_auto && !cparams.training &&
         ubatch_res_valid && !sched_workspace_small && !ubatch_res_short &&
         ubatch_res_seqs == ns &&

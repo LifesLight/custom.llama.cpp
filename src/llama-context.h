@@ -204,9 +204,6 @@ struct llama_context {
             llama_memory_context_i * mctx,
                        ggml_status & ret);
 
-    // before process_ubatch: the allocator gets the layout of the prompt reservation for this pass
-    void ubatch_reserved_layout(const llama_ubatch & ubatch);
-
     int encode(const llama_batch_ext & batch_inp);
     int decode(const llama_batch_ext & batch_inp, bool startup_probe = false);
 
@@ -336,10 +333,10 @@ public:
     // returns the result of ggml_backend_sched_graph_compute_async execution
     ggml_status graph_compute(ggml_cgraph * gf, bool batched);
 
-    // reserve a graph with a dummy ubatch of the specified size (embd: with image rows, the pointer is not read)
+    // reserve a graph with a dummy ubatch of the specified size
     ggml_cgraph * graph_reserve(
         uint32_t n_tokens, uint32_t n_seqs, uint32_t n_outputs, const llama_memory_context_i * mctx, bool split_only = false, size_t * sizes = nullptr,
-        bool no_outputs = false, float * embd = nullptr);
+        bool no_outputs = false);
 
     bool set_sampler(llama_seq_id seq_id, llama_sampler * sampler);
 
