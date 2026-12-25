@@ -273,9 +273,16 @@ extern "C" {
     // Optional CUDA registry procedures for memory that grows (KV caches): a buffer whose address range is reserved,
     // with the device memory mapped in chunks for the committed ranges only
     typedef ggml_backend_buffer_t (*ggml_backend_cuda_buffer_sparse_alloc_t)(ggml_backend_buffer_type_t buft, size_t size);
-    // map the chunks of the ranges (n_ranges pairs of offset, size), zeroing the new ones, and unmap the others
-    // false if out of memory or suspended, the buffer is unchanged
+    // the size of the chunks, 0 if the device has no such buffers
+    typedef size_t (*ggml_backend_cuda_buffer_sparse_chunk_t)(ggml_backend_buffer_type_t buft);
+    // map memory to the chunks of the ranges (n_ranges pairs of offset, size), zeroing the new ones, and take it from the
+    // others. false if out of memory or suspended, the buffer is unchanged
     typedef bool (*ggml_backend_cuda_buffer_sparse_commit_t)(ggml_backend_buffer_t buffer, const size_t * ranges, size_t n_ranges);
+    // the chunks of the ranges that have no memory can be read (as zeros), not written. takes no memory
+    typedef bool (*ggml_backend_cuda_buffer_sparse_zero_t)(ggml_backend_buffer_t buffer, const size_t * ranges, size_t n_ranges);
+    // the memory of two ranges changes places, without a copy and without more memory (n_pairs times offset, offset, size:
+    // the offsets at the start of chunks, the size is rounded up to whole chunks)
+    typedef bool (*ggml_backend_cuda_buffer_sparse_swap_t)(ggml_backend_buffer_t buffer, const size_t * pairs, size_t n_pairs);
     // the bytes mapped, the size for a buffer that is not sparse
     typedef size_t (*ggml_backend_cuda_buffer_sparse_committed_t)(ggml_backend_buffer_t buffer);
 

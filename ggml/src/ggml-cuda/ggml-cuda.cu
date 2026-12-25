@@ -90,6 +90,7 @@
 #include <limits>
 #include <map>
 #include <memory>
+#include <numeric>
 #include <mutex>
 #include <cstdarg>
 #include <cstdio>
@@ -1084,6 +1085,70 @@ struct cuda_suspend_weight {
     size_t size;
 };
 
+// what the devices that can access the memory of a device may do with it
+static void cuda_vmm_access(int device, CUdeviceptr address, size_t size, CUmemAccess_flags flags, bool * ok = nullptr) {
+    const int physical = ggml_cuda_get_physical_device(device);
+    CUmemAccessDesc access[GGML_CUDA_MAX_DEVICES];
+    size_t count = 0;
+    for (int peer = 0; peer < ggml_cuda_info().physical_device_count; ++peer) {
+        int can_access = peer == physical;
+        if (!can_access) {
+            CUDA_CHECK(cudaDeviceCanAccessPeer(&can_access, peer, physical));
+        }
+        if (can_access) {
+            access[count++] = { { CU_MEM_LOCATION_TYPE_DEVICE, peer }, flags };
+        }
+    }
+    const auto result = cuMemSetAccess(address, size, access, count);
+    if (ok) {
+        *ok = result == CUDA_SUCCESS;
+    } else {
+        CU_CHECK(result);
+    }
+}
+
+static bool cuda_vmm_create(int device, size_t size, CUmemGenericAllocationHandle * handle) {
+    CUmemAllocationProp prop = {};
+    prop.type = CU_MEM_ALLOCATION_TYPE_PINNED;
+    prop.location = { CU_MEM_LOCATION_TYPE_DEVICE, ggml_cuda_get_physical_device(device) };
+    return cuMemCreate(handle, size, &prop, 0) == CUDA_SUCCESS;
+}
+
+// a chunk of zeros per device: the chunks of the sparse buffers that are read but have no memory of their own show it
+struct cuda_zero_chunk {
+    CUmemGenericAllocationHandle handle = 0;
+
+    ~cuda_zero_chunk() {
+        CU_CHECK(cuMemRelease(handle));
+    }
+};
+
+static std::weak_ptr<cuda_zero_chunk> cuda_zero_chunks[GGML_CUDA_MAX_DEVICES]; // cuda_suspend_mutex
+
+// nullptr if out of memory
+static std::shared_ptr<cuda_zero_chunk> cuda_zero_chunk_get(int device, size_t chunk) {
+    auto res = cuda_zero_chunks[device].lock();
+    if (res) {
+        return res;
+    }
+    CUmemGenericAllocationHandle handle;
+    if (!cuda_vmm_create(device, chunk, &handle)) {
+        return nullptr;
+    }
+    res = std::make_shared<cuda_zero_chunk>();
+    res->handle = handle;
+    CUdeviceptr address;
+    CU_CHECK(cuMemAddressReserve(&address, chunk, 0, 0, 0));
+    CU_CHECK(cuMemMap(address, chunk, 0, handle, 0));
+    cuda_vmm_access(device, address, chunk, CU_MEM_ACCESS_FLAGS_PROT_READWRITE);
+    CUDA_CHECK(cudaMemsetAsync(reinterpret_cast<void *>(address), 0, chunk, cudaStreamPerThread));
+    CUDA_CHECK(cudaStreamSynchronize(cudaStreamPerThread));
+    CU_CHECK(cuMemUnmap(address, chunk));
+    CU_CHECK(cuMemAddressFree(address, chunk));
+    cuda_zero_chunks[device] = res;
+    return res;
+}
+
 struct cuda_suspend_buffer {
     CUdeviceptr address = 0;
     size_t reserved = 0;
@@ -1092,9 +1157,13 @@ struct cuda_suspend_buffer {
     std::vector<cuda_suspend_weight> weights;
     std::unique_ptr<unsigned char[]> pageable;
     void * pinned = nullptr;
-    // a sparse buffer maps chunks of this size, only the committed ones (mapped = not suspended)
+    // a sparse buffer maps chunks of this size (mapped = not suspended): memory of their own for the committed ones, the
+    // chunk of zeros for the zeroed ones
     size_t chunk = 0;
     std::vector<bool> committed;
+    std::vector<bool> zeroed;
+    std::vector<size_t> backup_at; // where the backup of a sparse buffer holds each committed chunk
+    std::shared_ptr<cuda_zero_chunk> zero;
 
     ~cuda_suspend_buffer() {
         if (mapped) {
@@ -1137,66 +1206,93 @@ struct cuda_suspend_buffer {
         return n;
     }
 
-    // sparse buffers map each chunk on its own, so that a chunk can be unmapped alone
     void unmap_range(size_t offset, size_t size) {
-        const size_t step = sparse() ? chunk : size;
-        for (size_t done = 0; done < size; done += step) {
-            CU_CHECK(cuMemUnmap(address + offset + done, step));
-        }
+        CU_CHECK(cuMemUnmap(address + offset, size));
     }
 
-    bool map_range(int device, size_t offset, size_t size) {
-        const int physical = ggml_cuda_get_physical_device(device);
-        CUmemAllocationProp prop = {};
-        prop.type = CU_MEM_ALLOCATION_TYPE_PINNED;
-        prop.location = { CU_MEM_LOCATION_TYPE_DEVICE, physical };
-        const size_t step = sparse() ? chunk : size;
-        size_t done = 0;
-        for (; done < size; done += step) {
+    // sparse buffers map each chunk on its own, so that a chunk can be unmapped alone
+    void map_chunks(int device, size_t offset, size_t size, const CUmemGenericAllocationHandle * handles) {
+        for (size_t done = 0; done < size; done += chunk) {
+            CU_CHECK(cuMemMap(address + offset + done, chunk, 0, handles ? handles[done/chunk] : zero->handle, 0));
+        }
+        cuda_vmm_access(device, address + offset, size, handles ? CU_MEM_ACCESS_FLAGS_PROT_READWRITE : CU_MEM_ACCESS_FLAGS_PROT_READ);
+    }
+
+    // the memory of n chunks, none if they do not all fit
+    static bool create_chunks(int device, size_t size, size_t n, std::vector<CUmemGenericAllocationHandle> & handles) {
+        for (size_t i = 0; i < n; ++i) {
             CUmemGenericAllocationHandle handle;
-            if (cuMemCreate(&handle, step, &prop, 0) != CUDA_SUCCESS) {
-                break;
+            if (!cuda_vmm_create(device, size, &handle)) {
+                release_chunks(handles);
+                return false;
             }
-            const auto result = cuMemMap(address + offset + done, step, 0, handle, 0);
+            handles.push_back(handle);
+        }
+        return true;
+    }
+
+    // (a mapped chunk keeps its memory)
+    static void release_chunks(std::vector<CUmemGenericAllocationHandle> & handles) {
+        for (const auto handle : handles) {
             CU_CHECK(cuMemRelease(handle));
-            if (result != CUDA_SUCCESS) {
-                break;
-            }
         }
-        if (done == size) {
-            CUmemAccessDesc access[GGML_CUDA_MAX_DEVICES];
-            size_t count = 0;
-            for (int peer = 0; peer < ggml_cuda_info().physical_device_count; ++peer) {
-                int can_access = peer == physical;
-                if (!can_access) {
-                    CUDA_CHECK(cudaDeviceCanAccessPeer(&can_access, peer, physical));
-                }
-                if (can_access) {
-                    access[count++] = { { CU_MEM_LOCATION_TYPE_DEVICE, peer }, CU_MEM_ACCESS_FLAGS_PROT_READWRITE };
-                }
-            }
-            if (cuMemSetAccess(address + offset, size, access, count) == CUDA_SUCCESS) {
-                return true;
-            }
-        }
-        unmap_range(offset, done);
-        return false;
+        handles.clear();
+    }
+
+    // maps the memory of handles to the chunks of set, in their order
+    void map_set(int device, const std::vector<bool> & set, const std::vector<CUmemGenericAllocationHandle> & handles) {
+        size_t n = 0;
+        for_runs(set, [&](size_t offset, size_t size) {
+            map_chunks(device, offset, size, handles.data() + n);
+            n += size/chunk;
+        });
+    }
+
+    void map_zeros(int device, const std::vector<bool> & set) {
+        for_runs(set, [&](size_t offset, size_t size) { map_chunks(device, offset, size, nullptr); });
     }
 
     void unmap() {
         if (sparse()) {
-            for_runs(committed, [&](size_t offset, size_t size) { unmap_range(offset, size); });
+            for (const auto * set : { &committed, &zeroed }) {
+                for_runs(*set, [&](size_t offset, size_t size) { unmap_range(offset, size); });
+            }
+            zero.reset();
         } else {
             unmap_range(0, reserved);
         }
         mapped = false;
     }
 
+    // a backup of the old layout is not read again
+    void drop_backup() {
+        if (pinned) {
+            CUDA_CHECK(cudaFreeHost(pinned));
+            pinned = nullptr;
+        }
+        pageable.reset();
+    }
+
+    // the host memory of a sparse buffer's backup: its committed chunks, one after the other
+    void alloc_sparse_backup() {
+        backup_at.assign(committed.size(), 0);
+        size_t n = 0;
+        for (size_t c = 0; c < committed.size(); ++c) {
+            backup_at[c] = n;
+            n += committed[c] ? chunk : 0;
+        }
+        pageable.reset(new unsigned char[std::max<size_t>(1, n)]);
+        volatile unsigned char * pages = pageable.get();
+        for (size_t page = 0; page < n; page += 4096) {
+            pages[page] = 0;
+        }
+    }
+
     // copy the mapped memory to or from the backup
     bool copy_backup(bool to_host) const {
         bool ok = true;
         auto copy = [&](size_t offset, size_t size) {
-            unsigned char * host = static_cast<unsigned char *>(backup()) + offset;
+            unsigned char * host = static_cast<unsigned char *>(backup()) + (sparse() ? backup_at[offset/chunk] : offset);
             void * dev = reinterpret_cast<void *>(address + offset);
             ok = ok && cudaMemcpy(to_host ? (void *) host : dev, to_host ? (const void *) dev : host, size,
                                   to_host ? cudaMemcpyDeviceToHost : cudaMemcpyHostToDevice) == cudaSuccess;
@@ -1217,28 +1313,42 @@ struct cuda_suspend_buffer {
 
     void read_backup(const void * src, void * dst, size_t offset, size_t size) const {
         GGML_ASSERT(backup());
-        const auto relative = reinterpret_cast<uintptr_t>(src) - address;
-        memcpy(dst, static_cast<const unsigned char *>(backup()) + relative + offset, size);
+        size_t at = reinterpret_cast<uintptr_t>(src) - address + offset;
+        if (sparse()) {
+            // (a range is read from committed chunks in a row, which are in a row in the backup too)
+            GGML_ASSERT(size == 0 || (committed[at/chunk] && committed[(at + size - 1)/chunk]));
+            at = backup_at[at/chunk] + at % chunk;
+        }
+        memcpy(dst, static_cast<const unsigned char *>(backup()) + at, size);
     }
 
     bool map(int device) {
-        if (!sparse()) {
-            mapped = map_range(device, 0, reserved);
-            return mapped;
-        }
-        std::vector<std::pair<size_t, size_t>> done;
-        bool ok = true;
-        for_runs(committed, [&](size_t offset, size_t size) {
-            if (ok && (ok = map_range(device, offset, size))) {
-                done.emplace_back(offset, size);
+        std::vector<CUmemGenericAllocationHandle> handles;
+        if (sparse()) {
+            zero = cuda_zero_chunk_get(device, chunk);
+            if (!zero || !create_chunks(device, chunk, std::count(committed.begin(), committed.end(), true), handles)) {
+                zero.reset();
+                return false;
             }
-        });
-        if (!ok) {
-            for (const auto & [offset, size] : done) {
-                unmap_range(offset, size);
+            map_set(device, committed, handles);
+            map_zeros(device, zeroed);
+        } else {
+            if (!create_chunks(device, reserved, 1, handles)) {
+                return false;
             }
-            return false;
+            bool ok = cuMemMap(address, reserved, 0, handles[0], 0) == CUDA_SUCCESS;
+            if (ok) {
+                cuda_vmm_access(device, address, reserved, CU_MEM_ACCESS_FLAGS_PROT_READWRITE, &ok);
+                if (!ok) {
+                    unmap_range(0, reserved);
+                }
+            }
+            if (!ok) {
+                release_chunks(handles);
+                return false;
+            }
         }
+        release_chunks(handles);
         mapped = true;
         return true;
     }
@@ -1718,6 +1828,14 @@ static ggml_backend_buffer_t ggml_backend_cuda_buffer_sparse_alloc(ggml_backend_
     state->reserved = GGML_PAD(size, state->chunk);
     state->bytes = size;
     state->committed.assign(state->reserved/state->chunk, false);
+    state->zeroed.assign(state->reserved/state->chunk, false);
+    {
+        std::lock_guard<std::mutex> lock(cuda_suspend_mutex);
+        state->zero = cuda_zero_chunk_get(device, state->chunk);
+    }
+    if (!state->zero) {
+        return nullptr;
+    }
     if (cuMemAddressReserve(&state->address, state->reserved, 0, 0, 0) != CUDA_SUCCESS) {
         state->address = 0;
         return nullptr;
@@ -1733,21 +1851,26 @@ static ggml_backend_buffer_t ggml_backend_cuda_buffer_sparse_alloc(ggml_backend_
     return buffer;
 }
 
-static bool ggml_backend_cuda_buffer_sparse_commit(ggml_backend_buffer_t buffer, const size_t * ranges, size_t n_ranges) {
+static size_t ggml_backend_cuda_buffer_sparse_chunk(ggml_backend_buffer_type_t buft) {
+    if (!ggml_backend_buft_is_cuda(buft)) {
+        return 0;
+    }
+    const auto & dev = ggml_cuda_info().devices[((ggml_backend_cuda_buffer_type_context *) buft->context)->device];
+    return dev.vmm ? dev.vmm_granularity : 0;
+}
+
+// the state of a sparse buffer that is not suspended (cuda_suspend_mutex), else nullptr
+static cuda_suspend_buffer * cuda_sparse_state(ggml_backend_buffer_t buffer) {
     if (!ggml_backend_buffer_is_cuda(buffer)) {
-        return false;
+        return nullptr;
     }
     auto * ctx = (ggml_backend_cuda_buffer_context *) buffer->context;
-    if (!ctx->suspend || !ctx->suspend->sparse()) {
-        return false;
-    }
-    std::lock_guard<std::mutex> lock(cuda_suspend_mutex);
-    auto & state = *ctx->suspend;
-    if (!state.mapped) {
-        return false;
-    }
+    return ctx->suspend && ctx->suspend->sparse() && ctx->suspend->mapped ? ctx->suspend.get() : nullptr;
+}
 
-    std::vector<bool> want(state.committed.size(), false);
+// the chunks that the ranges touch
+static std::vector<bool> cuda_sparse_chunks(ggml_backend_buffer_t buffer, const cuda_suspend_buffer & state, const size_t * ranges, size_t n_ranges) {
+    std::vector<bool> res(state.committed.size(), false);
     for (size_t i = 0; i < n_ranges; ++i) {
         const size_t offset = ranges[2*i + 0];
         const size_t size   = ranges[2*i + 1];
@@ -1756,51 +1879,138 @@ static bool ggml_backend_cuda_buffer_sparse_commit(ggml_backend_buffer_t buffer,
         }
         GGML_ASSERT(offset <= buffer->size && size <= buffer->size - offset);
         for (size_t c = offset/state.chunk; c <= (offset + size - 1)/state.chunk; ++c) {
-            want[c] = true;
+            res[c] = true;
         }
     }
-    std::vector<bool> add(want.size()), drop(want.size());
-    bool any_drop = false;
+    return res;
+}
+
+// the work that is queued on the current device is done. CUDA refuses to wait for that while another thread captures a graph
+static void cuda_device_wait() {
+    std::unique_lock<std::mutex> lock(ggml_cuda_lock);
+    ggml_cuda_lock_cv.wait(lock, []{ return ggml_cuda_lock_counter.load(std::memory_order_relaxed) == 0; });
+    CUDA_CHECK(cudaDeviceSynchronize());
+}
+
+static bool ggml_backend_cuda_buffer_sparse_commit(ggml_backend_buffer_t buffer, const size_t * ranges, size_t n_ranges) {
+    std::lock_guard<std::mutex> lock(cuda_suspend_mutex);
+    auto * sparse = cuda_sparse_state(buffer);
+    if (!sparse) {
+        return false;
+    }
+    auto & state = *sparse;
+    auto * ctx = (ggml_backend_cuda_buffer_context *) buffer->context;
+
+    std::vector<bool> want = cuda_sparse_chunks(buffer, state, ranges, n_ranges);
+    std::vector<bool> add(want.size()), drop(want.size()), shown(want.size());
+    size_t n_add = 0;
+    bool   busy  = false;
     for (size_t c = 0; c < want.size(); ++c) {
-        add[c]  = want[c] && !state.committed[c];
-        drop[c] = !want[c] && state.committed[c];
-        any_drop = any_drop || drop[c];
+        add[c]   = want[c] && !state.committed[c];
+        drop[c]  = !want[c] && state.committed[c];
+        shown[c] = add[c] && state.zeroed[c]; // zeros until now
+        n_add += add[c];
+        busy   = busy || drop[c] || shown[c];
     }
 
     ggml_cuda_set_device(ctx->device);
-    // map the new chunks first, a failure leaves the buffer as it was
-    std::vector<std::pair<size_t, size_t>> added;
-    bool ok = true;
-    state.for_runs(add, [&](size_t offset, size_t size) {
-        if (ok && (ok = state.map_range(ctx->device, offset, size))) {
-            added.emplace_back(offset, size);
-        }
-    });
-    if (!ok) {
-        for (const auto & [offset, size] : added) {
-            state.unmap_range(offset, size);
-        }
+    // the new memory first, a failure leaves the buffer as it was
+    std::vector<CUmemGenericAllocationHandle> handles;
+    if (!cuda_suspend_buffer::create_chunks(ctx->device, state.chunk, n_add, handles)) {
         return false;
     }
-    // new memory is zeroed, like a cleared buffer
-    for (const auto & [offset, size] : added) {
-        CUDA_CHECK(cudaMemsetAsync((char *) ctx->dev_ptr + offset, 0, size, cudaStreamPerThread));
+    if (busy) {
+        // the work queued on the chunks that change must be done
+        cuda_device_wait();
+        state.for_runs(drop,  [&](size_t offset, size_t size) { state.unmap_range(offset, size); });
+        state.for_runs(shown, [&](size_t offset, size_t size) { state.unmap_range(offset, size); });
     }
+    state.map_set(ctx->device, add, handles);
+    cuda_suspend_buffer::release_chunks(handles);
+    // new memory is zeroed, like a cleared buffer
+    state.for_runs(add, [&](size_t offset, size_t size) {
+        CUDA_CHECK(cudaMemsetAsync((char *) ctx->dev_ptr + offset, 0, size, cudaStreamPerThread));
+    });
     CUDA_CHECK(cudaStreamSynchronize(cudaStreamPerThread));
-    if (any_drop) {
-        // the work queued on the chunks that leave must be done
-        CUDA_CHECK(cudaDeviceSynchronize());
-        state.for_runs(drop, [&](size_t offset, size_t size) { state.unmap_range(offset, size); });
+    for (size_t c = 0; c < want.size(); ++c) {
+        if (shown[c]) {
+            state.zeroed[c] = false;
+        }
     }
     state.committed = std::move(want);
-    if (state.backup()) {
-        // a backup of the old layout is not read again
-        if (state.pinned) {
-            CUDA_CHECK(cudaFreeHost(state.pinned));
-            state.pinned = nullptr;
-        }
-        state.pageable.reset();
+    state.drop_backup();
+    return true;
+}
+
+static bool ggml_backend_cuda_buffer_sparse_zero(ggml_backend_buffer_t buffer, const size_t * ranges, size_t n_ranges) {
+    std::lock_guard<std::mutex> lock(cuda_suspend_mutex);
+    auto * sparse = cuda_sparse_state(buffer);
+    if (!sparse) {
+        return false;
     }
+    auto & state = *sparse;
+    std::vector<bool> add = cuda_sparse_chunks(buffer, state, ranges, n_ranges);
+    for (size_t c = 0; c < add.size(); ++c) {
+        add[c] = add[c] && !state.committed[c] && !state.zeroed[c];
+        if (add[c]) {
+            state.zeroed[c] = true;
+        }
+    }
+    auto * ctx = (ggml_backend_cuda_buffer_context *) buffer->context;
+    ggml_cuda_set_device(ctx->device);
+    state.map_zeros(ctx->device, add);
+    return true;
+}
+
+static bool ggml_backend_cuda_buffer_sparse_swap(ggml_backend_buffer_t buffer, const size_t * pairs, size_t n_pairs) {
+    std::lock_guard<std::mutex> lock(cuda_suspend_mutex);
+    auto * sparse = cuda_sparse_state(buffer);
+    if (!sparse) {
+        return false;
+    }
+    auto & state = *sparse;
+    auto * ctx = (ggml_backend_cuda_buffer_context *) buffer->context;
+    ggml_cuda_set_device(ctx->device);
+
+    // the chunks that take the place of another one
+    std::vector<size_t> from(state.committed.size());
+    std::iota(from.begin(), from.end(), 0);
+    for (size_t i = 0; i < n_pairs; ++i) {
+        const size_t a    = pairs[3*i + 0];
+        const size_t b    = pairs[3*i + 1];
+        const size_t size = GGML_PAD(pairs[3*i + 2], state.chunk);
+        GGML_ASSERT(a % state.chunk == 0 && b % state.chunk == 0 && a + size <= state.reserved && b + size <= state.reserved);
+        for (size_t c = 0; c < size/state.chunk; ++c) {
+            std::swap(from[a/state.chunk + c], from[b/state.chunk + c]);
+        }
+    }
+
+    const size_t n = from.size();
+    std::vector<bool> committed(n), zeroed(n), out(n), in(n), in_zero(n);
+    std::vector<CUmemGenericAllocationHandle> handles;
+    for (size_t c = 0; c < n; ++c) {
+        committed[c] = state.committed[from[c]];
+        zeroed[c]    = state.zeroed[from[c]];
+        if (from[c] == c || (!committed[c] && zeroed[c] == state.zeroed[c] && !state.committed[c])) {
+            continue; // it stays, or both have no memory and show the same
+        }
+        out[c]     = state.committed[c] || state.zeroed[c];
+        in[c]      = committed[c];
+        in_zero[c] = zeroed[c];
+        if (in[c]) {
+            CUmemGenericAllocationHandle handle;
+            CU_CHECK(cuMemRetainAllocationHandle(&handle, reinterpret_cast<void *>(state.address + from[c]*state.chunk)));
+            handles.push_back(handle);
+        }
+    }
+    cuda_device_wait();
+    state.for_runs(out, [&](size_t offset, size_t size) { state.unmap_range(offset, size); });
+    state.map_set(ctx->device, in, handles);
+    state.map_zeros(ctx->device, in_zero);
+    cuda_suspend_buffer::release_chunks(handles);
+    state.committed = std::move(committed);
+    state.zeroed    = std::move(zeroed);
+    state.drop_backup();
     return true;
 }
 
@@ -4794,14 +5004,7 @@ static bool cuda_suspend_prepare_buffers() {
             }
             ggml_cuda_set_device(ctx->device);
             if (state.sparse()) {
-                // the range of the buffer, the pages of the committed chunks only become resident
-                state.pageable.reset(new unsigned char[state.reserved]);
-                volatile unsigned char * pages = state.pageable.get();
-                state.for_runs(state.committed, [&](size_t offset, size_t size) {
-                    for (size_t page = offset; page < offset + size; page += 4096) {
-                        pages[page] = 0;
-                    }
-                });
+                state.alloc_sparse_backup();
             } else if (cudaMallocHost(&state.pinned, buffer->size) != cudaSuccess) {
                 (void)cudaGetLastError();
                 state.pinned = nullptr;
@@ -4977,12 +5180,8 @@ static void ggml_backend_cuda_suspend_release() {
         if (!state.mapped) {
             continue;
         }
-        if (state.pinned) {
-            ggml_cuda_set_device(ctx->device);
-            CUDA_CHECK(cudaFreeHost(state.pinned));
-            state.pinned = nullptr;
-        }
-        state.pageable.reset();
+        ggml_cuda_set_device(ctx->device);
+        state.drop_backup();
     }
 }
 #endif
@@ -5033,6 +5232,15 @@ static void * ggml_backend_cuda_reg_get_proc_address(ggml_backend_reg_t reg, con
     }
     if (strcmp(name, "ggml_backend_cuda_buffer_sparse_commit") == 0) {
         return (void *)ggml_backend_cuda_buffer_sparse_commit;
+    }
+    if (strcmp(name, "ggml_backend_cuda_buffer_sparse_chunk") == 0) {
+        return (void *)ggml_backend_cuda_buffer_sparse_chunk;
+    }
+    if (strcmp(name, "ggml_backend_cuda_buffer_sparse_zero") == 0) {
+        return (void *)ggml_backend_cuda_buffer_sparse_zero;
+    }
+    if (strcmp(name, "ggml_backend_cuda_buffer_sparse_swap") == 0) {
+        return (void *)ggml_backend_cuda_buffer_sparse_swap;
     }
     if (strcmp(name, "ggml_backend_cuda_buffer_sparse_committed") == 0) {
         return (void *)ggml_backend_cuda_buffer_sparse_committed;
