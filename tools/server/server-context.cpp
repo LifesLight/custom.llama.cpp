@@ -414,9 +414,6 @@ struct server_mtmd_embd_cache {
     }
 
     std::shared_ptr<const server_mtmd_embd> get(const server_mtmd_key & key) {
-        if (max_bytes == 0) {
-            return nullptr;
-        }
         if (auto it = lru_map.find(key); it != lru_map.end()) {
             lru.splice(lru.begin(), lru, it->second);
             return it->second->val;
@@ -430,10 +427,8 @@ struct server_mtmd_embd_cache {
         return nullptr;
     }
 
+    // only for a key that get() did not find
     void put(const server_mtmd_key & key, const std::shared_ptr<const server_mtmd_embd> & val) {
-        if (!val || max_bytes == 0) {
-            return;
-        }
         if (active.size() > 64) {
             for (auto it = active.begin(); it != active.end(); ) {
                 if (it->second.expired()) {
@@ -446,22 +441,15 @@ struct server_mtmd_embd_cache {
         active[key] = val;
 
         const size_t bytes = val->n_bytes();
-        if (bytes == 0 || bytes > max_bytes) {
+        if (bytes > max_bytes) {
             return;
         }
 
-        if (auto it = lru_map.find(key); it != lru_map.end()) {
-            cur_bytes -= it->second->val->n_bytes();
-            it->second->val = val;
-            cur_bytes += bytes;
-            lru.splice(lru.begin(), lru, it->second);
-        } else {
-            lru.push_front({ key, val });
-            lru_map[key] = lru.begin();
-            cur_bytes += bytes;
-        }
+        lru.push_front({ key, val });
+        lru_map[key] = lru.begin();
+        cur_bytes += bytes;
 
-        while (cur_bytes > max_bytes && !lru.empty()) {
+        while (cur_bytes > max_bytes) {
             const server_mtmd_key evict_key = lru.back().key;
             cur_bytes -= lru.back().val->n_bytes();
             lru_map.erase(evict_key);
@@ -2064,8 +2052,9 @@ private:
 
     // encode the media chunk at idx, batched with as many following uncached compatible chunks as possible
     // stores per-chunk shared embedding buffers in slot.media_embds and inserts image embeddings into mtmd_embd_cache
+    // n_batches and n_cached count the encoded batches and the chunks that needed no encode
     // returns 0 on success
-    int encode_mtmd_batch_from(server_slot & slot, size_t idx, int * n_batches_out = nullptr, int * n_cached_out = nullptr) {
+    int encode_mtmd_batch_from(server_slot & slot, size_t idx, int & n_batches, int & n_cached) {
         const auto & input_tokens = slot.task->tokens;
         const auto * first_chunk = input_tokens.find_chunk(idx).get();
 
@@ -2073,27 +2062,25 @@ private:
             return 0;
         }
 
-        const bool use_cache = mtmd_embd_cache.enabled();
+        const bool   use_cache  = mtmd_embd_cache.enabled();
+        const size_t n_embd_inp = (size_t) llama_model_n_embd_inp(model_tgt);
+
+        auto take_cached = [&](const mtmd_input_chunk * chunk, const server_mtmd_key & key, size_t idx_chunk) {
+            auto cached = mtmd_embd_cache.get(key);
+            if (!cached) {
+                return false;
+            }
+            GGML_ASSERT(cached->data.size() == mtmd_input_chunk_get_n_tokens(chunk) * n_embd_inp);
+            slot.media_embds[chunk] = std::move(cached);
+            n_cached++;
+            SLT_DBG(slot, "mtmd embd cache hit at idx = %zu\n", idx_chunk);
+            return true;
+        };
+
         server_mtmd_key first_key;
         const bool first_hashable = use_cache && mtmd_input_chunk_encode_hash(first_chunk, first_key.hash.data());
-        if (first_hashable) {
-            if (auto cached = mtmd_embd_cache.get(first_key)) {
-                GGML_ASSERT(cached->data.size() == mtmd_input_chunk_get_n_tokens(first_chunk) * (size_t) llama_model_n_embd_inp(model_tgt));
-                slot.media_embds[first_chunk] = std::move(cached);
-                if (n_cached_out) {
-                    (*n_cached_out)++;
-                }
-                if (n_batches_out == nullptr) {
-                    SLT_INF(slot, "mtmd embd cache hit at idx = %zu (%.1f / %.1f MiB, %zu entries)\n",
-                            idx, mtmd_embd_cache.cur_bytes / 1048576.0, mtmd_embd_cache.max_bytes / 1048576.0,
-                            mtmd_embd_cache.entry_count());
-                } else {
-                    SLT_DBG(slot, "mtmd embd cache hit at idx = %zu (%.1f / %.1f MiB, %zu entries)\n",
-                            idx, mtmd_embd_cache.cur_bytes / 1048576.0, mtmd_embd_cache.max_bytes / 1048576.0,
-                            mtmd_embd_cache.entry_count());
-                }
-                return 0;
-            }
+        if (first_hashable && take_cached(first_chunk, first_key, idx)) {
+            return 0;
         }
 
         struct batch_item {
@@ -2131,15 +2118,7 @@ private:
             server_mtmd_key next_key;
             const bool next_hashable = use_cache && mtmd_input_chunk_encode_hash(next_chunk, next_key.hash.data());
             if (next_hashable) {
-                if (auto cached = mtmd_embd_cache.get(next_key)) {
-                    GGML_ASSERT(cached->data.size() == mtmd_input_chunk_get_n_tokens(next_chunk) * (size_t) llama_model_n_embd_inp(model_tgt));
-                    slot.media_embds[next_chunk] = std::move(cached);
-                    if (n_cached_out) {
-                        (*n_cached_out)++;
-                    }
-                    SLT_DBG(slot, "mtmd embd cache hit at idx = %zu (%.1f / %.1f MiB, %zu entries)\n",
-                            next_idx, mtmd_embd_cache.cur_bytes / 1048576.0, mtmd_embd_cache.max_bytes / 1048576.0,
-                            mtmd_embd_cache.entry_count());
+                if (take_cached(next_chunk, next_key, next_idx)) {
                     continue;
                 }
                 if (auto it = in_batch_keys.find(next_key); it != in_batch_keys.end()) {
@@ -2188,12 +2167,8 @@ private:
             SLT_ERR(slot, "failed to encode mtmd batch for chunk idx = %zu, res = %d\n", idx, res);
             return -1;
         }
-        if (n_batches_out) {
-            (*n_batches_out)++;
-        }
+        n_batches++;
 
-        const size_t n_embd_inp = (size_t) llama_model_n_embd_inp(model_tgt);
-        bool inserted_cache = false;
         std::vector<std::shared_ptr<const server_mtmd_embd>> item_embds(items.size());
         for (size_t i = 0; i < items.size(); ++i) {
             const auto & item = items[i];
@@ -2208,7 +2183,6 @@ private:
             entry->data.assign(embd_ptr, embd_ptr + n_floats);
             if (item.has_key) {
                 mtmd_embd_cache.put(item.key, entry);
-                inserted_cache = true;
             }
             item_embds[i] = entry;
             slot.media_embds[item.chunk] = std::move(entry);
@@ -2216,12 +2190,10 @@ private:
 
         for (const auto & [dup_chunk, item_idx] : dup_chunks) {
             slot.media_embds[dup_chunk] = item_embds[item_idx];
-            if (n_cached_out) {
-                (*n_cached_out)++;
-            }
+            n_cached++;
         }
 
-        if (inserted_cache) {
+        if (use_cache) {
             SLT_DBG(slot, "mtmd embd cache updated (%.1f / %.1f MiB, %zu entries)\n",
                     mtmd_embd_cache.cur_bytes / 1048576.0, mtmd_embd_cache.max_bytes / 1048576.0,
                     mtmd_embd_cache.entry_count());
@@ -2234,8 +2206,15 @@ private:
         if (auto it = slot.media_embds.find(chunk); it != slot.media_embds.end()) {
             return it->second;
         }
-        if (encode_mtmd_batch_from(slot, idx) != 0) {
+        int n_batches = 0;
+        int n_cached  = 0;
+        if (encode_mtmd_batch_from(slot, idx, n_batches, n_cached) != 0) {
             return nullptr;
+        }
+        if (n_batches == 0) {
+            SLT_INF(slot, "mtmd embd cache hit at idx = %zu (%.1f / %.1f MiB, %zu entries)\n",
+                    idx, mtmd_embd_cache.cur_bytes / 1048576.0, mtmd_embd_cache.max_bytes / 1048576.0,
+                    mtmd_embd_cache.entry_count());
         }
         auto it = slot.media_embds.find(chunk);
         return it != slot.media_embds.end() ? it->second : nullptr;
@@ -2265,7 +2244,7 @@ private:
         for (;;) {
             const auto * c = tokens.find_chunk(cur).get();
             if (slot.media_embds.count(c) == 0) {
-                if (encode_mtmd_batch_from(slot, cur, &n_batches, &n_cached) != 0) {
+                if (encode_mtmd_batch_from(slot, cur, n_batches, n_cached) != 0) {
                     return false;
                 }
             }
@@ -2573,15 +2552,8 @@ private:
                 if (const char * env = getenv("LLAMA_SERVER_MTMD_CACHE_IMAGES")) {
                     n_cache_images = std::max(0, atoi(env));
                 }
-                int max_img_tokens = 0;
-                if (mmproj_usage.image_max_tokens > 0) {
-                    const int cap = mparams.image_max_tokens > 0 ? mparams.image_max_tokens : mmproj_usage.image_max_tokens;
-                    max_img_tokens = std::max(max_img_tokens, std::min(mmproj_usage.image_max_tokens, cap));
-                }
-                if (mmproj_usage.video_image_max_tokens > 0) {
-                    const int cap = mparams.video_image_max_tokens > 0 ? mparams.video_image_max_tokens : mmproj_usage.video_image_max_tokens;
-                    max_img_tokens = std::max(max_img_tokens, std::min(mmproj_usage.video_image_max_tokens, cap));
-                }
+                // measured with the token limits of the user
+                int max_img_tokens = std::max(mmproj_usage.image_max_tokens, mmproj_usage.video_image_max_tokens);
                 if (max_img_tokens <= 0) {
                     max_img_tokens = llama_n_ubatch(ctx_tgt);
                 }
