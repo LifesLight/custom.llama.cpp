@@ -619,58 +619,54 @@ extern "C" {
     LLAMA_API uint32_t llama_n_ubatch   (const struct llama_context * ctx);
 
     // ubatch_auto [EXPERIMENTAL]
-    // the number of tokens the context will hold at the end of the prompt being processed, the compute buffers of
-    // the prompt are sized for it (0: no hint, the positions in the memory and the batch are used)
-    // seqs: the sequences of the prompts that run together (n_tokens: the end of the longest one), the cells of the
-    // other sequences do not count (n_seqs = 0: all of them). ends (optional): the end of the prompt of each of them
-    LLAMA_API void llama_set_prompt_hint(struct llama_context * ctx, const llama_seq_id * seqs, const uint32_t * ends, int32_t n_seqs, uint32_t n_tokens);
+    // the ubatches and the compute buffers of the prompts adapt to the free device memory. a caller that plans the passes of its
+    // prompts itself asks what fits (llama_ubatch_query) and reserves it (llama_ubatch_prepare): llama_decode then runs that
+
+    // a prompt pass: one ubatch, with the next rows of one or several prompts, as many of each
+    typedef struct llama_prompt_pass_seq {
+        llama_seq_id seq_id;
+        uint32_t n_cells;  // the cells of the sequence when the pass runs
+        uint32_t n_replay; // so many of its next rows compute cells again that it holds (llama_dsv4_swa_rollback_window)
+        uint32_t n_left;   // its rows to the end of its prompt, 0: it is not in the pass and only holds its cells
+    } llama_prompt_pass_seq;
+
+    typedef struct llama_prompt_pass {
+        const struct llama_prompt_pass_seq * seqs; // the sequences that are not listed hold the cells they have now
+        int32_t n_seqs;
+        bool media; // it has embedding rows
+        bool tail;  // the second part of the prompts, for a model that runs them in two (DS4.1: its decoder)
+    } llama_prompt_pass;
+
+    // the most rows (of all its sequences) that fit in the device memory for such a pass, up to n_rows_max. fewer rows fit
+    // too. 0: not one row of each sequence. nothing is reserved. n_rows_batch: the rows of the batch if it runs in several
+    // ubatches (their cells are all in place before the first one), 0: in one
+    LLAMA_API uint32_t llama_ubatch_query  (struct llama_context * ctx, const struct llama_prompt_pass * pass, uint32_t n_rows_max, uint32_t n_rows_batch);
+    // before the queries of a plan: they count on the device memory that is free now
+    LLAMA_API void llama_ubatch_query_start(struct llama_context * ctx);
+    // makes room for the next batch, n_rows rows of the pass, before it is built. n_rows_ws: the rows to reserve for, for the
+    // passes after it (0: as many as fit, up to the end of the prompts). a batch of the decode workspace needs no reservation
+    // returns the most rows that a ubatch of the batch can have now, 0 if the memory does not take it
+    LLAMA_API uint32_t llama_ubatch_prepare(struct llama_context * ctx, const struct llama_prompt_pass * pass, uint32_t n_rows, uint32_t n_rows_ws);
+    // the ubatch of the prompt workspace in place, 0 when there is none (the decode workspace is in use, or it is reserved
+    // again before the next prompt batch); n_seqs (may be NULL): the sequences it is reserved for. the next prompt batch of
+    // as many sequences runs in it while it covers that batch
+    LLAMA_API uint32_t llama_ubatch_reserved(const struct llama_context * ctx, uint32_t * n_seqs);
+    // the ubatch of the last prompt reservation (n_ubatch without ubatch_auto)
+    LLAMA_API uint32_t llama_n_ubatch_cur(const struct llama_context * ctx);
+    // the reservations of the compute buffers the context made so far: a call that made one changes it
+    LLAMA_API uint32_t llama_n_reserves(const struct llama_context * ctx);
+    // the time those reservations took so far (us): the part of a llama_decode that went to reserving buffers
+    LLAMA_API int64_t  llama_reserve_us(const struct llama_context * ctx);
     // device memory left free during the prompt processing for an allocation outside of the context (e.g. a
     // vision projector), on top of ubatch_auto_margin
     LLAMA_API void llama_set_device_reserve(struct llama_context * ctx, ggml_backend_dev_t dev, size_t size);
     // the smallest ubatch for a batch with embeddings (e.g. an image that must stay in one ubatch)
     LLAMA_API void llama_set_n_ubatch_min_embd(struct llama_context * ctx, uint32_t n_ubatch);
-    // the ubatch of the last prompt reservation (n_ubatch without ubatch_auto)
-    LLAMA_API uint32_t llama_n_ubatch_cur(const struct llama_context * ctx);
-    // reserves the prompt compute buffers for a prompt batch of n_tokens before it is built, so that the caller can
-    // cut its batches at multiples of the ubatch (every ubatch costs a pass over the streamed experts)
-    // pass: the caller planned the passes of the prompt itself (llama_ubatch_query) and n_tokens are the rows of the next
-    // one: they are not reduced for a reservation that also covers the rest of the prompt
-    // returns the ubatch, or 0 when nothing was reserved (ubatch_auto off, or a batch of the decode workspace)
-    LLAMA_API uint32_t llama_ubatch_prepare(struct llama_context * ctx, uint32_t n_tokens, bool media, bool pass);
-    // the reservations of the compute buffers the context made so far: a call that made one changes it
-    LLAMA_API uint32_t llama_n_reserves(const struct llama_context * ctx);
-    // the time those reservations took so far (us): the part of a llama_decode that went to reserving buffers
-    LLAMA_API int64_t  llama_reserve_us(const struct llama_context * ctx);
-    // ubatch_auto: the ubatch of the prompt workspace in place, 0 when there is none (the decode workspace is in use, or
-    // it is reserved again before the next prompt batch); n_seqs (may be NULL): the sequences it is reserved for. the
-    // next prompt batch of as many sequences runs in it while it covers that batch (llama_ubatch_prepare)
-    LLAMA_API uint32_t llama_ubatch_reserved(const struct llama_context * ctx, uint32_t * n_seqs);
     // the compute buffer sizes of the prompt workspace for a prompt of n_cells (0: the full context) at n_ubatch, from a
     // dry run (nothing is allocated, also with a no_alloc model). fills devs/sizes with up to n_max backend devices of
     // the context (the CPU included) and returns how many, or -1 without memory
     LLAMA_API int32_t llama_ubatch_measure(struct llama_context * ctx, uint32_t n_cells, uint32_t n_ubatch,
                                            ggml_backend_dev_t * devs, size_t * sizes, int32_t n_max);
-    // Query cached maximum n_seqs-aligned encoder and decoder ubatch sizes for n_cells_end
-    // (0: full context) without reallocating the live compute workspace. enc_ub_out: the ubatch the prompt workspace is
-    // reserved with for prompts that have more rows left (multiples of 256). n_rows (0: none): the rows of a pass that
-    // takes all its prompts have left (the reservation is then those rows): enc_left_out (may be NULL) is at least
-    // n_rows when they fit, else enc_ub_out.
-    // other_seqs/other_cells (n_other of them, may be 0): the sequences of the prompt hint (llama_set_prompt_hint) that
-    // the pass leaves out and the cells each holds when it runs (LLAMA_KV_GROW with a stream per sequence maps what
-    // they hold, the memory of the rest goes to the pass); the other sequences of the hint are in the pass.
-    // Returns 0 on success, < 0 on error.
-    LLAMA_API int32_t llama_ubatch_query(
-            struct llama_context * ctx,
-            uint32_t n_seqs,
-            uint32_t n_cells_end,
-            bool media,
-            const llama_seq_id * other_seqs,
-            const uint32_t * other_cells,
-            int32_t n_other,
-            uint32_t n_rows,
-            uint32_t * enc_ub_out,
-            uint32_t * enc_left_out,
-            uint32_t * dec_ub_out);
     LLAMA_API uint32_t llama_n_seq_max  (const struct llama_context * ctx);
     LLAMA_API uint32_t llama_n_rs_seq   (const struct llama_context * ctx);
 
@@ -936,6 +932,10 @@ extern "C" {
             llama_memory_t mem,
               llama_seq_id seq_id);
 
+    // Whether prompts of different lengths run in one ubatch, the shorter ones padded to the longest: each prompt of a pass
+    // then costs as many rows as the longest one (llama_prompt_pass). Otherwise they run as several ubatches
+    LLAMA_API bool llama_memory_pads_prompts(llama_memory_t mem);
+
     // Memories with a stream (buffer) per sequence (e.g. DeepSeek V4): the stream that holds seq_id, -1 otherwise
     // The sequences of one ubatch must be in consecutive streams, in the order of their ids
     LLAMA_API int32_t llama_memory_seq_stream(
@@ -943,16 +943,14 @@ extern "C" {
               llama_seq_id seq_id);
 
     // Exchange the streams of two sequences: each keeps its contents, which move to the stream of the other
-    // The contents move through host memory: the context must be idle (llama_synchronize) before the call
+    // In a sparse KV cache the device memory of the cells changes places, else the contents move through host memory
+    // The context must be idle (llama_synchronize) before the call
     LLAMA_API void llama_memory_seq_stream_swap(
             llama_memory_t mem,
               llama_seq_id seq_id_a,
               llama_seq_id seq_id_b);
 
-    // llama_memory_seq_stream_swap on the memory of the context. With a sparse KV cache the swap can map more cells (at
-    // most the cells in use of both, in each stream) and the recurrent cells of both: a shrinkable GPU expert tier (of
-    // the context, or of the context it follows) gives that memory back, other tiers are released only if the swap
-    // maps more memory
+    // llama_memory_seq_stream_swap on the memory of the context, when its last decode is done
     LLAMA_API void llama_seq_stream_swap(
             struct llama_context * ctx,
                     llama_seq_id   seq_id_a,

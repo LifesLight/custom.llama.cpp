@@ -5627,6 +5627,10 @@ int64_t llama_moe_stream::cpu_batch_max(int64_t hot_max) const {
 #endif
 }
 
+int64_t llama_moe_stream::get_hot_cpu_max() const {
+    return pimpl->hot_cpu_max;
+}
+
 bool llama_moe_stream::set_hot_cpu_max(int64_t tokens) {
     if (pimpl->hot_cpu_max == tokens) {
         return false;

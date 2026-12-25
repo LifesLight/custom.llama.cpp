@@ -423,7 +423,7 @@ static void run_suite(ggml_backend_dev_t dev, const char * dev_name, bool is_gpu
     auto rs_mapped = [](llama_context * ctx, llama_seq_id s) {
         auto * hyb = dynamic_cast<llama_memory_hybrid *>(llama_get_memory(ctx));
         GGML_ASSERT(hyb);
-        return hyb->get_mem_recr()->get_seq_mapped(s);
+        return hyb->get_mem_recr()->get_stream_caps().at(hyb->seq_stream(s)) > 0; // (its cell has the number of its stream)
     };
     auto rs_sparse = [](llama_context * ctx) {
         auto * hyb = dynamic_cast<llama_memory_hybrid *>(llama_get_memory(ctx));
@@ -484,8 +484,7 @@ static void run_suite(ggml_backend_dev_t dev, const char * dev_name, bool is_gpu
     set_env_str("LLAMA_DECODE_WORKSPACE", nullptr);
 
     // 3. Prompts of several sequences prefilling together (an equal share of each batch), then decoding together.
-    //    the last variant: four prompts, one shorter than the rollback tail, with the decode workspace and the ends of
-    //    the prompts in the hint (the planner of the server)
+    //    the last variant: four prompts, one shorter than the rollback tail, with the decode workspace
     for (int variant = 0; variant < 3; ++variant) {
         const bool equal = variant == 0;
         const bool four  = variant == 2;
@@ -496,8 +495,6 @@ static void run_suite(ggml_backend_dev_t dev, const char * dev_name, bool is_gpu
         auto ctx_np = make_ctx(model.get(), n_seq, 4, 48, n_batch, true);
         std::vector<llama_context_ptr> one;
         std::vector<std::vector<llama_token>> prompts;
-        std::vector<llama_seq_id> group;
-        uint32_t n_max = 0;
         for (uint32_t s = 0; s < n_seq; ++s) {
             prompts.push_back(make_tokens(n_prompt[s], n_vocab, 300 + s));
             one.push_back(make_ctx(model.get(), 1, 4, 48, n_batch, true));
@@ -507,13 +504,9 @@ static void run_suite(ggml_backend_dev_t dev, const char * dev_name, bool is_gpu
             }
             ends.push_back(n_prompt[s]);
             feed(one[s].get(), prompts[s], 0, 0, ends, n_vocab);
-            group.push_back((llama_seq_id) s);
-            n_max = std::max(n_max, n_prompt[s]);
         }
         llama_synchronize(ctx_np.get()); // the swap moves the KV through host memory
         llama_memory_seq_stream_swap(llama_get_memory(ctx_np.get()), 1, 2);
-        std::vector<uint32_t> ends(n_prompt, n_prompt + n_seq);
-        llama_set_prompt_hint(ctx_np.get(), group.data(), four ? ends.data() : nullptr, (int32_t) group.size(), n_max);
         std::vector<uint32_t> done(n_seq, 0);
         std::vector<int32_t>  out_idx(n_seq, -1);
         while (true) {
@@ -572,7 +565,7 @@ static void run_suite(ggml_backend_dev_t dev, const char * dev_name, bool is_gpu
         }
         set_env_str("LLAMA_DECODE_WORKSPACE", nullptr);
         printf("[PASS] 3: %u %s prompts prefilling together, then batched decode%s\n", n_seq, equal ? "equal" : "unequal",
-                four ? " (decode workspace, prompt ends)" : "");
+                four ? " (decode workspace)" : "");
     }
 
     // 4. State save and restore into another sequence (another stream and cell), a checkpoint (partial state) restore
@@ -662,8 +655,8 @@ static void run_suite(ggml_backend_dev_t dev, const char * dev_name, bool is_gpu
         printf("[PASS] 4: state restore into another stream, checkpoint, seq_cp, full state after a swap, reuse\n");
     }
 
-    // 5. Sparse streams (LLAMA_KV_GROW): a sequence maps its recurrent cell when it starts and gives it back when it
-    //    is cleared, the others keep theirs
+    // 5. Sparse streams (LLAMA_KV_GROW): a sequence maps its recurrent cell when it starts. one that was cleared gives it
+    //    back when another one maps more, the others keep theirs
     if (rs_sparse(make_ctx(model.get(), 2, 4).get())) {
         const uint32_t n_seq = 3;
         // streams larger than a mapping chunk (2 MiB): an unmapped stream is not readable
@@ -682,7 +675,7 @@ static void run_suite(ggml_backend_dev_t dev, const char * dev_name, bool is_gpu
             GGML_ASSERT(rs_mapped(ctx_np.get(), (llama_seq_id) s));
         }
         GGML_ASSERT(llama_memory_seq_rm(mem, 1, -1, -1));
-        r.run({ 0 }, { 2 }, "5 one left");
+        r.run({ 0 }, { 200 }, "5 one left");
         GGML_ASSERT(!rs_mapped(ctx_np.get(), 1) && rs_mapped(ctx_np.get(), 2));
         llama_synchronize(ctx_np.get()); // the swap moves the KV through host memory
         llama_memory_seq_stream_swap(mem, 1, 2);
@@ -696,6 +689,43 @@ static void run_suite(ggml_backend_dev_t dev, const char * dev_name, bool is_gpu
         }
         GGML_ASSERT(!rs_mapped(ctx_np.get(), 0));
         printf("[PASS] 5: recurrent cells mapped and unmapped with their sequences\n");
+    }
+
+    // 5b. A short sequence beside a long one maps its own cells only: the graphs read both up to the end of the long one, where the
+    //     short one shows zeros. more cells than a mapping chunk (2 MiB) holds, also after a swap and when the short one grows
+    if (rs_sparse(make_ctx(model.get(), 2, 4).get())) {
+        const uint32_t n_seq = 3;
+        const uint32_t n_prompt[n_seq] = { 50, 20000, 300 };
+        auto ctx_np = make_ctx(model.get(), n_seq, 4, 256, 256, false, true, 32768);
+        llama_memory_t mem = llama_get_memory(ctx_np.get());
+        std::vector<llama_context_ptr> one;
+        np_runner r { ctx_np.get(), {}, {}, n_vocab };
+        for (uint32_t s = 0; s < n_seq; ++s) {
+            one.push_back(make_ctx(model.get(), 1, 4, 256, 256, false, false, 32768));
+            r.ctx_one.push_back(one.back().get());
+            const auto p = make_tokens(n_prompt[s], n_vocab, 550 + s);
+            std::vector<uint32_t> ends;
+            for (uint32_t e = 256; e < n_prompt[s]; e += 256) {
+                ends.push_back(e);
+            }
+            ends.push_back(n_prompt[s]);
+            feed(one[s].get(), p, 0, 0, ends, n_vocab);
+            feed(ctx_np.get(), p, 0, (llama_seq_id) s, ends, n_vocab);
+            r.pos.push_back((llama_pos) n_prompt[s]);
+        }
+        const auto caps = [&](uint32_t c0, uint32_t c1, uint32_t c2) {
+            return mem->get_seq_cap(0) <= c0 && mem->get_seq_cap(1) >= c1 && mem->get_seq_cap(2) <= c2;
+        };
+        r.run({ 0, 1, 2 }, { 1, 1, 1 }, "5b together");
+        r.run({ 0, 1, 2 }, { 3, 1, 2 }, "5b together, unequal");
+        GGML_ASSERT(caps(256, 20000, 512));
+        llama_synchronize(ctx_np.get());
+        llama_memory_seq_stream_swap(mem, 0, 1);
+        r.run({ 0, 1, 2 }, { 1, 2, 1 }, "5b swapped");
+        r.run({ 0 }, { 250 }, "5b the short one grows");
+        r.run({ 0, 1 }, { 2, 1 }, "5b after it grew");
+        GGML_ASSERT(caps(512, 20000, 512));
+        printf("[PASS] 5b: a short sequence beside a long one maps its own cells only\n");
     }
 
     // 6. Trailing-pad unequal group prefill in ONE ubatch: CPU nmse <= 1e-8, h_nextn narrowing,
@@ -850,7 +880,7 @@ static void run_suite(ggml_backend_dev_t dev, const char * dev_name, bool is_gpu
             decode_or_die(ctx_mtp.get(), bm2, "6 mtp dft post-swap");
         }
 
-        // Sparse MTP follower in_span growth: a long prompt joining shrunk idle streams and an empty gap stream
+        // Sparse MTP follower: every sequence maps its own cells, in a batch with a long one too, and an empty one none
         if (is_gpu && has_mtp) {
             auto ctx_tgt = make_ctx(model.get(), 3, 4, 64, 256, false, true, 65536);
             if (llama_get_memory(ctx_tgt.get())->is_sparse()) {
@@ -906,12 +936,10 @@ static void run_suite(ggml_backend_dev_t dev, const char * dev_name, bool is_gpu
                 }
                 GGML_ASSERT(mem_mtp->get_seq_cap(0) == 256 && mem_mtp->get_seq_cap(1) == 256 && mem_mtp->get_seq_cap(2) >= 768);
 
-                // First multi-seq MTP draft before target verify: must map streams 0..2 up to >= 768
+                // multi-seq MTP drafts before the target verifies them
                 run_mtp_draft({ 0, 1, 2 }, { 16, 16, 600 }, "6 mtp sparse phase 1");
-                GGML_ASSERT(mem_mtp->get_seq_cap(0) >= 768 && mem_mtp->get_seq_cap(1) >= 768 && mem_mtp->get_seq_cap(2) >= 768);
-                const uint32_t cap0 = mem_mtp->get_seq_cap(0);
                 run_mtp_draft({ 0, 1, 2 }, { 17, 17, 601 }, "6 mtp sparse phase 1 steady");
-                GGML_ASSERT(mem_mtp->get_seq_cap(0) == cap0);
+                GGML_ASSERT(mem_mtp->get_seq_cap(0) == 256 && mem_mtp->get_seq_cap(1) == 256 && mem_mtp->get_seq_cap(2) >= 768);
 
                 // Phase 2: remove seq 1 (gap stream), advance seq 2 by 200 -> stream 0=256, stream 1=0, stream 2>=1024
                 GGML_ASSERT(llama_memory_seq_rm(mem_mtp, 0, 16, -1));
@@ -925,9 +953,9 @@ static void run_suite(ggml_backend_dev_t dev, const char * dev_name, bool is_gpu
                 }
                 GGML_ASSERT(mem_mtp->get_seq_cap(0) == 256 && mem_mtp->get_seq_cap(1) == 0 && mem_mtp->get_seq_cap(2) >= 1024);
 
-                // Multi-seq MTP draft {0, 2} must map the full [0, 2] span including empty gap stream 1
+                // Multi-seq MTP draft {0, 2} reads the span of the streams [0, 2], with the empty stream 1 in it
                 run_mtp_draft({ 0, 2 }, { 16, 800 }, "6 mtp sparse phase 2");
-                GGML_ASSERT(mem_mtp->get_seq_cap(0) >= 1024 && mem_mtp->get_seq_cap(1) >= 1024 && mem_mtp->get_seq_cap(2) >= 1024);
+                GGML_ASSERT(mem_mtp->get_seq_cap(0) == 256 && mem_mtp->get_seq_cap(1) == 0 && mem_mtp->get_seq_cap(2) >= 1024);
             }
         }
         printf("[PASS] 6: trailing-pad group prefill (CPU nmse <= 1e-8, h_nextn, rollback)%s\n",

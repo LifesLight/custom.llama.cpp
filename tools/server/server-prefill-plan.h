@@ -1,11 +1,26 @@
 #pragma once
 
+// plans the passes of all prompts that wait (notes/planner-v2.md): which prompts run together, and how many tokens of each.
+// nothing here depends on the model or on llama: the caller describes the model (server_prefill_model), the prompts
+// (server_prefill_slot_desc) and what the passes cost (server_prefill_costs), and answers what fits (server_prefill_oracle_fn)
+
 #include <array>
 #include <cstdint>
 #include <functional>
 #include <string>
 #include <tuple>
 #include <vector>
+
+// how llama runs the prompts of the model
+struct server_prefill_model {
+    // prompts of different lengths run in one ubatch, the shorter ones padded to the longest (llama_memory_pads_prompts). else
+    // in several, each with the prompts that still have tokens (llama_batch_allocr::split_equal)
+    bool    pads      = true;
+    // the prompts run in two parts (llama_prompt_pass::tail): all rows through the first part, and the last tail_rows of them
+    // (0: all) through the second one too, once when the prompt ends or at a checkpoint (DS4.1: its encoder and its decoder)
+    bool    two_parts = false;
+    int32_t tail_rows = 0;
+};
 
 struct server_prefill_media_span {
     // Work-stream coordinates [0 .. work_len) where SWA replay comes before new tokens.
@@ -15,18 +30,16 @@ struct server_prefill_media_span {
 };
 
 struct server_prefill_slot_desc {
-    int32_t slot_idx       = -1;
-    int32_t slot_id        = -1;
+    int32_t slot_idx        = -1;
+    int32_t slot_id         = -1;
     int32_t cached_tokens   = 0;
     int32_t swa_replay_len  = 0;
-    int32_t deferred_tokens = 0;
+    int32_t deferred_tokens = 0; // its rows that wait for the second part of the model (two_parts)
     int32_t total_tokens    = 0;
-    int32_t first_user_pos = -1; // where a checkpoint is due (-1: none)
-    bool    has_sys_ckpt   = false;
-    bool    can_split      = true;
-    bool    has_media      = false;
-    bool    dsv4_ced       = false;
-    bool    free_ckpt      = false;
+    int32_t first_user_pos  = -1;    // where a checkpoint is due (-1: none)
+    bool    has_sys_ckpt    = false; // it is there, or none is wanted
+    bool    can_split       = true;
+    bool    has_media       = false;
     std::vector<server_prefill_media_span> media_spans;
 
     int32_t new_tokens() const {
@@ -36,23 +49,27 @@ struct server_prefill_slot_desc {
     int32_t work_len() const {
         return swa_replay_len + new_tokens();
     }
-
-    bool needs_sys_ckpt() const {
-        return (dsv4_ced || free_ckpt) && !has_sys_ckpt && first_user_pos > 0 && total_tokens > first_user_pos;
-    }
 };
 
-struct server_prefill_cap {
-    int32_t enc_ub      = 0; // the ubatch of a reservation for slots that have more rows left (multiples of 256)
-    int32_t dec_ub      = 0;
-    int32_t enc_ub_left = 0; // at least n_rows when they fit (a reservation of exactly those rows), else enc_ub (or 0)
+// a slot of the input while a pass runs (as llama_prompt_pass_seq)
+struct server_prefill_pass_slot {
+    int32_t n_cells  = 0; // it holds before the pass
+    int32_t n_replay = 0; // so many of its next rows compute cells again that it holds
+    int32_t n_left   = 0; // its rows to the end of its prompt, 0: it is not in the pass
 };
 
-// the largest ubatches of a pass of n_seqs slots attending to n_cells_end. layout: the cells each slot of the input
-// (by slot_idx) holds when the pass runs, -1 for the slots of the pass; empty: not known (the caller's KV as it is).
-// n_rows (0: none): the rows of a pass that takes all its slots have left, asked when they are more than enc_ub
-using server_prefill_oracle_fn = std::function<server_prefill_cap(int32_t n_seqs, int32_t n_cells_end, bool media,
-        const std::vector<int32_t> & layout, int32_t n_rows)>;
+// a pass that the planner thinks about (as llama_prompt_pass)
+struct server_prefill_pass {
+    std::vector<server_prefill_pass_slot> slots; // by slot_idx
+    bool    media      = false;
+    bool    tail       = false; // the second part of the model, for n_left rows of its slots that wait for it
+    int32_t rows_max   = 0;
+    int32_t rows_batch = 0;     // it runs in several ubatches of so many rows in all (a picture longer than what fits), 0: in one
+};
+
+// the most rows of the pass in one ubatch that fit in the device memory (all its slots together, each padded to the longest) beside
+// the cells of the whole pass, up to rows_max. fewer rows fit too. 0: not one of each slot
+using server_prefill_oracle_fn = std::function<int32_t(const server_prefill_pass & pass)>;
 
 // where a prompt pass computes the experts (notes/planner-v2.md)
 enum server_prefill_pass_kind {
@@ -65,9 +82,9 @@ enum server_prefill_pass_kind {
 
 const char * server_prefill_pass_kind_name(server_prefill_pass_kind kind);
 
-// the rows llama computes for a pass of n_seqs prompts, the longest with longest tokens: every prompt of the pass is
-// padded to it (llama_batch_allocr::split_equal_pad)
-int64_t server_prefill_pass_rows(int32_t n_seqs, int32_t longest);
+// the rows of the ubatches that llama computes for a pass with so many tokens of each of its prompts. share: the most rows of one
+// prompt in a ubatch. one ubatch, unless a picture is longer than share or the model does not pad (server_prefill_model::pads)
+std::vector<int64_t> server_prefill_ubatches(const std::vector<int32_t> & n_tokens, int32_t share, bool pads);
 
 // the kind of a pass of rows from the limits llama reports (llama_short_batch_max, llama_cpu_batch_max; 0: none).
 // no_tier: the pass has media or SWA replay rows, which llama runs in the prompt workspace (up to cpu_rows rows as DEC)
@@ -99,7 +116,7 @@ struct server_prefill_costs {
     int32_t tier_rows  = 0;
     int32_t cpu_rows   = 0;
     bool    ready[SERVER_PREFILL_PASS_KINDS] = {}; // the fit of the kind is ready (else it is priced as STREAM)
-    // a CED decoder chunk costs dec_factor times a pass of its kind and rows (it runs fewer layers than the encoder;
+    // a chunk of the second part costs dec_factor times a pass of its kind and rows (it runs fewer layers than the first;
     // server_prefill_timing::dec_factor)
     double  dec_factor = 1.0;
 
@@ -130,7 +147,7 @@ server_prefill_fit server_prefill_fit_samples(const std::vector<server_prefill_s
 server_prefill_fit server_prefill_curve_samples(const std::vector<server_prefill_sample> & samples);
 
 // the pass times the server measured: the last passes of each kind and size (rows, tier) as they ran, the last reservations, the
-// last checkpoint flushes of the CED decoder (the time it took, its price at the fits of the passes: dec_factor = 1),
+// last runs of the second part for a checkpoint (the time it took, its price at the fits of the passes: dec_factor = 1),
 // the last gaps of the passes (what a pass took beyond its decode: the time since the pass before it and the
 // reservations inside it)
 struct server_prefill_timing {
@@ -146,7 +163,7 @@ struct server_prefill_timing {
     void add_decoder(int64_t us, int64_t fit_us);
     void add_gap(int64_t us);
 
-    // the median of took / priced over the decoder flushes, 1 with fewer than 3
+    // the median of took / priced over those runs, 1 with fewer than 3
     double dec_factor() const;
 
     // DEC: the share of the time without a tier that each MiB of it saves (0: not known yet), from the passes of about as
@@ -169,22 +186,24 @@ struct server_prefill_timing {
     bool save(const std::string & path);
 };
 
-// the cost of a plan: the estimated time, then (when nothing is priced or at an equal estimate) the passes, the STREAM
-// ones among them, the reservations and the rows. all passes first: a full DEC pass takes about as long as a STREAM pass of
-// many times its rows, so several of them never stand in for one STREAM pass
+// the cost of a plan: the passes that cannot run, the estimated time, then (when nothing is priced or at an equal estimate) the
+// passes, the STREAM ones among them, those that would be faster with the tier, the reservations and the rows. all passes first: a
+// full DEC pass takes about as long as a STREAM pass of many times its rows, so several of them never stand in for one STREAM pass
 struct server_prefill_cost {
+    int64_t n_unfit           = 0; // the passes that cannot run (server_prefill_step::fits)
     int64_t est_us            = 0;
-    int64_t n_passes[SERVER_PREFILL_PASS_KINDS] = {}; // by kind, the CED decoder chunks included
+    int64_t n_passes[SERVER_PREFILL_PASS_KINDS] = {}; // the ubatches by kind, the chunks of the second part included
+    int64_t n_no_tier         = 0; // DEC passes that run without the tier although there is one
     int64_t n_reservations    = 0;
     int64_t total_real_tokens = 0;
-    int64_t total_padded_rows = 0; // the rows llama computes beyond the tokens (server_prefill_pass_rows)
+    int64_t total_padded_rows = 0; // the rows llama computes beyond the tokens (server_prefill_ubatches)
 
     int64_t total_passes() const {
         return n_passes[SERVER_PREFILL_PASS_STREAM] + n_passes[SERVER_PREFILL_PASS_DEC];
     }
 
     auto key() const {
-        return std::make_tuple(est_us, total_passes(), n_passes[SERVER_PREFILL_PASS_STREAM], n_reservations,
+        return std::make_tuple(n_unfit, est_us, total_passes(), n_passes[SERVER_PREFILL_PASS_STREAM], n_no_tier, n_reservations,
                 total_real_tokens + total_padded_rows);
     }
 
@@ -193,10 +212,12 @@ struct server_prefill_cost {
     }
 
     server_prefill_cost & operator+=(const server_prefill_cost & other) {
-        est_us += other.est_us;
+        n_unfit += other.n_unfit;
+        est_us  += other.est_us;
         for (int k = 0; k < SERVER_PREFILL_PASS_KINDS; ++k) {
             n_passes[k] += other.n_passes[k];
         }
+        n_no_tier         += other.n_no_tier;
         n_reservations    += other.n_reservations;
         total_real_tokens += other.total_real_tokens;
         total_padded_rows += other.total_padded_rows;
@@ -205,30 +226,31 @@ struct server_prefill_cost {
 };
 
 enum server_prefill_step_type {
-    SERVER_PREFILL_STEP_BATCH          = 0,
-    SERVER_PREFILL_STEP_CED_FLUSH_CKPT = 1,
-    SERVER_PREFILL_STEP_DEDUP_COPY     = 2,
+    SERVER_PREFILL_STEP_BATCH      = 0,
+    SERVER_PREFILL_STEP_CKPT       = 1,
+    SERVER_PREFILL_STEP_DEDUP_COPY = 2,
 };
 
 struct server_prefill_step {
     server_prefill_step_type type = SERVER_PREFILL_STEP_BATCH;
 
-    // For BATCH and CED_FLUSH_CKPT: active slot_idx values in ascending slot order.
+    // For BATCH and CKPT: active slot_idx values in ascending slot order.
     // For DEDUP_COPY: target follower slot_idx values.
     std::vector<int32_t> slot_idxs;
-    std::vector<int32_t> n_tokens_per; // BATCH: the tokens of each slot; CED_FLUSH_CKPT: the decoder rows it flushes (ced_tail_cap)
+    std::vector<int32_t> n_tokens_per; // BATCH: the tokens of each slot; CKPT: the rows of the second part (tail_rows)
 
-    int32_t target_ubatch = 0;
-    int32_t n_batch_cap   = 0;
-    bool    need_output   = false;
+    // For BATCH
+    int32_t rows_ws     = 0;     // the ubatch to reserve if the pass makes a reservation: for the passes after it too
+    bool    fits        = true;  // false: the device memory does not take the cells of its slot, not even when it runs alone
+    bool    need_output = false;
 
-    // For BATCH: how the plan priced it
+    // how the plan priced it
     server_prefill_pass_kind kind = SERVER_PREFILL_PASS_STREAM;
     bool    prompt_ws = false; // it takes the prompt workspace (a STREAM pass, a DEC pass without a tier or with media / SWA replay)
-    int64_t rows   = 0; // server_prefill_pass_rows
-    int64_t est_us = 0; // the pass alone (no reservation, no CED decoder)
-    int64_t dec_us = 0; // the CED decoder that runs after it, in the same llama_decode (CED_FLUSH_CKPT: its decoder)
-    // CED_FLUSH_CKPT: its decoder at dec_factor 1 when every kind it was priced as has a ready fit, else 0: what the
+    int64_t rows   = 0; // server_prefill_ubatches
+    int64_t est_us = 0; // the pass alone (no reservation, no second part)
+    int64_t dec_us = 0; // the second part that runs after it, in the same llama_decode (CKPT: all of it)
+    // CKPT: its second part at dec_factor 1 when every kind it was priced as has a ready fit, else 0: what the
     // flush is a sample of (server_prefill_timing::add_decoder)
     int64_t dec_fit_us = 0;
 
@@ -254,7 +276,7 @@ struct server_prefill_plan_input {
     // Symmetric matrix indexed by position in slots: common prompt tokens (< min length of pair).
     std::vector<std::vector<int32_t>> shared_prefix;
     int32_t n_batch_max = 0;
-    int32_t ced_tail_cap = 0;
+    server_prefill_model model;
     server_prefill_costs costs;
     // the prompt workspace in place (llama_ubatch_reserved): its ubatch and the slots it is reserved for, 0: none
     int32_t res_seqs   = 0;

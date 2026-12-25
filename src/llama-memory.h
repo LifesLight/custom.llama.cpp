@@ -46,12 +46,20 @@ struct llama_memory_bufs {
     // allocate a single ctx buffer - for the memory instances that keep their own buffer layout
     static ggml_backend_buffer_ptr alloc_buf(ggml_context * ctx, ggml_backend_buffer_type_t buft, bool no_alloc, const char * name);
 
-    // like emplace, in a sparse buffer if the backend has these: the address range of the tensors is reserved and
-    // commit() maps their memory. nothing is mapped yet
+    // like emplace, in a sparse buffer if the backend has these: the address range of the tensors is reserved, commit()
+    // maps memory to it in chunks. every tensor starts a chunk. nothing is mapped yet
     ggml_backend_buffer_t emplace_sparse(ggml_context_ptr ctx, ggml_backend_buffer_type_t buft, const char * name);
+
+    // the size of the chunks of such buffers, 0 if the backend has none
+    static size_t sparse_chunk(ggml_backend_buffer_type_t buft);
 
     // map the memory of the ranges (offset, size pairs) of a sparse buffer, unmap the rest. false if out of memory
     static bool commit(ggml_backend_buffer_t buf, const std::vector<size_t> & ranges);
+    // the ranges can be read, as zeros where they have no memory (takes none)
+    static void read_zeros(ggml_backend_buffer_t buf, const std::vector<size_t> & ranges);
+    // the memory of two ranges changes places (offset, offset, size triples, the offsets at the start of chunks), without
+    // a copy and without more memory
+    static void swap(ggml_backend_buffer_t buf, const std::vector<size_t> & triples);
     // the bytes of a sparse buffer that are mapped
     static size_t committed(ggml_backend_buffer_t buf);
 
@@ -68,6 +76,69 @@ struct llama_memory_bufs {
     std::vector<ggml_backend_buffer_t> sparse;
 
     const bool no_alloc;
+};
+
+// device memory by buffer type
+using llama_memory_bytes = std::map<ggml_backend_buffer_type_t, size_t>;
+
+// a cache whose streams have the device memory of their own cells only (LLAMA_KV_GROW). the streams of a ubatch are read
+// up to the longest one: the shorter ones show zeros there
+struct llama_memory_sparse_i {
+    virtual ~llama_memory_sparse_i() = default;
+
+    // the cells that each stream has memory for
+    virtual std::vector<uint32_t> get_stream_caps() const = 0;
+    // memory for these cells of each stream, at least for those in use. false if out of memory (unchanged)
+    virtual bool set_stream_caps(const std::vector<uint32_t> & caps) = 0;
+    // the memory that takes in all
+    virtual void add_stream_bytes(const std::vector<uint32_t> & caps, llama_memory_bytes & out) const = 0;
+};
+
+// the sparse caches of a memory (or of several) with the cells of each of their streams
+using llama_memory_caps = std::vector<std::pair<llama_memory_sparse_i *, std::vector<uint32_t>>>;
+
+// gives all of them these cells: first the memory that is not needed any more goes back, so that this needs no more than
+// the result. false if out of memory: none of them got more than it had
+bool llama_memory_set_caps(const llama_memory_caps & caps);
+
+// the memory they take then, exactly, and now
+llama_memory_bytes llama_memory_caps_bytes(const llama_memory_caps & caps);
+llama_memory_bytes llama_memory_mapped_bytes(const llama_memory_caps & caps);
+
+// some operations on a memory map the cells they need themselves (a state read, the copy of a sequence), with
+// llama_memory_map(): the context that runs the operation makes room for them first (room, in this thread while the scope lives)
+struct llama_memory_room_scope {
+    using room_fn = std::function<void(const llama_memory_caps & caps)>;
+
+    explicit llama_memory_room_scope(room_fn room);
+    ~llama_memory_room_scope();
+
+    llama_memory_room_scope(const llama_memory_room_scope &) = delete;
+    llama_memory_room_scope & operator=(const llama_memory_room_scope &) = delete;
+
+    room_fn room;
+    llama_memory_room_scope * prev;
+};
+
+// set_stream_caps() for such an operation, false if out of memory
+bool llama_memory_map(llama_memory_sparse_i & mem, const std::vector<uint32_t> & caps);
+
+// the graphs that a model runs on its memory. most have one. the prompts of some run in two: PASS computes all of their rows,
+// TAIL the rest of the model for the last ones, later and in chunks (DS4.1: its encoder and its decoder)
+enum llama_graph_part {
+    LLAMA_GRAPH_PART_ALL  = 0, // the whole model
+    LLAMA_GRAPH_PART_PASS = 1,
+    LLAMA_GRAPH_PART_TAIL = 2,
+};
+
+// what the workspaces (the compute buffers) have to hold for such a model, see llama_memory_i::get_graph_parts()
+struct llama_graph_parts {
+    bool     split      = false; // the prompts run as PASS and TAIL
+    uint32_t n_all_max  = 0;     // the most rows of a ubatch of ALL, 0: any
+    uint32_t n_tail_max = 0;     // the most rows per sequence of a chunk of TAIL, 0: the model has no such part
+    uint32_t n_tail_due = 0;     // the most rows of a sequence that wait for TAIL now
+    uint32_t n_short    = 0;     // a ubatch of up to this many rows per sequence runs in another graph than a larger one and can
+                                 // need more memory, 0: there is no such graph
 };
 
 enum llama_memory_status {
@@ -144,31 +215,44 @@ struct llama_memory_i {
     // getters
     virtual bool get_can_shift() const = 0;
 
-    // sparse memory (LLAMA_KV_GROW): the device memory is mapped for the cells [0, cap) only, 0 = not sparse
+    //
+    // what the planning of prompts has to know about a model (llama-context-workspace.cpp, the server's prefill planner). the
+    // defaults: one graph, no padding, a prompt adds a cell per row
+    //
+
+    virtual llama_graph_parts get_graph_parts(const llama_cparams & cparams) const { GGML_UNUSED(cparams); return {}; }
+    // init_full() for the graphs of one part
+    virtual llama_memory_context_ptr init_full_part(llama_graph_part part) { GGML_UNUSED(part); return init_full(); }
+    // whether prompts of different lengths run in one ubatch, the shorter ones padded (llama_batch_allocr::split_equal_pad)
+    virtual bool pads_prompts() const { return false; }
+    // the sequence holds the cells up to this position and computes some of them again, without new cells (-1: it does not)
+    virtual llama_pos seq_replay_max(llama_seq_id seq_id) const { GGML_UNUSED(seq_id); return -1; }
+
+    // sparse memory (LLAMA_KV_GROW): each sequence has the device memory of its own cells only
+
+    // the caches of this memory and the cells of their streams that hold seq_caps[s] cells of each sequence s (at least
+    // those in use). what a kind of memory has to say about it: set_caps() and the planner's budget follow from it
+    virtual void split_caps(const std::vector<uint32_t> & seq_caps, llama_memory_caps & out) const {
+        GGML_UNUSED(seq_caps);
+        GGML_UNUSED(out);
+    }
+    // map the cells [0, seq_caps[s]) of each sequence, at least its cells in use, and unmap the others. false if out of
+    // memory (no sequence has more than before). sequences that share a stream get the most of them
+    bool set_caps(const std::vector<uint32_t> & seq_caps);
+    // the same cells for every sequence
+    bool set_cap(uint32_t n_cells);
+
+    // the cells mapped (of all streams), 0 = not sparse
     virtual bool     is_sparse() const { return get_cap() > 0; }
     virtual uint32_t get_cap() const { return 0; }
     // max mapped cells of any single stream (equals get_cap() when single-stream)
     virtual uint32_t get_max_stream_cap() const { return get_cap(); }
     // whether this memory would map its cells in steps with LLAMA_KV_GROW (also when it was not allocated so)
     virtual bool get_can_cap() const { return false; }
-    // map the cells [0, n_cells), at least the cells in use, and unmap the others. false if out of memory (unchanged)
-    virtual bool set_cap(uint32_t n_cells) { GGML_UNUSED(n_cells); return true; }
-    // per-sequence sparse capacities (indexed by logical seq_id); single-stream fallback uses the max
-    virtual bool set_caps(const std::vector<uint32_t> & seq_caps) {
-        uint32_t m = 0;
-        for (uint32_t c : seq_caps) { m = std::max(m, c); }
-        return seq_caps.empty() ? true : set_cap(m);
-    }
     virtual uint32_t get_seq_cap(llama_seq_id seq_id) const { GGML_UNUSED(seq_id); return get_cap(); }
     virtual uint32_t get_seq_cells_end(llama_seq_id seq_id) const { GGML_UNUSED(seq_id); return get_cells_end(); }
     // one past the last cell in use
     virtual uint32_t get_cells_end() const { return 0; }
-    // the device memory per cell of the sparse buffers, by buffer type
-    virtual void get_cell_bytes(std::map<ggml_backend_buffer_type_t, size_t> & out) const { GGML_UNUSED(out); }
-    // the device memory a sequence maps besides its cells (a recurrent state), by buffer type
-    virtual void get_seq_bytes(std::map<ggml_backend_buffer_type_t, size_t> & out) const { GGML_UNUSED(out); }
-    // whether that memory is mapped for the sequence (true if there is none): a copy to it or a swap with it maps it
-    virtual bool get_seq_mapped(llama_seq_id seq_id) const { GGML_UNUSED(seq_id); return true; }
 
     //
     // ops

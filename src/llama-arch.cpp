@@ -1594,9 +1594,21 @@ bool llm_arch_np_streams(const llm_arch & arch) {
     switch (arch) {
         case LLM_ARCH_GLM5_NEXT:
         case LLM_ARCH_QWEN4EXP:
+        case LLM_ARCH_DEEPSEEK4:
+        case LLM_ARCH_DEEPSEEK41:
             return true;
         default:
             return false;
+    }
+}
+
+uint32_t llm_arch_kv_grow_default(const llm_arch & arch) {
+    switch (arch) {
+        case LLM_ARCH_DEEPSEEK4:
+        case LLM_ARCH_DEEPSEEK41:
+            return 8192;
+        default:
+            return 0;
     }
 }
 

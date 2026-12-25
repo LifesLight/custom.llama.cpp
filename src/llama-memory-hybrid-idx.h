@@ -60,17 +60,16 @@ public:
 
     llama_memory_context_ptr init_update(llama_context * lctx, bool optimize) override;
 
+    bool pads_prompts() const override;
+
     // the indexer cache uses the cells of the attention cache: both have the same cap
     bool     is_sparse() const override;
     uint32_t get_cap() const override;
     uint32_t get_max_stream_cap() const override;
     bool     get_can_cap() const override;
-    bool     set_cap(uint32_t n_cells) override;
-    bool     set_caps(const std::vector<uint32_t> & seq_caps) override;
+    void     split_caps(const std::vector<uint32_t> & seq_caps, llama_memory_caps & out) const override;
     uint32_t get_seq_cap(llama_seq_id seq_id) const override;
     uint32_t get_seq_cells_end(llama_seq_id seq_id) const override;
-    void     get_cell_bytes(std::map<ggml_backend_buffer_type_t, size_t> & out) const override;
-    void     get_seq_bytes(std::map<ggml_backend_buffer_type_t, size_t> & out) const override;
 
     void clear(bool data) override;
 
@@ -140,6 +139,8 @@ private:
     llama_hparams hparams_idx;
 
     const std::unique_ptr<llama_kv_cache> mem_idx;
+
+    bool pad = true; // LLAMA_GLM5_PAD=0: prompts of different lengths are not padded, for comparisons
 
     // unique_ptr because kpool_layout is incomplete here
     std::unique_ptr<kpool_layout> kpool_lay;

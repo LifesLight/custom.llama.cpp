@@ -166,6 +166,28 @@ llama_kv_cache::llama_kv_cache(
 
     const bool is_mla = hparams.is_mla();
 
+    // LLAMA_KV_GROW: the cells of each stream are a prefix of each tensor's stream slice, unless V is transposed
+    const bool want_sparse = llama_memory_sparse() && !other && (is_mla || !v_trans);
+
+    n_stride = other ? other->n_stride : kv_size;
+    if (want_sparse && n_stream > 1 && !no_alloc && offload) {
+        for (uint32_t il = 0; il < n_layer; il++) {
+            if (!hparams.has_kv(il) || (filter && !filter(il))) {
+                continue;
+            }
+            const size_t chunk = llama_memory_bufs::sparse_chunk(ggml_backend_dev_buffer_type(model.dev_layer(il)));
+            const size_t row_k = ggml_row_size(type_k, hparams.n_embd_k_gqa(il));
+            const size_t row_v = is_mla ? 0 : ggml_row_size(type_v, hparams.n_embd_v_gqa(il));
+            for (const size_t row : { row_k, row_v }) {
+                if (chunk > 0 && row > 0) {
+                    // (the chunk is a power of two)
+                    const uint32_t rows = (uint32_t) (chunk/std::gcd(chunk, row));
+                    n_stride = GGML_PAD(n_stride, rows);
+                }
+            }
+        }
+    }
+
     for (uint32_t il = 0; il < n_layer; il++) {
         if (!hparams.has_kv(il)) {
             LLAMA_LOG_DEBUG("%s: layer %3d: does not have KV cache\n", __func__, il);
@@ -234,8 +256,8 @@ llama_kv_cache::llama_kv_cache(
         const bool has_k = true;
         const bool has_v = !is_mla;
 
-        ggml_tensor * k = has_k ? ggml_new_tensor_3d(ctx, type_k, n_embd_k_gqa, kv_size, n_stream) : nullptr;
-        ggml_tensor * v = has_v ? ggml_new_tensor_3d(ctx, type_v, n_embd_v_gqa, kv_size, n_stream) : nullptr;
+        ggml_tensor * k = has_k ? ggml_new_tensor_3d(ctx, type_k, n_embd_k_gqa, n_stride, n_stream) : nullptr;
+        ggml_tensor * v = has_v ? ggml_new_tensor_3d(ctx, type_v, n_embd_v_gqa, n_stride, n_stream) : nullptr;
 
         has_k && ggml_format_name(k, "cache_%sk_l%d", name_tag, il);
         has_v && ggml_format_name(v, "cache_%sv_l%d", name_tag, il);
@@ -277,12 +299,10 @@ llama_kv_cache::llama_kv_cache(
         }
     }
 
-    // LLAMA_KV_GROW: the cells of each stream are a prefix of each tensor's stream slice, unless V is transposed
     can_cap = !other;
     for (const auto & layer : layers) {
         can_cap = can_cap && (!layer.v || !v_trans);
     }
-    const bool want_sparse = llama_memory_sparse() && can_cap;
 
     // allocate the tensors and initialize the buffers to avoid NaNs in the padding
     for (auto & [buft, ctx] : ctx_map) {
@@ -297,7 +317,19 @@ llama_kv_cache::llama_kv_cache(
     // sparse caches start unmapped (0 MiB): the context maps the first cells (set_cap), a multi-stream cache per
     // stream on demand; mapping all of a large -c first would not fit
     sparse = !ctxs_bufs.sparse.empty();
+    for (ggml_backend_buffer_t buf : ctxs_bufs.sparse) {
+        ggml_backend_buffer_type_t buft = ggml_backend_buffer_get_type(buf);
+        sparse_bufs.push_back({ buft, llama_memory_bufs::sparse_chunk(buft), {} });
+        for (const auto & layer : layers) {
+            for (const ggml_tensor * t : { layer.k, layer.v }) {
+                if (t && t->buffer == buf) {
+                    sparse_bufs.back().n_tensors[t->nb[1]]++;
+                }
+            }
+        }
+    }
     v_cap.assign(n_stream, sparse ? 0 : kv_size);
+    v_read.assign(n_stream, sparse ? 0 : kv_size);
     n_cap = sparse ? 0 : kv_size;
 
     {
@@ -490,17 +522,16 @@ uint32_t llama_kv_cache::get_seq_cells_end(llama_seq_id seq_id) const {
     return v_cells[seq_to_stream[seq_id]].used_max_p1();
 }
 
-void llama_kv_cache::get_cell_bytes(std::map<ggml_backend_buffer_type_t, size_t> & out) const {
-    for (const auto & layer : layers) {
-        for (const ggml_tensor * t : { layer.k, layer.v }) {
-            if (t && ctxs_bufs.is_sparse(t->buffer)) {
-                out[ggml_backend_buffer_get_type(t->buffer)] += t->nb[1];
-            }
-        }
+std::vector<uint32_t> llama_kv_cache::stream_cells(const std::vector<uint32_t> & caps) const {
+    std::vector<uint32_t> res(n_stream, 0);
+    for (uint32_t s = 0; s < n_stream; ++s) {
+        const uint32_t n = std::max(s < caps.size() ? caps[s] : 0, v_cells[s].used_max_p1());
+        res[s] = n == 0 ? 0 : std::min(get_size(), GGML_PAD(n, 256u));
     }
+    return res;
 }
 
-std::vector<size_t> llama_kv_cache::cap_ranges_streams(ggml_backend_buffer_t buf, const std::vector<uint32_t> & caps) const {
+std::vector<size_t> llama_kv_cache::stream_ranges(ggml_backend_buffer_t buf, const std::vector<uint32_t> & cells) const {
     std::vector<size_t> res;
     const char * base = (const char *) ggml_backend_buffer_get_base(buf);
     for (const auto & layer : layers) {
@@ -508,10 +539,9 @@ std::vector<size_t> llama_kv_cache::cap_ranges_streams(ggml_backend_buffer_t buf
             if (t && t->buffer == buf) {
                 const size_t t_off = (size_t) ((const char *) t->data - base);
                 for (uint32_t s = 0; s < n_stream; ++s) {
-                    const uint32_t nc = s < caps.size() ? caps[s] : 0;
-                    if (nc > 0) {
+                    if (cells[s] > 0) {
                         res.push_back(t_off + (size_t) s*t->nb[2]);
-                        res.push_back((size_t) nc*t->nb[1]);
+                        res.push_back((size_t) cells[s]*t->nb[1]);
                     }
                 }
             }
@@ -520,51 +550,58 @@ std::vector<size_t> llama_kv_cache::cap_ranges_streams(ggml_backend_buffer_t buf
     return res;
 }
 
+std::vector<uint32_t> llama_kv_cache::get_stream_caps() const {
+    return v_cap;
+}
+
+void llama_kv_cache::add_stream_bytes(const std::vector<uint32_t> & caps, llama_memory_bytes & out) const {
+    const auto cells = stream_cells(caps);
+    for (const auto & buf : sparse_bufs) {
+        size_t sum = 0;
+        for (const auto & [row, n] : buf.n_tensors) {
+            for (const uint32_t c : cells) {
+                sum += n*GGML_PAD(c*row, buf.chunk); // (each range of stream_ranges() starts a chunk)
+            }
+        }
+        out[buf.buft] += sum;
+    }
+}
+
 bool llama_kv_cache::set_stream_caps(const std::vector<uint32_t> & caps) {
     if (!sparse) {
         return true;
     }
-    std::vector<uint32_t> want(n_stream, 0);
-    for (uint32_t s = 0; s < n_stream; ++s) {
-        const uint32_t c_req  = s < caps.size() ? caps[s] : 0;
-        const uint32_t c_used = v_cells[s].used_max_p1();
-        if (c_req == 0 && c_used == 0) {
-            want[s] = 0;
-        } else {
-            want[s] = std::min(get_size(), GGML_PAD(std::max(c_req, c_used), 256u));
-        }
-    }
+    std::vector<uint32_t> want = stream_cells(caps);
     if (want == v_cap) {
         return true;
     }
     for (size_t i = 0; i < ctxs_bufs.sparse.size(); ++i) {
         ggml_backend_buffer_t buf = ctxs_bufs.sparse[i];
-        if (!llama_memory_bufs::commit(buf, cap_ranges_streams(buf, want))) {
-            // back to the old cells, which only unmaps
+        if (!llama_memory_bufs::commit(buf, stream_ranges(buf, want))) {
+            // back to the old cells (llama_memory_set_caps() shrinks and grows one after the other: this only unmaps)
             for (size_t j = 0; j < i; ++j) {
-                GGML_ASSERT(llama_memory_bufs::commit(ctxs_bufs.sparse[j], cap_ranges_streams(ctxs_bufs.sparse[j], v_cap)));
+                GGML_ASSERT(llama_memory_bufs::commit(ctxs_bufs.sparse[j], stream_ranges(ctxs_bufs.sparse[j], v_cap)));
             }
             return false;
         }
     }
-    v_cap = std::move(want);
     n_cap = 0;
     for (uint32_t s = 0; s < n_stream; ++s) {
-        n_cap = std::max(n_cap, v_cap[s]);
-        if (v_cap[s] == 0 || v_heads[s] >= v_cap[s]) {
+        if (want[s] < v_cap[s]) {
+            v_read[s] = 0;
+        }
+        n_cap = std::max(n_cap, want[s]);
+        if (want[s] == 0 || v_heads[s] >= want[s]) {
             v_heads[s] = 0;
         }
     }
+    v_cap = std::move(want);
     return true;
 }
 
-bool llama_kv_cache::set_cap(uint32_t n_cells) {
-    return set_stream_caps(std::vector<uint32_t>(n_stream, n_cells));
-}
-
-bool llama_kv_cache::set_caps(const std::vector<uint32_t> & seq_caps) {
+void llama_kv_cache::split_caps(const std::vector<uint32_t> & seq_caps, llama_memory_caps & out) const {
     if (!sparse) {
-        return true;
+        return;
     }
     std::vector<uint32_t> caps(n_stream, 0);
     for (size_t s = 0; s < seq_to_stream.size() && s < seq_caps.size(); ++s) {
@@ -573,7 +610,44 @@ bool llama_kv_cache::set_caps(const std::vector<uint32_t> & seq_caps) {
             caps[strm] = std::max(caps[strm], seq_caps[s]);
         }
     }
-    return set_stream_caps(caps);
+    out.emplace_back(const_cast<llama_kv_cache *>(this), std::move(caps));
+}
+
+void llama_kv_cache::read_cells(const slot_info & sinfo, uint32_t n_cells) {
+    // TODO: refactor [TAG_KV_CACHE_SHARE_CELLS]
+    if (other) {
+        other->read_cells(sinfo, n_cells);
+        return;
+    }
+    bool ok = true;
+    for (uint32_t s = sinfo.s0; sparse && s <= sinfo.s1; ++s) {
+        ok = ok && v_read[s] >= n_cells;
+    }
+    if (ok) {
+        return;
+    }
+    // in steps, the attended cells grow with every few tokens
+    n_cells = std::min(get_size(), GGML_PAD(n_cells, 4096u));
+    for (ggml_backend_buffer_t buf : ctxs_bufs.sparse) {
+        // and a chunk after them, the kernels may read past the end of a row they need
+        const size_t chunk = llama_memory_bufs::sparse_chunk(ggml_backend_buffer_get_type(buf));
+        const char * base  = (const char *) ggml_backend_buffer_get_base(buf);
+        std::vector<size_t> ranges;
+        for (const auto & layer : layers) {
+            for (const ggml_tensor * t : { layer.k, layer.v }) {
+                if (t && t->buffer == buf) {
+                    for (uint32_t s = sinfo.s0; s <= sinfo.s1; ++s) {
+                        ranges.push_back((size_t) ((const char *) t->data - base) + (size_t) s*t->nb[2]);
+                        ranges.push_back(std::min((size_t) n_cells*t->nb[1] + chunk, t->nb[2]));
+                    }
+                }
+            }
+        }
+        llama_memory_bufs::read_zeros(buf, ranges);
+    }
+    for (uint32_t s = sinfo.s0; s <= sinfo.s1; ++s) {
+        v_read[s] = std::max(v_read[s], n_cells);
+    }
 }
 
 void llama_kv_cache::clear(bool data) {
@@ -924,63 +998,43 @@ void llama_kv_cache::seq_stream_swap(llama_seq_id seq_id_a, llama_seq_id seq_id_
         return;
     }
 
-    // the rows in use of the two streams change places (through host memory, a swap is rare: when the sequences
-    // that decode together change)
+    // the rows in use of the two streams change places (a swap is rare: when the sequences that decode together change):
+    // sparse buffers exchange the memory of the streams, the others move the rows through host memory
     n_rows = std::min(n_rows, get_size());
-    const uint32_t orig_ca = sparse ? v_cap[sa] : n_rows;
-    const uint32_t orig_cb = sparse ? v_cap[sb] : n_rows;
-    const uint32_t na = sparse ? std::min(n_rows, orig_ca) : n_rows;
-    const uint32_t nb = sparse ? std::min(n_rows, orig_cb) : n_rows;
-    if (sparse && (nb > orig_ca || na > orig_cb)) {
-        auto grow = v_cap;
-        grow[sa] = std::max(orig_ca, nb);
-        grow[sb] = std::max(orig_cb, na);
-        if (!set_stream_caps(grow)) {
-            throw std::runtime_error("failed to map sparse KV cache for stream swap");
-        }
-    }
-    std::swap(v_cells[sa], v_cells[sb]);
-    std::swap(v_heads[sa], v_heads[sb]);
-
+    std::map<ggml_backend_buffer_t, std::vector<size_t>> moves;
     std::vector<uint8_t> buf_a;
     std::vector<uint8_t> buf_b;
     for (const auto & layer : layers) {
         for (ggml_tensor * t : { layer.k, layer.v }) {
-            if (t == nullptr || (na == 0 && nb == 0)) {
+            if (t == nullptr) {
+                continue;
+            }
+            if (ctxs_bufs.is_sparse(t->buffer)) {
+                const size_t t_off = (size_t) ((const char *) t->data - (const char *) ggml_backend_buffer_get_base(t->buffer));
+                auto & triples = moves[t->buffer];
+                triples.insert(triples.end(), { t_off + sa*t->nb[2], t_off + sb*t->nb[2], t->nb[2] });
                 continue;
             }
             // a transposed V holds the rows of a stream column-wise: all of its stream
-            const size_t bytes_a = t == layer.v && v_trans ? t->nb[2] : (size_t) na*t->nb[1];
-            const size_t bytes_b = t == layer.v && v_trans ? t->nb[2] : (size_t) nb*t->nb[1];
-            if (bytes_a > 0) {
-                buf_a.resize(bytes_a);
-                ggml_backend_tensor_get(t, buf_a.data(), sa*t->nb[2], bytes_a);
+            const size_t bytes = t == layer.v && v_trans ? t->nb[2] : (size_t) n_rows*t->nb[1];
+            if (bytes == 0) {
+                continue;
             }
-            if (bytes_b > 0) {
-                buf_b.resize(bytes_b);
-                ggml_backend_tensor_get(t, buf_b.data(), sb*t->nb[2], bytes_b);
-            }
-            if (bytes_b > 0) {
-                ggml_backend_tensor_set(t, buf_b.data(), sa*t->nb[2], bytes_b);
-            }
-            if (bytes_a > 0) {
-                ggml_backend_tensor_set(t, buf_a.data(), sb*t->nb[2], bytes_a);
-            }
-            if (!(t == layer.v && v_trans)) {
-                if (bytes_a > bytes_b) {
-                    ggml_backend_tensor_memset(t, 0, sa*t->nb[2] + bytes_b, bytes_a - bytes_b);
-                } else if (bytes_b > bytes_a) {
-                    ggml_backend_tensor_memset(t, 0, sb*t->nb[2] + bytes_a, bytes_b - bytes_a);
-                }
-            }
+            buf_a.resize(bytes);
+            buf_b.resize(bytes);
+            ggml_backend_tensor_get(t, buf_a.data(), sa*t->nb[2], bytes);
+            ggml_backend_tensor_get(t, buf_b.data(), sb*t->nb[2], bytes);
+            ggml_backend_tensor_set(t, buf_b.data(), sa*t->nb[2], bytes);
+            ggml_backend_tensor_set(t, buf_a.data(), sb*t->nb[2], bytes);
         }
     }
-    if (sparse) {
-        auto fin = v_cap;
-        fin[sa] = orig_cb;
-        fin[sb] = orig_ca;
-        set_stream_caps(fin);
+    for (const auto & [buf, triples] : moves) {
+        llama_memory_bufs::swap(buf, triples);
     }
+    std::swap(v_cells[sa], v_cells[sb]);
+    std::swap(v_heads[sa], v_heads[sb]);
+    std::swap(v_cap  [sa], v_cap  [sb]);
+    std::swap(v_read [sa], v_read [sb]);
 }
 
 std::map<ggml_backend_buffer_type_t, size_t> llama_kv_cache::memory_breakdown() const {
@@ -1139,12 +1193,10 @@ bool llama_kv_cache::update(llama_context * lctx, bool do_shift, const stream_co
                 const uint32_t used_src = hint == UINT32_MAX
                     ? std::min(v_cap[ssrc], v_cells[ssrc].used_max_p1())
                     : std::min(v_cap[ssrc], hint);
-                const uint32_t target_dst = used_src > 0
-                    ? std::min(v_cap[ssrc], GGML_PAD(used_src + 1u, 256u))
-                    : 0;
-                if (target_dst > v_cap[sdst]) {
+                // (usually mapped with the cells of the batch that follows)
+                if (used_src > v_cap[sdst]) {
                     auto caps = v_cap;
-                    caps[sdst] = target_dst;
+                    caps[sdst] = used_src;
                     if (!set_stream_caps(caps)) {
                         if (lctx) {
                             lctx->release_workspace_for_kv();
@@ -1771,7 +1823,6 @@ ggml_tensor * llama_kv_cache::get_k(ggml_context * ctx, int32_t il, uint32_t n_k
 
     auto * k = layers[ikv].k;
 
-    const uint64_t kv_size      = get_size();
     const uint64_t n_embd_k_gqa = k->ne[0];
 
     assert(n_embd_k_gqa == hparams.n_embd_k_gqa(il));
@@ -1782,8 +1833,8 @@ ggml_tensor * llama_kv_cache::get_k(ggml_context * ctx, int32_t il, uint32_t n_k
             hparams.n_embd_head_k(il), hparams.n_head_kv(il), n_kv, ns,
             ggml_row_size(k->type, hparams.n_embd_head_k(il)),
             ggml_row_size(k->type, n_embd_k_gqa),
-            ggml_row_size(k->type, n_embd_k_gqa*kv_size),
-            ggml_row_size(k->type, n_embd_k_gqa*kv_size)*sinfo.s0);
+            k->nb[2],
+            k->nb[2]*sinfo.s0);
 }
 
 ggml_tensor * llama_kv_cache::get_v(ggml_context * ctx, int32_t il, uint32_t n_kv, const slot_info & sinfo) const {
@@ -1805,8 +1856,8 @@ ggml_tensor * llama_kv_cache::get_v(ggml_context * ctx, int32_t il, uint32_t n_k
                 hparams.n_embd_head_v(il), hparams.n_head_kv(il), n_kv, ns,
                 ggml_row_size(v->type, hparams.n_embd_head_v(il)),          // v->nb[1]
                 ggml_row_size(v->type, n_embd_v_gqa),                   // v->nb[2]
-                ggml_row_size(v->type, n_embd_v_gqa*kv_size),           // v->nb[3]
-                ggml_row_size(v->type, n_embd_v_gqa*kv_size)*sinfo.s0);
+                v->nb[2],                                               // v->nb[3]
+                v->nb[2]*sinfo.s0);
     }
 
     // note: v->nb[1] > v->nb[2]
@@ -1860,13 +1911,11 @@ ggml_tensor * llama_kv_cache::cpy_k(ggml_context * ctx, ggml_tensor * k_cur, ggm
     const int64_t n_stream = k->ne[2];
 
     if (n_stream > 1) {
-        const int64_t kv_size = get_size();
-
         assert(n_embd_gqa == k->ne[0]);
-        assert(kv_size    == k->ne[1]);
+        assert(n_stride   == k->ne[1]);
 
         // merge the buffer across all streams because the idxs are global
-        k = ggml_reshape_2d(ctx, k, n_embd_gqa, kv_size*n_stream);
+        k = ggml_reshape_2d(ctx, k, n_embd_gqa, k->ne[1]*n_stream);
     }
 
     // store the current K values into the cache
@@ -1896,13 +1945,11 @@ ggml_tensor * llama_kv_cache::cpy_v(ggml_context * ctx, ggml_tensor * v_cur, ggm
         v_cur = ggml_view_2d(ctx, v_cur, n_embd_gqa, n_tokens, v_cur->nb[2], 0);
 
         if (n_stream > 1) {
-            const int64_t kv_size = get_size();
-
             assert(n_embd_gqa == v->ne[0]);
-            assert(kv_size    == v->ne[1]);
+            assert(n_stride   == v->ne[1]);
 
             // merge the buffer across all streams because the idxs are global
-            v = ggml_reshape_2d(ctx, v, n_embd_gqa, kv_size*n_stream);
+            v = ggml_reshape_2d(ctx, v, n_embd_gqa, v->ne[1]*n_stream);
         }
 
         return ggml_set_rows(ctx, v, v_cur, v_idxs);
@@ -1981,7 +2028,7 @@ void llama_kv_cache::set_input_k_idxs(ggml_tensor * dst, const llama_ubatch * ub
     int64_t * data = (int64_t *) dst->data;
 
     for (uint32_t s = 0; s < sinfo.n_stream(); ++s) {
-        const int64_t offs = sinfo.strm[s]*get_size();
+        const int64_t offs = (int64_t) sinfo.strm[s]*n_stride;
 
         for (uint32_t i = 0; i < sinfo.size(); ++i) {
             data[s*sinfo.size() + i] = offs + sinfo.idxs[s][i];
@@ -1998,7 +2045,7 @@ void llama_kv_cache::set_input_v_idxs(ggml_tensor * dst, const llama_ubatch * ub
 
     if (!v_trans) {
         for (uint32_t s = 0; s < sinfo.n_stream(); ++s) {
-            const int64_t offs = sinfo.strm[s]*get_size();
+            const int64_t offs = (int64_t) sinfo.strm[s]*n_stride;
 
             for (uint32_t i = 0; i < sinfo.size(); ++i) {
                 data[s*sinfo.size() + i] = offs + sinfo.idxs[s][i];
@@ -2624,7 +2671,7 @@ size_t llama_kv_cache::size_k_bytes() const {
     size_t size_k_bytes = 0;
 
     for (const auto & layer : layers) {
-        size_k_bytes += ggml_nbytes(layer.k);
+        size_k_bytes += layer.k->nb[1]*get_size()*layer.k->ne[2];
     }
 
     return size_k_bytes;
@@ -2634,7 +2681,7 @@ size_t llama_kv_cache::size_v_bytes() const {
     size_t size_v_bytes = 0;
 
     for (const auto & layer : layers) {
-        size_v_bytes += layer.v ? ggml_nbytes(layer.v) : 0;
+        size_v_bytes += layer.v ? layer.v->nb[1]*get_size()*layer.v->ne[2] : 0;
     }
 
     return size_v_bytes;
@@ -2749,17 +2796,19 @@ ggml_cgraph * llama_kv_cache::build_graph_shift(llm_graph_result * res, llama_co
             continue;
         }
 
-        // a sparse cache shifts the mapped cells (one stream)
-        ggml_tensor * k     = layer.k;
-        ggml_tensor * shift = inp->k_shift;
-        if (sparse && n_cap < get_size()) {
-            k     = ggml_view_2d(ctx, layer.k, layer.k->ne[0], n_cap, layer.k->nb[1], 0);
-            shift = ggml_view_1d(ctx, inp->k_shift, n_cap, 0);
+        if (!sparse) {
+            ggml_build_forward_expand(gf, build_rope_shift(cparams, ctx, layer.k, inp->k_shift, layer.k_rot, il));
+            continue;
         }
 
-        ggml_tensor * cur = build_rope_shift(cparams, ctx, k, shift, layer.k_rot, il);
-
-        ggml_build_forward_expand(gf, cur);
+        // a sparse cache shifts the mapped cells of each stream
+        for (uint32_t s = 0; s < n_stream; ++s) {
+            if (v_cap[s] > 0) {
+                ggml_tensor * k     = ggml_view_2d(ctx, layer.k, layer.k->ne[0], v_cap[s], layer.k->nb[1], s*layer.k->nb[2]);
+                ggml_tensor * shift = ggml_view_1d(ctx, inp->k_shift, v_cap[s], (size_t) s*get_size()*inp->k_shift->nb[0]);
+                ggml_build_forward_expand(gf, build_rope_shift(cparams, ctx, k, shift, layer.k_rot, il));
+            }
+        }
     }
 
     res->add_input(std::move(inp));
@@ -3119,7 +3168,7 @@ bool llama_kv_cache::state_read_meta(llama_io_read_i & io, uint32_t strm, uint32
             auto caps = v_cap;
             const uint32_t target = (swa_type != LLAMA_SWA_TYPE_NONE && n_swa > 0 && cell_count > 0) ? get_size() : need;
             caps[strm] = std::max(caps[strm], target);
-            if (!set_stream_caps(caps)) {
+            if (!llama_memory_map(*this, caps)) {
                 LLAMA_LOG_ERROR("%s: failed to map %u cells of the kv cache\n", __func__, need);
                 return false;
             }
@@ -3243,7 +3292,7 @@ bool llama_kv_cache::state_read_meta(llama_io_read_i & io, uint32_t strm, uint32
             auto caps = v_cap;
             const uint32_t target = (swa_type != LLAMA_SWA_TYPE_NONE && n_swa > 0 && cell_count > 0) ? get_size() : cell_count;
             caps[strm] = std::max(caps[strm], target);
-            if (!set_stream_caps(caps)) {
+            if (!llama_memory_map(*this, caps)) {
                 LLAMA_LOG_ERROR("%s: failed to map %u cells of the kv cache\n", __func__, cell_count);
                 return false;
             }
@@ -3649,6 +3698,7 @@ bool llama_kv_cache_context::apply() {
     kv->apply_ubatch(sinfos[i_cur], ubatches[i_cur]);
     n_kv      = kv->get_n_kv(sinfos[i_cur]);
     n_kv_rows = kv->get_n_kv_rows(ubatches[i_cur]);
+    kv->read_cells(sinfos[i_cur], n_kv);
 
     return true;
 }

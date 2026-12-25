@@ -87,6 +87,7 @@ public:
     int64_t cpu_batch_max(int64_t hot_max) const;
     // the CPU path takes batches of up to that many tokens, if the cache allows, true if it changed
     bool set_hot_cpu_max(int64_t tokens);
+    int64_t get_hot_cpu_max() const;
 
     //
     // lending RAM out, e.g. while the GPUs are suspended for another program: between synchronized graphs

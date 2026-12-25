@@ -16,6 +16,7 @@
 #include "ggml-opt.h"
 
 #include <array>
+#include <functional>
 #include <map>
 #include <tuple>
 #include <vector>
@@ -87,9 +88,6 @@ struct llama_context {
     // memory->seq_stream_swap() and seq_cp(), the GPU tier makes room for what they may map, see llama_seq_stream_swap
     void seq_stream_swap(llama_seq_id seq_id_a, llama_seq_id seq_id_b);
     void seq_cp(llama_seq_id seq_id_src, llama_seq_id seq_id_dst, llama_pos p0, llama_pos p1);
-    // room on the devices for d_cells cells and d_seqs states besides the cells (get_seq_bytes) that an operation on
-    // the sequences a and b may map (both >= 0): a shrinkable GPU tier gives it back, else the tier is released
-    void seq_map_room(const char * op, llama_seq_id seq_id_a, llama_seq_id seq_id_b, int64_t d_cells, int64_t d_seqs);
 
     const llama_model   & get_model()   const;
     const llama_cparams & get_cparams() const;
@@ -335,8 +333,7 @@ public:
 
     // reserve a graph with a dummy ubatch of the specified size
     ggml_cgraph * graph_reserve(
-        uint32_t n_tokens, uint32_t n_seqs, uint32_t n_outputs, const llama_memory_context_i * mctx, bool split_only = false, size_t * sizes = nullptr,
-        bool no_outputs = false);
+        uint32_t n_tokens, uint32_t n_seqs, uint32_t n_outputs, const llama_memory_context_i * mctx, bool split_only = false, size_t * sizes = nullptr);
 
     bool set_sampler(llama_seq_id seq_id, llama_sampler * sampler);
 
@@ -367,23 +364,156 @@ private:
     // create a new backend scheduler with the given parameters, unless the current one can be reused
     void sched_new(const sched_params & params);
 
-    // switch the workspace for a batch of n_tokens (small or large), and manage the GPU expert tier, false on failure
-    // n_seqs: the sequences of the batch, the small workspace takes up to LLAMA_DECODE_WORKSPACE tokens of each
-    bool sched_reserve_for_batch(uint32_t n_tokens, bool media, bool startup_probe, bool force_large = false, uint32_t n_seqs = 1, uint32_t n_tokens_grow = UINT32_MAX, uint32_t max_seq_tok = 0);
-    // the sequences of the graphs of the current workspace: with workspace switching a large batch is the prompts of the
-    // prompt hint (or sched_large_seqs when no hint is set, e.g. an MTP draft context)
-    uint32_t n_seqs_reserve() const {
-        if (sched_decode_workspace == 0) {
-            return cparams.n_seq_max;
-        }
-        return sched_workspace_small ? std::min(cparams.n_seq_max, sched_small_seqs) :
-            std::min<uint32_t>(cparams.n_seq_max, std::max<uint32_t>(1u, ubatch_seqs.empty() ? sched_large_seqs : (uint32_t) ubatch_seqs.size()));
-    }
+    //
+    // what a batch runs on (llama-context-workspace.cpp): the compute buffers (the workspace), the KV cells and the GPU expert
+    // tier share the device memory. with workspace switching (LLAMA_DECODE_WORKSPACE) a generation has a small workspace, whose
+    // tier takes what is left, and a prompt a large one. all that is specific to a model comes from its memory (llama_memory_i)
+    //
+
+    // a prompt pass (one ubatch): the sequences that run in it side by side, each with the same number of rows, and the cells
+    // of the others meanwhile. what llama_ubatch_query() answers for a pass, what llama_ubatch_prepare() reserves for it and
+    // what the decode maps come from the same functions
+    struct prompt_pass {
+        struct seq {
+            llama_seq_id id     = 0;
+            uint32_t     cells  = 0; // it holds before the pass
+            uint32_t     replay = 0; // the first of its rows: they compute cells it holds again, and add none
+            uint32_t     left   = 0; // its rows to the end of its prompt
+        };
+        std::vector<seq>      seqs;          // without a stream per sequence: one for all of them
+        std::vector<uint32_t> cells;         // [n_seq_max] of the sequences that are not in it
+        uint32_t              n_seqs    = 1; // of its graphs
+        uint32_t              n_longest = 0; // the rows of the longest prompt to its end
+        bool                  media  = false;
+        bool                  tail   = false; // the second part of the prompts (llama_graph_parts): it adds no cells
+    };
+
+    // whether each sequence has a stream of its own
+    bool has_streams() const;
+    prompt_pass pass_make(const llama_prompt_pass & in) const;
+    // the batch in balloc, which starts from the memory as it is
+    prompt_pass pass_of_batch(bool media) const;
+    // the rows of its prompts to their ends: each as many as the longest one
+    uint32_t pass_left(const prompt_pass & p) const;
+    // the cells that each sequence maps for n_rows rows of the pass, in ubatches of n_ubatch, returns the cells its graphs attend to
+    uint32_t pass_ends(const prompt_pass & p, uint64_t n_rows, uint64_t n_ubatch, std::vector<uint32_t> & caps) const;
+    // whether that many rows run in the small workspace: a decode step, or a batch that the MoE stream computes with the tier
+    // as it does a decode step (short_batch)
+    bool pass_small(const prompt_pass & p, uint32_t n_rows) const;
+    // whether the device memory takes a ubatch of n_rows rows, with the cells for a batch of n_batch rows
+    bool pass_fits(const prompt_pass & p, uint32_t n_rows, uint32_t n_batch);
+    // whether the graphs of such a ubatch fit in the budget when they attend to n_cells cells. n_cells_max: the pass or the ones
+    // after it get there
+    bool pass_graphs_fit(const prompt_pass & p, uint32_t n_rows, uint32_t n_cells, uint32_t n_cells_max, const std::vector<int64_t> & budget);
+    // the most rows that it takes: n_max, else a multiple of 256, else (below 256) one of the sequences. 0: none
+    uint32_t pass_rows(const prompt_pass & p, uint32_t n_max, uint32_t n_batch = 0);
+    std::map<std::pair<uint32_t, bool>, uint32_t> rows_near; // (sequences, tail): the last of its results below n_max
+    // the fewest rows that a ubatch of the pass must have (a picture, a rollback tail)
+    uint32_t pass_rows_min(const prompt_pass & p, uint32_t n_rows) const;
+
+    // the prompt workspace: it holds the graphs of n_rows rows of n_seqs sequences that attend to n_cells cells
+    struct prompt_ws {
+        uint32_t n_seqs      = 0;
+        uint32_t n_rows      = 0; // 0: there is none
+        uint32_t n_rows_min  = 0; // the batch needs a ubatch of at least so many
+        uint32_t n_rows_tail = 0; // of a chunk of the second part of the prompts
+        uint32_t n_rows_all  = 0; // of a ubatch that runs both parts at once
+        uint32_t n_cells     = 0; // 0: the full context
+        std::vector<uint32_t> caps; // the cells of each sequence then: their memory stays free
+        // for the log
+        uint32_t from = 0;
+        uint32_t end  = 0;
+    };
+    prompt_ws ws_next; // what the next reservation makes
+    prompt_ws ws_cur;  // in place
+    // before any prompt is known: at load, before the other allocations of the device memory (draft contexts, the projector)
+    prompt_ws ws_startup() const;
+    // for a batch of n_rows rows of the pass: n_ws rows, or as many as fit, and as many cells more as cost no rows, so that the
+    // next passes run in it too
+    prompt_ws pass_workspace(const prompt_pass & p, uint32_t n_rows, uint32_t n_ws);
+    // whether the one in place runs the batch in as few ubatches as a new one would
+    bool pass_covered(const prompt_pass & p, uint32_t n_rows);
+
+    // the graphs that a workspace holds
+    struct ws_graph {
+        llama_graph_part part;
+        uint32_t         n_rows;
+        uint32_t         n_outputs;
+        int64_t          hot_cpu_max; // the limit of the MoE stream's CPU path while it runs (llama_moe_stream::set_hot_cpu_max)
+    };
+    // the compute buffers that such a graph needs per backend, and the scratch memory of its matrix multiplications beside them.
+    // measured (nothing is allocated), as if there was no tier, and kept until the graphs change (graphs_changed)
+    struct ws_graph_bytes {
+        std::vector<size_t> bufs;
+        std::vector<size_t> scratch;
+    };
+    std::map<std::tuple<int, uint32_t, uint32_t, uint32_t, uint32_t, int64_t>, ws_graph_bytes> graph_sizes; // (part, sequences, cells, rows, outputs, limit)
+    const ws_graph_bytes & graph_bytes(const ws_graph & g, uint32_t n_seqs, uint32_t n_cells);
+    // the graphs of the prompt passes among them: they grow with the rows and the cells, so one measurement answers for many
+    // passes
+    struct pass_graph_bytes {
+        uint32_t n_rows;
+        uint32_t n_cells;
+        std::vector<const ws_graph_bytes *> graphs;
+    };
+    std::map<std::pair<uint32_t, bool>, std::vector<pass_graph_bytes>> pass_sizes; // (sequences, tail)
+    // as the graph is now, with the tier
+    ws_graph_bytes graph_measure(const ws_graph & g, uint32_t n_seqs, uint32_t n_cells);
+    ws_graph pass_graph(llama_graph_part part, uint32_t n_seqs, uint32_t n_rows) const;
+    // of a workspace that runs whole ubatches of up to n_rows rows, the largest first
+    std::vector<ws_graph> whole_graphs(uint32_t n_seqs, uint32_t n_rows, bool small) const;
+    // of a prompt workspace (small: of the one of a generation), the main one first
+    std::vector<ws_graph> ws_graphs(const prompt_ws & ws, bool small) const;
+    // the most rows of a chunk of the second part that fit when each sequence maps the cells of caps, and of a ubatch of both
+    // parts whose GPU buffers are no larger than those of the two alone
+    uint32_t ws_rows_tail(const prompt_ws & ws, const std::vector<uint32_t> & caps);
+    uint32_t ws_rows_all(const prompt_ws & ws);
+    // in the steps of a prompt workspace, 0: the full context
+    uint32_t ws_cells(uint64_t n_cells) const;
+    // the last tokens of a sequence that stay in one ubatch (rollback of a recurrent state), of n_seqs sequences
+    uint32_t rs_rows_min(uint32_t n_seqs) const;
+    void graph_scratch(ggml_cgraph * gf, std::vector<size_t> & scratch) const;
+    // the bytes per backend that the graphs take, with the growth of the scratch pools
+    void ws_need(const std::vector<ws_graph> & graphs, uint32_t n_seqs, uint32_t n_cells, std::vector<int64_t> & need);
+    // the settings of the context that its graphs depend on changed: the workspace is reserved again
+    void graphs_changed();
+    // the same if the change is one for the parts of the model
+    void graph_parts_change(const std::function<void()> & change);
+
+    // the device memory that the workspace may take while each sequence maps the cells of caps, per backend (INT64_MAX for the
+    // host). with_tier: the tier gives up its own
+    std::vector<int64_t> ws_budget(const std::vector<uint32_t> & caps, bool with_tier);
+    // what it starts from. everything that this context moves between the workspace, the cells and the tier stays in the sum:
+    // read once per decode and per plan of the server
+    struct device_memory {
+        std::vector<int64_t> avail; // free, in the workspace and in the cells
+        std::vector<int64_t> tier;
+        std::vector<size_t>  pool;  // what the scratch pools hold
+        std::vector<std::vector<size_t>> followers; // the workspaces of the kv_followers
+    };
+    std::unique_ptr<device_memory> dev_mem;
+    const device_memory & device_memory_get();
+    // the workspace that a kv follower needs with n_cells cells mapped
+    void follower_need(uint32_t n_cells, std::vector<int64_t> & need);
+
+    // gets a batch of n_rows rows of the pass all that it runs on, false on failure
+    enum ws_mode {
+        WS_AUTO,  // the workspace of its size
+        WS_LARGE, // the prompt workspace
+        WS_PROBE, // the one in place at startup
+    };
+    bool workspace_for(const prompt_pass & p, uint32_t n_rows, ws_mode mode, uint32_t n_ws = 0);
+    void workspace_large(const prompt_pass & p, uint32_t n_rows, uint32_t n_ws);
+    void sched_reserve_now();
+
+    // the sequences of the graphs of the current workspace
+    uint32_t n_seqs_reserve() const;
+    // the cells that the graphs of a generation (and of a context without ubatch_auto) are reserved for when each sequence maps
+    // those of caps, 0 = the full context: in the steps of the KV growth, so that they are reserved again once per step
+    uint32_t cells_reserve(const std::vector<uint32_t> & caps) const;
     // the small workspace holds the decode steps of this many sequences (not -np): set at the switch from a prompt,
     // grown when more sequences decode together (see small_seqs_grow)
     uint32_t sched_small_seqs = 1;
-    // fallback large-workspace sequence count when ubatch_seqs is empty (e.g. MTP)
-    uint32_t sched_large_seqs = 1;
     // grow the small workspace to n_seqs sequences, true if it needs a reservation (a kept GPU tier gives back what it
     // needs, a released one is rebuilt)
     bool small_seqs_grow(uint32_t n_seqs);
@@ -401,66 +531,36 @@ private:
     // grow the small workspace to n_rows tokens, true if it needs a reservation (the tier gives back what it needs)
     bool small_tokens_grow(uint32_t n_rows);
 
-    // ubatch_auto: the largest ubatch from n_min to ubatch_max whose compute buffers fit in the free device memory,
-    // for the graphs of mctx (see ubatch_cells); n_min if none fits
-    uint32_t ubatch_select(const llama_memory_context_i * mctx, uint32_t n_seqs, uint32_t n_min, uint32_t n_max);
-    // a planned prompt pass (llama_ubatch_query): the sequences of the prompt hint that it leaves out and the cells each
-    // of them holds then; the other sequences of the hint are in the pass
-    struct ubatch_pass_layout {
-        const llama_seq_id * seqs  = nullptr;
-        const uint32_t     * cells = nullptr;
-        int32_t              n     = 0;
-    };
-    // LLAMA_KV_GROW with a stream per sequence: the cells and recurrent states that a prompt pass of ns sequences
-    // attending to n_cells maps beyond those mapped now (negative: the cells kv_grow() gives back), per: the cells of
-    // each sequence of the pass. false (all 0) without per-sequence streams
-    bool kv_pass_growth(uint32_t n_cells, uint32_t ns, const ubatch_pass_layout * layout, int64_t & d_cells,
-            int64_t & d_seqs, uint64_t & per) const;
-    // what a budget starts from: the memory the compute buffers may take per backend with the KV as it is (INT64_MAX for
-    // the host), and the bytes of a KV cell and of the recurrent state of a sequence
-    struct ubatch_memory {
-        std::vector<int64_t> free;
-        std::map<ggml_backend_buffer_type_t, size_t> cell_bytes;
-        std::map<ggml_backend_buffer_type_t, size_t> seq_bytes;
-        uint64_t kv_mapped = 0; // the KV cells and recurrent states mapped then
-    };
-    uint64_t kv_mapped() const;
-    uint64_t kv_step_cells(uint32_t n) const {
-        return kv_grow_step > 0 ? std::min<uint64_t>(cparams.n_ctx_seq, GGML_PAD((uint64_t) n + kv_grow_ahead, (uint64_t) kv_grow_step)) : 0;
-    }
-    ubatch_memory ubatch_memory_read(bool include_moe_hot);
-    // ubatch_auto: the memory the compute buffers may take per backend (INT64_MAX for the host), for graphs attending
-    // to n_cells: a sparse KV cache maps these cells as the prompt reaches them, their memory stays free. layout: of a
-    // planned pass (null: the sequences of the prompt hint are the batch, the others hold what they hold now). mem: what
-    // was read before (null: read now)
-    std::vector<int64_t> ubatch_budget(uint32_t n_cells, uint32_t n_seqs_override = 0, bool include_moe_hot = false,
-            const ubatch_pass_layout * layout = nullptr, const ubatch_memory * mem = nullptr);
-    // ubatch_auto: the largest cell count from `from` up to `end` (0 = the full context) for which the graphs of
-    // n_ubatch tokens still fit, so that one reservation covers the next batches of the prompt
-    uint32_t ubatch_extend(uint32_t n_seqs, uint32_t n_ubatch, uint32_t from, uint32_t end);
-    // the compute buffer sizes the queries measured, by (sequences, cells, ubatch): a pass layout changes the budget only
-    using ubatch_sizes_map = std::map<std::tuple<uint32_t, uint32_t, uint32_t>, std::vector<size_t>>;
-    // ubatch_auto: the largest ubatch up to n_max (multiples of 256) whose graphs attending to n_cells fit, 0 if none.
-    // sizes_cache: measured sizes to reuse (and add to); rows_fit: whether n_rows fit (the ubatch of a reservation for
-    // the rows the prompts have left, ubatch_select), one more measurement when they are between two multiples of 256
-    uint32_t ubatch_fit(uint32_t n_seqs, uint32_t n_cells, uint32_t n_max, int & n_tries, uint32_t n_seqs_budget = 0, bool include_moe_hot = false,
-            const ubatch_pass_layout * layout = nullptr, ubatch_sizes_map * sizes_cache = nullptr, uint32_t n_rows = 0,
-            bool * rows_fit = nullptr, const ubatch_memory * mem = nullptr, uint32_t n_cells_kv = 0);
-    // ubatch_auto: compute buffer sizes per backend of the prompt graph of n_ubatch tokens, without allocating them
-    void ubatch_sizes(const llama_memory_context_i * mctx, uint32_t n_seqs, uint32_t n_ubatch, std::vector<size_t> & sizes);
-    void ubatch_add_cuda_scratch(ggml_cgraph * gf, std::vector<size_t> & out_sizes) const;
-    // a kv follower: the compute buffers per backend of its graphs attending to n_cells mapped cells (a size-only
-    // measurement, cached per cell count): the lead counts their growth over what the follower holds in its budget
-    const std::vector<size_t> & follower_workspace(uint32_t n_cells);
-    std::map<uint64_t, std::vector<size_t>> follower_ws_cache;
-    // a prompt keeps the GPU tier: the tier gives back what the compute buffers of the selected ubatch (need, per
-    // backend) take beyond the budget without it, with the KV cells of n_cells (the cells mapped later take memory of
-    // the tier then, moe_hot_room); released if it cannot
-    void moe_hot_fit(const std::vector<size_t> & need, uint32_t n_cells);
+    // LLAMA_KV_GROW: each sequence has memory for its own cells only. a prompt maps the cells of each pass, a generation maps
+    // them in steps. the caches of this context, with those of the followers
+    llama_memory_caps kv_split(const std::vector<uint32_t> & seq_caps) const;
+    // the cells mapped now
+    std::vector<uint32_t> kv_caps() const;
+    // the cells in use of all sequences, for the monitor
+    uint32_t cells_used() const;
+    // the device memory that seq_caps take beyond what is mapped
+    std::map<ggml_backend_buffer_type_t, int64_t> kv_growth(const std::vector<uint32_t> & seq_caps) const;
+    bool kv_set_caps(const std::vector<uint32_t> & seq_caps);
+    // the same, and the tier gives back what they need
+    bool kv_map(const std::vector<uint32_t> & seq_caps);
+    // map want, or at least need: now, else with the next reservation, which frees the workspace and the tier for them
+    void kv_request(const std::vector<uint32_t> & want, const std::vector<uint32_t> & need);
+    std::vector<uint32_t> kv_want;
+    std::vector<uint32_t> kv_need;
+    // runs an operation on the memory that maps cells itself (llama_memory_map), with room for them
+    void kv_op(const char * what, const std::function<void()> & op);
+    void kv_room(const llama_memory_caps & caps);
+    void kv_log(uint32_t cap_before, const llama_memory_bytes & before, int64_t t_start_us, const char * what) const;
+
+    // the kept tier gives back what these graphs take beyond the memory that is free when each sequence maps the cells of caps.
+    // released if it cannot
+    void moe_hot_fit(const std::vector<ws_graph> & graphs, uint32_t n_seqs, uint32_t n_cells, const std::vector<uint32_t> & caps);
+    // releases it, false if there is none that is kept
+    bool moe_hot_give_up(const char * why);
     // the shrunk GPU tier takes back the free memory of its devices (above its headroom)
     void moe_hot_regrow();
-    // the tier gives back the memory the cells about to be mapped need (kv, per buffer type) above the free memory
-    void moe_hot_room(const std::map<ggml_backend_buffer_type_t, int64_t> & kv);
+    // the tier gives back what these bytes need above the free memory. headroom: and leaves its own free
+    void moe_hot_room(const std::map<ggml_backend_buffer_type_t, int64_t> & bytes, bool headroom);
     void moe_hot_free(const char * why);
     // the context whose shrinkable GPU tier the memory of this one may take: its own, or the one of the target that
     // it follows (kv_lead, the MTP draft); nullptr if none
@@ -489,8 +589,7 @@ private:
     size_t state_read_data (llama_io_read_i  & io);
 
     size_t state_seq_write_data(llama_io_write_i & io, llama_seq_id seq_id, llama_state_seq_flags flags);
-    // n_state: the bytes of the state if known (a shrinkable GPU tier gives back the memory of its cells)
-    size_t state_seq_read_data (llama_io_read_i  & io, llama_seq_id seq_id, llama_state_seq_flags flags, size_t n_state = 0);
+    size_t state_seq_read_data (llama_io_read_i  & io, llama_seq_id seq_id, llama_state_seq_flags flags);
 
     //
     // members
@@ -539,7 +638,7 @@ private:
     bool moe_hot_attempted = false; // in this phase: not rebuilt after a failure
     bool moe_hot_drop      = false; // released with the next workspace
     bool moe_hot_graph     = false; // the graphs compute with the tier (else a prompt keeps it, LLAMA_MOE_HOT_PREFILL)
-    bool ubatch_hot_free   = false; // the ubatch of this reservation is selected as if the kept tier were released
+    bool moe_hot_measure   = false; // the graph is measured as if there was no tier (graph_bytes)
     uint32_t moe_hot_n_small = 0;   // small batches in a row, up to 2
 
     // decode output (2-dimensional array: [n_outputs][n_vocab])
@@ -623,69 +722,21 @@ private:
     bool     sched_workspace_small    = false;
     bool     sched_workspace_recreate = false; // free the scheduler before the next reservation
 
-    // ubatch_auto: each reservation of the prompt workspace takes the largest ubatch up to ubatch_max that fits in the
-    // free device memory, with the graphs attending to the cells the prompt needs (ubatch_need) instead of the full
-    // context
+    // ubatch_auto: the prompt workspace is reserved for a pass (prompt_ws), with up to ubatch_max rows
     bool     ubatch_auto       = false;
     uint32_t ubatch_max        = 0;     // n_ubatch of the params
     size_t   ubatch_margin     = 0;     // device memory left free
     uint32_t ubatch_min_embd   = 0;     // llama_set_n_ubatch_min_embd
-    uint32_t ubatch_hint       = 0;     // llama_set_prompt_hint
-    std::vector<llama_seq_id> ubatch_seqs; // and the sequences of the prompts (they prefill together)
-    std::vector<uint32_t> ubatch_seq_ends; // and where each of their prompts ends (empty: unknown)
-    uint32_t ubatch_res_seqs   = 0;     // the sequences the prompt workspace is reserved for
-    uint32_t ubatch_need       = 0;     // cells the next prompt reservation plans for, 0 = the full context
-    uint32_t ubatch_need_kv    = 0;     // GLM-5.4: real end of this pass for KV budgeting (0 = use ubatch_need)
-    uint32_t ubatch_need_end   = 0;     // cells at the end of the prompt: how far that reservation may cover
-    uint32_t ubatch_need_min   = 0;     // smallest ubatch of the next prompt reservation
-    uint64_t ubatch_need_used  = 0;     // cells in use when it is planned
-    uint64_t ubatch_need_tok   = 0;     // the cells at the end of the prompt, not padded
-    uint64_t ubatch_need_left  = 0;     // rows left of the prompt when it is planned, 0 = unknown
-    bool     ubatch_need_plan  = false; // the first reservation of a prompt: staged or for its end
-    bool     ubatch_probe      = false; // reserving for ubatch_prepare(): the caller cuts its batch at the ubatch
-    uint32_t ubatch_pass_rows  = 0;     // and the rows of its planned pass, which the reservation keeps if they fit
-    uint32_t ubatch_res_cells  = 0;     // cells the current prompt reservation plans for, 0 = the full context
-    uint32_t ubatch_res_kv     = 0;     // GLM-5.4: KV end this prompt reservation was charged for (0 = use ubatch_res_cells)
-    uint64_t ubatch_res_used   = 0;     // cells in use when it was planned: fewer is a new prompt, planned again
-    bool     ubatch_res_valid  = false; // the prompt workspace is reserved with these
-    bool     ubatch_res_short  = false; // its ubatch is the tokens that were left, a longer batch reserves again
-    bool     ubatch_startup    = false; // the provisional reservation at load
     std::map<ggml_backend_dev_t, size_t> ubatch_dev_reserve; // llama_set_device_reserve
-    uint32_t ubatch_cache_epoch = 0;
-    // (sequences, cells, ubatch cap, media, cells and recurrent states the pass maps, rows asked): (encoder, encoder for
-    // the rows left, decoder) ubatch
-    std::map<std::tuple<uint32_t, uint32_t, uint32_t, bool, int64_t, int64_t, uint32_t>, std::tuple<uint32_t, uint32_t, uint32_t>> ubatch_query_cache;
-    ubatch_sizes_map ubatch_query_sizes;
-    ubatch_sizes_map ubatch_query_dec_sizes; // of the CED decoder
-    size_t           ubatch_query_pool = 0;  // what the CUDA scratch pools held when these sizes were measured
-    // a solve of the server's planner asks thousands of times in a row: the memory is read once for all of them, again
-    // after a decode or device_room() and when the KV maps other cells
-    std::unique_ptr<ubatch_memory> ubatch_query_mem;
-    // the memory or the workspace changed: the queries measure again
-    void ubatch_query_cache_clear() {
-        ubatch_query_cache.clear();
-        ubatch_query_sizes.clear();
-        ubatch_query_dec_sizes.clear();
-        ubatch_query_mem.reset();
-    }
-    // the KV cells mapped or the reserves changed: the budgets and so the ubatches change, not the graph sizes measured
-    // (by sequences, cells and ubatch)
-    void ubatch_query_budget_changed() {
-        ubatch_query_cache.clear();
-        ubatch_query_mem.reset();
-    }
+    // of a chunk of the second part of the prompts, and of a ubatch of the whole graph, in the workspace in place
+    uint32_t n_ubatch_tail     = 0;
+    uint32_t n_ubatch_all      = 0;
 
-    // LLAMA_KV_GROW: the sparse KV cache maps the cells in use and those of the batch (with kv_grow_ahead more) in
-    // steps of kv_grow_step cells, a new prompt gives back the others. 0 = off
+    // LLAMA_KV_GROW: the step of a generation in cells (0 = off), and how many more than those of its batch it maps
     uint32_t kv_grow_step    = 0;
     uint32_t kv_grow_ahead   = 64;
-    // the mapped cells the current reservation planned for (outside the prompt workspace of ubatch_auto), 0 = all
+    // the cells the graphs in place were reserved for (cells_reserve), 0 = all
     uint32_t sched_res_cap   = 0;
-    uint32_t kv_cap_pending  = 0; // mapped once the workspace (and the GPU tier) made room
-    uint32_t kv_used_last    = 0; // cells in use at the previous batch: fewer starts a new prompt
-    std::vector<uint32_t> kv_cap_pending_seqs;
-    std::vector<uint32_t> kv_used_last_seqs;
-    const std::vector<uint32_t> * kv_seq_tok = nullptr;
 
     mutable std::vector<uint32_t> mon_kv_seq_used;
     mutable std::vector<uint32_t> mon_kv_seq_cap;
@@ -694,13 +745,6 @@ private:
     // memory of both
     llama_context * kv_lead = nullptr;
     std::vector<llama_context *> kv_followers;
-
-    void kv_grow(uint32_t n_tokens, bool small);
-    bool kv_set_cap(uint32_t n_cells);
-    bool kv_set_caps(const std::vector<uint32_t> & seq_caps);
-    // the device memory of the KV cells [from, to) of this context (and its followers), per buffer type
-    std::map<ggml_backend_buffer_type_t, int64_t> kv_bytes(uint64_t from, uint64_t to, bool followers = true) const;
-    void kv_log_cap(uint32_t from, uint32_t to, int64_t t_start_us, bool followers, const char * what) const;
 
     // ubatch_auto with workspace switching: the ubatches and reservations of a prompt, logged at its end
     struct prefill_log {
@@ -714,43 +758,21 @@ private:
     } prefill;
     void prefill_end();
 
-    // cells up to the last position of each sequence, at least the cells in use
-    // prompt: the longest sequence of the prompt hint (with several sequences, a stream each), the cells a prompt
-    // reservation plans for
-    uint64_t cells_used(bool prompt = false) const;
-    uint64_t rows_left(uint64_t used) const;
     // main, mtp or draft
     const char * log_name() const;
 
 public:
-    void set_prompt_hint(const llama_seq_id * seqs, const uint32_t * ends, int32_t n_seqs, uint32_t n_tokens) {
-        ubatch_seqs.assign(seqs, seqs + std::max(0, n_seqs));
-        ubatch_seq_ends.clear();
-        if (ends) {
-            ubatch_seq_ends.assign(ends, ends + std::max(0, n_seqs));
-        }
-        ubatch_hint = n_tokens;
-    }
     void set_device_reserve(ggml_backend_dev_t dev, size_t size) {
-        if (ubatch_dev_reserve[dev] != size) {
-            ubatch_dev_reserve[dev] = size;
-            ubatch_cache_epoch++;
-            ubatch_query_budget_changed();
-        }
+        ubatch_dev_reserve[dev] = size;
+        dev_mem.reset();
     }
-    void set_n_ubatch_min_embd(uint32_t n) {
-        if (ubatch_min_embd != n) {
-            ubatch_min_embd = n;
-            ubatch_cache_epoch++;
-        }
-    }
+    void set_n_ubatch_min_embd(uint32_t n) { ubatch_min_embd = n; }
     uint32_t n_ubatch_max() const { return ubatch_auto ? ubatch_max : cparams.n_ubatch; }
-    uint32_t ubatch_prepare(uint32_t n_tokens, bool media, bool pass);
+    uint32_t ubatch_query(const llama_prompt_pass & pass, uint32_t n_rows_max, uint32_t n_rows_batch);
+    void     ubatch_query_start() { dev_mem.reset(); }
+    uint32_t ubatch_prepare(const llama_prompt_pass & pass, uint32_t n_rows, uint32_t n_rows_ws);
     uint32_t ubatch_reserved(uint32_t * n_seqs) const;
     int32_t  ubatch_measure(uint32_t n_cells, uint32_t n_ubatch, ggml_backend_dev_t * devs, size_t * sizes, int32_t n_max);
-    int32_t  ubatch_query(uint32_t n_seqs, uint32_t n_cells_end, bool media, const llama_seq_id * other_seqs,
-            const uint32_t * other_cells, int32_t n_other, uint32_t n_rows, uint32_t * enc_ub_out, uint32_t * enc_left_out,
-            uint32_t * dec_ub_out);
     void     release_workspace_for_kv();
 
 private:
@@ -863,11 +885,8 @@ private:
     };
 
     std::vector<ced_li_state> ced_li_status;
-    uint32_t ced_dec_n_ubatch  = 0;
-    uint32_t ced_full_n_ubatch = 0;
 
     llama_kv_cache_dsv4 * get_kv_dsv4() const;
-    bool ced_use_split_reserve() const;
     void ced_update_tail_cap_for_li();
     int ced_flush_decoder(const std::vector<ced_flush_req> & reqs, bool from_decode, uint8_t trigger = LLAMA_MONITOR_TRIG_OUTPUT);
     int ced_flush_decoder_run(const std::vector<ced_flush_req> & reqs, bool from_decode);

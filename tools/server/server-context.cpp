@@ -38,6 +38,7 @@
 #include <exception>
 #include <list>
 #include <memory>
+#include <numeric>
 #include <filesystem>
 #include <random>
 #include <utility>
@@ -1806,47 +1807,11 @@ private:
         }
     }
 
-    // ubatch_auto: before the batches of the prompts, the cells they end at, and update_mmproj_reserve
-    void update_ubatch_hints() {
-        // the slots with a prompt (they run together, the longest one bounds the cells), else all of them. a prompt
-        // that is all in the batch (DONE_PROMPT) still runs with the others
-        uint32_t n_hint = 0;
-        uint32_t n_hint_prompt = 0;
-        std::vector<llama_seq_id> seqs_prompt;
-        std::vector<uint32_t>     ends_prompt;
-        for (const auto & slot : slots) {
-            if (slot.is_processing() && slot.task) {
-                const uint32_t n = (uint32_t) std::max<size_t>(slot.task->n_tokens(), slot.prompt.n_tokens());
-                n_hint += n;
-                if (!use_mixed_batch() && (slot.state == SLOT_STATE_STARTED || slot.state == SLOT_STATE_PROCESSING_PROMPT ||
-                            slot.state == SLOT_STATE_DONE_PROMPT)) {
-                    seqs_prompt.push_back(slot.id);
-                    ends_prompt.push_back(n);
-                    n_hint_prompt = std::max(n_hint_prompt, n);
-                }
-            }
-        }
-        llama_set_prompt_hint(ctx_tgt, seqs_prompt.data(), ends_prompt.data(), (int32_t) seqs_prompt.size(),
-                seqs_prompt.empty() ? n_hint : n_hint_prompt);
-
-        update_mmproj_reserve();
-    }
-
-    void update_ubatch_hints_for(const std::vector<server_slot *> & active_slots) {
-        uint32_t n_hint_prompt = 0;
-        std::vector<llama_seq_id> seqs_prompt;
-        std::vector<uint32_t>     ends_prompt;
-        for (const auto * slot : active_slots) {
-            if (slot && slot->is_processing() && slot->task) {
-                const uint32_t n = (uint32_t) std::max<size_t>(slot->task->n_tokens(), slot->prompt.n_tokens());
-                seqs_prompt.push_back(slot->id);
-                ends_prompt.push_back(n);
-                n_hint_prompt = std::max(n_hint_prompt, n);
-            }
-        }
-        llama_set_prompt_hint(ctx_tgt, seqs_prompt.data(), ends_prompt.data(), (int32_t) seqs_prompt.size(), n_hint_prompt);
-
-        update_mmproj_reserve();
+    // the prompt of a slot, as llama counts it (llama_ubatch_prepare)
+    static llama_prompt_pass_seq prompt_pass_seq(const server_slot & slot) {
+        const int32_t n_replay = slot.n_swa_replay_rem();
+        const int32_t n_new    = std::max(0, slot.task->n_tokens() - slot.prompt.n_tokens());
+        return { slot.id, (uint32_t) slot.prompt.n_tokens(), (uint32_t) n_replay, (uint32_t) (n_replay + n_new) };
     }
 
     // the time the latest prompt took a slot, and how long a new group of prompts waits after it for more
@@ -1876,7 +1841,8 @@ private:
         int64_t used_mib   = 0;     // the one the pass computes with (0 in the prompt workspace)
         int64_t res_us0    = 0;     // llama_reserve_us at the start: a reservation inside the decode is not the pass
         bool    media      = false; // a sample only with mixed media (mtmd_mixed_causal)
-        bool    ced_end    = false; // not a sample: it runs the decoder
+        bool    ced_end    = false; // not a sample: it runs the second part of the model too
+        bool    one_ubatch = true;  // else not a sample either
         // for the monitor: the plan's step, the limits before the pass, its reservation
         server_prefill_pass_kind plan_kind = SERVER_PREFILL_PASS_STREAM;
         int64_t plan_rows  = 0;
@@ -2074,8 +2040,8 @@ private:
             return n_batch;
         }
         int64_t n_pending = batch.size(); // the sampled and drafted tokens of the generating slots
-        bool media     = false;
-        bool prompting = false;
+        bool media = false;
+        std::vector<llama_prompt_pass_seq> seqs;
         for (const auto & slot : slots) {
             // a new prompt selects its ubatch once its cached prefix is known and its media are encoded
             if (slot.state == SLOT_STATE_STARTED && !starting) {
@@ -2085,15 +2051,17 @@ private:
                 n_pending += std::max<int64_t>(0, (int64_t) slot.task->n_tokens() - (int64_t) slot.prompt.n_tokens());
                 media     = media || (slot.has_swa_replay() ? slot.task->tokens.has_mtmd // the replay re-reads earlier tokens
                                                                 : tokens_have_media(slot.task->tokens, (size_t) slot.prompt.n_tokens(), slot.task->tokens.size()));
-                prompting = true;
+                seqs.push_back(prompt_pass_seq(slot));
             }
         }
         // decode only: the context picks the decode workspace per sequence, a prompt plan here would switch every step
-        if (!prompting) {
+        if (seqs.empty()) {
             return n_batch;
         }
-        const uint32_t n_ubatch = n_pending > 0 ? llama_ubatch_prepare(ctx_tgt, (uint32_t) std::min<int64_t>(n_pending, n_batch), media, /*pass=*/false) : 0;
-        if (n_ubatch == 0 || (int32_t) n_ubatch >= n_batch) {
+        const llama_prompt_pass pass = { seqs.data(), (int32_t) seqs.size(), media, /*tail=*/false };
+        const uint32_t n_rows   = (uint32_t) std::min<int64_t>(n_pending, n_batch);
+        const uint32_t n_ubatch = n_rows > 0 ? llama_ubatch_prepare(ctx_tgt, &pass, n_rows, 0) : 0;
+        if (n_ubatch == 0 || n_ubatch >= n_rows) {
             return n_batch;
         }
         return (n_batch / (int32_t) n_ubatch) * (int32_t) n_ubatch;
@@ -4711,6 +4679,15 @@ private:
         }
     }
 
+    // how the model runs its prompts, for the planner. it plans any model from this and from what the slots are like
+    server_prefill_model prefill_model() const {
+        server_prefill_model m;
+        m.pads      = llama_memory_pads_prompts(llama_get_memory(ctx_tgt));
+        m.two_parts = llama_dsv4_swa_rollback_window(ctx_tgt) > 0;
+        m.tail_rows = m.two_parts ? (int32_t) llama_dsv4_ced_tail_cap(ctx_tgt) : 0;
+        return m;
+    }
+
     // the passes of the prompts are planned (add_planned_prefill_step). a prompt needs cells of its own for it (a stream per
     // sequence, or the only slot) and checkpoints that the plan knows: DS4.1 CED, recurrent, or written after the pass
     bool planned_prefill() const {
@@ -6304,7 +6281,7 @@ private:
             const int64_t us    = ggml_time_us() - p.t_start_us;
             const int64_t res_us = reserve_us_all() - p.res_us0;
             const bool    cold   = prefill_ram_cold;
-            const bool    sample = !p.ced_end && (!p.media || mtmd_mixed_causal) && !cold;
+            const bool    sample = !p.ced_end && p.one_ubatch && (!p.media || mtmd_mixed_causal) && !cold;
             if (p.gap_us >= 0 && !cold) {
                 // what the pass took beyond its decode: the gap before it and the reservations inside it (any pass, a
                 // CED end or media one too: the plan adds G to each)
@@ -6940,7 +6917,6 @@ private:
         if (prompting_in.empty() || !planned_prefill()) {
             return false;
         }
-        const bool is_dsv4_ced = llama_dsv4_swa_rollback_window(ctx_tgt) > 0;
         for (const auto * s : prompting_in) {
             if (!s->task || s->state != SLOT_STATE_PROCESSING_PROMPT ||
                     s->task->type != SERVER_TASK_TYPE_COMPLETION ||
@@ -6951,11 +6927,20 @@ private:
             }
         }
 
+        const server_prefill_model model = prefill_model();
         const int32_t n_batch_max = llama_n_batch(ctx_tgt);
-        const int32_t n_ubatch_fixed = llama_n_ubatch(ctx_tgt);
         const int32_t sys_min = sys_ckpt_after();
         const bool rs_ckpt = params_base.n_ctx_checkpoints > 0 && rs_free_checkpoints();
 
+        bool flushed   = false; // the idle slots gave their memory back
+        bool replanned = false; // for less memory than the plan before it counted on
+        // the memory does not take more cells of a prompt: it ends with an error and gives its cells back, the others go on
+        const auto give_up = [&](server_slot & slot) {
+            SLT_ERR(slot, "the device memory does not take more cells of this prompt (%d of %d tokens done)\n", slot.prompt.n_tokens(), slot.task->n_tokens());
+            send_error(slot, "The prompt does not fit in the device memory beside the other conversations.", ERROR_TYPE_SERVER);
+            slot.release();
+            flush_idle_slots();
+        };
         for (int iter = 0; iter < 16; ++iter) {
             std::vector<server_slot *> active;
             for (auto * s : prompting_in) {
@@ -6970,12 +6955,12 @@ private:
 
             server_prefill_plan_input pin;
             pin.n_batch_max  = n_batch_max;
+            pin.model        = model;
             if (params_base.ubatch_auto) {
                 uint32_t res_seqs = 0;
                 pin.res_ubatch = (int32_t) llama_ubatch_reserved(ctx_tgt, &res_seqs);
                 pin.res_seqs   = (int32_t) res_seqs;
             }
-            pin.ced_tail_cap = is_dsv4_ced ? (int32_t) llama_dsv4_ced_tail_cap(ctx_tgt) : 0;
             const int K = (int) active.size();
             pin.slots.reserve(K);
 
@@ -6983,11 +6968,15 @@ private:
                 server_slot & slot = *active[i];
                 const auto & input_tokens = slot.task->tokens;
                 const int32_t cached = slot.prompt.n_tokens();
+                if (!slot.has_swa_replay()) {
+                    // what the slot held beyond them: the plan counts the cells that are in use
+                    slot.mem.seq_rm(slot.id, slot.prompt.tokens.pos_next(), -1);
+                }
                 const int32_t rp_beg = slot.swa_replay_idx;
                 const int32_t rp_end = slot.swa_replay_end;
                 const int32_t rp_len = slot.n_swa_replay_rem();
                 const int32_t first_user_pos = slot.task->params.message_spans.first_user_message_pos();
-                const bool ckpt_on = is_dsv4_ced ? (params_base.n_ctx_checkpoints > 0) : (rs_ckpt && slot.task->params.cache_prompt);
+                const bool ckpt_on = model.two_parts ? params_base.n_ctx_checkpoints > 0 : rs_ckpt && slot.task->params.cache_prompt;
                 // the checkpoint of the system prompt is made as the prompt passes it: past it (the oldest checkpoint
                 // is dropped first at --ctx-checkpoints) it cannot be made again, a step for it would make one where the
                 // prompt is, again before every pass
@@ -7001,15 +6990,15 @@ private:
                 d.slot_id        = slot.id;
                 d.cached_tokens   = cached;
                 d.swa_replay_len  = rp_len;
-                d.deferred_tokens = is_dsv4_ced ? (int32_t) llama_dsv4_ced_deferred_tokens(ctx_tgt, slot.id) : 0;
+                d.deferred_tokens = model.two_parts ? (int32_t) llama_dsv4_ced_deferred_tokens(ctx_tgt, slot.id) : 0;
                 d.total_tokens    = slot.task->n_tokens();
-                d.first_user_pos  = first_user_pos > sys_min ? first_user_pos : -1;
+                d.first_user_pos  = ckpt_on && first_user_pos > sys_min ? first_user_pos : -1;
                 d.has_sys_ckpt    = has_sys_ckpt;
-                // once the system prompt has its checkpoint, DS4.1 CED cuts before the last token of the prompt:
-                // its decoder is flushed and checkpointed there, the last token runs as a decode step, and a regenerate
+                // once the system prompt has its checkpoint, a model in two parts cuts before the last token of the prompt:
+                // its second part runs and is checkpointed there, the last token runs as a decode step, and a regenerate
                 // resumes there (the reply is too long to roll back)
                 const int32_t n_total = slot.task->n_tokens();
-                if (is_dsv4_ced && params_base.n_ctx_checkpoints > 0 && (has_sys_ckpt || first_user_pos <= sys_min || n_total <= first_user_pos) &&
+                if (model.two_parts && ckpt_on && (has_sys_ckpt || first_user_pos <= sys_min || n_total <= first_user_pos) &&
                         n_total - 1 > 16 && cached < n_total) {
                     d.first_user_pos = n_total - 1;
                     d.has_sys_ckpt   = std::any_of(slot.prompt.checkpoints.begin(), slot.prompt.checkpoints.end(),
@@ -7018,7 +7007,7 @@ private:
                 // a recurrent model cuts 4 tokens before the end, as with one slot: a regenerate resumes there (the 4
                 // tokens run as a decode step), and the prompt splits as it does with -np 1
                 const int32_t n_tail = ckpt_tail(input_tokens);
-                if (!is_dsv4_ced && ckpt_on && (has_sys_ckpt || first_user_pos <= sys_min || n_total <= first_user_pos) &&
+                if (!model.two_parts && ckpt_on && (has_sys_ckpt || first_user_pos <= sys_min || n_total <= first_user_pos) &&
                         n_tail > 16 && cached < n_tail) {
                     d.first_user_pos = n_tail;
                     d.has_sys_ckpt   = std::any_of(slot.prompt.checkpoints.begin(), slot.prompt.checkpoints.end(),
@@ -7026,8 +7015,6 @@ private:
                 }
                 d.can_split       = slot.can_split();
                 d.has_media       = input_tokens.has_mtmd;
-                d.dsv4_ced        = is_dsv4_ced;
-                d.free_ckpt       = !is_dsv4_ced && ckpt_on;
 
                 // Collect media spans in work coordinates [0 .. rp_len + (total - cached)).
                 if (input_tokens.has_mtmd) {
@@ -7083,7 +7070,7 @@ private:
                 }
             }
 
-            update_ubatch_hints_for(active);
+            update_mmproj_reserve();
 
             // the limits llama reports now: the kind of a pass and its price (server_prefill_pass_kind_of)
             const int32_t tier_rows = (int32_t) llama_short_batch_max(ctx_tgt);
@@ -7091,43 +7078,25 @@ private:
             const int64_t tier_mib  = moe_hot_mib();
             pin.costs = prefill_timing.costs(tier_rows, cpu_rows, tier_mib);
 
-            // the prompt hint holds the sequences of all slots of the plan: the layout of a pass names those it leaves out
-            std::vector<llama_seq_id> other_seqs;
-            std::vector<uint32_t>     other_cells;
-            const auto query_cap = [&](int32_t n_seqs, int32_t n_cells_end, bool media, const std::vector<int32_t> & layout,
-                    int32_t n_rows) -> server_prefill_cap {
-                if (params_base.ubatch_auto) {
-                    other_seqs.clear();
-                    other_cells.clear();
-                    for (size_t i = 0; i < layout.size() && i < active.size(); ++i) {
-                        if (layout[i] >= 0) {
-                            other_seqs.push_back(active[i]->id);
-                            other_cells.push_back((uint32_t) layout[i]);
-                        }
-                    }
-                    uint32_t enc_u = 0;
-                    uint32_t enc_l = 0;
-                    uint32_t dec_u = 0;
-                    if (llama_ubatch_query(ctx_tgt, (uint32_t) std::max<int32_t>(1, n_seqs), (uint32_t) std::max<int32_t>(0, n_cells_end), media,
-                                other_seqs.data(), other_cells.data(), (int32_t) other_seqs.size(), (uint32_t) std::max<int32_t>(0, n_rows),
-                                &enc_u, &enc_l, &dec_u) == 0) {
-                        return { (int32_t) enc_u, (int32_t) dec_u, (int32_t) enc_l };
-                    }
-                }
-                const int32_t ks = std::max<int32_t>(1, n_seqs);
-                const int32_t u = std::max<int32_t>(ks, (n_ubatch_fixed / ks) * ks);
-                return { u, u };
-            };
-            // (the queries the planner makes and their time: the sizings of passes it has not seen yet)
+            // what fits, with the memory that is free now (the questions of the planner and their time: a pass of a size that
+            // was not measured yet measures its graphs)
             int64_t n_query = 0;
             int64_t t_query = 0;
-            const auto oracle = [&](int32_t n_seqs, int32_t n_cells_end, bool media, const std::vector<int32_t> & layout, int32_t n_rows) {
+            std::vector<llama_prompt_pass_seq> seqs;
+            const auto oracle = [&](const server_prefill_pass & p) {
                 const int64_t t0 = ggml_time_us();
-                const server_prefill_cap cap = query_cap(n_seqs, n_cells_end, media, layout, n_rows);
+                seqs.clear();
+                for (int i = 0; i < K; ++i) {
+                    const auto & q = p.slots[i];
+                    seqs.push_back({ active[i]->id, (uint32_t) q.n_cells, (uint32_t) q.n_replay, (uint32_t) q.n_left });
+                }
+                const llama_prompt_pass pass = { seqs.data(), K, p.media, p.tail };
+                const int32_t rows = (int32_t) llama_ubatch_query(ctx_tgt, &pass, (uint32_t) p.rows_max, (uint32_t) p.rows_batch);
                 n_query++;
                 t_query += ggml_time_us() - t0;
-                return cap;
+                return rows;
             };
+            llama_ubatch_query_start(ctx_tgt);
 
             const bool monitor_runs = params_base.monitor_port > 0;
             pin.with_greedy = monitor_runs && !prefill_run_open;
@@ -7189,6 +7158,18 @@ private:
             }
 
             const auto & step = plan.steps[0];
+
+            if (!step.fits) {
+                // the next tokens of this prompt do not fit, not even when it runs alone. first the idle slots give their cells back
+                // (a prompt that was cancelled)
+                if (!flushed) {
+                    flushed = true;
+                    flush_idle_slots();
+                } else {
+                    give_up(*active[step.slot_idxs[0]]);
+                }
+                continue;
+            }
 
             // the media are encoded before the first pass that takes the memory of the GPU tier anyway: the steps before
             // it (passes in the decode workspace, decoder flushes, copies) still have the whole tier. solved again with
@@ -7255,21 +7236,21 @@ private:
                 continue;
             }
 
-            if (step.type == SERVER_PREFILL_STEP_CED_FLUSH_CKPT) {
+            if (step.type == SERVER_PREFILL_STEP_CKPT) {
                 std::vector<server_slot *> flush_slots;
                 std::vector<llama_seq_id>  flush_seqs;
                 for (int32_t idx : step.slot_idxs) {
                     flush_slots.push_back(active[idx]);
                     flush_seqs.push_back(active[idx]->id);
                 }
-                if (is_dsv4_ced) {
+                if (model.two_parts) {
                     if (flush_slots.size() > 1) {
                         compact_streams(ctx_tgt, flush_slots);
                         if (ctx_dft) {
                             compact_streams(ctx_dft, flush_slots);
                         }
                     }
-                    update_ubatch_hints_for(flush_slots);
+                    update_mmproj_reserve();
 
                     if (!abort_cb_armed) {
                         llama_set_abort_callback(ctx_tgt, abort_callback_fn, this);
@@ -7395,13 +7376,15 @@ private:
                     compact_streams(ctx_dft, bslots);
                 }
             }
-            update_ubatch_hints_for(bslots);
+            update_mmproj_reserve();
 
             int32_t max_per = 0;
+            std::vector<llama_prompt_pass_seq> pass_seqs;
             bool step_media  = false;
             bool step_replay = false; // llama runs SWA replay rows in the prompt workspace, without the tier
             for (size_t j = 0; j < bslots.size(); ++j) {
                 max_per = std::max(max_per, step.n_tokens_per[j]);
+                pass_seqs.push_back(prompt_pass_seq(*bslots[j]));
                 step_replay = step_replay || bslots[j]->has_swa_replay();
                 const size_t from = (size_t) bslots[j]->prompt.n_tokens();
                 if (bslots[j]->has_swa_replay() ? bslots[j]->task->tokens.has_mtmd
@@ -7414,30 +7397,40 @@ private:
             const int32_t pass_tier_rows = (int32_t) llama_short_batch_max(ctx_tgt);
             const int32_t pass_cpu_rows  = (int32_t) llama_cpu_batch_max(ctx_tgt);
             const int64_t pass_tier_mib  = moe_hot_mib();
-            bool          pass_ced = false; // it ends a CED prompt, so it also runs the decoder: not a sample
+            bool          pass_ced = false; // it ends a prompt of a model in two parts, so it also runs the second one: not a sample
 
             // the reservation of the prompt workspace for the pass, when it makes one, is a sample of its own (not a part
             // of the pass)
-            uint32_t n_ubatch_prepared = 0;
-            int64_t  reserve_us        = 0;
-            if (params_base.ubatch_auto) {
-                const uint32_t ub_req   = (uint32_t) bslots.size() * (uint32_t) max_per;
-                const uint32_t n_res    = llama_n_reserves(ctx_tgt);
-                const int64_t  t_res    = ggml_time_us();
-                n_ubatch_prepared = llama_ubatch_prepare(ctx_tgt, std::min<uint32_t>(ub_req, (uint32_t) n_batch_max), step_media, /*pass=*/true);
-                if (n_ubatch_prepared > 0 && llama_n_reserves(ctx_tgt) != n_res) {
-                    reserve_us = ggml_time_us() - t_res;
-                    if (!prefill_ram_cold) {
-                        std::lock_guard<std::mutex> lock(prefill_timing_mutex);
-                        prefill_timing.add_reserve(reserve_us);
-                    }
+            int64_t reserve_us = 0;
+            const uint32_t n_res = llama_n_reserves(ctx_tgt);
+            const int64_t  t_res = ggml_time_us();
+            const llama_prompt_pass pass = { pass_seqs.data(), (int32_t) pass_seqs.size(), step_media, /*tail=*/false };
+            const uint32_t n_ubatch = llama_ubatch_prepare(ctx_tgt, &pass, (uint32_t) bslots.size()*max_per, (uint32_t) step.rows_ws);
+            if (n_ubatch > 0 && llama_n_reserves(ctx_tgt) != n_res) {
+                reserve_us = ggml_time_us() - t_res;
+                if (!prefill_ram_cold) {
+                    std::lock_guard<std::mutex> lock(prefill_timing_mutex);
+                    prefill_timing.add_reserve(reserve_us);
                 }
             }
-            const int32_t per_slot_cap = n_ubatch_prepared > 0
-                ? std::max<int32_t>(1, (int32_t) (n_ubatch_prepared / bslots.size()))
-                : 0;
+            const int32_t per_slot_cap = (int32_t) (n_ubatch / bslots.size());
+            if (per_slot_cap < std::min(max_per, step.rows_ws/(int32_t) bslots.size())) {
+                // the plan fits the memory that was free when it was made: something else took some of it since
+                SRV_WRN("planned %zu x %d tokens, the memory takes %d of each now%s\n", bslots.size(), max_per, per_slot_cap, replanned ? "" : ": planning again");
+                if (!replanned) {
+                    replanned = true;
+                    prefill_gap_t0 = -1;
+                    continue;
+                }
+                if (per_slot_cap == 0) {
+                    give_up(**std::max_element(bslots.begin(), bslots.end(), [](const auto * a, const auto * b) {
+                        return a->prompt.n_tokens() < b->prompt.n_tokens();
+                    }));
+                    continue;
+                }
+            }
 
-            int32_t n_most = 0; // the most tokens of a prompt in the pass as built
+            std::vector<int32_t> n_built; // the tokens of each prompt in the pass as built
             std::vector<std::array<int32_t, 2>> pass_slots; // for the monitor
             for (size_t j = 0; j < bslots.size(); ++j) {
                 server_slot & slot = *bslots[j];
@@ -7462,8 +7455,7 @@ private:
 
                 int32_t rem = step.n_tokens_per[j];
                 if (per_slot_cap > 0 && rem > per_slot_cap && slot.can_split()) {
-                    // the planner sized the pass for another reservation (llama_ubatch_query)
-                    SLT_WRN(slot, "planned %d tokens, the reserved ubatch %u takes %d per prompt\n", rem, n_ubatch_prepared, per_slot_cap);
+                    // less memory than planned, or a picture that is longer than what fits: that runs in several ubatches
                     int32_t min_first = 1;
                     const size_t first_idx = slot.has_swa_replay() ? (size_t) slot.swa_replay_idx : (size_t) slot.prompt.n_tokens();
                     if (first_idx < input_tokens.size() && input_tokens[first_idx] == LLAMA_TOKEN_NULL) {
@@ -7511,15 +7503,16 @@ private:
                     slot.stats.n_gen = 0;
                     slot.i_batch     = batch.size() - 1;
                     slot.init_sampler();
-                    pass_ced = pass_ced || is_dsv4_ced;
+                    pass_ced = pass_ced || model.two_parts;
                 }
-                n_most  = std::max(n_most, batch.size() - prev_sz);
+                n_built.push_back(batch.size() - prev_sz);
                 pass_slots.push_back({ slot.id, batch.size() - prev_sz });
             }
             // the pass is timed from here to the end of its decode (update_slots), without the reservations inside it: a
-            // sample unless it runs a CED decoder. media as llama sees it: the batch as built has embedding rows
+            // sample unless it runs more than that ubatch. media as llama sees it: the batch as built has embedding rows
             const bool    pass_media = batch.has_embd();
-            const int64_t pass_rows  = server_prefill_pass_rows((int32_t) bslots.size(), n_most);
+            const auto    ubatches   = server_prefill_ubatches(n_built, std::max(1, per_slot_cap), model.pads);
+            const int64_t pass_rows  = std::accumulate(ubatches.begin(), ubatches.end(), (int64_t) 0);
             const bool    no_tier    = pass_media || step_replay;
             const server_prefill_pass_kind pass_kind = server_prefill_pass_kind_of(pass_rows, no_tier, pass_tier_rows, pass_cpu_rows);
             // the prompt workspace computes without the tier
@@ -7528,7 +7521,7 @@ private:
             // the gap: since the last pass of the run, less the reservation of the prompt workspace for this one (R) and
             // the checkpoint flushes in between (priced as decoders)
             const int64_t gap_us = prefill_gap_t0 >= 0 ? t_pass - prefill_gap_t0 - reserve_us - prefill_gap_priced_us : -1;
-            prefill_pass = { t_pass, pass_rows, pass_kind, pass_tier_mib, used_mib, reserve_us_all(), pass_media, pass_ced,
+            prefill_pass = { t_pass, pass_rows, pass_kind, pass_tier_mib, used_mib, reserve_us_all(), pass_media, pass_ced, ubatches.size() == 1,
                              step.kind, step.rows, step.est_us + step.dec_us, pass_tier_rows, pass_cpu_rows, reserve_us,
                              step.dec_us, std::move(pass_slots), gap_us };
             return true;
@@ -7830,7 +7823,7 @@ private:
         const bool use_planned_prefill = planned_prefill();
         const bool skip_pre_reserve  = use_planned_prefill && !prompting.empty();
         if (!skip_pre_reserve) {
-            update_ubatch_hints();
+            update_mmproj_reserve();
         }
 
         // process in chunks of params.n_batch (with ubatch_auto, of the multiple of the prompt ubatch)
@@ -7869,7 +7862,7 @@ private:
                 }
                 if (!(use_planned_prefill && !prompting.empty())) {
                     preencode_pending();
-                    update_ubatch_hints();
+                    update_mmproj_reserve();
                     n_batch  = n_batch_prompt(true);
                     n_ubatch = params_base.ubatch_auto ? llama_n_ubatch_cur(ctx_tgt) : llama_n_ubatch(ctx_tgt);
                 }
@@ -7880,7 +7873,7 @@ private:
             }
             if (skip_pre_reserve || (use_planned_prefill && !prompting.empty())) {
                 preencode_pending();
-                update_ubatch_hints();
+                update_mmproj_reserve();
                 n_batch  = n_batch_prompt(had_started);
                 n_ubatch = params_base.ubatch_auto ? llama_n_ubatch_cur(ctx_tgt) : llama_n_ubatch(ctx_tgt);
             }

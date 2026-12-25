@@ -71,7 +71,15 @@ llama_memory_hybrid_idx::llama_memory_hybrid_idx(
             model, no_alloc, hparams_idx, type_k, type_v, v_trans, offload, unified,
             kv_size, n_seq_max, n_swa, swa_type,
             nullptr, filter_idx, nullptr, nullptr, "idx_");
-    }()) {}
+    }()) {
+    if (const char * env = getenv("LLAMA_GLM5_PAD")) {
+        pad = atoi(env) != 0;
+    }
+}
+
+bool llama_memory_hybrid_idx::pads_prompts() const {
+    return pad && get_mem_attn()->get_n_stream() > 1 && get_mem_recr()->per_seq_cells();
+}
 
 bool llama_memory_hybrid_idx::is_sparse() const {
     return llama_memory_hybrid::is_sparse() || (mem_idx && mem_idx->is_sparse());
@@ -92,33 +100,12 @@ uint32_t llama_memory_hybrid_idx::get_max_stream_cap() const {
         (cap > 0 ? std::min(cap, mem_idx->get_max_stream_cap()) : mem_idx->get_max_stream_cap()) : cap;
 }
 
-bool llama_memory_hybrid_idx::set_cap(uint32_t n_cells) {
-    return set_caps(std::vector<uint32_t>(get_mem_attn()->get_n_seq_max(), n_cells));
-}
-
-bool llama_memory_hybrid_idx::set_caps(const std::vector<uint32_t> & seq_caps) {
-    const uint32_t n_seq_max = get_mem_attn()->get_n_seq_max();
-    std::vector<uint32_t> old_caps(n_seq_max, 0);
-    for (uint32_t s = 0; s < n_seq_max; ++s) {
-        old_caps[s] = llama_memory_hybrid::get_seq_cap((llama_seq_id) s);
-    }
-    if (!llama_memory_hybrid::set_caps(seq_caps)) {
-        return false;
-    }
+void llama_memory_hybrid_idx::split_caps(const std::vector<uint32_t> & seq_caps, llama_memory_caps & out) const {
+    llama_memory_hybrid::split_caps(seq_caps, out);
     if (mem_idx) {
-        // the indexer gets the cap of the attention cache (padded the same way), or seq_caps if attention is not sparse
-        std::vector<uint32_t> idx_caps(n_seq_max, 0);
-        for (uint32_t s = 0; s < n_seq_max; ++s) {
-            const uint32_t cap_s = llama_memory_hybrid::get_seq_cap((llama_seq_id) s);
-            const uint32_t req_s = s < seq_caps.size() ? seq_caps[s] : 0;
-            idx_caps[s] = cap_s > 0 ? cap_s : req_s;
-        }
-        if (!mem_idx->set_caps(idx_caps)) {
-            llama_memory_hybrid::set_caps(old_caps);
-            return false;
-        }
+        // the indexer has the cells of the attention cache
+        mem_idx->split_caps(seq_caps, out);
     }
-    return true;
 }
 
 uint32_t llama_memory_hybrid_idx::get_seq_cap(llama_seq_id seq_id) const {
@@ -128,20 +115,6 @@ uint32_t llama_memory_hybrid_idx::get_seq_cap(llama_seq_id seq_id) const {
 
 uint32_t llama_memory_hybrid_idx::get_seq_cells_end(llama_seq_id seq_id) const {
     return std::max(llama_memory_hybrid::get_seq_cells_end(seq_id), mem_idx ? mem_idx->get_seq_cells_end(seq_id) : 0);
-}
-
-void llama_memory_hybrid_idx::get_cell_bytes(std::map<ggml_backend_buffer_type_t, size_t> & out) const {
-    llama_memory_hybrid::get_cell_bytes(out);
-    if (mem_idx) {
-        mem_idx->get_cell_bytes(out);
-    }
-}
-
-void llama_memory_hybrid_idx::get_seq_bytes(std::map<ggml_backend_buffer_type_t, size_t> & out) const {
-    llama_memory_hybrid::get_seq_bytes(out);
-    if (mem_idx) {
-        mem_idx->get_seq_bytes(out);
-    }
 }
 
 llama_memory_context_ptr llama_memory_hybrid_idx::init_batch(llama_batch_allocr & balloc, uint32_t n_ubatch, bool embd_all) {
@@ -168,10 +141,7 @@ llama_memory_context_ptr llama_memory_hybrid_idx::init_batch(llama_batch_allocr 
                 //   so that the rollback snapshots remain valid
                 const uint32_t n_rs_seq = get_mem_recr()->n_rs_seq;
 
-                const char * pad_env = getenv("LLAMA_GLM5_PAD");
-                const bool   pad_on  = !pad_env || atoi(pad_env) != 0;
-                const bool allow_pad = !unified && get_mem_recr()->per_seq_cells() && pad_on &&
-                    balloc.get_n_outputs() < balloc.get_n_tokens();
+                const bool allow_pad = pads_prompts() && balloc.get_n_outputs() < balloc.get_n_tokens();
 
                 ubatch = allow_pad ?
                     balloc.split_equal_pad(n_ubatch, n_rs_seq > 0 ? n_rs_seq + 1 : 0, seq_map, /*pad_trailing=*/true) :
@@ -796,7 +766,7 @@ void llama_memory_hybrid_idx_context::kpool_build_state(const llama_ubatch & uba
     // share their pools, whose single pooled row they all read through pool_cells, so the scatter rows stay unique
     auto mark = [&](llama_seq_id s, size_t k) {
         const auto & sq  = lay.seqs[s];
-        const size_t rep = (size_t) sq.strm*kv_size + sq.cells[sq.pools[k] + kpool - 1].second;
+        const size_t rep = (size_t) sq.strm*idx->get_stride() + sq.cells[sq.pools[k] + kpool - 1].second;
         if (st.reps.insert(rep).second) {
             st.is_new[pool_start[s] + k] = st.generation;
             ++st.n_new;
@@ -923,11 +893,11 @@ void llama_memory_hybrid_idx_context::set_input_kpool(ggml_tensor * pool_cells, 
         GGML_ASSERT(new_pool_pos->ne[0] == 4*(int64_t) n_new_g);
     }
 
-    const uint32_t kv_size = mem->get_mem_idx()->get_size();
+    const uint32_t kv_stride   = mem->get_mem_idx()->get_stride();
     const uint32_t n_stream_kv = mem->get_mem_idx()->get_n_stream();
 
     auto gcell = [&](const llama_memory_hybrid_idx::kpool_layout::seq & sq, uint32_t cell) {
-        return (int64_t) sq.strm*kv_size + cell;
+        return (int64_t) sq.strm*kv_stride + cell;
     };
 
     // Sequences present in this ubatch, only their pools are scored.
@@ -1084,11 +1054,11 @@ void llama_memory_hybrid_idx_context::set_input_kpool(ggml_tensor * pool_cells, 
             int64_t pad_cell = -1;
             while (si < active_seqs.size()) {
                 const llama_seq_id s     = active_seqs[si];
-                const uint32_t     cap_s = idx->is_sparse() ?
-                    (n_stream_kv > 1 ? idx->get_seq_cap(s) : idx->get_cap()) : kv_size;
+                const uint32_t     cap_s = !idx->is_sparse() ? idx->get_size() :
+                    n_stream_kv > 1 ? idx->get_seq_cap(s) : idx->get_cap();
                 const uint32_t     strm  = n_stream_kv > 1 ? lay.seqs[s].strm : 0u;
                 while (cell_off < cap_s) {
-                    const int64_t cand = (int64_t) strm*kv_size + cell_off;
+                    const int64_t cand = (int64_t) strm*kv_stride + cell_off;
                     ++cell_off;
                     if (!std::binary_search(reps.begin(), reps.end(), cand)) {
                         pad_cell = cand;

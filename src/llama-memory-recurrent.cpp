@@ -175,12 +175,28 @@ llama_memory_recurrent::llama_memory_recurrent(
         layer_buft[i] = buft;
     }
 
-    // per_seq: the layers of a buffer type share the tensors of a store, [row, n_layer_buf, cell], and the layer
-    // tensors are views
-    std::map<ggml_backend_buffer_type_t, uint32_t> n_layer_buft;
-    std::map<ggml_backend_buffer_type_t, uint32_t> n_ple_buft;
-    std::map<ggml_backend_buffer_type_t, std::array<ggml_tensor *, 6>> store_buft;
+    // per_seq: the rows of a layer (R, S, the pending k, v and gb of rs_replay, PLE) are views into the store of its buffer
+    // type, a tensor of type_r and one of type_s (the same one if the types are). a cell of sparse buffers takes whole
+    // chunks, so that it has memory of its own and can change places with another one
+    const std::array<int64_t, 6> row_len = {
+        n_embd_r,
+        hparams.n_embd_s(),
+        this->rs_replay ? n_k*n_pend    : 0,
+        this->rs_replay ? n_v*n_pend    : 0,
+        this->rs_replay ? n_gb*2*n_pend : 0,
+        n_embd_p,
+    };
+    const auto store_of = [&](int k) { return type_r == type_s || k == 0 || k == 5 ? 0 : 1; };
+
+    struct store_build {
+        std::array<ggml_tensor *, 2> t  = {};
+        std::array<int64_t, 6>       at = {}; // where the next row of each kind starts
+    };
+    const bool want_sparse = this->per_seq && llama_memory_sparse();
+    std::map<ggml_backend_buffer_type_t, store_build> store_buft;
     if (this->per_seq) {
+        std::map<ggml_backend_buffer_type_t, uint32_t> n_layer_buft;
+        std::map<ggml_backend_buffer_type_t, uint32_t> n_ple_buft;
         for (int i = 0; i < n_layer; i++) {
             if (layer_buft[i]) {
                 n_layer_buft[layer_buft[i]]++;
@@ -192,30 +208,26 @@ llama_memory_recurrent::llama_memory_recurrent(
             if (!ctx) {
                 throw std::runtime_error("failed to create ggml context for rs cache");
             }
-            std::array<ggml_tensor *, 6> st = {
-                ggml_new_tensor_3d(ctx, type_r, n_embd_r,           n, mem_size),
-                ggml_new_tensor_3d(ctx, type_s, hparams.n_embd_s(), n, mem_size),
-            };
-            if (this->rs_replay) {
-                st[2] = ggml_new_tensor_3d(ctx, type_s, n_k*n_pend,    n, mem_size);
-                st[3] = ggml_new_tensor_3d(ctx, type_s, n_v*n_pend,    n, mem_size);
-                st[4] = ggml_new_tensor_3d(ctx, type_s, n_gb*2*n_pend, n, mem_size);
-            }
-            if (n_ple_buft[buft] > 0) {
-                st[5] = ggml_new_tensor_3d(ctx, type_r, n_embd_p, n_ple_buft[buft], mem_size);
-            }
-            const char * names[6] = { "cache_r", "cache_s", "cache_spk", "cache_spv", "cache_spgb", "cache_ple_r" };
+            store_build st;
+            std::array<int64_t, 2> len = {};
             for (int k = 0; k < 6; ++k) {
-                if (st[k]) {
-                    ggml_set_name(st[k], names[k]);
+                st.at[k] = len[store_of(k)];
+                len[store_of(k)] += row_len[k]*(k == 5 ? n_ple_buft[buft] : n);
+            }
+            const size_t chunk = want_sparse && !no_alloc ? llama_memory_bufs::sparse_chunk(buft) : 0;
+            for (int j = 0; j < (type_r == type_s ? 1 : 2); ++j) {
+                const ggml_type type = j == 0 ? type_r : type_s;
+                GGML_ASSERT(ggml_blck_size(type) == 1);
+                if (chunk > 0) {
+                    len[j] = GGML_PAD(len[j]*ggml_type_size(type), chunk)/ggml_type_size(type);
                 }
+                st.t[j] = ggml_new_tensor_3d(ctx, type, len[j], 1, mem_size);
+                ggml_set_name(st.t[j], j == 0 ? "cache_rs" : "cache_rs_s");
             }
             store_buft[buft] = st;
         }
     }
 
-    std::map<ggml_backend_buffer_type_t, uint32_t> j_buft;
-    std::map<ggml_backend_buffer_type_t, uint32_t> jp_buft;
     for (int i = 0; i < n_layer; i++) {
         ggml_backend_buffer_type_t buft = layer_buft[i];
         if (!buft) {
@@ -235,18 +247,22 @@ llama_memory_recurrent::llama_memory_recurrent(
         ggml_tensor * p    = nullptr;
         if (this->per_seq) {
             // row cell of the layer, as in the layout of a tensor per layer
-            const auto & st = store_buft.at(buft);
-            const auto layer_view = [&](ggml_tensor * t, uint32_t j) {
-                return t ? ggml_view_2d(ctx, t, t->ne[0], mem_size, t->nb[2], j*t->nb[1]) : nullptr;
+            auto & st = store_buft.at(buft);
+            const auto layer_view = [&](int k) {
+                ggml_tensor * t = st.t[store_of(k)];
+                const int64_t at = st.at[k];
+                st.at[k] += row_len[k];
+                return ggml_view_2d(ctx, t, row_len[k], mem_size, t->nb[2], at*t->nb[0]);
             };
-            const uint32_t j = j_buft[buft]++;
-            r    = layer_view(st[0], j);
-            s    = layer_view(st[1], j);
-            spk  = layer_view(st[2], j);
-            spv  = layer_view(st[3], j);
-            spgb = layer_view(st[4], j);
+            r = layer_view(0);
+            s = layer_view(1);
+            if (this->rs_replay) {
+                spk  = layer_view(2);
+                spv  = layer_view(3);
+                spgb = layer_view(4);
+            }
             if (has_ple(i)) {
-                p = layer_view(st[5], jp_buft[buft]++);
+                p = layer_view(5);
             }
         } else {
             r = ggml_new_tensor_2d(ctx, type_r, n_embd_r, n_rows);
@@ -282,14 +298,13 @@ llama_memory_recurrent::llama_memory_recurrent(
 
     // allocate the tensors and initialize the buffers to avoid NaNs in the padding
     // (LLAMA_KV_GROW with a cell per sequence: sparse buffers, the cells are mapped as their sequences start)
-    const bool want_sparse = this->per_seq && llama_memory_sparse();
     for (auto & [buft, ctx] : ctx_map) {
         const auto it = store_buft.find(buft);
         ggml_backend_buffer_t buf = want_sparse ?
             ctxs_bufs.emplace_sparse(std::move(ctx), buft, "rs cache") :
             ctxs_bufs.emplace       (std::move(ctx), buft, "rs cache");
         if (it != store_buft.end()) {
-            stores.push_back({ buf, it->second });
+            stores.push_back({ buf, it->second.t });
         }
 
         LLAMA_LOG_INFO("%s: %10s RS buffer size = %8.2f MiB%s\n", __func__, ggml_backend_buffer_name(buf), ggml_backend_buffer_get_size(buf)/1024.0/1024.0,
@@ -346,86 +361,84 @@ void llama_memory_recurrent::clear(bool data) {
     std::fill(rs_idx.begin(), rs_idx.end(), 0);
 }
 
-void llama_memory_recurrent::cell_ranges(const cell_store & st, uint32_t c, std::vector<size_t> & out) const {
-    const char * base = (const char *) ggml_backend_buffer_get_base(st.buf);
-    for (ggml_tensor * t : st.t) {
-        if (t) {
-            out.push_back((size_t) ((const char *) t->data - base) + (size_t) c*t->nb[2]);
-            out.push_back(t->nb[2]);
+std::vector<uint32_t> llama_memory_recurrent::get_stream_caps() const {
+    return std::vector<uint32_t>(cell_mapped.begin(), cell_mapped.end());
+}
+
+std::vector<bool> llama_memory_recurrent::stream_cells(const std::vector<uint32_t> & caps) const {
+    std::vector<bool> res(size, false);
+    for (uint32_t c = 0; c < size; ++c) {
+        res[c] = (c < caps.size() && caps[c] > 0) || !cells[c].is_empty();
+    }
+    return res;
+}
+
+void llama_memory_recurrent::add_stream_bytes(const std::vector<uint32_t> & caps, llama_memory_bytes & out) const {
+    const auto on = stream_cells(caps);
+    const size_t n = std::count(on.begin(), on.end(), true);
+    for (const auto & st : stores) {
+        if (ctxs_bufs.is_sparse(st.buf)) {
+            for (const ggml_tensor * t : st.t) {
+                // (whole chunks)
+                out[ggml_backend_buffer_get_type(st.buf)] += t ? n*t->nb[2] : 0;
+            }
         }
     }
 }
 
-bool llama_memory_recurrent::map_cells(const std::vector<bool> & want) {
-    if (ctxs_bufs.sparse.empty() || want == cell_mapped) {
+bool llama_memory_recurrent::set_stream_caps(const std::vector<uint32_t> & caps) {
+    if (ctxs_bufs.sparse.empty()) {
         return true;
     }
-    auto ranges = [&](const cell_store & st, const std::vector<bool> & cells_on) {
+    const auto want = stream_cells(caps);
+    if (want == cell_mapped) {
+        return true;
+    }
+    auto ranges = [&](const cell_store & st, const std::vector<bool> & on) {
         std::vector<size_t> res;
+        const char * base = (const char *) ggml_backend_buffer_get_base(st.buf);
         for (uint32_t c = 0; c < size; ++c) {
-            if (cells_on[c]) {
-                cell_ranges(st, c, res);
+            for (const ggml_tensor * t : st.t) {
+                if (on[c] && t) {
+                    res.push_back((size_t) ((const char *) t->data - base) + (size_t) c*t->nb[2]);
+                    res.push_back(t->nb[2]);
+                }
             }
         }
         return res;
     };
     const int64_t t_start_us = ggml_time_us();
     for (size_t i = 0; i < stores.size(); ++i) {
-        if (!llama_memory_bufs::commit(stores[i].buf, ranges(stores[i], want))) {
+        if (ctxs_bufs.is_sparse(stores[i].buf) && !llama_memory_bufs::commit(stores[i].buf, ranges(stores[i], want))) {
             // back to the old cells, which only unmaps
             for (size_t j = 0; j < i; ++j) {
-                GGML_ASSERT(llama_memory_bufs::commit(stores[j].buf, ranges(stores[j], cell_mapped)));
+                GGML_ASSERT(!ctxs_bufs.is_sparse(stores[j].buf) || llama_memory_bufs::commit(stores[j].buf, ranges(stores[j], cell_mapped)));
             }
             return false;
         }
     }
-    uint32_t n_old = 0, n_new = 0;
-    for (uint32_t c = 0; c < size; ++c) {
-        n_old += cell_mapped[c];
-        n_new += want[c];
-    }
-    cell_mapped = want;
+    llama_memory_bytes total;
     size_t bytes = 0;
-    for (const auto & st : stores) {
-        bytes += llama_memory_bufs::committed(st.buf);
+    add_stream_bytes(caps, total);
+    for (const auto & [_, n] : total) {
+        bytes += n;
     }
-    LLAMA_LOG_INFO("rs_map: %u -> %u of %u recurrent cells mapped (%.0f MiB, %.0f ms)\n", n_old, n_new, size,
+    LLAMA_LOG_INFO("rs_map: %d -> %d of %u recurrent cells mapped (%.0f MiB, %.0f ms)\n",
+            (int) std::count(cell_mapped.begin(), cell_mapped.end(), true), (int) std::count(want.begin(), want.end(), true), size,
             bytes/1048576.0, (ggml_time_us() - t_start_us)/1000.0);
+    cell_mapped = want;
     return true;
 }
 
-bool llama_memory_recurrent::set_seqs_mapped(const std::vector<bool> & want) {
+void llama_memory_recurrent::split_caps(const std::vector<uint32_t> & seq_caps, llama_memory_caps & out) const {
     if (ctxs_bufs.sparse.empty()) {
-        return true;
+        return;
     }
-    std::vector<bool> cells_on(size, false);
-    for (uint32_t c = 0; c < size; ++c) {
-        cells_on[c] = !cells[c].is_empty();
+    std::vector<uint32_t> caps(size, 0);
+    for (size_t s = 0; s < seq_caps.size() && s < seq_to_cell.size(); ++s) {
+        caps[seq_to_cell[s]] = seq_caps[s] > 0 ? 1 : 0;
     }
-    for (size_t s = 0; s < want.size() && s < seq_to_cell.size(); ++s) {
-        if (want[s]) {
-            cells_on[seq_to_cell[s]] = true;
-        }
-    }
-    return map_cells(cells_on);
-}
-
-bool llama_memory_recurrent::get_seq_mapped(llama_seq_id seq_id) const {
-    // the buffers are sparse only with a cell per sequence
-    if (ctxs_bufs.sparse.empty()) {
-        return true;
-    }
-    return seq_id >= 0 && (size_t) seq_id < seq_to_cell.size() && cell_mapped[seq_to_cell[seq_id]];
-}
-
-void llama_memory_recurrent::get_seq_bytes(std::map<ggml_backend_buffer_type_t, size_t> & out) const {
-    for (const auto & st : stores) {
-        if (ctxs_bufs.is_sparse(st.buf)) {
-            for (ggml_tensor * t : st.t) {
-                out[ggml_backend_buffer_get_type(st.buf)] += t ? t->nb[2] : 0;
-            }
-        }
-    }
+    out.emplace_back(const_cast<llama_memory_recurrent *>(this), std::move(caps));
 }
 
 // copies n bytes of the (f32) tensor a at offset oa to b at offset ob: views, which the buffer copies on its device
@@ -449,36 +462,34 @@ void llama_memory_recurrent::cell_copy(uint32_t src, uint32_t dst) {
     }
 }
 
-void llama_memory_recurrent::cell_swap_data(uint32_t ca, uint32_t cb) {
-    for (const auto & st : stores) {
-        size_t n_max = 0;
-        for (ggml_tensor * t : st.t) {
-            n_max = std::max(n_max, t ? t->nb[2] : 0);
-        }
-        if (n_max == 0) {
+void llama_memory_recurrent::cell_swap_data(const cell_store & st, uint32_t ca, uint32_t cb) {
+    size_t n_max = 0;
+    for (ggml_tensor * t : st.t) {
+        n_max = std::max(n_max, t ? t->nb[2] : 0);
+    }
+    if (n_max == 0) {
+        return;
+    }
+    // small chunked temporary buffer (<= 4 MiB) on the device of the store
+    const size_t chunk_cap = (std::min<size_t>(n_max, 4u * 1024u * 1024u) / sizeof(float)) * sizeof(float);
+    GGML_ASSERT(chunk_cap >= sizeof(float));
+    ggml_init_params ip = { ggml_tensor_overhead(), nullptr, true };
+    ggml_context_ptr ctx(ggml_init(ip));
+    ggml_tensor * tmp = ggml_new_tensor_1d(ctx.get(), GGML_TYPE_F32, (int64_t) (chunk_cap/sizeof(float)));
+    ggml_backend_buffer_ptr buf(ggml_backend_alloc_ctx_tensors_from_buft(ctx.get(), ggml_backend_buffer_get_type(st.buf)));
+    if (!buf) {
+        throw std::runtime_error("failed to allocate the temporary buffer of a recurrent cell swap");
+    }
+    for (ggml_tensor * t : st.t) {
+        if (!t) {
             continue;
         }
-        // small chunked temporary buffer (<= 4 MiB) on the device of the store
-        const size_t chunk_cap = (std::min<size_t>(n_max, 4u * 1024u * 1024u) / sizeof(float)) * sizeof(float);
-        GGML_ASSERT(chunk_cap >= sizeof(float));
-        ggml_init_params ip = { ggml_tensor_overhead(), nullptr, true };
-        ggml_context_ptr ctx(ggml_init(ip));
-        ggml_tensor * tmp = ggml_new_tensor_1d(ctx.get(), GGML_TYPE_F32, (int64_t) (chunk_cap/sizeof(float)));
-        ggml_backend_buffer_ptr buf(ggml_backend_alloc_ctx_tensors_from_buft(ctx.get(), ggml_backend_buffer_get_type(st.buf)));
-        if (!buf) {
-            throw std::runtime_error("failed to allocate the temporary buffer of a recurrent cell swap");
-        }
-        for (ggml_tensor * t : st.t) {
-            if (!t) {
-                continue;
-            }
-            const size_t total = t->nb[2];
-            for (size_t off = 0; off < total; off += chunk_cap) {
-                const size_t n = std::min(chunk_cap, total - off);
-                copy_view(t, ca*total + off, tmp, 0, n);
-                copy_view(t, cb*total + off, t, ca*total + off, n);
-                copy_view(tmp, 0, t, cb*total + off, n);
-            }
+        const size_t total = t->nb[2];
+        for (size_t off = 0; off < total; off += chunk_cap) {
+            const size_t n = std::min(chunk_cap, total - off);
+            copy_view(t, ca*total + off, tmp, 0, n);
+            copy_view(t, cb*total + off, t, ca*total + off, n);
+            copy_view(tmp, 0, t, cb*total + off, n);
         }
     }
 }
@@ -493,29 +504,29 @@ void llama_memory_recurrent::seq_cell_swap(llama_seq_id seq_id_a, llama_seq_id s
     const uint32_t ca = seq_to_cell[seq_id_a];
     const uint32_t cb = seq_to_cell[seq_id_b];
 
-    const bool ea = cells[ca].is_empty();
-    const bool eb = cells[cb].is_empty();
-    if (ea && eb) {
-        std::swap(seq_to_cell[seq_id_a], seq_to_cell[seq_id_b]);
-        return;
-    }
-
-    // the contents change places (on the device)
-    if (!is_empty()) {
-        if (!ctxs_bufs.sparse.empty()) {
-            auto want = cell_mapped;
-            want[ca] = want[cb] = true;
-            if (!map_cells(want)) {
-                throw std::runtime_error("failed to map the recurrent cells of a stream swap");
+    // the contents change places (on the device): sparse buffers exchange the memory of the cells, also of empty ones (a cell
+    // has memory before its first state)
+    const bool any = !cells[ca].is_empty() || !cells[cb].is_empty();
+    for (const auto & st : stores) {
+        if (!ctxs_bufs.is_sparse(st.buf)) {
+            if (any) {
+                cell_swap_data(st, ca, cb);
+            }
+            continue;
+        }
+        std::vector<size_t> triples;
+        for (const ggml_tensor * t : st.t) {
+            if (t) {
+                const size_t t_off = (size_t) ((const char *) t->data - (const char *) ggml_backend_buffer_get_base(st.buf));
+                triples.insert(triples.end(), { t_off + ca*t->nb[2], t_off + cb*t->nb[2], t->nb[2] });
             }
         }
-        if (ea) {
-            cell_copy(cb, ca);
-        } else if (eb) {
-            cell_copy(ca, cb);
-        } else {
-            cell_swap_data(ca, cb);
-        }
+        llama_memory_bufs::swap(st.buf, triples);
+    }
+    {
+        const bool mapped_a = cell_mapped[ca];
+        cell_mapped[ca] = cell_mapped[cb];
+        cell_mapped[cb] = mapped_a;
     }
 
     std::swap(seq_to_cell[seq_id_a], seq_to_cell[seq_id_b]);
@@ -537,12 +548,6 @@ void llama_memory_recurrent::seq_cell_swap(llama_seq_id seq_id_a, llama_seq_id s
         for (const llama_seq_id s : cells[c].seq_id) {
             cells[s].tail = c;
         }
-    }
-
-    if (!is_empty() && !ctxs_bufs.sparse.empty() && (ea != eb)) {
-        auto want = cell_mapped;
-        want[ea ? cb : ca] = false;
-        map_cells(want);
     }
 }
 
@@ -672,12 +677,10 @@ void llama_memory_recurrent::seq_cp(llama_seq_id seq_id_src, llama_seq_id seq_id
         const uint32_t cd = seq_to_cell[seq_id_dst];
         GGML_ASSERT(cells[cd].is_empty());
         if (!is_empty()) {
-            if (!ctxs_bufs.sparse.empty()) {
-                auto want = cell_mapped;
-                want[cd] = true;
-                if (!map_cells(want)) {
-                    throw std::runtime_error("failed to map the recurrent cell of a sequence copy");
-                }
+            auto caps = get_stream_caps();
+            caps[cd] = 1;
+            if (!llama_memory_map(*this, caps)) {
+                throw std::runtime_error("failed to map the recurrent cell of a sequence copy");
             }
             cell_copy((uint32_t) (cells[cs].src >= 0 ? cells[cs].src : cs), cd);
         }
@@ -1363,12 +1366,12 @@ void llama_memory_recurrent::state_read(llama_io_read_i & io, llama_seq_id seq_i
     res = res && meta_read;
 
     // map sparse cells [cell_head, cell_head + cell_count) so the data reads land on committed memory
-    if (res && !ctxs_bufs.sparse.empty() && cell_count > 0) {
-        auto want = cell_mapped;
+    if (res && cell_count > 0) {
+        auto caps = get_stream_caps();
         for (uint32_t i = 0; i < cell_count; ++i) {
-            want[cell_head + i] = true;
+            caps[cell_head + i] = 1;
         }
-        res = map_cells(want);
+        res = llama_memory_map(*this, caps);
     }
 
     try {
@@ -1379,15 +1382,13 @@ void llama_memory_recurrent::state_read(llama_io_read_i & io, llama_seq_id seq_i
 
     if (!res) {
         state_clear(seq_id, cell_head, meta_read ? cell_count : 0);
-        if (!ctxs_bufs.sparse.empty()) {
-            set_seqs_mapped({});
-        }
+        set_stream_caps({});
         throw std::runtime_error("failed to restore kv cache");
     }
 
     // unmap any empty cells left mapped after a whole-cache restore
-    if (seq_id == -1 && !ctxs_bufs.sparse.empty()) {
-        set_seqs_mapped({});
+    if (seq_id == -1) {
+        set_stream_caps({});
     }
 
     if (n_rs_seq != 0) {

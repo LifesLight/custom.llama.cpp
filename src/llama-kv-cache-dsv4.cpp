@@ -396,7 +396,7 @@ static void dsv4_state_write_tensor_streams(
     io.write(&rows,     sizeof(rows));
     io.write(&row_size, sizeof(row_size));
 
-    const size_t stream_stride = (size_t) tensor_rows*row_size;
+    const size_t stream_stride = tensor->nb[2];
     const size_t size          = (size_t) n_rows*row_size;
     if (size == 0) {
         return;
@@ -462,7 +462,7 @@ static void dsv4_state_read_tensor_streams(
         throw std::runtime_error("DSV4 state tensor row count exceeds storage");
     }
 
-    const size_t stream_stride = (size_t) tensor_rows*row_size;
+    const size_t stream_stride = tensor->nb[2];
     const size_t size          = (size_t) n_rows*row_size;
     if (size == 0) {
         return;
@@ -575,7 +575,7 @@ static void dsv4_state_read_k_cache(
         for (uint32_t d = 0; d < ns; ++d) {
             caps[s0 + d] = std::max(caps[s0 + d], n_rows_ref);
         }
-        if (!kv->set_stream_caps(caps)) {
+        if (!llama_memory_map(*kv, caps)) {
             throw std::runtime_error("failed to map sparse KV cache for state read");
         }
     }
@@ -631,7 +631,8 @@ static llama_kv_cache_dsv4_context::comp_plan dsv4_build_comp_plan(
         throw std::runtime_error("DSV4 single compressed stream cannot serve multiple sequences");
     }
 
-    const int64_t state_rows = (int64_t) state_size*n_stream;
+    const int64_t  state_rows = (int64_t) state_size*n_stream;
+    const uint32_t kv_stride  = kv ? kv->get_stride() : kv_size;
 
     struct persist_row {
         int32_t dst;
@@ -719,7 +720,7 @@ static llama_kv_cache_dsv4_context::comp_plan dsv4_build_comp_plan(
             }
 
             const llama_pos source_start = pos + 1 - ratio;
-            const int64_t cache_off = dsv4_stream_offset(seq_map, n_stream, seq_id, kv_size);
+            const int64_t cache_off = dsv4_stream_offset(seq_map, n_stream, seq_id, kv_stride);
 
             plan.state_write_idxs.push_back(cache_off + pos/ratio);
             plan.state_write_pos.push_back((int32_t) source_start);
@@ -754,7 +755,7 @@ static llama_kv_cache_dsv4_context::comp_plan dsv4_build_comp_plan(
 
         // Pad each stream to the reserve plan's block count.
         const auto append_dummy_block = [&](llama_seq_id seq_id, uint32_t i) {
-            const int64_t cache_off = dsv4_stream_offset(seq_map, n_stream, seq_id, kv_size);
+            const int64_t cache_off = dsv4_stream_offset(seq_map, n_stream, seq_id, kv_stride);
             const int32_t source_idx = state_source_idx(seq_id, ubatch.pos[i]);
 
             plan.state_write_idxs.push_back(cache_off + dummy_row_for(seq_id));
@@ -824,7 +825,7 @@ static llama_kv_cache_dsv4_context::comp_plan dsv4_build_comp_plan(
         assert(i < ubatch.n_tokens);
 
         const llama_seq_id seq_id = ubatch.seq_id[i][0];
-        const int64_t cache_off = dsv4_stream_offset(seq_map, n_stream, seq_id, kv_size);
+        const int64_t cache_off = dsv4_stream_offset(seq_map, n_stream, seq_id, kv_stride);
         const int32_t source_idx = state_source_idx(seq_id, ubatch.pos[i]);
 
         plan.state_write_idxs.push_back(cache_off + dummy_row_for(seq_id));
@@ -1484,6 +1485,10 @@ llama_kv_cache_dsv4::llama_kv_cache_dsv4(
     replay_pos_max(n_seq_max, -1),
     replay_cutoff(n_seq_max, -1) {
 
+    if (const char * env = getenv("LLAMA_DSV4_PAD")) {
+        pad = atoi(env) != 0;
+    }
+
     const layer_filter_cb filter_raw = [&](int32_t il) {
         if (filter && !filter(il)) {
             return false;
@@ -1908,12 +1913,9 @@ llama_memory_context_ptr llama_kv_cache_dsv4::init_batch_ced(
             } else {
                 // [TAG_RECURRENT_ROLLBACK_SPLITS]
                 // the trailing (1 + n_rs_seq) tokens of each seq must stay in the same ubatch
-                // sequences of different lengths share the ubatch with padding rows (LLAMA_DSV4_PAD=0: without, for comparisons)
+                // sequences of different lengths share the ubatch with padding rows
                 // only pad group prefills (enc_only or batches with non-output prompt tokens), not unequal decode batches
-                const char * pad_env = getenv("LLAMA_DSV4_PAD");
-                const bool   pad     = !pad_env || atoi(pad_env) != 0;
-                const bool allow_pad = (raw_per_seq || comp_per_seq) && pad &&
-                    (enc_only || balloc.get_n_outputs() < balloc.get_n_tokens());
+                const bool allow_pad = pads_prompts() && (enc_only || balloc.get_n_outputs() < balloc.get_n_tokens());
                 ubatch = allow_pad ?
                     balloc.split_equal_pad(n_ubatch, n_rs_seq > 0 ? n_rs_seq + 1 : 0, &seq_map) :
                     balloc.split_equal(n_ubatch, raw_per_seq || comp_per_seq, n_rs_seq > 0 ? n_rs_seq + 1 : 0, &seq_map);
@@ -2163,6 +2165,47 @@ llama_memory_context_ptr llama_kv_cache_dsv4::init_update(llama_context * lctx, 
             std::move(lid_state->sc_info));
 }
 
+llama_graph_parts llama_kv_cache_dsv4::get_graph_parts(const llama_cparams & cparams) const {
+    llama_graph_parts res;
+    res.n_short = LLAMA_DSV4_GATHER_SEQ_TOKENS;
+    if (!ced_enabled()) {
+        return res;
+    }
+    const uint32_t n_dec = get_ced_dec_ubatch_cap();
+    res.n_all_max  = cparams.causal_attn ? n_dec : 0;
+    res.n_tail_max = n_dec > 0 ? std::min(ced_tail_cap, n_dec) : ced_tail_cap;
+    for (uint32_t s = 0; s < n_seq_max; ++s) {
+        const llama_pos n_due = seq_pos_max((llama_seq_id) s) - seq_dec_pos_max((llama_seq_id) s);
+        res.n_tail_due = std::max(res.n_tail_due, std::min(ced_tail_cap, (uint32_t) std::max<llama_pos>(0, n_due)));
+    }
+
+    // the decoder is left out of a prompt pass unless something reads more of it than the last rows
+    bool split = !cparams.training && cparams.causal_attn && !cparams.embeddings && !cparams.embeddings_nextn &&
+        cparams.ctx_type == LLAMA_CONTEXT_TYPE_DEFAULT;
+    bool layer_inp = false;
+    for (size_t il = 0; il < cparams.embeddings_layer_inp.size(); ++il) {
+        if (cparams.embeddings_layer_inp[il]) {
+            layer_inp = true;
+            split = split && (int32_t) il >= ced_dec_layer && il < ced_n_layer;
+        }
+    }
+    res.split = split && (!layer_inp ||
+            (cparams.embeddings_layer_inp_tail > 0 && cparams.embeddings_layer_inp_tail <= cparams.n_batch));
+    return res;
+}
+
+llama_memory_context_ptr llama_kv_cache_dsv4::init_full_part(llama_graph_part part) {
+    switch (part) {
+        case LLAMA_GRAPH_PART_PASS: return init_full_enc_only();
+        case LLAMA_GRAPH_PART_TAIL: return init_full_dec_only();
+        default:                    return init_full();
+    }
+}
+
+bool llama_kv_cache_dsv4::pads_prompts() const {
+    return pad && n_seq_max > 1 && seq_stream(0) >= 0;
+}
+
 bool llama_kv_cache_dsv4::get_can_shift() const {
     // Compressed row metadata uses block-derived positions. Keep shifting
     // disabled until DSV4 compressed-cache shift semantics are wired.
@@ -2181,14 +2224,30 @@ uint32_t llama_kv_cache_dsv4::get_seq_cap(llama_seq_id seq_id) const {
     if (!is_sparse() || seq_id < 0 || (uint32_t) seq_id >= n_seq_max) {
         return 0;
     }
-    const uint32_t strm = seq_map[seq_id];
-    const uint32_t ratio_hca = hca_state->get_ratio();
-    const uint32_t ratio_csa = csa_state->get_ratio();
-    const uint32_t raw_cap = kv_raw && kv_raw->get_base() ? kv_raw->get_base()->get_size() : UINT32_MAX;
-    if (kv_hca && kv_hca->is_sparse()) {
-        return (uint32_t) std::min<uint64_t>((uint64_t) kv_hca->get_stream_cap(strm)*ratio_hca, raw_cap);
+    // the cells that all the compressed caches have rows for (see split_caps)
+    const uint32_t n_cells = kv_raw && kv_raw->get_base() ? kv_raw->get_base()->get_size() : UINT32_MAX;
+    uint64_t res = n_cells;
+    for (const auto & [kv, ratio] : comp_caches()) {
+        const uint32_t rows = kv->get_stream_cap(seq_map[seq_id]);
+        if (kv->is_sparse() && rows < kv->get_size()) {
+            res = std::min<uint64_t>(res, rows > 0 ? (uint64_t) (rows - 1)*ratio : 0);
+        }
     }
-    return (uint32_t) std::min<uint64_t>((uint64_t) kv_csa->get_stream_cap(strm)*ratio_csa, raw_cap);
+    return (uint32_t) res;
+}
+
+std::vector<std::pair<llama_kv_cache *, uint32_t>> llama_kv_cache_dsv4::comp_caches() const {
+    std::vector<std::pair<llama_kv_cache *, uint32_t>> res;
+    if (kv_csa) {
+        res.emplace_back(kv_csa.get(), csa_state->get_ratio());
+    }
+    if (kv_hca) {
+        res.emplace_back(kv_hca.get(), hca_state->get_ratio());
+    }
+    if (kv_lid) {
+        res.emplace_back(kv_lid.get(), lid_state->get_ratio());
+    }
+    return res;
 }
 
 uint32_t llama_kv_cache_dsv4::get_cap() const {
@@ -2229,118 +2288,33 @@ uint32_t llama_kv_cache_dsv4::get_cells_end() const {
     return res;
 }
 
-void llama_kv_cache_dsv4::get_cell_bytes(std::map<ggml_backend_buffer_type_t, size_t> & out) const {
-    const auto add_scaled = [&](const llama_kv_cache * kv, uint32_t ratio) {
-        if (!kv || !kv->is_sparse() || ratio == 0) {
-            return;
-        }
-        std::map<ggml_backend_buffer_type_t, size_t> tmp;
-        kv->get_cell_bytes(tmp);
-        for (const auto & [buft, n] : tmp) {
-            out[buft] += (n + ratio - 1)/ratio;
-        }
-    };
-    add_scaled(kv_csa.get(), csa_state->get_ratio());
-    add_scaled(kv_hca.get(), hca_state->get_ratio());
-    add_scaled(kv_lid.get(), lid_state->get_ratio());
-}
-
-bool llama_kv_cache_dsv4::set_caps(const std::vector<uint32_t> & seq_caps) {
-    if (!is_sparse()) {
-        return true;
-    }
-    const uint32_t ratio_csa = csa_state->get_ratio();
-    const uint32_t ratio_hca = hca_state->get_ratio();
-    const uint32_t ratio_lid = lid_state->get_ratio();
-
-    llama_kv_cache * kv_raw_swa = kv_raw ? kv_raw->get_swa() : nullptr;
-    const bool sp_raw = kv_raw_swa && kv_raw_swa->is_sparse();
-    const bool sp_dec = kv_raw_dec && kv_raw_dec->is_sparse();
-
-    std::vector<uint32_t> prev_raw(n_seq_max, 0), prev_dec(n_seq_max, 0);
-    std::vector<uint32_t> next_raw(n_seq_max, 0), next_dec(n_seq_max, 0);
-    std::vector<uint32_t> prev_csa(n_seq_max, 0), prev_hca(n_seq_max, 0), prev_lid(n_seq_max, 0);
-    std::vector<uint32_t> next_csa(n_seq_max, 0), next_hca(n_seq_max, 0), next_lid(n_seq_max, 0);
+void llama_kv_cache_dsv4::split_caps(const std::vector<uint32_t> & seq_caps, llama_memory_caps & out) const {
+    std::vector<uint32_t> cells(n_seq_max, 0);
     for (uint32_t s = 0; s < n_seq_max; ++s) {
-        const uint32_t strm = seq_map[s];
-        prev_csa[strm] = kv_csa ? kv_csa->get_stream_cap(strm) : 0;
-        prev_hca[strm] = kv_hca ? kv_hca->get_stream_cap(strm) : 0;
-        prev_lid[strm] = kv_lid ? kv_lid->get_stream_cap(strm) : 0;
-
-        const uint32_t req  = s < seq_caps.size() ? seq_caps[s] : 0;
-        const uint32_t used = get_seq_cells_end((llama_seq_id) s);
-        const uint32_t tok  = std::max(req, used);
-        if (sp_raw) {
-            const uint32_t strm_r = kv_raw_swa->get_n_stream() > 1 ? kv_raw_swa->get_seq_to_stream()[s] : 0;
-            prev_raw[strm_r] = kv_raw_swa->get_stream_cap(strm_r);
-            if (tok > 0) {
-                next_raw[strm_r] = kv_raw_swa->get_size();
+        cells[s] = std::max(s < seq_caps.size() ? seq_caps[s] : 0, get_seq_cells_end((llama_seq_id) s));
+    }
+    // the raw windows of a sequence are mapped whole
+    for (llama_kv_cache * kv : { kv_raw ? kv_raw->get_swa() : nullptr, kv_raw_dec.get() }) {
+        if (kv && kv->is_sparse()) {
+            std::vector<uint32_t> caps(n_seq_max, 0);
+            for (uint32_t s = 0; s < n_seq_max; ++s) {
+                caps[s] = cells[s] > 0 ? kv->get_size() : 0;
             }
+            kv->split_caps(caps, out);
         }
-        if (sp_dec) {
-            const uint32_t strm_d = kv_raw_dec->get_n_stream() > 1 ? kv_raw_dec->get_seq_to_stream()[s] : 0;
-            prev_dec[strm_d] = kv_raw_dec->get_stream_cap(strm_d);
-            if (tok > 0) {
-                next_dec[strm_d] = kv_raw_dec->get_size();
+    }
+    // a row per ratio cells, and the last one for the blocks that pad a ubatch (dsv4_build_comp_plan)
+    for (const auto & [kv, ratio] : comp_caches()) {
+        if (kv->is_sparse()) {
+            std::vector<uint32_t> caps(n_seq_max, 0);
+            for (uint32_t s = 0; s < n_seq_max; ++s) {
+                if (cells[s] > 0) {
+                    caps[seq_map[s]] = std::min(kv->get_size(), dsv4_comp_size(cells[s], ratio) + 1);
+                }
             }
-        }
-        if (tok > 0) {
-            next_csa[strm] = std::max(next_csa[strm], kv_csa ? std::min(kv_csa->get_size(), GGML_PAD(dsv4_comp_size(tok, ratio_csa) + 1, 256u)) : 0u);
-            next_hca[strm] = std::max(next_hca[strm], kv_hca ? std::min(kv_hca->get_size(), GGML_PAD(dsv4_comp_size(tok, ratio_hca) + 1, 256u)) : 0u);
-            next_lid[strm] = std::max(next_lid[strm], kv_lid ? std::min(kv_lid->get_size(), GGML_PAD(dsv4_comp_size(tok, ratio_lid) + 1, 256u)) : 0u);
+            out.emplace_back(kv, std::move(caps));
         }
     }
-
-    if (sp_raw && !kv_raw_swa->set_stream_caps(next_raw)) {
-        return false;
-    }
-    if (sp_dec && !kv_raw_dec->set_stream_caps(next_dec)) {
-        if (sp_raw) {
-            kv_raw_swa->set_stream_caps(prev_raw);
-        }
-        return false;
-    }
-    if (kv_csa && !kv_csa->set_stream_caps(next_csa)) {
-        if (sp_dec) {
-            kv_raw_dec->set_stream_caps(prev_dec);
-        }
-        if (sp_raw) {
-            kv_raw_swa->set_stream_caps(prev_raw);
-        }
-        return false;
-    }
-    if (kv_hca && !kv_hca->set_stream_caps(next_hca)) {
-        if (kv_csa) {
-            kv_csa->set_stream_caps(prev_csa);
-        }
-        if (sp_dec) {
-            kv_raw_dec->set_stream_caps(prev_dec);
-        }
-        if (sp_raw) {
-            kv_raw_swa->set_stream_caps(prev_raw);
-        }
-        return false;
-    }
-    if (kv_lid && !kv_lid->set_stream_caps(next_lid)) {
-        if (kv_hca) {
-            kv_hca->set_stream_caps(prev_hca);
-        }
-        if (kv_csa) {
-            kv_csa->set_stream_caps(prev_csa);
-        }
-        if (sp_dec) {
-            kv_raw_dec->set_stream_caps(prev_dec);
-        }
-        if (sp_raw) {
-            kv_raw_swa->set_stream_caps(prev_raw);
-        }
-        return false;
-    }
-    return true;
-}
-
-bool llama_kv_cache_dsv4::set_cap(uint32_t n_cells) {
-    return set_caps(std::vector<uint32_t>(n_seq_max, n_cells));
 }
 
 void llama_kv_cache_dsv4::clear(bool data) {
@@ -3261,10 +3235,12 @@ bool llama_kv_cache_dsv4_raw_context::apply() {
     if (!ubatches_write.empty()) {
         kv_swa->apply_ubatch(sinfos_write[i_next], ubatches_write[i_next]);
         n_kv = kv_swa->get_n_kv(sinfos_read[i_next]);
+        kv_swa->read_cells(sinfos_read[i_next], n_kv);
     }
     if (kv_dec && !ubatches_dec_write.empty()) {
         kv_dec->apply_ubatch(sinfos_dec_write[i_next], ubatches_dec_write[i_next]);
         n_kv_dec = kv_dec->get_n_kv(sinfos_dec_read[i_next]);
+        kv_dec->read_cells(sinfos_dec_read[i_next], n_kv_dec);
     }
 
     return res;
@@ -3443,6 +3419,10 @@ bool llama_kv_cache_dsv4_comp_context::next() {
 
 uint32_t llama_kv_cache_dsv4_comp_context::get_n_kv() const {
     return n_kv;
+}
+
+void llama_kv_cache_dsv4_comp_context::read_rows(uint32_t n_rows) {
+    kv->read_cells(sinfos[i_cur], n_rows);
 }
 
 ggml_tensor * llama_kv_cache_dsv4_comp_context::get_k(ggml_context * ctx, int32_t il) const {
@@ -3718,6 +3698,16 @@ bool llama_kv_cache_dsv4_context::apply() {
 
     if (update_rs_on_apply && i_next < ubatches.size()) {
         kv->update_rs_for_ubatch(ubatches[i_next]);
+    }
+
+    if (ctx_csa && !plans_csa.empty()) {
+        ctx_csa->read_rows(plans_csa[i_next].n_kv);
+    }
+    if (ctx_hca && !plans_hca.empty()) {
+        ctx_hca->read_rows(plans_hca[i_next].n_kv);
+    }
+    if (ctx_lid && !plans_lid.empty()) {
+        ctx_lid->read_rows(plans_lid[i_next].n_kv);
     }
 
     kv->refill_comp_mirrors();

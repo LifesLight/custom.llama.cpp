@@ -200,16 +200,19 @@ public:
 
     bool get_can_shift() const override;
 
+    llama_graph_parts        get_graph_parts(const llama_cparams & cparams) const override;
+    llama_memory_context_ptr init_full_part(llama_graph_part part) override;
+    bool                     pads_prompts() const override;
+    llama_pos                seq_replay_max(llama_seq_id seq_id) const override { return get_replay_cutoff(seq_id); }
+
     bool     is_sparse() const override;
     uint32_t get_cap() const override;
     uint32_t get_max_stream_cap() const override;
     bool     get_can_cap() const override;
-    bool     set_cap(uint32_t n_cells) override;
-    bool     set_caps(const std::vector<uint32_t> & seq_caps) override;
+    void     split_caps(const std::vector<uint32_t> & seq_caps, llama_memory_caps & out) const override;
     uint32_t get_seq_cap(llama_seq_id seq_id) const override;
     uint32_t get_seq_cells_end(llama_seq_id seq_id) const override;
     uint32_t get_cells_end() const override;
-    void     get_cell_bytes(std::map<ggml_backend_buffer_type_t, size_t> & out) const override;
 
     void clear(bool data) override;
 
@@ -326,6 +329,8 @@ private:
     const uint32_t n_seq_max;
     const uint32_t n_rs_seq;
 
+    bool pad = true; // LLAMA_DSV4_PAD=0: prompts of different lengths are not padded, for comparisons
+
     int32_t  ced_dec_layer = -1;
     uint32_t ced_n_layer   = 0;
     uint32_t ced_n_swa     = 0;
@@ -367,6 +372,9 @@ private:
     std::unique_ptr<llama_dsv4_comp_state> lid_state;
 
     void clear_compressed(llama_seq_id seq_id, bool data);
+
+    // the caches of the compressed rows, with the cells per row
+    std::vector<std::pair<llama_kv_cache *, uint32_t>> comp_caches() const;
 };
 
 // DSV4 raw attention only uses the SWA half of kv_raw. The base half is kept
@@ -470,6 +478,9 @@ public:
     bool next();
 
     uint32_t get_n_kv() const;
+
+    // the graph of the current ubatch reads the first n_rows rows of its streams (llama_kv_cache::read_cells)
+    void read_rows(uint32_t n_rows);
 
     ggml_tensor * get_k(ggml_context * ctx, int32_t il) const;
     ggml_tensor * cpy_k(ggml_context * ctx, ggml_tensor * k_cur, ggml_tensor * k_idxs, int32_t il) const;

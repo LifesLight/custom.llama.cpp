@@ -1125,8 +1125,10 @@ static void run_suite_for_device(ggml_backend_dev_t dev, const char * dev_name, 
         {
             auto ctx_ref = make_ctx(model.get(), false, 128, 256, 1, 0, true);
             auto ctx_ced = make_ctx(model.get(), true,  128, 256, 1, 0, true);
-            llama_ubatch_prepare(ctx_ref.get(), 200, false, false);
-            llama_ubatch_prepare(ctx_ced.get(), 200, false, false);
+            const llama_prompt_pass_seq seq  = { 0, 0, 0, 200 };
+            const llama_prompt_pass     pass = { &seq, 1, false, false };
+            llama_ubatch_prepare(ctx_ref.get(), &pass, 128, 0);
+            llama_ubatch_prepare(ctx_ced.get(), &pass, 128, 0);
             std::vector<float> l_ref, l_ced;
             feed_tokens_split(ctx_ref.get(), toks200, 0, 0, { 128, 200 }, true, l_ref, n_vocab);
             feed_tokens_split(ctx_ced.get(), toks200, 0, 0, { 128, 200 }, true, l_ced, n_vocab);
@@ -1209,31 +1211,32 @@ static void run_suite_for_device(ggml_backend_dev_t dev, const char * dev_name, 
             assert_vec_close(l_ref.data(), l_ced.data(), n_vocab, tol, "14f back to causal");
         }
 
-        // 14g: llama_ubatch_query respects full active reservation without capping at short-prompt ubatches
+        // 14g: llama_ubatch_query tells what fits whatever is reserved, llama_ubatch_prepare reserves it
         {
             const char * prev_dw = getenv("LLAMA_DECODE_WORKSPACE");
             const std::string saved_dw = prev_dw ? prev_dw : "";
             set_env_str("LLAMA_DECODE_WORKSPACE", "4");
 
             auto ctx_q = make_ctx(model.get(), true, 128, 256, 1, 0, true);
-            const llama_seq_id seq0 = 0;
+            const auto with = [](uint32_t n_cells, uint32_t n_left, bool tail, const auto & fn) {
+                const llama_prompt_pass_seq seq  = { 0, n_cells, 0, n_left };
+                const llama_prompt_pass     pass = { &seq, 1, false, tail };
+                return fn(&pass);
+            };
+            const auto query = [&](const llama_prompt_pass * p) { return llama_ubatch_query(ctx_q.get(), p, 1024, 0); };
 
-            const uint32_t end_short = 32;
-            llama_set_prompt_hint(ctx_q.get(), &seq0, &end_short, 1, end_short);
-            const uint32_t ub_short = llama_ubatch_prepare(ctx_q.get(), end_short, false, false);
-            GGML_ASSERT(ub_short == 32 && llama_n_ubatch_cur(ctx_q.get()) == 32);
-
-            uint32_t enc_u = 0;
-            uint32_t dec_u = 0;
-            GGML_ASSERT(llama_ubatch_query(ctx_q.get(), 1, 200, false, nullptr, nullptr, 0, 0, &enc_u, nullptr, &dec_u) == 0);
-            GGML_ASSERT(enc_u == 128 && dec_u > 0);
-
-            const uint32_t end_full = 200;
-            llama_set_prompt_hint(ctx_q.get(), &seq0, &end_full, 1, end_full);
-            const uint32_t ub_full = llama_ubatch_prepare(ctx_q.get(), 128, false, false);
-            GGML_ASSERT(ub_full > 32 && ub_full <= 128);
-            GGML_ASSERT(llama_ubatch_query(ctx_q.get(), 1, 128, false, nullptr, nullptr, 0, 0, &enc_u, nullptr, &dec_u) == 0);
-            GGML_ASSERT(enc_u <= llama_n_ubatch_cur(ctx_q.get()) && dec_u > 0);
+            // the workspace of the start holds a short prompt
+            GGML_ASSERT(with(0, 32, false, [&](const auto * p) { return llama_ubatch_prepare(ctx_q.get(), p, 32, 0); }) == 128);
+            GGML_ASSERT(llama_n_ubatch_cur(ctx_q.get()) == 128 && llama_ubatch_reserved(ctx_q.get(), nullptr) == 128);
+            GGML_ASSERT(with(0, 200, false, query) == 128);
+            GGML_ASSERT(with(0, 200, false, [&](const auto * p) { return llama_ubatch_prepare(ctx_q.get(), p, 128, 0); }) == 128);
+            GGML_ASSERT(with(0, 200, false, query) == 128);
+            GGML_ASSERT(with(128, 44, true, query) > 0);
+            // a batch that the workspace in place holds keeps it, one of the decode workspace reserves nothing
+            const uint32_t n_res = llama_n_reserves(ctx_q.get());
+            GGML_ASSERT(with(128, 72, false, [&](const auto * p) { return llama_ubatch_prepare(ctx_q.get(), p, 72, 0); }) == 128);
+            GGML_ASSERT(with(200, 3, false, [&](const auto * p) { return llama_ubatch_prepare(ctx_q.get(), p, 3, 0); }) == 3);
+            GGML_ASSERT(llama_n_reserves(ctx_q.get()) == n_res);
 
             set_env_str("LLAMA_DECODE_WORKSPACE", prev_dw ? saved_dw.c_str() : nullptr);
         }
@@ -1567,8 +1570,6 @@ static void run_suite_for_device(ggml_backend_dev_t dev, const char * dev_name, 
         auto ctx_np = make_ctx(model.get(), true, 48, n_batch, n_seq, 4, true);
         std::vector<llama_context_ptr> ctx_one;
         std::vector<std::vector<llama_token>> prompts;
-        std::vector<llama_seq_id> group;
-        uint32_t n_max = 0;
         for (uint32_t s = 0; s < n_seq; ++s) {
             prompts.push_back(make_tokens(n_prompt[s], n_vocab, 1600 + s));
             ctx_one.push_back(make_ctx(model.get(), true, 48, n_batch, 1, 4, true));
@@ -1579,12 +1580,9 @@ static void run_suite_for_device(ggml_backend_dev_t dev, const char * dev_name, 
             }
             ends.push_back(n_prompt[s]);
             feed_tokens_split(ctx_one[s].get(), prompts[s], 0, 0, ends, true, l_one, n_vocab);
-            group.push_back((llama_seq_id) s);
-            n_max = std::max(n_max, n_prompt[s]);
         }
         llama_synchronize(ctx_np.get()); // the swap moves the KV through host memory
         llama_memory_seq_stream_swap(llama_get_memory(ctx_np.get()), 1, 2);
-        llama_set_prompt_hint(ctx_np.get(), group.data(), nullptr, (int32_t) group.size(), n_max);
         std::vector<uint32_t> done(n_seq, 0);
         std::vector<int32_t>  out_idx(n_seq, -1);
         while (true) {

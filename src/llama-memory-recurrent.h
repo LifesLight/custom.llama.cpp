@@ -15,7 +15,7 @@
 
 // TODO: extract the cache state used for graph computation into llama_memory_recurrent_context_i
 //       see the implementation of llama_kv_cache_context_i for an example how to do it
-class llama_memory_recurrent : public llama_memory_i {
+class llama_memory_recurrent : public llama_memory_i, public llama_memory_sparse_i {
 public:
     llama_memory_recurrent(
             const llama_model & model,
@@ -66,18 +66,22 @@ public:
     bool get_can_shift() const override;
 
     // per_seq: a cell per sequence, the one of its stream (llama_memory_i::seq_stream_swap moves the contents), so
-    // the sequences of a ubatch (consecutive streams) are in consecutive cells. the states of a cell are contiguous
-    // per buffer, and with LLAMA_KV_GROW a sparse buffer maps only the cells in use (set_seqs_mapped)
+    // the sequences of a ubatch (consecutive streams) are in consecutive cells. with LLAMA_KV_GROW only the cells of
+    // sequences that map cells (or have a state) have memory
     bool    per_seq_cells() const { return per_seq; }
     // exchange the cells of two sequences, contents included
     void    seq_cell_swap(llama_seq_id seq_id_a, llama_seq_id seq_id_b);
-    // map the cells of the sequences in want (indexed by seq_id) and the cells in use, unmap the others.
-    // false if out of memory (unchanged)
-    bool    set_seqs_mapped(const std::vector<bool> & want);
-    bool    get_seq_mapped(llama_seq_id seq_id) const override;
-    // the device memory a mapped cell takes, by buffer type (none if not sparse)
-    void    get_seq_bytes(std::map<ggml_backend_buffer_type_t, size_t> & out) const override;
+
     bool    is_sparse() const override { return !ctxs_bufs.sparse.empty(); }
+    void    split_caps(const std::vector<uint32_t> & seq_caps, llama_memory_caps & out) const override;
+
+    //
+    // llama_memory_sparse_i: a stream is a cell, which has its memory (1) or not (0)
+    //
+
+    std::vector<uint32_t> get_stream_caps() const override;
+    bool set_stream_caps(const std::vector<uint32_t> & caps) override;
+    void add_stream_bytes(const std::vector<uint32_t> & caps, llama_memory_bytes & out) const override;
 
     // state write/load
 
@@ -156,22 +160,22 @@ private:
     // ggml contexts for the RS cache along with the allocated backend buffers:
     llama_memory_bufs ctxs_bufs;
 
-    // per_seq: the tensors of a buffer, [row, n_layer_buf, size]: R, S, with rs_replay the pending k, v and gb (one
-    // plane each), and the PLE conv rows ([row, n_ple_layer_buf, size]). the layer tensors are views into them
+    // per_seq: the states of a cell are in one piece in each buffer: a tensor [values, 1, size] per tensor type (R and S
+    // with the same one share it), with the rows of all layers of the buffer. the layer tensors are views into them
     struct cell_store {
         ggml_backend_buffer_t        buf = nullptr;
-        std::array<ggml_tensor *, 6> t   = {};
+        std::array<ggml_tensor *, 2> t   = {};
     };
     bool per_seq = false;
     std::vector<cell_store> stores;
     std::vector<uint32_t> seq_to_cell;
     std::vector<bool>     cell_mapped;
 
-    // the (offset, size) ranges of cell c in the buffer of store st
-    void cell_ranges(const cell_store & st, uint32_t c, std::vector<size_t> & out) const;
-    bool map_cells(const std::vector<bool> & want);
+    // the cells that set_stream_caps(caps) maps
+    std::vector<bool> stream_cells(const std::vector<uint32_t> & caps) const;
+
     void cell_copy(uint32_t src, uint32_t dst);
-    void cell_swap_data(uint32_t ca, uint32_t cb);
+    void cell_swap_data(const cell_store & st, uint32_t ca, uint32_t cb);
 
     // true if no layers - can happen if the layer filter removes all layers
     bool is_empty() const;

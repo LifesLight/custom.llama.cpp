@@ -152,28 +152,9 @@ bool llama_memory_hybrid::get_can_cap() const {
     return mem_attn->get_can_cap();
 }
 
-bool llama_memory_hybrid::set_cap(uint32_t n_cells) {
-    return set_caps(std::vector<uint32_t>(mem_attn->get_n_seq_max(), n_cells));
-}
-
-bool llama_memory_hybrid::set_caps(const std::vector<uint32_t> & seq_caps) {
-    const uint32_t n_seq_max = mem_attn->get_n_seq_max();
-    std::vector<uint32_t> old_caps(n_seq_max, 0);
-    for (uint32_t s = 0; s < n_seq_max; ++s) {
-        old_caps[s] = mem_attn->get_seq_cap((llama_seq_id) s);
-    }
-    if (!mem_attn->set_caps(seq_caps)) {
-        return false;
-    }
-    std::vector<bool> want(n_seq_max, false);
-    for (size_t s = 0; s < n_seq_max && s < seq_caps.size(); ++s) {
-        want[s] = seq_caps[s] > 0;
-    }
-    if (!mem_recr->set_seqs_mapped(want)) {
-        mem_attn->set_caps(old_caps);
-        return false;
-    }
-    return true;
+void llama_memory_hybrid::split_caps(const std::vector<uint32_t> & seq_caps, llama_memory_caps & out) const {
+    mem_attn->split_caps(seq_caps, out);
+    mem_recr->split_caps(seq_caps, out);
 }
 
 uint32_t llama_memory_hybrid::get_seq_cap(llama_seq_id seq_id) const {
@@ -186,19 +167,6 @@ uint32_t llama_memory_hybrid::get_seq_cells_end(llama_seq_id seq_id) const {
 
 uint32_t llama_memory_hybrid::get_cells_end() const {
     return mem_attn->get_cells_end();
-}
-
-void llama_memory_hybrid::get_cell_bytes(std::map<ggml_backend_buffer_type_t, size_t> & out) const {
-    mem_attn->get_cell_bytes(out);
-}
-
-void llama_memory_hybrid::get_seq_bytes(std::map<ggml_backend_buffer_type_t, size_t> & out) const {
-    mem_attn->get_seq_bytes(out);
-    mem_recr->get_seq_bytes(out);
-}
-
-bool llama_memory_hybrid::get_seq_mapped(llama_seq_id seq_id) const {
-    return mem_attn->get_seq_mapped(seq_id) && mem_recr->get_seq_mapped(seq_id);
 }
 
 bool llama_memory_hybrid::get_can_shift() const {

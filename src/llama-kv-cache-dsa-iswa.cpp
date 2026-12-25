@@ -89,16 +89,12 @@ bool llama_kv_cache_dsa_iswa::get_can_cap() const {
     return kv_dsa->get_can_cap();
 }
 
-bool llama_kv_cache_dsa_iswa::set_cap(uint32_t n_cells) {
-    return kv_dsa->set_cap(n_cells);
+void llama_kv_cache_dsa_iswa::split_caps(const std::vector<uint32_t> & seq_caps, llama_memory_caps & out) const {
+    kv_dsa->split_caps(seq_caps, out);
 }
 
 uint32_t llama_kv_cache_dsa_iswa::get_cells_end() const {
     return kv_dsa->get_cells_end();
-}
-
-void llama_kv_cache_dsa_iswa::get_cell_bytes(std::map<ggml_backend_buffer_type_t, size_t> & out) const {
-    kv_dsa->get_cell_bytes(out);
 }
 
 void llama_kv_cache_dsa_iswa::clear(bool data) {

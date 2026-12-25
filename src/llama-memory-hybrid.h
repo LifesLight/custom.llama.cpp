@@ -64,14 +64,10 @@ public:
     uint32_t get_cap() const override;
     uint32_t get_max_stream_cap() const override;
     bool     get_can_cap() const override;
-    bool     set_cap(uint32_t n_cells) override;
-    bool     set_caps(const std::vector<uint32_t> & seq_caps) override;
+    void     split_caps(const std::vector<uint32_t> & seq_caps, llama_memory_caps & out) const override;
     uint32_t get_seq_cap(llama_seq_id seq_id) const override;
     uint32_t get_seq_cells_end(llama_seq_id seq_id) const override;
     uint32_t get_cells_end() const override;
-    void     get_cell_bytes(std::map<ggml_backend_buffer_type_t, size_t> & out) const override;
-    void     get_seq_bytes(std::map<ggml_backend_buffer_type_t, size_t> & out) const override;
-    bool     get_seq_mapped(llama_seq_id seq_id) const override;
 
     void clear(bool data) override;
 

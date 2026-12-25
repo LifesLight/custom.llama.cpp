@@ -1077,4 +1077,6 @@ bool llm_arch_supports_mixed_batch(const llm_arch & arch);
 // with -np > 1: a KV stream and a recurrent cell of its own per sequence (llama_memory_hybrid_idx per_seq), the prompts
 // of several sequences prefilling side by side, padded to the longest (the delta-net graph masks the pads)
 bool llm_arch_np_streams(const llm_arch & arch);
+// LLAMA_KV_GROW if it is not set and the devices have sparse buffers
+uint32_t llm_arch_kv_grow_default(const llm_arch & arch);
 bool llm_arch_mmid_down_bf16(const llm_arch & arch);

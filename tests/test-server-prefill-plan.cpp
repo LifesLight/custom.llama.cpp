@@ -7,6 +7,7 @@
 #include <cstdlib>
 #include <limits>
 #include <map>
+#include <numeric>
 #include <random>
 #include <string>
 #include <tuple>
@@ -24,17 +25,82 @@
 
 namespace {
 
-// the oracle layout of a pass from the work done per slot: the cells of the slots outside it, -1 for those in it
-static std::vector<int32_t> pass_layout(const server_prefill_plan_input & input, const std::vector<int32_t> & work_done,
-        const std::vector<int> & pass) {
-    std::vector<int32_t> layout(input.slots.size());
+// what fits, as a table: the most rows of a ubatch (and of a chunk of the second part of the model) of k slots that attend to so
+// many cells, while the others hold theirs. fewer rows and fewer cells fit too
+struct caps {
+    int32_t pass = 0;
+    int32_t tail = 0;
+};
+using caps_fn = std::function<caps(int32_t k, int32_t cells_end, const std::vector<int32_t> & others)>;
+
+// the planner's question answered from such a table. small: so many rows fit always (the decode workspace)
+static server_prefill_oracle_fn oracle_of(const caps_fn & fn, int32_t small = 0) {
+    return [=](const server_prefill_pass & p) -> int32_t {
+        int32_t k = 0;
+        bool replay = false;
+        std::vector<int32_t> others;
+        for (const auto & s : p.slots) {
+            if (s.n_left > 0) {
+                k++;
+                replay = replay || s.n_replay > 0;
+            } else {
+                others.push_back(s.n_cells);
+            }
+        }
+        CHECK_COND(k > 0);
+        const auto fits = [&](int32_t n) { // n rows of each slot
+            int32_t end = 0;
+            for (const auto & s : p.slots) {
+                if (s.n_left > 0) {
+                    end = std::max(end, s.n_cells + (p.tail ? 0 : std::max(0, std::min(std::max(n, p.rows_batch/k), s.n_left) - s.n_replay)));
+                }
+            }
+            const caps c = fn(k, end, others);
+            return (int64_t) k*n <= (p.tail ? c.tail : c.pass);
+        };
+        int32_t lo = 0;
+        int32_t hi = p.rows_max/k;
+        while (lo < hi) {
+            const int32_t mid = lo + (hi - lo + 1)/2;
+            (fits(mid) ? lo : hi) = fits(mid) ? mid : mid - 1;
+        }
+        return std::max(lo, p.tail || p.media || replay ? 0 : std::min(p.rows_max, small)/k)*k;
+    };
+}
+
+// the question for a pass of these slots from the work done per slot
+static server_prefill_pass pass_of(const server_prefill_plan_input & input, const std::vector<int32_t> & work_done, const std::vector<int> & pass) {
+    server_prefill_pass p;
     for (size_t i = 0; i < input.slots.size(); ++i) {
-        layout[i] = input.slots[i].cached_tokens + std::max<int32_t>(0, work_done[i] - input.slots[i].swa_replay_len);
+        const auto & s = input.slots[i];
+        p.slots.push_back({ s.cached_tokens + std::max<int32_t>(0, work_done[i] - s.swa_replay_len), 0, 0 });
     }
+    int32_t most = 0;
     for (int i : pass) {
-        layout[i] = -1;
+        const auto & s = input.slots[i];
+        p.slots[i].n_left   = s.work_len() - work_done[i];
+        p.slots[i].n_replay = std::min(p.slots[i].n_left, std::max<int32_t>(0, s.swa_replay_len - work_done[i]));
+        most = std::max(most, p.slots[i].n_left);
+        for (const auto & sp : s.media_spans) {
+            p.media = p.media || sp.start + sp.len > work_done[i];
+        }
     }
-    return layout;
+    p.rows_max = (int32_t) std::min<int64_t>(input.n_batch_max/(int32_t) pass.size()*(int32_t) pass.size(), (int64_t) pass.size()*most);
+    return p;
+}
+
+// what fits of that pass. a picture that is longer than that runs alone, in several ubatches beside the cells of all of it
+static int32_t rows_of(const server_prefill_plan_input & input, const std::vector<int32_t> & work_done, const std::vector<int> & pass,
+        const server_prefill_oracle_fn & oracle) {
+    server_prefill_pass p = pass_of(input, work_done, pass);
+    const int32_t rows = oracle(p);
+    for (const auto & sp : input.slots[pass[0]].media_spans) {
+        if (pass.size() == 1 && sp.start == work_done[pass[0]] && sp.len > rows) {
+            p.rows_batch = sp.len;
+            return oracle(p);
+        }
+    }
+    return rows;
 }
 
 // Validate structural invariants of every generated plan and simulate its token progress.
@@ -69,7 +135,7 @@ static void verify_plan_invariants(
         dec_pending[i] = std::max<int32_t>(0, input.slots[i].deferred_tokens);
     }
     auto clamp_dec = [&](int32_t n) -> int32_t {
-        return input.ced_tail_cap > 0 ? std::min(n, input.ced_tail_cap) : n;
+        return !input.model.two_parts ? 0 : input.model.tail_rows > 0 ? std::min(n, input.model.tail_rows) : n;
     };
     for (const auto & st : plan.steps) {
         if (st.type == SERVER_PREFILL_STEP_DEDUP_COPY) {
@@ -95,14 +161,12 @@ static void verify_plan_invariants(
             continue;
         }
 
-        if (st.type == SERVER_PREFILL_STEP_CED_FLUSH_CKPT) {
+        if (st.type == SERVER_PREFILL_STEP_CKPT) {
             CHECK_COND(!st.slot_idxs.empty());
             for (int32_t idx : st.slot_idxs) {
                 CHECK_COND(idx >= 0 && idx < K);
                 has_ckpt[idx] = true;
-                if (input.slots[idx].dsv4_ced) {
-                    real_tokens_exec += clamp_dec(dec_pending[idx]);
-                }
+                real_tokens_exec += clamp_dec(dec_pending[idx]);
                 dec_pending[idx] = 0;
             }
             continue;
@@ -112,10 +176,10 @@ static void verify_plan_invariants(
         CHECK_COND(!st.slot_idxs.empty());
         CHECK_COND(st.slot_idxs.size() == st.n_tokens_per.size());
         const int ks = (int) st.slot_idxs.size();
-        const std::vector<int32_t> layout = pass_layout(input, work_done, std::vector<int>(st.slot_idxs.begin(), st.slot_idxs.end()));
+        const int32_t rows = rows_of(input, work_done, std::vector<int>(st.slot_idxs.begin(), st.slot_idxs.end()), oracle);
         int32_t max_t = 0;
-        int32_t max_c = 0;
-        int32_t max_left = 0; // the rows the slots of the pass have left before it (what the server reserves)
+        int32_t max_left = 0;
+        bool one_chunk = false; // it is a picture and nothing else
         bool any_media = false;
         bool any_replay = false;
         for (int j = 0; j < ks; ++j) {
@@ -133,6 +197,7 @@ static void verify_plan_invariants(
             for (const auto & sp : sd.media_spans) {
                 if (sp.start < w1 && sp.start + sp.len > w0) {
                     any_media = true;
+                    one_chunk = ks == 1 && t == sp.len;
                     if (!sp.mixable) {
                         CHECK_COND(ks == 1);
                         CHECK_COND(t == sp.len);
@@ -143,29 +208,20 @@ static void verify_plan_invariants(
             dec_pending[idx] += t;
             real_tokens_exec += t;
             max_t = std::max(max_t, t);
-            const int32_t after_rp = std::max<int32_t>(0, w1 - swa_rem[idx]);
-            max_c = std::max(max_c, cached[idx] + after_rp);
-            if (sd.dsv4_ced && w1 == sd.work_len()) {
+            if (w1 == sd.work_len()) {
                 real_tokens_exec += clamp_dec(dec_pending[idx]);
                 dec_pending[idx] = 0;
             }
         }
-        // a pass of the decode workspace: up to tier_rows, no media or SWA replay. the prompt workspace does not limit it
-        CHECK_COND(st.rows == server_prefill_pass_rows(ks, max_t));
+        // it fits as planned. only a picture can take several ubatches, when it is larger than what fits
+        CHECK_COND(st.fits == (rows > 0));
+        CHECK_COND(!st.fits || (int64_t) ks*max_t <= rows || one_chunk);
+        const auto ubatches = server_prefill_ubatches(st.n_tokens_per, rows > 0 ? rows/ks : max_t, input.model.pads);
+        CHECK_COND(st.rows == std::accumulate(ubatches.begin(), ubatches.end(), (int64_t) 0) || one_chunk);
+        CHECK_COND(st.rows_ws >= ks && st.rows_ws <= std::max(ks, rows));
+        // a pass of the decode workspace: up to tier_rows, no media or SWA replay
         CHECK_COND(st.prompt_ws == (any_media || any_replay || st.rows > input.costs.tier_rows));
-        if (!st.prompt_ws) {
-            CHECK_COND(st.kind == SERVER_PREFILL_PASS_DEC);
-            continue;
-        }
-        // the server reserves the rows the slots have left when they fit (asked as n_rows: enc_ub_left), else enc_ub
-        const int64_t rows = (int64_t) ks * max_left;
-        const server_prefill_cap cap = oracle(ks, max_c, any_media, layout, 0);
-        bool rows_fit = rows <= cap.enc_ub;
-        if (!rows_fit && rows <= input.n_batch_max) {
-            rows_fit = oracle(ks, max_c, any_media, layout, (int32_t) rows).enc_ub_left >= rows;
-        }
-        const int64_t cap_enc = std::min<int64_t>(input.n_batch_max, rows_fit ? std::max<int64_t>(rows, cap.enc_ub) : cap.enc_ub);
-        CHECK_COND((int64_t) ks * (int64_t) max_t <= (int64_t) cap_enc);
+        CHECK_COND(st.prompt_ws || st.kind == SERVER_PREFILL_PASS_DEC);
     }
 
     for (int i = 0; i < K; ++i) {
@@ -173,12 +229,10 @@ static void verify_plan_invariants(
         // (not inside an image: the planner skips such a checkpoint, e.g. the 4-token tail cut of a prompt that ends
         // with an image and a short template suffix)
         const auto & sd = input.slots[i];
-        if (sd.needs_sys_ckpt() && !inside_media(sd, sd.swa_replay_len + std::max<int32_t>(0, sd.first_user_pos - sd.cached_tokens))) {
+        if (!sd.has_sys_ckpt && sd.first_user_pos > 0 && sd.total_tokens > sd.first_user_pos && !inside_media(sd, sd.swa_replay_len + std::max<int32_t>(0, sd.first_user_pos - sd.cached_tokens))) {
             CHECK_COND(has_ckpt[i]);
         }
-        if (input.slots[i].dsv4_ced && dec_pending[i] > 0) {
-            real_tokens_exec += clamp_dec(dec_pending[i]);
-        }
+        real_tokens_exec += clamp_dec(dec_pending[i]);
     }
     CHECK_COND(real_tokens_exec == plan.cost.total_real_tokens);
 }
@@ -249,26 +303,20 @@ static int64_t brute_force_min_batch_passes(
                     }
                 }
                 const int ks = (int) sub.size();
+                const int32_t cap = oracle(pass_of(input, cur, sub));
                 // Bounded recursive enumeration of steps t_j in sub.
                 std::vector<int32_t> adv(ks, 0);
-                std::function<void(int, int32_t)> enum_adv = [&](int pos, int32_t cur_max_c) {
+                std::function<void(int)> enum_adv = [&](int pos) {
                     if (pos == ks) {
                         int32_t max_t = 0;
                         int64_t sum_t = 0;
-                        bool any_m = false;
                         std::vector<int32_t> nxt = cur;
                         for (int j = 0; j < ks; ++j) {
                             const int idx = sub[j];
                             max_t = std::max(max_t, adv[j]);
                             sum_t += adv[j];
                             nxt[idx] += adv[j];
-                            for (const auto & sp : input.slots[idx].media_spans) {
-                                if (sp.start < nxt[idx] && sp.start + sp.len > cur[idx]) {
-                                    any_m = true;
-                                }
-                            }
                         }
-                        const int32_t cap = std::min(input.n_batch_max, oracle(ks, cur_max_c, any_m, pass_layout(input, cur, sub), 0).enc_ub);
                         if ((int64_t) ks * max_t > (int64_t) cap) {
                             return;
                         }
@@ -286,12 +334,10 @@ static int64_t brute_force_min_batch_passes(
                             continue;
                         }
                         adv[pos] = t;
-                        const int32_t aft = std::max<int32_t>(0, (cur[idx] + t) - input.slots[idx].swa_replay_len);
-                        const int32_t nc = input.slots[idx].cached_tokens + aft;
-                        enum_adv(pos + 1, std::max(cur_max_c, nc));
+                        enum_adv(pos + 1);
                     }
                 };
-                enum_adv(0, 0);
+                enum_adv(0);
             }
             memo[cur] = best;
             return best;
@@ -306,8 +352,7 @@ static server_prefill_slot_desc make_slot(
         int32_t cached = 0,
         int32_t swa_replay = 0,
         int32_t first_user_pos = -1,
-        bool has_sys_ckpt = false,
-        bool dsv4_ced = false) {
+        bool has_sys_ckpt = false) {
     server_prefill_slot_desc s;
     s.slot_idx       = idx;
     s.slot_id        = idx;
@@ -318,21 +363,43 @@ static server_prefill_slot_desc make_slot(
     s.has_sys_ckpt   = has_sys_ckpt;
     s.can_split      = true;
     s.has_media      = false;
-    s.dsv4_ced       = dsv4_ced;
     return s;
+}
+
+// a model whose prompts run in two parts (DS4.1)
+static server_prefill_model two_parts(int32_t tail_rows = 0) {
+    server_prefill_model m;
+    m.two_parts = true;
+    m.tail_rows = tail_rows;
+    return m;
+}
+
+// (DEC without the tier and with it)
+static server_prefill_costs priced(server_prefill_pass_cost stream, server_prefill_pass_cost no_tier, server_prefill_pass_cost tier,
+        int32_t tier_rows, int32_t cpu_rows) {
+    server_prefill_costs c;
+    c.priced = true;
+    c.price[SERVER_PREFILL_PASS_STREAM] = stream;
+    c.price[SERVER_PREFILL_PASS_DEC]    = tier;
+    c.price_no_tier = no_tier;
+    c.tier_rows = tier_rows;
+    c.cpu_rows  = cpu_rows;
+    for (bool & r : c.ready) {
+        r = true;
+    }
+    return c;
 }
 
 static void test_brute_force_small_cases() {
     std::printf("Running brute-force planner optimality tests (K=1..3)...\n");
 
     // 1. Non-linear capacity drop-off: k=1 -> 12, k=2 -> 12 (6 each), k=3 -> 9 (3 each).
-    auto oracle_nl = [](int32_t k, int32_t cells_end, bool /*media*/, const std::vector<int32_t> & /*layout*/, int32_t /*n_rows*/) -> server_prefill_cap {
-        (void) cells_end;
+    auto oracle_nl = oracle_of([](int32_t k, int32_t /*cells_end*/, const std::vector<int32_t> & /*others*/) -> caps {
         if (k == 1) { return { 12, 12 }; }
         if (k == 2) { return { 12, 12 }; }
         if (k == 3) { return { 9, 9 }; }
         return { k * 2, k * 2 };
-    };
+    });
 
     {
         server_prefill_plan_input in;
@@ -345,12 +412,12 @@ static void test_brute_force_small_cases() {
     }
 
     // 2. Cell-bucket cliff oracle: at cells > 4096, k=2 enc_ub drops from 16 to 8.
-    auto oracle_cliff = [](int32_t k, int32_t cells_end, bool /*media*/, const std::vector<int32_t> & /*layout*/, int32_t /*n_rows*/) -> server_prefill_cap {
+    auto oracle_cliff = oracle_of([](int32_t k, int32_t cells_end, const std::vector<int32_t> & /*others*/) -> caps {
         if (cells_end <= 4096) {
             return { k * 8, k * 8 };
         }
         return { k * 4, k * 4 };
-    };
+    });
     {
         server_prefill_plan_input in;
         in.n_batch_max = 32;
@@ -366,12 +433,12 @@ static void test_brute_force_small_cases() {
     }
 
     // 3. Fused SWA replay + new tokens (replay doesn't increase cells_end past cached).
-    auto oracle_rp = [](int32_t k, int32_t cells_end, bool /*media*/, const std::vector<int32_t> & /*layout*/, int32_t /*n_rows*/) -> server_prefill_cap {
+    auto oracle_rp = oracle_of([](int32_t k, int32_t cells_end, const std::vector<int32_t> & /*others*/) -> caps {
         if (cells_end <= 4096) {
             return { k * 6, k * 6 };
         }
         return { k * 3, k * 3 };
-    };
+    });
     {
         server_prefill_plan_input in;
         in.n_batch_max = 24;
@@ -406,12 +473,12 @@ static void test_brute_force_small_cases() {
 
     // 5. Exhaustive check on asymmetrical K=4 with oracle capacity drop-off.
     {
-        auto oracle_k4 = [](int32_t k, int32_t /*c*/, bool /*m*/, const std::vector<int32_t> & /*layout*/, int32_t /*n_rows*/) -> server_prefill_cap {
+        auto oracle_k4 = oracle_of([](int32_t k, int32_t /*cells_end*/, const std::vector<int32_t> & /*others*/) -> caps {
             if (k == 1) { return { 10, 10 }; }
             if (k == 2) { return { 10, 10 }; }
             if (k == 3) { return { 9, 9 }; }
             return { 8, 8 };
-        };
+        });
         server_prefill_plan_input in;
         in.n_batch_max = 16;
         in.slots = { make_slot(0, 7), make_slot(1, 5), make_slot(2, 3), make_slot(3, 2) };
@@ -426,20 +493,21 @@ static void test_brute_force_small_cases() {
 static void test_dsv41_planner_features() {
     std::printf("Running DS4.1 planner feature tests (dedup, sys-ckpt, CED, K=8)...\n");
 
-    auto oracle_ds41 = [](int32_t k, int32_t cells_end, bool /*media*/, const std::vector<int32_t> & /*layout*/, int32_t /*n_rows*/) -> server_prefill_cap {
+    auto oracle_ds41 = oracle_of([](int32_t k, int32_t cells_end, const std::vector<int32_t> & /*others*/) -> caps {
         const int32_t base_enc = (cells_end <= 32768) ? 8192 : (cells_end <= 131072 ? 6144 : 4096);
         const int32_t base_dec = (cells_end <= 65536) ? 4096 : 2048;
         const int32_t eu = std::max(k, (base_enc / k) * k);
         const int32_t du = std::max(k, (base_dec / k) * k);
         return { eu, du };
-    };
+    });
 
     // A. Uncached shared prefix: long shared prefix (24000 tokens) across 4 slots -> dedup wins!
     {
         server_prefill_plan_input in;
+        in.model = two_parts();
         in.n_batch_max = 8192;
         for (int i = 0; i < 4; ++i) {
-            in.slots.push_back(make_slot(i, 24500, 0, 0, -1, false, true));
+            in.slots.push_back(make_slot(i, 24500, 0, 0, -1, false));
         }
         in.shared_prefix.assign(4, std::vector<int32_t>(4, 24000));
         for (int i = 0; i < 4; ++i) {
@@ -460,10 +528,11 @@ static void test_dsv41_planner_features() {
     // B. Short shared prefix that fits alongside new tokens in ONE single ubatch: dedup MUST skip if it adds a pass!
     {
         server_prefill_plan_input in;
+        in.model = two_parts();
         in.n_batch_max = 8192;
         in.slots = {
-            make_slot(0, 1200, 0, 0, -1, false, true),
-            make_slot(1, 1200, 0, 0, -1, false, true),
+            make_slot(0, 1200, 0, 0, -1, false),
+            make_slot(1, 1200, 0, 0, -1, false),
         };
         in.shared_prefix = { { 1199, 800 }, { 800, 1199 } };
         const auto plan = server_prefill_plan_solve(in, oracle_ds41);
@@ -477,10 +546,11 @@ static void test_dsv41_planner_features() {
     // C. Multi-turn continuation dedup: leader already cached 24000 tokens, follower starts at 0.
     {
         server_prefill_plan_input in;
+        in.model = two_parts();
         in.n_batch_max = 8192;
         in.slots = {
-            make_slot(0, 24500, 24000, 0, -1, false, true),
-            make_slot(1, 24500,     0, 0, -1, false, true),
+            make_slot(0, 24500, 24000, 0, -1, false),
+            make_slot(1, 24500,     0, 0, -1, false),
         };
         in.shared_prefix = { { 24499, 24000 }, { 24000, 24499 } };
         const auto plan = server_prefill_plan_solve(in, oracle_ds41);
@@ -490,32 +560,34 @@ static void test_dsv41_planner_features() {
         CHECK_COND(plan.cost.total_real_tokens == 2000);
     }
 
-    // D. System prompt checkpoint: none due (-1: the server applies its minimum length) runs no STEP_CED_FLUSH_CKPT, two
+    // D. System prompt checkpoint: none due (-1: the server applies its minimum length) runs no STEP_CKPT, two
     //    due ones make ONE merged step.
     {
         server_prefill_plan_input in_short;
+        in_short.model = two_parts();
         in_short.n_batch_max = 8192;
         in_short.slots = {
-            make_slot(0, 2000, 0, 0, -1, false, true),
-            make_slot(1, 2000, 0, 0, -1, false, true),
+            make_slot(0, 2000, 0, 0, -1, false),
+            make_slot(1, 2000, 0, 0, -1, false),
         };
         const auto p_short = server_prefill_plan_solve(in_short, oracle_ds41);
         verify_plan_invariants(in_short, p_short, oracle_ds41);
         for (const auto & st : p_short.steps) {
-            CHECK_COND(st.type != SERVER_PREFILL_STEP_CED_FLUSH_CKPT);
+            CHECK_COND(st.type != SERVER_PREFILL_STEP_CKPT);
         }
 
         server_prefill_plan_input in_sys;
+        in_sys.model = two_parts();
         in_sys.n_batch_max = 8192;
         in_sys.slots = {
-            make_slot(0, 4000, 0, 0, 1500, false, true),
-            make_slot(1, 4000, 0, 0, 1500, false, true),
+            make_slot(0, 4000, 0, 0, 1500, false),
+            make_slot(1, 4000, 0, 0, 1500, false),
         };
         const auto p_sys = server_prefill_plan_solve(in_sys, oracle_ds41);
         verify_plan_invariants(in_sys, p_sys, oracle_ds41);
         int ckpt_steps = 0;
         for (const auto & st : p_sys.steps) {
-            if (st.type == SERVER_PREFILL_STEP_CED_FLUSH_CKPT) {
+            if (st.type == SERVER_PREFILL_STEP_CKPT) {
                 ++ckpt_steps;
                 CHECK_COND(st.slot_idxs.size() == 2); // merged single flush for both!
             }
@@ -523,12 +595,12 @@ static void test_dsv41_planner_features() {
         CHECK_COND(ckpt_steps == 1);
     }
 
-    // F. ced_tail_cap clamping & exact decoder real token counting.
+    // F. tail_rows clamping & exact decoder real token counting.
     {
         server_prefill_plan_input in;
         in.n_batch_max  = 8192;
-        in.ced_tail_cap = 2546;
-        in.slots = { make_slot(0, 10000, 0, 0, -1, false, true) };
+        in.model = two_parts(2546);
+        in.slots = { make_slot(0, 10000, 0, 0, -1, false) };
         const auto p = server_prefill_plan_solve(in, oracle_ds41);
         verify_plan_invariants(in, p, oracle_ds41);
         // 2 encoder passes (8192 + 1808) + 1 clamped decoder pass (2546 <= 4096) = 3 passes, 12546 real tokens.
@@ -538,15 +610,15 @@ static void test_dsv41_planner_features() {
 
     // G. Production task 503/504 scenario: two 3228/3226 prompts sharing 3199-token system prompt deduplicate cleanly.
     {
-        auto oracle_prod = [](int32_t k, int32_t /*cells_end*/, bool /*media*/, const std::vector<int32_t> & /*layout*/, int32_t /*n_rows*/) -> server_prefill_cap {
+        auto oracle_prod = oracle_of([](int32_t k, int32_t /*cells_end*/, const std::vector<int32_t> & /*others*/) -> caps {
             return { (8192 / k) * k, (5104 / k) * k };
-        };
+        });
         server_prefill_plan_input in;
         in.n_batch_max  = 8192;
-        in.ced_tail_cap = 2546;
+        in.model = two_parts(2546);
         in.slots = {
-            make_slot(0, 3228, 0, 0, 3199, false, true),
-            make_slot(1, 3226, 0, 0, 3199, false, true),
+            make_slot(0, 3228, 0, 0, 3199, false),
+            make_slot(1, 3226, 0, 0, 3199, false),
         };
         in.shared_prefix = { { 3227, 3199 }, { 3199, 3227 } };
         const auto p = server_prefill_plan_solve(in, oracle_prod);
@@ -566,9 +638,10 @@ static void test_dsv41_planner_features() {
     // E. K = 8 scaling & asymmetric SWA replay + causal media + sys ckpt performance test.
     {
         server_prefill_plan_input in8;
+        in8.model = two_parts();
         in8.n_batch_max = 8192;
         for (int i = 0; i < 8; ++i) {
-            auto s = make_slot(i, 6000 + i * 1200, i % 2 ? 3000 : 0, i % 2 ? 4374 : 0, 1800, i % 2 == 1, true);
+            auto s = make_slot(i, 6000 + i * 1200, i % 2 ? 3000 : 0, i % 2 ? 4374 : 0, 1800, i % 2 == 1);
             if (i == 2) {
                 s.has_media = true;
                 s.media_spans = { { 1900, 256, true } };
@@ -591,7 +664,7 @@ static void test_dsv41_planner_features() {
 static server_prefill_cost ref_decoder_flush_cost(
         const std::vector<int32_t> & deferred_lens,
         const std::vector<int32_t> & cells_end,
-        int32_t                      ced_tail_cap,
+        int32_t                      tail_rows,
         const server_prefill_oracle_fn & oracle) {
     struct stream_t {
         int32_t len;
@@ -600,7 +673,7 @@ static server_prefill_cost ref_decoder_flush_cost(
     std::vector<stream_t> st;
     for (size_t i = 0; i < deferred_lens.size(); ++i) {
         if (deferred_lens[i] > 0) {
-            const int32_t len = ced_tail_cap > 0 ? std::min(deferred_lens[i], ced_tail_cap) : deferred_lens[i];
+            const int32_t len = tail_rows > 0 ? std::min(deferred_lens[i], tail_rows) : deferred_lens[i];
             st.push_back({ len, cells_end[i] });
         }
     }
@@ -610,14 +683,16 @@ static server_prefill_cost ref_decoder_flush_cost(
     }
     const int32_t k = (int32_t) st.size();
     int32_t L_tot = 0;
-    int32_t max_c = 0;
     int64_t real_sum = 0;
+    server_prefill_pass pass;
+    pass.tail = true;
     for (const auto & s : st) {
         L_tot = std::max(L_tot, s.len);
-        max_c = std::max(max_c, s.cells);
         real_sum += s.len;
+        pass.slots.push_back({ s.cells, 0, s.len });
     }
-    const int32_t dec_ub = std::max<int32_t>(k, oracle(k, max_c, false, {}, 0).dec_ub);
+    pass.rows_max = k*L_tot;
+    const int32_t dec_ub = std::max<int32_t>(k, oracle(pass));
 
     auto active_span_k = [&](int32_t ce) -> int32_t {
         int32_t i_lo = k;
@@ -719,12 +794,12 @@ static int64_t brute_force_min_ced_passes(
                     }
                 }
                 const int ks = (int) sub.size();
+                const int32_t cap = oracle(pass_of(input, cur, sub));
                 std::vector<int32_t> adv(ks, 0);
-                std::function<void(int, int32_t)> enum_adv = [&](int pos, int32_t cur_max_c) {
+                std::function<void(int)> enum_adv = [&](int pos) {
                     if (pos == ks) {
                         int32_t max_t = 0;
                         int64_t sum_t = 0;
-                        bool any_m = false;
                         std::vector<int32_t> nxt = cur;
                         std::vector<int32_t> fl(K, 0);
                         std::vector<int32_t> ce(K, 0);
@@ -734,25 +809,19 @@ static int64_t brute_force_min_ced_passes(
                             max_t = std::max(max_t, adv[j]);
                             sum_t += adv[j];
                             nxt[idx] += adv[j];
-                            for (const auto & sp : input.slots[idx].media_spans) {
-                                if (sp.start < nxt[idx] && sp.start + sp.len > cur[idx]) {
-                                    any_m = true;
-                                }
-                            }
-                            if (input.slots[idx].dsv4_ced && nxt[idx] == goal[idx]) {
+                            if (nxt[idx] == goal[idx]) {
                                 any_ced_finish = true;
                                 fl[idx] = input.slots[idx].deferred_tokens + nxt[idx];
                                 const int32_t aft = std::max<int32_t>(0, nxt[idx] - input.slots[idx].swa_replay_len);
                                 ce[idx] = input.slots[idx].cached_tokens + aft;
                             }
                         }
-                        const int32_t cap = std::min(input.n_batch_max, oracle(ks, cur_max_c, any_m, pass_layout(input, cur, sub), 0).enc_ub);
                         if ((int64_t) ks * max_t > (int64_t) cap) {
                             return;
                         }
                         server_prefill_cost dec_c;
                         if (any_ced_finish) {
-                            dec_c = ref_decoder_flush_cost(fl, ce, input.ced_tail_cap, oracle);
+                            dec_c = ref_decoder_flush_cost(fl, ce, input.model.tail_rows, oracle);
                         }
                         auto sub_res = dfs(nxt);
                         const std::pair<int64_t, int64_t> cand = {
@@ -771,12 +840,10 @@ static int64_t brute_force_min_ced_passes(
                             continue;
                         }
                         adv[pos] = t;
-                        const int32_t aft = std::max<int32_t>(0, (cur[idx] + t) - input.slots[idx].swa_replay_len);
-                        const int32_t nc = input.slots[idx].cached_tokens + aft;
-                        enum_adv(pos + 1, std::max(cur_max_c, nc));
+                        enum_adv(pos + 1);
                     }
                 };
-                enum_adv(0, 0);
+                enum_adv(0);
             }
             memo[cur] = best;
             return best;
@@ -792,9 +859,9 @@ static void test_ced_sync_and_regressions() {
     // Must defer all 7 decoders until a single merged end flush (2 enc + 1 dec = 3 passes),
     // and maintain Bellman consistency across step 0 -> step 1 re-solve.
     {
-        auto oracle_log7 = [](int32_t k, int32_t /*cells_end*/, bool /*media*/, const std::vector<int32_t> & /*layout*/, int32_t /*n_rows*/) -> server_prefill_cap {
+        auto oracle_log7 = oracle_of([](int32_t k, int32_t /*cells_end*/, const std::vector<int32_t> & /*others*/) -> caps {
             return { (6800 / k) * k, (10240 / k) * k };
-        };
+        });
         struct log_slot_cfg {
             int32_t id;
             int32_t cached;
@@ -813,9 +880,9 @@ static void test_ced_sync_and_regressions() {
         };
         server_prefill_plan_input in;
         in.n_batch_max  = 8192;
-        in.ced_tail_cap = 5081;
+        in.model = two_parts(5081);
         for (int i = 0; i < 7; ++i) {
-            auto s = make_slot(i, cfgs[i].total, cfgs[i].cached, 0, -1, true, true);
+            auto s = make_slot(i, cfgs[i].total, cfgs[i].cached, 0, -1, true);
             s.slot_id     = cfgs[i].id;
             s.has_media   = true;
             s.media_spans = { { cfgs[i].img_start, cfgs[i].img_len, true } };
@@ -859,15 +926,16 @@ static void test_ced_sync_and_regressions() {
 
     // I. Brute-force CED optimality tests including decoder flushes (K=2..4).
     {
-        auto oracle_ced_bigdec = [](int32_t k, int32_t /*c*/, bool /*m*/, const std::vector<int32_t> & /*layout*/, int32_t /*n_rows*/) -> server_prefill_cap {
+        auto oracle_ced_bigdec = oracle_of([](int32_t k, int32_t /*cells_end*/, const std::vector<int32_t> & /*others*/) -> caps {
             return { (12 / k) * k, (36 / k) * k };
-        };
+        });
         server_prefill_plan_input in1;
+        in1.model = two_parts();
         in1.n_batch_max = 16;
         in1.slots = {
-            make_slot(0, 10, 0, 0, -1, false, true),
-            make_slot(1,  4, 0, 0, -1, false, true),
-            make_slot(2,  4, 0, 0, -1, false, true),
+            make_slot(0, 10, 0, 0, -1, false),
+            make_slot(1,  4, 0, 0, -1, false),
+            make_slot(2,  4, 0, 0, -1, false),
         };
         const int64_t bf1 = brute_force_min_ced_passes(in1, oracle_ced_bigdec);
         const auto p1 = server_prefill_plan_solve(in1, oracle_ced_bigdec);
@@ -875,15 +943,16 @@ static void test_ced_sync_and_regressions() {
         CHECK_COND(p1.cost.total_passes() == bf1);
         CHECK_COND(p1.cost.total_passes() == 3); // 2 enc + 1 merged dec
 
-        auto oracle_ced_smalldec = [](int32_t k, int32_t /*c*/, bool /*m*/, const std::vector<int32_t> & /*layout*/, int32_t /*n_rows*/) -> server_prefill_cap {
+        auto oracle_ced_smalldec = oracle_of([](int32_t k, int32_t /*cells_end*/, const std::vector<int32_t> & /*others*/) -> caps {
             return { (12 / k) * k, (6 / k) * k };
-        };
+        });
         server_prefill_plan_input in2;
+        in2.model = two_parts();
         in2.n_batch_max = 16;
         in2.slots = {
-            make_slot(0, 10, 0, 0, -1, false, true),
-            make_slot(1,  6, 0, 0, -1, false, true),
-            make_slot(2,  4, 0, 0, -1, false, true),
+            make_slot(0, 10, 0, 0, -1, false),
+            make_slot(1,  6, 0, 0, -1, false),
+            make_slot(2,  4, 0, 0, -1, false),
         };
         const int64_t bf2 = brute_force_min_ced_passes(in2, oracle_ced_smalldec);
         const auto p2 = server_prefill_plan_solve(in2, oracle_ced_smalldec);
@@ -891,21 +960,22 @@ static void test_ced_sync_and_regressions() {
         CHECK_COND(p2.cost.total_passes() == bf2);
 
         // CED with causal + non-causal media and cell-bucket cliff.
-        auto oracle_ced_cliff = [](int32_t k, int32_t cells_end, bool /*m*/, const std::vector<int32_t> & /*layout*/, int32_t /*n_rows*/) -> server_prefill_cap {
+        auto oracle_ced_cliff = oracle_of([](int32_t k, int32_t cells_end, const std::vector<int32_t> & /*others*/) -> caps {
             if (cells_end <= 4096) {
                 return { k * 6, k * 12 };
             }
             return { k * 3, k * 6 };
-        };
+        });
         server_prefill_plan_input in3;
+        in3.model = two_parts();
         in3.n_batch_max = 24;
-        auto s0 = make_slot(0, 4100, 4090, 0, -1, false, true);
+        auto s0 = make_slot(0, 4100, 4090, 0, -1, false);
         s0.has_media = true;
         s0.media_spans = { { 2, 3, true } };
-        auto s1 = make_slot(1, 4098, 4090, 0, -1, false, true);
+        auto s1 = make_slot(1, 4098, 4090, 0, -1, false);
         s1.has_media = true;
         s1.media_spans = { { 4, 3, false } };
-        auto s2 = make_slot(2, 4096, 4090, 0, -1, false, true);
+        auto s2 = make_slot(2, 4096, 4090, 0, -1, false);
         in3.slots = { s0, s1, s2 };
         const int64_t bf3 = brute_force_min_ced_passes(in3, oracle_ced_cliff);
         const auto p3 = server_prefill_plan_solve(in3, oracle_ced_cliff);
@@ -913,19 +983,20 @@ static void test_ced_sync_and_regressions() {
         CHECK_COND(p3.cost.total_passes() == bf3);
 
         // Asymmetric K=4 CED optimality.
-        auto oracle_ced_k4 = [](int32_t k, int32_t /*c*/, bool /*m*/, const std::vector<int32_t> & /*layout*/, int32_t /*n_rows*/) -> server_prefill_cap {
+        auto oracle_ced_k4 = oracle_of([](int32_t k, int32_t /*cells_end*/, const std::vector<int32_t> & /*others*/) -> caps {
             int32_t eu = 8;
             if (k == 1 || k == 2) { eu = 10; }
             else if (k == 3) { eu = 9; }
             return { eu, (24 / k) * k };
-        };
+        });
         server_prefill_plan_input in4;
+        in4.model = two_parts();
         in4.n_batch_max = 16;
         in4.slots = {
-            make_slot(0, 7, 0, 0, -1, false, true),
-            make_slot(1, 5, 0, 0, -1, false, true),
-            make_slot(2, 3, 0, 0, -1, false, true),
-            make_slot(3, 2, 0, 0, -1, false, true),
+            make_slot(0, 7, 0, 0, -1, false),
+            make_slot(1, 5, 0, 0, -1, false),
+            make_slot(2, 3, 0, 0, -1, false),
+            make_slot(3, 2, 0, 0, -1, false),
         };
         const int64_t bf4 = brute_force_min_ced_passes(in4, oracle_ced_k4);
         const auto p4 = server_prefill_plan_solve(in4, oracle_ced_k4);
@@ -937,14 +1008,15 @@ static void test_ced_sync_and_regressions() {
     {
         // Cross-breakpoint chunking: L_tot = 1059, stream 1 = 681 -> bp = 378, dec_ub = 1200 -> S_2 = 600.
         // Optimal 2 chunks [0, 459) (crosses bp=378 with dist=459 <= S_2=600) + [459, 1059) (k=2).
-        auto oracle_j1 = [](int32_t k, int32_t /*c*/, bool /*m*/, const std::vector<int32_t> & /*layout*/, int32_t /*n_rows*/) -> server_prefill_cap {
+        auto oracle_j1 = oracle_of([](int32_t k, int32_t /*cells_end*/, const std::vector<int32_t> & /*others*/) -> caps {
             return { 8192, (1200 / k) * k };
-        };
+        });
         server_prefill_plan_input inj1;
+        inj1.model = two_parts();
         inj1.n_batch_max = 8192;
         inj1.slots = {
-            make_slot(0, 1059, 0, 0, -1, false, true),
-            make_slot(1,  681, 0, 0, -1, false, true),
+            make_slot(0, 1059, 0, 0, -1, false),
+            make_slot(1,  681, 0, 0, -1, false),
         };
         const auto pj1 = server_prefill_plan_solve(inj1, oracle_j1);
         verify_plan_invariants(inj1, pj1, oracle_j1);
@@ -954,15 +1026,16 @@ static void test_ced_sync_and_regressions() {
         CHECK_COND(pj1.cost.total_padded_rows == (2 * 1059 - (1059 + 681)) + ref1.total_padded_rows);
 
         // Non-contiguous active span [1000, 100, 1000]: stream 1 is padded even though middle stream has len 100.
-        auto oracle_j2 = [](int32_t k, int32_t /*c*/, bool /*m*/, const std::vector<int32_t> & /*layout*/, int32_t /*n_rows*/) -> server_prefill_cap {
+        auto oracle_j2 = oracle_of([](int32_t k, int32_t /*cells_end*/, const std::vector<int32_t> & /*others*/) -> caps {
             return { 8192, (900 / k) * k };
-        };
+        });
         server_prefill_plan_input inj2;
+        inj2.model = two_parts();
         inj2.n_batch_max = 8192;
         inj2.slots = {
-            make_slot(0, 1000, 0, 0, -1, false, true),
-            make_slot(1,  100, 0, 0, -1, false, true),
-            make_slot(2, 1000, 0, 0, -1, false, true),
+            make_slot(0, 1000, 0, 0, -1, false),
+            make_slot(1,  100, 0, 0, -1, false),
+            make_slot(2, 1000, 0, 0, -1, false),
         };
         const auto pj2 = server_prefill_plan_solve(inj2, oracle_j2);
         verify_plan_invariants(inj2, pj2, oracle_j2);
@@ -972,70 +1045,100 @@ static void test_ced_sync_and_regressions() {
         CHECK_COND(pj2.cost.total_padded_rows == (3 * 1000 - 2100) + ref2.total_padded_rows);
     }
 
-    // K. Capped non-monotonic reservation oracle: prevents upward jump above reserved n_ubatch (no tiny slivers).
+    // K. what fits falls with the cells in steps (GLM-5.4 on the owner's GPUs): as few passes as full ones take, none tiny but one
     {
-        auto oracle_nonmono = [](int32_t /*k*/, int32_t cells_end, bool /*media*/, const std::vector<int32_t> & /*layout*/, int32_t /*n_rows*/) -> server_prefill_cap {
-            if (cells_end <= 118784) { return { 6144, 2552 }; }
-            if (cells_end <= 122880) { return { 5120, 2552 }; }
-            if (cells_end <= 131072) { return { 6144, 2552 }; }
-            if (cells_end <= 143360) { return { 5632, 2552 }; }
-            if (cells_end <= 155648) { return { 5888, 2552 }; }
-            if (cells_end <= 184320) { return { 6144, 2552 }; } // capped at active reservation (was 6400/6656 uncapped)
-            if (cells_end <= 192512) { return { 5888, 2552 }; }
-            if (cells_end <= 204800) { return { 5632, 2552 }; }
-            if (cells_end <= 217088) { return { 5376, 2552 }; }
-            if (cells_end <= 237568) { return { 5120, 2552 }; }
-            if (cells_end <= 245760) { return { 4864, 2552 }; }
-            if (cells_end <= 258048) { return { 4608, 2552 }; }
-            return { 4352, 2552 };
-        };
-        server_prefill_plan_input ink;
-        ink.n_batch_max = 8192;
-        ink.ced_tail_cap = 5094;
-        ink.slots = { make_slot(0, 271722, 105154, 0, 271721, false, true) };
-        const auto pk = server_prefill_plan_solve(ink, oracle_nonmono);
-        verify_plan_invariants(ink, pk, oracle_nonmono);
-        int32_t pos = 105154;
-        for (const auto & st : pk.steps) {
-            if (st.type != SERVER_PREFILL_STEP_BATCH) {
-                continue;
+        auto oracle_steps = oracle_of([](int32_t /*k*/, int32_t cells_end, const std::vector<int32_t> & /*others*/) -> caps {
+            const int32_t n = (cells_end + 4095)/4096;
+            const int32_t ub = n <= 6 ? 6144 : std::max(1280, 6144 - 256*(n - 6));
+            return { ub, 2552 };
+        });
+        for (const int32_t total : { 12200, 30000, 61000, 100000, 127000 }) {
+            server_prefill_plan_input ink;
+            ink.n_batch_max = 6144;
+            ink.slots = { make_slot(0, total) };
+            const auto pk = server_prefill_plan_solve(ink, oracle_steps);
+            verify_plan_invariants(ink, pk, oracle_steps);
+            size_t n_full = 0;
+            for (int32_t pos = 0; pos < total; ++n_full) {
+                pos += oracle_steps(pass_of(ink, { pos }, { 0 }));
             }
-            const int32_t t = st.n_tokens_per[0];
-            if (pos + t <= 184320) {
-                CHECK_COND(t <= 6144);
-            }
-            if (pos + t < 271721) {
-                CHECK_COND(t >= 1024);
-            }
-            pos += t;
+            CHECK_COND(pk.steps.size() == n_full);
+            CHECK_COND(std::count_if(pk.steps.begin(), pk.steps.end(), [](const auto & st) { return st.rows < 1024; }) <= 1);
+            // a small remainder goes where a DEC pass has the tier: first
+            ink.costs = priced({ 90000000, 4500.0 }, { 3000000, 150000.0 }, { 2000000, 100000.0 }, 640, 128);
+            const auto pr = server_prefill_plan_solve(ink, oracle_steps);
+            verify_plan_invariants(ink, pr, oracle_steps);
+            CHECK_COND(pr.steps.size() == n_full && !(pk.cost < server_prefill_cost()));
         }
+    }
+
+    // L. a picture that is longer than what fits a ubatch runs alone in several of them, text beside it does not
+    {
+        auto oracle_small = oracle_of([](int32_t k, int32_t cells_end, const std::vector<int32_t> & /*others*/) -> caps {
+            const int32_t ub = cells_end <= 100000 ? 4096 : 1280;
+            return { ub/k*k, ub/k*k };
+        });
+        server_prefill_plan_input in;
+        in.n_batch_max = 6144;
+        for (int i = 0; i < 2; ++i) {
+            auto s = make_slot(i, 101000 + 40 + 2000 + 10, 101000);
+            s.has_media = true;
+            s.media_spans = { { 40, 2000, true } };
+            in.slots.push_back(s);
+        }
+        const auto plan = server_prefill_plan_solve(in, oracle_small);
+        verify_plan_invariants(in, plan, oracle_small);
+        int64_t n_ubatches = plan.cost.total_passes();
+        CHECK_COND(plan.cost.n_unfit == 0 && n_ubatches == 2 + 2*2); // the texts together, each picture in 1280 + 720 rows
+    }
+
+    // M. too little memory for the cells: the plan says from where on nothing fits. a prompt that does fit goes first
+    {
+        auto oracle_full = oracle_of([](int32_t k, int32_t cells_end, const std::vector<int32_t> & others) -> caps {
+            int64_t cells = (int64_t) k*cells_end;
+            for (int32_t c : others) {
+                cells += c;
+            }
+            return cells <= 100000 ? caps { 4096/k*k, 4096/k*k } : caps {};
+        });
+        server_prefill_plan_input in;
+        in.n_batch_max = 4096;
+        in.slots = { make_slot(0, 95000, 60000), make_slot(1, 9000, 1000) };
+        const auto plan = server_prefill_plan_solve(in, oracle_full);
+        CHECK_COND(plan.cost.n_unfit > 0 && plan.steps[0].fits);
+        bool fits = true;
+        for (const auto & st : plan.steps) {
+            CHECK_COND(fits || !st.fits); // (once nothing fits, nothing later does)
+            fits = st.fits;
+        }
+        in.slots = { make_slot(0, 125000, 100000) };
+        CHECK_COND(!server_prefill_plan_solve(in, oracle_full).steps[0].fits);
     }
 
     std::printf("  [PASS] CED sync & regression tests\n");
 }
 
 static void test_glm5_planner_features() {
-    std::printf("Running GLM-5.3 planner feature tests (free_ckpt, uneven packing, dedup)...\n");
+    std::printf("Running GLM-5.3 planner feature tests (free checkpoints, uneven packing, dedup)...\n");
 
-    auto oracle_glm5 = [](int32_t k, int32_t cells_end, bool /*media*/, const std::vector<int32_t> & /*layout*/, int32_t /*n_rows*/) -> server_prefill_cap {
+    auto oracle_glm5 = oracle_of([](int32_t k, int32_t cells_end, const std::vector<int32_t> & /*others*/) -> caps {
         const int32_t base_enc = (cells_end <= 16384) ? 2048 : 1024;
         const int32_t eu = std::max(k, (base_enc / k) * k);
         return { eu, eu };
-    };
+    });
 
-    // 1. free_ckpt without dsv4_ced: emits SERVER_PREFILL_STEP_CED_FLUSH_CKPT at 0 extra pass cost.
+    // 1. a checkpoint of a model in one part: emits SERVER_PREFILL_STEP_CKPT at 0 extra pass cost.
     {
         server_prefill_plan_input in;
         in.n_batch_max = 2048;
-        auto s0 = make_slot(0, 2500, 0, 0, 1200, false, false);
-        s0.free_ckpt = true;
+        auto s0 = make_slot(0, 2500, 0, 0, 1200, false);
         in.slots = { s0 };
         const auto plan = server_prefill_plan_solve(in, oracle_glm5);
         verify_plan_invariants(in, plan, oracle_glm5);
         bool saw_ckpt = false;
         int64_t batch_passes = 0;
         for (const auto & st : plan.steps) {
-            if (st.type == SERVER_PREFILL_STEP_CED_FLUSH_CKPT) {
+            if (st.type == SERVER_PREFILL_STEP_CKPT) {
                 saw_ckpt = true;
             } else if (st.type == SERVER_PREFILL_STEP_BATCH) {
                 batch_passes++;
@@ -1054,8 +1157,8 @@ static void test_glm5_planner_features() {
         server_prefill_plan_input in;
         in.n_batch_max = 2048;
         in.slots = {
-            make_slot(0, 2500, 0, 0, -1, false, false),
-            make_slot(1,  600, 0, 0, -1, false, false),
+            make_slot(0, 2500, 0, 0, -1, false),
+            make_slot(1,  600, 0, 0, -1, false),
         };
         const auto plan = server_prefill_plan_solve(in, oracle_glm5);
         verify_plan_invariants(in, plan, oracle_glm5);
@@ -1070,8 +1173,8 @@ static void test_glm5_planner_features() {
         server_prefill_plan_input in;
         in.n_batch_max = 2048;
         in.slots = {
-            make_slot(0, 800, 0, 0, -1, false, false),
-            make_slot(1, 600, 0, 0, -1, false, false),
+            make_slot(0, 800, 0, 0, -1, false),
+            make_slot(1, 600, 0, 0, -1, false),
         };
         const auto plan = server_prefill_plan_solve(in, oracle_glm5);
         verify_plan_invariants(in, plan, oracle_glm5);
@@ -1081,13 +1184,12 @@ static void test_glm5_planner_features() {
         CHECK_COND(plan.steps[0].need_output);
     }
 
-    // 3. Shared-prefix DEDUP_COPY with free_ckpt across K=4 slots.
+    // 3. Shared-prefix DEDUP_COPY with a checkpoint across K=4 slots.
     {
         server_prefill_plan_input in;
         in.n_batch_max = 2048;
         for (int i = 0; i < 4; ++i) {
-            auto s = make_slot(i, 4200 + 50 * i, 0, 0, 1500, false, false);
-            s.free_ckpt = true;
+            auto s = make_slot(i, 4200 + 50 * i, 0, 0, 1500, false);
             in.slots.push_back(s);
         }
         in.shared_prefix.assign(4, std::vector<int32_t>(4, 4000));
@@ -1309,7 +1411,14 @@ static void test_fit() {
 
     // 6. the kind of a pass and its rows
     {
-        CHECK_COND(server_prefill_pass_rows(4, 702) == 2808);
+        const auto cut = [](const std::vector<int32_t> & n, int32_t share, bool pads) { return server_prefill_ubatches(n, share, pads); };
+        using rows_t = std::vector<int64_t>;
+        CHECK_COND(cut({ 692, 702, 5, 100 }, 1024, true) == rows_t({ 4*702 }));
+        CHECK_COND(cut({ 702, 702 }, 1024, false) == rows_t({ 2*702 }));
+        // without padding: a ubatch per length, of the prompts that still have tokens
+        CHECK_COND(cut({ 700, 100, 300 }, 1024, false) == rows_t({ 3*100, 2*200, 400 }));
+        // a picture that is longer than what fits
+        CHECK_COND(cut({ 2000 }, 768, true) == rows_t({ 768, 768, 464 }));
         CHECK_COND(server_prefill_pass_kind_of(306, false, 640, 640) == SERVER_PREFILL_PASS_DEC);
         CHECK_COND(server_prefill_pass_kind_of(306, true, 640, 640) == SERVER_PREFILL_PASS_DEC);
         CHECK_COND(server_prefill_pass_kind_of(306, false, 0, 640) == SERVER_PREFILL_PASS_DEC);
@@ -1320,22 +1429,6 @@ static void test_fit() {
         CHECK_COND(server_prefill_pass_kind_of(1, false, 0, 0) == SERVER_PREFILL_PASS_STREAM);
     }
     std::printf("  [PASS] pass time fit tests\n");
-}
-
-// (DEC without the tier and with it)
-static server_prefill_costs priced(server_prefill_pass_cost stream, server_prefill_pass_cost no_tier, server_prefill_pass_cost tier,
-        int32_t tier_rows, int32_t cpu_rows) {
-    server_prefill_costs c;
-    c.priced = true;
-    c.price[SERVER_PREFILL_PASS_STREAM] = stream;
-    c.price[SERVER_PREFILL_PASS_DEC]    = tier;
-    c.price_no_tier = no_tier;
-    c.tier_rows = tier_rows;
-    c.cpu_rows  = cpu_rows;
-    for (bool & r : c.ready) {
-        r = true;
-    }
-    return c;
 }
 
 // the batch passes of a plan as (kind, rows)
@@ -1357,10 +1450,10 @@ static std::vector<std::pair<server_prefill_pass_kind, int64_t>> plan_passes(con
 static void test_priced_optimal() {
     std::printf("Running priced optimality tests (curves, gap per pass)...\n");
     std::mt19937 rng(20261220);
-    auto oracle = [](int32_t k, int32_t /*cells_end*/, bool /*media*/, const std::vector<int32_t> & /*layout*/, int32_t /*n_rows*/) -> server_prefill_cap {
+    auto oracle = oracle_of([](int32_t k, int32_t /*cells_end*/, const std::vector<int32_t> & /*others*/) -> caps {
         const int32_t eu = std::max(k, 512 / k * k);
         return { eu, eu };
-    };
+    });
     int n_split = 0;
     for (int c = 0; c < 30; ++c) {
         const double a = 50000.0 + (double) (rng() % 2000000);
@@ -1400,15 +1493,15 @@ static void test_priced_optimal() {
 static void test_search_ends() {
     std::printf("Running search tests (three prompts in every order of the slots)...\n");
     std::mt19937 rng(20261223);
-    auto oracle = [](int32_t k, int32_t cells_end, bool /*media*/, const std::vector<int32_t> & layout, int32_t /*n_rows*/) -> server_prefill_cap {
+    auto oracle = oracle_of([](int32_t k, int32_t cells_end, const std::vector<int32_t> & others) -> caps {
         int64_t cells = (int64_t) k * ((cells_end + 4095) / 4096);
-        for (int32_t c : layout) {
+        for (int32_t c : others) {
             cells += c > 0 ? (c + 4095) / 4096 : 0;
         }
         const int32_t ub = std::max<int32_t>(1024, 8192 - 256*(int32_t) (cells / 6));
         const int32_t eu = std::max(k, ub / k * k);
         return { eu, eu };
-    };
+    });
     server_prefill_pass_cost stream;
     server_prefill_pass_cost dec;
     stream.knots    = {{ 512, 21590000 }, { 1024, 22410000 }, { 2048, 23920000 }, { 4096, 28940000 }, { 8192, 39090000 }};
@@ -1451,10 +1544,10 @@ static void test_search_ends() {
 
 static void test_tier_rule() {
     std::printf("Running tier rule tests (the owner's GLM and DS logs)...\n");
-    auto oracle = [](int32_t k, int32_t /*cells_end*/, bool /*media*/, const std::vector<int32_t> & /*layout*/, int32_t /*n_rows*/) -> server_prefill_cap {
+    auto oracle = oracle_of([](int32_t k, int32_t /*cells_end*/, const std::vector<int32_t> & /*others*/) -> caps {
         const int32_t eu = std::max(k, (8192 / k) * k);
         return { eu, eu };
-    };
+    });
     const auto S = SERVER_PREFILL_PASS_STREAM;
     const auto D = SERVER_PREFILL_PASS_DEC;
 
@@ -1463,8 +1556,7 @@ static void test_tier_rule() {
     //    balanced STREAM passes 102.8 s; the run of the log took 105 s)
     server_prefill_plan_input glm;
     glm.n_batch_max = 8192;
-    auto s = make_slot(0, 16694, 0, 0, 16690, false, false);
-    s.free_ckpt = true;
+    auto s = make_slot(0, 16694, 0, 0, 16690, false);
     glm.slots = { s };
     glm.costs = priced({ 19360000, 2600.0 }, { 1120000, 55360.0 }, { 1040000, 23610.0 }, 640, 640);
     {
@@ -1516,16 +1608,17 @@ static void test_tier_rule() {
     //    alone, then the 4 together (20.4 s) rather than its first 166 tokens in a DEC pass and then 4 x 1921 padded
     //    rows (29.4 s, what ran with one-sample fits). Not priced, that plan wins: fewer STREAM passes
     server_prefill_plan_input ds;
+    ds.model = two_parts();
     ds.n_batch_max = 8192;
     int i = 0;
     for (int32_t n_new : { 692, 706, 2087, 702 }) {
-        ds.slots.push_back(make_slot(i, 3000 + i + n_new, 3000 + i, 0, -1, false, true));
+        ds.slots.push_back(make_slot(i, 3000 + i + n_new, 3000 + i, 0, -1, false));
         i++;
     }
-    auto oracle_ds = [](int32_t k, int32_t /*cells_end*/, bool /*media*/, const std::vector<int32_t> & /*layout*/, int32_t /*n_rows*/) -> server_prefill_cap {
+    auto oracle_ds = oracle_of([](int32_t k, int32_t /*cells_end*/, const std::vector<int32_t> & /*others*/) -> caps {
         const int32_t eu = std::max(k, std::min(7684, 8192 / k * k));
         return { eu, eu };
-    };
+    });
     ds.costs = priced({ 5410000, 2280.0 }, { 0, 39000.0 }, { 0, 0.0 }, 0, 384);
     {
         const auto plan = server_prefill_plan_solve(ds, oracle_ds);
@@ -1562,13 +1655,14 @@ static void test_tier_rule() {
     //    without the tier (the same follow-up without a replay in the decode workspace)
     {
         server_prefill_plan_input in;
+        in.model = two_parts();
         in.n_batch_max = 8192;
         in.costs = priced({ 5410000, 2280.0 }, { 0, 39000.0 }, { 0, 4000.0 }, 256, 384);
-        in.slots = { make_slot(0, 3010, 3000, 100, -1, false, true) };
+        in.slots = { make_slot(0, 3010, 3000, 100, -1, false) };
         const auto plan = server_prefill_plan_solve(in, oracle_ds);
         verify_plan_invariants(in, plan, oracle_ds);
         CHECK_COND(!plan_passes(plan).empty() && plan_passes(plan)[0].first == D);
-        in.slots = { make_slot(0, 3010, 3000, 0, -1, false, true) };
+        in.slots = { make_slot(0, 3010, 3000, 0, -1, false) };
         const auto plan_nr = server_prefill_plan_solve(in, oracle_ds);
         verify_plan_invariants(in, plan_nr, oracle_ds);
         CHECK_COND(!plan_passes(plan_nr).empty() && plan_passes(plan_nr)[0].first == D);
@@ -1578,10 +1672,11 @@ static void test_tier_rule() {
     //    its flush is short, else in the prompt workspace (DEC without the tier or STREAM by its rows)
     {
         server_prefill_plan_input in;
+        in.model = two_parts();
         in.n_batch_max = 8192;
         in.costs = priced({ 5410000, 2280.0 }, { 0, 39000.0 }, { 100000, 4000.0 }, 384, 384);
         const auto dec_of = [&](int32_t n_new, bool no_tier) {
-            in.slots = { make_slot(0, 3000 + n_new, 3000, 0, -1, false, true) };
+            in.slots = { make_slot(0, 3000 + n_new, 3000, 0, -1, false) };
             in.costs.tier_rows = no_tier ? 0 : 384;
             const auto plan = server_prefill_plan_solve(in, oracle_ds);
             verify_plan_invariants(in, plan, oracle_ds);
@@ -1609,27 +1704,28 @@ static void test_tier_rule() {
     //    kind it is priced as has a ready fit
     {
         server_prefill_plan_input in;
+        in.model = two_parts();
         in.n_batch_max = 8192;
         in.costs = priced({ 5410000, 2280.0 }, { 0, 39000.0 }, { 100000, 4000.0 }, 384, 384);
         in.costs.tier_rows  = 0;
         in.costs.dec_factor = 0.7;
-        in.slots = { make_slot(0, 3200, 3000, 0, 3199, false, true) };
+        in.slots = { make_slot(0, 3200, 3000, 0, 3199, false) };
         const auto flush_of = [&]() {
             const auto plan = server_prefill_plan_solve(in, oracle_ds);
             verify_plan_invariants(in, plan, oracle_ds);
             for (const auto & st : plan.steps) {
-                if (st.type == SERVER_PREFILL_STEP_CED_FLUSH_CKPT) {
+                if (st.type == SERVER_PREFILL_STEP_CKPT) {
                     return st;
                 }
             }
             return server_prefill_step();
         };
         const auto ck = flush_of();
-        CHECK_COND(ck.type == SERVER_PREFILL_STEP_CED_FLUSH_CKPT && ck.dec_us > 0);
+        CHECK_COND(ck.type == SERVER_PREFILL_STEP_CKPT && ck.dec_us > 0);
         CHECK_COND(std::llabs(ck.dec_fit_us - 39000*199) <= 2 && ck.n_tokens_per.size() == 1 && ck.n_tokens_per[0] == 199);
         in.costs.ready[SERVER_PREFILL_PASS_DEC] = false; // priced as STREAM: not a sample
         const auto ck2 = flush_of();
-        CHECK_COND(ck2.type == SERVER_PREFILL_STEP_CED_FLUSH_CKPT && ck2.dec_fit_us == 0);
+        CHECK_COND(ck2.type == SERVER_PREFILL_STEP_CKPT && ck2.dec_fit_us == 0);
     }
 
     // 7. a little more than a DEC pass takes: as much as it takes, then the rest, not one STREAM pass
@@ -1656,19 +1752,21 @@ static void test_tier_rule() {
         in.n_batch_max = 16384;
         in.costs = priced({ 19360000, 2600.0 }, { 1120000, 55360.0 }, { 0, 0.0 }, 0, 640);
         in.slots = { make_slot(0, 16694, 16690), make_slot(1, 4000) };
-        auto oracle_16k = [](int32_t k, int32_t, bool, const std::vector<int32_t> &, int32_t) -> server_prefill_cap {
+        auto oracle_16k = oracle_of([](int32_t k, int32_t /*cells_end*/, const std::vector<int32_t> & /*others*/) -> caps {
             return { 16384 / k * k, 16384 / k * k };
-        };
+        });
         const auto plan = server_prefill_plan_solve(in, oracle_16k);
         CHECK_COND(plan.cost.n_passes[S] == 1 && plan.cost.n_passes[D] == 1 && plan.cost.total_padded_rows == 0);
     }
 
-    // 9. prompts that all fit a DEC pass: planned without asking for the caps of the prompt workspace
+    // 9. prompts that all fit a DEC pass: planned with a few questions, none about a pass of the prompt workspace (the answer measures
+    //    its graphs)
     {
         int n_query = 0;
-        auto counting = [&](int32_t k, int32_t, bool, const std::vector<int32_t> &, int32_t) -> server_prefill_cap {
+        const server_prefill_oracle_fn counting = [&](const server_prefill_pass & p) -> int32_t {
             n_query++;
-            return { 8192 / k * k, 8192 / k * k };
+            CHECK_COND(p.rows_max <= 640);
+            return p.rows_max;
         };
         server_prefill_plan_input in;
         in.n_batch_max = 8192;
@@ -1677,7 +1775,7 @@ static void test_tier_rule() {
             in.slots.push_back(make_slot(i, 3000 + 40 + i, 3000));
         }
         const auto plan = server_prefill_plan_solve(in, counting);
-        CHECK_COND(plan.cost.n_passes[D] == 1 && plan.cost.total_passes() == 1 && n_query == 0);
+        CHECK_COND(plan.cost.n_passes[D] == 1 && plan.cost.total_passes() == 1 && n_query <= 500);
     }
 
     // 10. nothing priced yet: a prompt runs as one STREAM pass, not cut into passes that fill the tier. A small remainder
@@ -1708,28 +1806,25 @@ static void test_kv_layout() {
 
     // calibrated on the owner's log: ~17.5 KiB of KV per cell (the MTP draft included), ~0.48 MiB of compute buffer
     // per row; the pass maps 16384 cells per sequence, the others what they hold (256-padded)
-    auto cap_of = [](int32_t k, const std::vector<int32_t> & layout) -> server_prefill_cap {
+    auto cap_of = [](int32_t k, const std::vector<int32_t> & others) -> caps {
         int64_t cells = 16384LL*k;
-        for (int32_t c : layout) {
-            if (c >= 0) {
-                cells += (c + 255)/256*256;
-            }
+        for (int32_t c : others) {
+            cells += (c + 255)/256*256;
         }
         const double rows = (3869.6 - 0.0175*(double) cells)/0.48;
         const int32_t eu = rows < k ? k : ((int32_t) rows/k)*k;
         return { eu, eu };
     };
-    auto oracle = [&](int32_t k, int32_t /*cells_end*/, bool /*media*/, const std::vector<int32_t> & layout, int32_t /*n_rows*/) {
-        return cap_of(k, layout);
-    };
+    auto oracle = oracle_of([&](int32_t k, int32_t /*cells_end*/, const std::vector<int32_t> & others) -> caps {
+        return cap_of(k, others);
+    });
 
     server_prefill_plan_input in;
     in.n_batch_max = 8192;
     for (int i = 0; i < 8; ++i) {
         const int32_t cached = 3000 + i;
         const int32_t total  = cached + 39 + 1302 + 4;
-        auto s = make_slot(i, total, cached, 0, total - 4, false, false);
-        s.free_ckpt = true;
+        auto s = make_slot(i, total, cached, 0, total - 4, false);
         s.has_media = true;
         s.media_spans = { { 39, 1302, true } };
         in.slots.push_back(s);
@@ -1739,12 +1834,12 @@ static void test_kv_layout() {
 
     // the calibration: 4 images fit with the other 4 slots at their cached tokens, not after 4 slots are done
     {
-        std::vector<int32_t> now(8), later(8);
-        for (int i = 0; i < 8; ++i) {
-            now[i]   = i < 4 ? -1 : in.slots[i].cached_tokens;
-            later[i] = i < 4 ? in.slots[i].total_tokens - 4 : -1;
+        std::vector<int32_t> now, later;
+        for (int i = 0; i < 4; ++i) {
+            now.push_back(in.slots[4 + i].cached_tokens);
+            later.push_back(in.slots[i].total_tokens - 4);
         }
-        CHECK_COND(cap_of(4, now).enc_ub >= 4*1302 && cap_of(4, later).enc_ub < 4*1302);
+        CHECK_COND(cap_of(4, now).pass >= 4*1302 && cap_of(4, later).pass < 4*1302);
     }
 
     const auto plan = server_prefill_plan_solve(in, oracle);
@@ -1771,14 +1866,14 @@ static void test_kv_layout() {
     // up to 5 prompts fit in a pass: the server runs the second of two passes of 4 prompts in the reservation of the
     // first one, so the planner counts one (not two like for 3 + 5, which costs the same)
     {
-        auto oracle_ds = [](int32_t k, int32_t /*cells_end*/, bool /*media*/, const std::vector<int32_t> & layout, int32_t /*n_rows*/) {
+        auto oracle_ds = oracle_of([](int32_t k, int32_t /*cells_end*/, const std::vector<int32_t> & others) -> caps {
             int64_t grown = 0;
-            for (int32_t c : layout) {
+            for (int32_t c : others) {
                 grown += c >= 0 ? c - 2760 : 0;
             }
             const int32_t eu = k > 5 ? k : (int32_t) (7796 - grown/247)/k*k;
-            return server_prefill_cap{ eu, eu };
-        };
+            return caps{ eu, eu };
+        });
         server_prefill_plan_input in_ds;
         in_ds.n_batch_max = 8192;
         for (int i = 0; i < 8; ++i) {
@@ -1803,10 +1898,10 @@ static void test_kv_layout() {
     // the plan is solved again before every pass: 5 slots left after a pass of 3 (up to 3 fit), the next pass keeps the
     // reservation in place (3 + 2, one more), also when the 2 come first without it
     {
-        auto oracle_3 = [](int32_t k, int32_t /*cells_end*/, bool /*media*/, const std::vector<int32_t> & /*layout*/, int32_t /*n_rows*/) {
+        auto oracle_3 = oracle_of([](int32_t k, int32_t /*cells_end*/, const std::vector<int32_t> & /*others*/) -> caps {
             const int32_t eu = k > 3 ? k : 3*1700/k*k;
-            return server_prefill_cap{ eu, eu, eu };
-        };
+            return caps{ eu, eu };
+        });
         server_prefill_plan_input in5;
         in5.n_batch_max = 8192;
         for (int i = 0; i < 5; ++i) {
@@ -1835,33 +1930,71 @@ static void test_kv_layout() {
     }
 }
 
-// A server that runs the plans on a GPU of random size with a KV stream per sequence: the plan is solved again before
-// every step and its first step runs the way server-context.cpp runs it (the slot descriptions, the reservation of
-// llama_ubatch_prepare and llama_ubatch_reserved, the cut of a pass to its reserved ubatch). Every pass must run as
-// planned, every plan must be valid, and the prompts must end.
+// A server that runs the plans on a GPU of random size with a KV stream per sequence, with the memory rules of llama
+// (llama-context-workspace.cpp): a sequence maps its own cells, a workspace is reserved for the rows and as many cells as fit with
+// them, and it stays while it covers the passes. The plan is solved again before every step and its first step runs the way
+// server-context.cpp runs it. Every pass must run as planned, every plan must be valid, and the prompts must end.
 struct sim_gpu {
-    int64_t free_bytes      = 0; // for the compute buffers and the KV the pass maps
-    int64_t row_bytes       = 0; // compute buffer per row
-    int64_t media_row_bytes = 0;
-    int64_t seq_bytes       = 0; // per sequence of the pass
-    int64_t cell_bytes      = 0; // KV per cell
-    int32_t grow_step       = 4096;
-    int32_t ub_max          = 8192;
+    int64_t free_bytes = 0; // for the compute buffers and the KV
+    int64_t row_bytes  = 0; // compute buffer per row
+    int64_t att_bytes  = 0; // and per row and 4096 cells that it attends to
+    int64_t seq_bytes  = 0; // per sequence of the pass
+    int64_t cell_bytes = 0; // KV per cell
+    bool    pads       = true;
 
-    // the most rows of a pass of k sequences up to n_max that fit (multiples of k) and the ubatch a reservation of more
-    // rows gets (llama_context::ubatch_fit: n_max if it fits, else multiples of 256 aligned to k, at least k)
-    void caps(int32_t k, int32_t cells_end, bool media, const std::vector<int32_t> & layout, int32_t n_max,
-            int32_t & exact, int32_t & ub) const {
-        int64_t cells = (int64_t) k * ((cells_end + grow_step - 1) / grow_step * grow_step);
-        for (int32_t c : layout) {
-            cells += c >= 0 ? (c + 255) / 256 * 256 : 0;
+    int64_t graph(int32_t k, int64_t rows, int64_t cells) const {
+        return rows*(row_bytes + att_bytes*((cells + 4095)/4096)) + seq_bytes*k;
+    }
+
+    // after n rows of each slot of the pass: the KV of all slots, and the cells that its graph attends to
+    int64_t kv(const server_prefill_pass & p, int32_t n, int64_t & end) const {
+        int32_t k = 0;
+        for (const auto & x : p.slots) {
+            k += x.n_left > 0;
         }
-        const int64_t avail = free_bytes - cell_bytes * cells - seq_bytes * k;
-        const int64_t rows  = avail > 0 ? avail / (media ? media_row_bytes : row_bytes) : 0;
-        const int32_t top   = std::max(k, std::min(n_max, ub_max) / k * k);
-        exact = (int32_t) std::max<int64_t>(k, std::min<int64_t>(top, rows / k * k));
-        const int32_t step = (256 + k - 1) / k * k;
-        ub = exact == top ? top : std::max(k, exact / step * step);
+        int64_t cells = 0;
+        end = 0;
+        for (const auto & x : p.slots) {
+            // (the padding of a shorter prompt takes cells too while the pass runs)
+            const int32_t own = p.tail || x.n_left == 0 ? 0 : std::max(0, std::min(n, x.n_left) - x.n_replay);
+            const int32_t all = p.tail || x.n_left == 0 ? 0 : std::max(0, (pads && k > 1 ? n : std::min(n, x.n_left)) - x.n_replay);
+            cells += (x.n_cells + all + 255)/256*256;
+            end    = std::max(end, x.n_left > 0 ? (int64_t) x.n_cells + own : 0);
+        }
+        return cells*cell_bytes;
+    }
+
+    // llama_ubatch_query
+    int32_t rows(const server_prefill_pass & p) const {
+        int32_t k = 0;
+        for (const auto & x : p.slots) {
+            k += x.n_left > 0;
+        }
+        const auto fits = [&](int64_t rows) {
+            int64_t end = 0;
+            const int64_t mem = kv(p, (int32_t) (std::max<int64_t>(rows, p.rows_batch)/k), end);
+            return mem + graph(k, rows, end) <= free_bytes;
+        };
+        const int32_t top = p.rows_max/k*k;
+        if (top == 0 || fits(top)) {
+            return top;
+        }
+        int32_t most = top;
+        for (const int32_t step : { (256 + k - 1)/k*k, k }) {
+            int32_t lo = 0;
+            int32_t hi = (most - 1)/step;
+            while (lo < hi) {
+                const int32_t mid = lo + (hi - lo + 1)/2;
+                const bool ok = fits((int64_t) mid*step);
+                lo = ok ? mid : lo;
+                hi = ok ? hi : mid - 1;
+            }
+            if (lo > 0) {
+                return lo*step;
+            }
+            most = std::min(most, step);
+        }
+        return 0;
     }
 };
 
@@ -1872,14 +2005,14 @@ struct sim_slot {
     std::vector<std::pair<int32_t, int32_t>> media; // [start, len) in tokens
     bool    media_mix = true;
     std::vector<int32_t> ckpts;
-    int32_t deferred = 0; // DS4.1 CED: encoded, the decoder not run yet
+    int32_t deferred = 0; // of a model in two parts: the rows that wait for the second one
 };
 
-struct sim_res {
-    bool    valid    = false;
-    int32_t k        = 0;
-    int32_t ub       = 0;
-    bool    is_short = false;
+// the prompt workspace in place
+struct sim_ws {
+    int32_t k     = 0; // 0: none
+    int32_t ub    = 0;
+    int64_t cells = 0;
 };
 
 static void test_server_loop_fuzz() {
@@ -1890,23 +2023,28 @@ static void test_server_loop_fuzz() {
     const int c_from  = env_from ? atoi(env_from) : 0;
     std::printf("Running server loop tests (%d random cases from %d: plans solved again before every step)...\n", n_cases, c_from);
 
-    int64_t n_steps = 0, n_more = 0, n_solves = 0;
+    int64_t n_steps = 0, n_more = 0, n_solves = 0, n_full = 0, n_reserves = 0, n_planned_reserves = 0;
     double  t_max_ms = 0.0;
     for (int c = c_from; c < c_from + n_cases; ++c) {
         std::mt19937 rng(1000 + c);
         auto rnd = [&](int lo, int hi) { return std::uniform_int_distribution<int>(lo, hi)(rng); };
 
-        const bool ds  = rnd(0, 2) == 0;      // DS4.1 CED, else a recurrent model with free checkpoints (GLM, Qwen4)
-        const int  K   = rnd(0, 3) == 0 ? rnd(1, 3) : rnd(2, 8);
+        const bool ds   = rnd(0, 2) == 0;      // in two parts (DS4.1), else a recurrent model with free checkpoints (GLM, Qwen4)
+        const int  K    = rnd(0, 3) == 0 ? rnd(1, 3) : rnd(2, 8);
+        const bool full = rnd(0, 7) == 0;      // the KV of all prompts does not fit
         const int32_t sys_min = rnd(0, 1) ? 1023 : 16;
 
+        server_prefill_model model;
+        model.pads      = ds || rnd(0, 3) != 0;
+        model.two_parts = ds;
+        model.tail_rows = ds ? 2546 : 0;
+
         sim_gpu gpu;
-        gpu.ub_max          = rnd(0, 3) == 0 ? 4096 : 8192;
-        gpu.cell_bytes      = rnd(8, 40) * 1024;               // KiB per cell
-        gpu.row_bytes       = rnd(200, 900) * 1024;            // KiB per row
-        gpu.media_row_bytes = gpu.row_bytes + rnd(0, 300) * 1024;
-        gpu.seq_bytes       = rnd(0, 64) << 20;
-        gpu.grow_step       = rnd(0, 1) ? 4096 : 256;
+        gpu.pads       = model.pads;
+        gpu.cell_bytes = rnd(8, 40) * 1024;               // KiB per cell
+        gpu.row_bytes  = rnd(200, 900) * 1024;            // KiB per row
+        gpu.att_bytes  = rnd(0, 60) * 1024;
+        gpu.seq_bytes  = rnd(0, 64) << 20;
         std::vector<sim_slot> sl(K);
         for (auto & x : sl) {
             const int kind = rnd(0, 9);
@@ -1929,19 +2067,15 @@ static void test_server_loop_fuzz() {
                 pos += len + rnd(1, 400);
             }
         }
-        // the GPU holds the KV of all prompts at their ends and the largest image alone (the server reserves for it at
-        // startup), plus 1024-8192 rows and up to 4 GiB for the passes
+        // the GPU holds the KV of all prompts at their ends and passes of 1024-8192 rows, or not even the KV
         {
-            int64_t cells = 0;
-            int32_t img   = 256;
+            int64_t cells = 0, longest = 0;
             for (const auto & x : sl) {
-                cells += (x.total + gpu.grow_step - 1) / gpu.grow_step * gpu.grow_step;
-                for (const auto & m : x.media) {
-                    img = std::max(img, m.second);
-                }
+                cells  += (x.total + 255)/256*256;
+                longest = std::max<int64_t>(longest, x.total);
             }
-            gpu.free_bytes = gpu.cell_bytes * cells + gpu.seq_bytes * K + gpu.media_row_bytes * img +
-                gpu.row_bytes * rnd(1024, 8192) + ((int64_t) rnd(0, 4096) << 20);
+            gpu.free_bytes = full ? (int64_t) (gpu.cell_bytes*cells*(0.01*rnd(60, 100))) + gpu.graph(1, 512, longest) :
+                gpu.cell_bytes*(cells + K*1024) + gpu.graph(K, rnd(1024, 8192), longest);
         }
         // a common system prompt of some slots (the same tokens): the planner may compute it once and copy it
         std::vector<std::vector<int32_t>> shared;
@@ -1970,22 +2104,15 @@ static void test_server_loop_fuzz() {
             costs.reserve_us = rnd(0, 1500) * 1000LL;
         }
 
-        sim_res res;
+        sim_ws res;
         const int32_t n_batch_max = rnd(0, 3) == 0 ? 4096 : 8192;
-        auto oracle = [&](int32_t k, int32_t cells_end, bool media, const std::vector<int32_t> & layout, int32_t /*n_rows*/) {
-            // llama_ubatch_query: the reservation in place of as many sequences caps the queries (res_covers); the rows
-            // asked fit when they are not more than exact (enc_ub_left at least those rows)
-            const bool covers = res.valid && !res.is_short && res.k == k;
-            int32_t exact = 0, ub = 0;
-            gpu.caps(k, cells_end, media, layout, covers ? res.ub : gpu.ub_max, exact, ub);
-            return server_prefill_cap{ ub, ub, exact };
-        };
+        const server_prefill_oracle_fn oracle = [&](const server_prefill_pass & p) { return gpu.rows(p); };
 
         // (a prompt runs in DEC passes only when those are the cheapest)
         const int32_t rows_min = costs.tier_rows > 0 ? std::min(256, costs.tier_rows) : 256;
         int32_t max_steps = 40;
         for (const auto & x : sl) {
-            max_steps += (x.total - x.cached) / rows_min + 4;
+            max_steps += (x.total - x.cached) / (full ? 8 : rows_min) + 4;
         }
         int step_i = 0;
         int64_t planned_first = -1;
@@ -2003,10 +2130,10 @@ static void test_server_loop_fuzz() {
             // the descriptions (server-context.cpp)
             server_prefill_plan_input in;
             in.n_batch_max  = n_batch_max;
-            in.ced_tail_cap = ds ? 2546 : 0;
+            in.model        = model;
             in.costs        = costs;
-            in.res_seqs     = res.valid ? res.k : 0;
-            in.res_ubatch   = res.valid ? res.ub : 0;
+            in.res_seqs     = res.k;
+            in.res_ubatch   = res.ub;
             const int KA = (int) active.size();
             for (int a = 0; a < KA; ++a) {
                 const sim_slot & x = sl[active[a]];
@@ -2031,8 +2158,6 @@ static void test_server_loop_fuzz() {
                 }
                 d.can_split = true;
                 d.has_media = !x.media.empty();
-                d.dsv4_ced  = ds;
-                d.free_ckpt = !ds;
                 for (const auto & [ms, ml] : x.media) {
                     if (ms >= x.cached) {
                         d.media_spans.push_back({ ms - x.cached, ml, x.media_mix });
@@ -2058,6 +2183,8 @@ static void test_server_loop_fuzz() {
             verify_plan_invariants(in, plan, oracle);
             if (planned_first < 0) {
                 planned_first = plan.cost.total_passes();
+                n_planned_reserves += plan.cost.n_reservations;
+                CHECK_COND(full || plan.cost.n_unfit == 0);
                 // the greedy plan of the first solve (the monitor): valid, no cheaper than the plan
                 server_prefill_plan_input in_g = in;
                 in_g.with_greedy = true;
@@ -2078,57 +2205,64 @@ static void test_server_loop_fuzz() {
                 }
                 continue;
             }
-            if (st.type == SERVER_PREFILL_STEP_CED_FLUSH_CKPT) {
+            if (st.type == SERVER_PREFILL_STEP_CKPT) {
                 for (int32_t a : st.slot_idxs) {
                     sl[active[a]].ckpts.push_back(sl[active[a]].cached);
                     sl[active[a]].deferred = 0;
                 }
-                if (ds) {
-                    res.valid = false; // the decoder flush reserves its own
-                }
                 continue;
             }
-            // a batch pass: the reservation of llama_ubatch_prepare (kept while it covers the pass: the same sequences,
-            // a reservation of the rows that were left covers what is left now), else the rows left when they fit, else
-            // the ubatch_fit steps
-            const int32_t k = (int32_t) st.slot_idxs.size();
-            int32_t most = 0, most_left = 0, cells_end = 0;
-            bool media = false;
-            std::vector<int32_t> layout(KA, -1);
-            for (int a = 0; a < KA; ++a) {
-                layout[a] = sl[active[a]].cached;
+            if (!st.fits) {
+                // the prompt of the step cannot run, not even alone: it ends with an error, which frees its cells
+                CHECK_COND(full && st.slot_idxs.size() == 1);
+                CHECK_COND(rows_of(in, std::vector<int32_t>(KA, 0), { st.slot_idxs[0] }, oracle) == 0);
+                sl[active[st.slot_idxs[0]]].cached = 0;
+                sl[active[st.slot_idxs[0]]].total  = 0;
+                n_full++;
+                continue;
             }
+            // a batch pass: llama_ubatch_prepare. a pass of the decode workspace (by the limits at the pass, the tier is still
+            // there) reserves nothing and leaves no prompt workspace
+            const int32_t k = (int32_t) st.slot_idxs.size();
+            const int32_t most = *std::max_element(st.n_tokens_per.begin(), st.n_tokens_per.end());
+            server_prefill_pass p = pass_of(in, std::vector<int32_t>(KA, 0), std::vector<int>(st.slot_idxs.begin(), st.slot_idxs.end()));
+            bool media = false;
+            bool chunk = false; // a picture alone
             for (int j = 0; j < k; ++j) {
-                const sim_slot & x = sl[active[st.slot_idxs[j]]];
-                layout[st.slot_idxs[j]] = -1;
-                most      = std::max(most, st.n_tokens_per[j]);
-                most_left = std::max(most_left, x.total - x.cached);
-                cells_end = std::max(cells_end, x.cached + st.n_tokens_per[j]);
-                for (const auto & [ms, ml] : x.media) {
-                    media = media || (ms < x.cached + st.n_tokens_per[j] && ms + ml > x.cached);
+                for (const auto & sp : in.slots[st.slot_idxs[j]].media_spans) {
+                    media = media || sp.start < st.n_tokens_per[j];
+                    chunk = chunk || (k == 1 && sp.start == 0 && sp.len == most);
                 }
             }
-            // a pass of the decode workspace (by the limits at the pass, the tier is still there): no reservation, none in
-            // place after it
-            const int64_t rows = server_prefill_pass_rows(k, most);
-            const int32_t rows_left = k * most_left;
-            const bool covered = res.valid && res.k == k && (!res.is_short || rows_left <= res.ub);
-            CHECK_COND(st.prompt_ws == (media || rows > costs.tier_rows));
+            CHECK_COND(st.prompt_ws == (media || st.rows > costs.tier_rows));
             if (!st.prompt_ws) {
-                res.valid = false;
+                res = {};
             } else {
-                if (!covered) {
-                    int32_t exact = 0, ub = 0;
-                    gpu.caps(k, cells_end, media, layout, gpu.ub_max, exact, ub);
-                    const int32_t top = std::max(k, gpu.ub_max / k * k);
-                    res = rows_left < top && rows_left <= exact ? sim_res{ true, k, rows_left, true } : sim_res{ true, k, ub, false };
+                int64_t end = 0;
+                int64_t kv  = gpu.kv(p, most, end);
+                if (res.k != k || end > res.cells || std::min(k*most, st.rows_ws) > res.ub || kv + gpu.graph(k, res.ub, res.cells) > gpu.free_bytes) {
+                    p.rows_max   = st.rows_ws;
+                    p.rows_batch = k*most; // its cells are in place before its first ubatch
+                    res.k  = k;
+                    res.ub = gpu.rows(p);
+                    CHECK_COND(res.ub == st.rows_ws); // what the plan counted on
+                    // as many cells as cost no rows
+                    int32_t n = std::max(most, res.ub/k);
+                    int64_t mem = gpu.kv(p, n, end);
+                    res.cells = (end + 4095)/4096*4096;
+                    while (mem + gpu.graph(k, res.ub, end) <= gpu.free_bytes && res.cells < (1 << 20)) {
+                        res.cells = (end + 4095)/4096*4096;
+                        n += 4096;
+                        mem = gpu.kv(p, n, end);
+                        end = std::max<int64_t>(end, res.cells + 4096);
+                    }
+                    n_reserves++;
                 }
                 // the server cuts the tokens of a slot to the reserved ubatch per prompt: a plan that does not fit it
-                if ((int64_t) k * most > res.ub) {
-                    std::printf("  case %d step %d: pass %dx%d planned, reserved ubatch %d (rows left %d, %s)\n", c, step_i, k, most,
-                            res.ub, rows_left, covered ? "kept" : "new");
+                if ((int64_t) k * most > res.ub && !chunk) {
+                    std::printf("  case %d step %d: pass %dx%d planned, reserved ubatch %d\n", c, step_i, k, most, res.ub);
                 }
-                CHECK_COND((int64_t) k * most <= res.ub);
+                CHECK_COND((int64_t) k * most <= res.ub || chunk);
             }
             passes_run++;
             for (int j = 0; j < k; ++j) {
@@ -2144,10 +2278,11 @@ static void test_server_loop_fuzz() {
             std::printf("  case %d did not end: K %d ds %d\n", c, K, (int) ds);
         }
         CHECK_COND(step_i < max_steps);
-        n_more += passes_run > planned_first;
+        n_more += !full && passes_run > planned_first;
     }
-    std::printf("  [PASS] %lld steps of %d cases ran as planned (%lld solves, slowest %.0f ms; %lld cases ran more passes than first planned)\n",
-            (long long) n_steps, n_cases, (long long) n_solves, t_max_ms, (long long) n_more);
+    std::printf("  [PASS] %lld steps of %d cases ran as planned (%lld solves, slowest %.0f ms; %lld cases ran more passes than first planned; "
+            "%lld reservations, %lld planned at first; %lld prompts did not fit)\n", (long long) n_steps, n_cases, (long long) n_solves, t_max_ms,
+            (long long) n_more, (long long) n_reserves, (long long) n_planned_reserves, (long long) n_full);
 }
 
 static void test_timing_file() {

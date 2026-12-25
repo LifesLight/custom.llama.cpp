@@ -17,7 +17,7 @@ struct llama_context;
 // llama_kv_cache
 //
 
-class llama_kv_cache : public llama_memory_i {
+class llama_kv_cache : public llama_memory_i, public llama_memory_sparse_i {
 public:
     struct stream_copy_info {
         bool empty() const {
@@ -140,14 +140,19 @@ public:
     uint32_t get_cap() const override;
     uint32_t get_max_stream_cap() const override { return sparse ? n_cap : 0; }
     bool     get_can_cap() const override;
-    bool     set_cap(uint32_t n_cells) override;
-    bool     set_caps(const std::vector<uint32_t> & seq_caps) override;
+    void     split_caps(const std::vector<uint32_t> & seq_caps, llama_memory_caps & out) const override;
     uint32_t get_seq_cap(llama_seq_id seq_id) const override;
     uint32_t get_seq_cells_end(llama_seq_id seq_id) const override;
     uint32_t get_cells_end() const override;
-    void     get_cell_bytes(std::map<ggml_backend_buffer_type_t, size_t> & out) const override;
 
-    bool     set_stream_caps(const std::vector<uint32_t> & caps);
+    //
+    // llama_memory_sparse_i
+    //
+
+    std::vector<uint32_t> get_stream_caps() const override;
+    bool set_stream_caps(const std::vector<uint32_t> & caps) override;
+    void add_stream_bytes(const std::vector<uint32_t> & caps, llama_memory_bytes & out) const override;
+
     uint32_t get_stream_cap(uint32_t strm) const;
 
     void clear(bool data) override;
@@ -164,7 +169,8 @@ public:
 
     int32_t seq_stream(llama_seq_id seq_id) const override;
     void    seq_stream_swap(llama_seq_id seq_id_a, llama_seq_id seq_id_b) override;
-    // with the rows [0, n_rows) of the two streams, for a cache whose rows are written outside of its cells (DSV4)
+    // with the rows [0, n_rows) of the two streams, for a cache whose rows are written outside of its cells (DSV4). sparse
+    // buffers exchange the memory of the streams instead
     void    seq_stream_swap(llama_seq_id seq_id_a, llama_seq_id seq_id_b, uint32_t n_rows);
     const std::vector<uint32_t> & get_seq_to_stream() const { return seq_to_stream; }
     uint64_t get_stream_swap_gen() const { return stream_swap_gen; }
@@ -184,6 +190,7 @@ public:
     //
 
     uint32_t get_size()     const;
+    uint32_t get_stride()   const { return n_stride; } // the rows of the tensors from one stream to the next
     uint32_t get_n_seq_max() const;
     uint32_t get_n_stream() const;
 
@@ -257,6 +264,10 @@ public:
 
     // emplace the ubatch context into slot: [sinfo.idxs[0...ubatch.n_tokens - 1]]
     void apply_ubatch(const slot_info & sinfo, const llama_ubatch & ubatch);
+
+    // the graph of the ubatch reads the first n_cells cells of each of its streams: a sparse cache shows zeros (which the
+    // masks hide) where a stream has fewer. takes no memory
+    void read_cells(const slot_info & sinfo, uint32_t n_cells);
 
     //
     // input API
@@ -367,15 +378,31 @@ private:
     // ggml contexts for the KV cache along with the allocated backend buffers:
     llama_memory_bufs ctxs_bufs;
 
-    // sparse buffers (LLAMA_KV_GROW): the memory of the cells [v_cap[s], size) is not mapped, and find_slot() does not
-    // use these cells
+    // sparse buffers (LLAMA_KV_GROW): the cells [v_cap[s], size) have no memory, and find_slot() does not use them. the
+    // cells [0, v_read[s]) can be read (read_cells)
     bool                  sparse  = false;
     bool                  can_cap = false;
     uint32_t              n_cap   = 0;
     std::vector<uint32_t> v_cap;
+    std::vector<uint32_t> v_read;
 
-    // the ranges of the cells [0, caps[s]) of each stream of the tensors in buf
-    std::vector<size_t> cap_ranges_streams(ggml_backend_buffer_t buf, const std::vector<uint32_t> & caps) const;
+    // the rows of a stream in the tensors: its cells, and in sparse buffers as many more (addresses only) as it takes for
+    // each stream to start a chunk
+    uint32_t n_stride = 0;
+
+    // the tensors of each of them by the size of a row: how many have it (the memory of a capacity is asked for often)
+    struct sparse_rows {
+        ggml_backend_buffer_type_t buft;
+        size_t                     chunk;
+        std::map<size_t, uint32_t> n_tensors;
+    };
+    std::vector<sparse_rows> sparse_bufs;
+
+    // the cells that set_stream_caps(caps) maps
+    std::vector<uint32_t> stream_cells(const std::vector<uint32_t> & caps) const;
+
+    // the ranges of the cells [0, cells[s]) of each stream of the tensors in buf
+    std::vector<size_t> stream_ranges(ggml_backend_buffer_t buf, const std::vector<uint32_t> & cells) const;
 
     // the current index from where we start searching for a free slot in the ring buffer of KV cells (see find_slot())
     // note: this is not part of the KV state and it's only used to speed-up the find_slot() method
