@@ -18,6 +18,7 @@
 #include "../src/llama-model.h"
 #include "../src/llama-memory-hybrid.h"
 #include "../src/llama-memory-recurrent.h"
+#include "../src/llama-io.h"
 
 #include <algorithm>
 #include <cmath>
@@ -726,6 +727,52 @@ static void run_suite(ggml_backend_dev_t dev, const char * dev_name, bool is_gpu
         r.run({ 0, 1 }, { 2, 1 }, "5b after it grew");
         GGML_ASSERT(caps(512, 20000, 512));
         printf("[PASS] 5b: a short sequence beside a long one maps its own cells only\n");
+    }
+
+    // 5c. A state that is read into an empty sequence asks for the room of all that it maps: the KV cells and the recurrent cell. (the GPU
+    //     tier gives that much. asking for less, the read failed when the tier had the rest of the memory)
+    if (rs_sparse(make_ctx(model.get(), 2, 4).get())) {
+        struct state_io : llama_io_write_i, llama_io_read_i {
+            std::vector<uint8_t> data;
+            size_t at = 0;
+            void write(const void * src, size_t size) override { data.insert(data.end(), (const uint8_t *) src, (const uint8_t *) src + size); }
+            void read (void * dst, size_t size) override { std::memcpy(dst, data.data() + at, size); at += size; }
+            void write_tensor(ggml_tensor * t, size_t offset, size_t size) override {
+                data.resize(data.size() + size);
+                ggml_backend_tensor_get(t, data.data() + data.size() - size, offset, size);
+            }
+            void read_tensor(ggml_tensor * t, size_t offset, size_t size) override { ggml_backend_tensor_set(t, data.data() + at, offset, size); at += size; }
+            size_t n_bytes() override { return std::max(at, data.size()); }
+        } io;
+        const auto sum = [](const llama_memory_bytes & bytes) {
+            size_t n = 0;
+            for (const auto & it : bytes) {
+                n += it.second;
+            }
+            return n;
+        };
+        auto ctx = make_ctx(model.get(), 2, 4, 32, 256, false, true, 65536);
+        llama_memory_t mem = llama_get_memory(ctx.get());
+        const auto mapped = [&]() {
+            llama_memory_caps caps;
+            mem->split_caps({}, caps);
+            return sum(llama_memory_mapped_bytes(caps));
+        };
+        feed(ctx.get(), make_tokens(300, n_vocab, 570), 0, 0, { 200, 300 }, n_vocab);
+        llama_synchronize(ctx.get());
+        mem->state_write(static_cast<llama_io_write_i &>(io), 0, 0);
+        const size_t before = mapped();
+        size_t asked = 0;
+        GGML_ASSERT(!rs_mapped(ctx.get(), 1));
+        {
+            llama_memory_room_scope scope([&](const llama_memory_caps & caps) {
+                asked += sum(llama_memory_caps_bytes(caps)) - sum(llama_memory_mapped_bytes(caps));
+            });
+            mem->state_read(static_cast<llama_io_read_i &>(io), 1, 0);
+        }
+        GGML_ASSERT(rs_mapped(ctx.get(), 1) && mapped() > before);
+        GGML_ASSERT(asked == mapped() - before);
+        printf("[PASS] 5c: a state read asks for the memory that it maps (%.0f MiB)\n", asked/1048576.0);
     }
 
     // 6. Trailing-pad unequal group prefill in ONE ubatch: CPU nmse <= 1e-8, h_nextn narrowing,

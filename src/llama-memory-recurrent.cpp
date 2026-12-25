@@ -374,8 +374,8 @@ std::vector<bool> llama_memory_recurrent::stream_cells(const std::vector<uint32_
 }
 
 void llama_memory_recurrent::add_stream_bytes(const std::vector<uint32_t> & caps, llama_memory_bytes & out) const {
-    const auto on = stream_cells(caps);
-    const size_t n = std::count(on.begin(), on.end(), true);
+    // (these cells only: a cell can have a state that is about to be read, and no memory yet)
+    const size_t n = std::count_if(caps.begin(), caps.end(), [](uint32_t c) { return c > 0; });
     for (const auto & st : stores) {
         if (ctxs_bufs.is_sparse(st.buf)) {
             for (const ggml_tensor * t : st.t) {
@@ -419,7 +419,7 @@ bool llama_memory_recurrent::set_stream_caps(const std::vector<uint32_t> & caps)
     }
     llama_memory_bytes total;
     size_t bytes = 0;
-    add_stream_bytes(caps, total);
+    add_stream_bytes(std::vector<uint32_t>(want.begin(), want.end()), total);
     for (const auto & [_, n] : total) {
         bytes += n;
     }
@@ -438,6 +438,9 @@ void llama_memory_recurrent::split_caps(const std::vector<uint32_t> & seq_caps, 
     for (size_t s = 0; s < seq_caps.size() && s < seq_to_cell.size(); ++s) {
         caps[seq_to_cell[s]] = seq_caps[s] > 0 ? 1 : 0;
     }
+    // the cells with a state keep their memory (set_stream_caps)
+    const auto on = stream_cells(caps);
+    caps.assign(on.begin(), on.end());
     out.emplace_back(const_cast<llama_memory_recurrent *>(this), std::move(caps));
 }
 
@@ -1366,12 +1369,16 @@ void llama_memory_recurrent::state_read(llama_io_read_i & io, llama_seq_id seq_i
     res = res && meta_read;
 
     // map sparse cells [cell_head, cell_head + cell_count) so the data reads land on committed memory
+    bool mapped = meta_read;
     if (res && cell_count > 0) {
         auto caps = get_stream_caps();
         for (uint32_t i = 0; i < cell_count; ++i) {
             caps[cell_head + i] = 1;
         }
-        res = llama_memory_map(*this, caps);
+        res = mapped = llama_memory_map(*this, caps);
+        if (!mapped) {
+            LLAMA_LOG_ERROR("%s: no device memory for the state of seq_id %d\n", __func__, seq_id);
+        }
     }
 
     try {
@@ -1381,7 +1388,7 @@ void llama_memory_recurrent::state_read(llama_io_read_i & io, llama_seq_id seq_i
     }
 
     if (!res) {
-        state_clear(seq_id, cell_head, meta_read ? cell_count : 0);
+        state_clear(seq_id, cell_head, mapped ? cell_count : 0); // (cells without memory cannot be written)
         set_stream_caps({});
         throw std::runtime_error("failed to restore kv cache");
     }

@@ -90,7 +90,7 @@ struct llama_memory_sparse_i {
     virtual std::vector<uint32_t> get_stream_caps() const = 0;
     // memory for these cells of each stream, at least for those in use. false if out of memory (unchanged)
     virtual bool set_stream_caps(const std::vector<uint32_t> & caps) = 0;
-    // the memory that takes in all
+    // the memory that these cells of each stream take in all
     virtual void add_stream_bytes(const std::vector<uint32_t> & caps, llama_memory_bytes & out) const = 0;
 };
 
