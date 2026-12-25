@@ -193,6 +193,8 @@ add_library(ggml-base
             ggml.c
             ggml.cpp
             ggml-alloc.c
+            ggml-alloc-plan.cpp
+            ggml-alloc-plan.h
             ggml-backend.cpp
             ggml-backend-meta.cpp
             ggml-opt.cpp

@@ -1,11 +1,14 @@
 #include "ggml-alloc.h"
+#include "../ggml/src/ggml-alloc-plan.h"
 #include "../ggml/src/ggml-backend-impl.h"
 #include "ggml-cpp.h"
 #include "../ggml/src/ggml-impl.h"
 #include "ggml.h"
 
 #include <algorithm>
+#include <climits>
 #include <memory>
+#include <random>
 #include <vector>
 
 //
@@ -16,6 +19,7 @@ uint8_t * const alloc_base = (uint8_t *) 16;
 struct dummy_backend_context {
     size_t max_buffer_size = 64;
     size_t alignment       = 8;
+    bool   is_host         = true; // false: planned layouts
 
     ggml_backend_buffer_i              buffer_interface;
     ggml_backend_device                device;
@@ -85,8 +89,9 @@ static size_t dummy_backend_buffer_type_get_alloc_size_n_custom(
     return 64;
 }
 
-static bool dummy_backend_buffer_type_is_host(ggml_backend_buffer_type_t /*buft*/) {
-    return true;
+static bool dummy_backend_buffer_type_is_host(ggml_backend_buffer_type_t buft) {
+    dummy_backend_context * ctx = (dummy_backend_context *) buft->context;
+    return ctx->is_host;
 }
 
 // ggml_backend_buffer interface
@@ -1279,6 +1284,114 @@ static void test_sched_grow_graph_size() {
     GGML_ASSERT(ggml_backend_sched_get_tensor_backend(sched.get(), assigned) == backends[0]);
 }
 
+//
+// planned layouts
+
+// Random blocks: no overlap, the first blocks that are never freed are at the start, and planned again they fit in the size that was returned
+static void test_plan_blocks() {
+    std::mt19937 rng(1);
+    for (int iter = 0; iter < 300; ++iter) {
+        const int n_first = rng() % 3;
+        const int n       = n_first + rng() % 60;
+        std::vector<ggml_alloc_block> blocks;
+        std::vector<int> live;
+        int    time  = 0;
+        size_t used  = 0;
+        size_t bound = 0;
+        while ((int) blocks.size() < n) {
+            if ((int) blocks.size() >= n_first && !live.empty() && rng() % 2) {
+                const int i = rng() % live.size();
+                blocks[live[i]].t_end = time++;
+                used -= blocks[live[i]].size;
+                live.erase(live.begin() + i);
+                continue;
+            }
+            const size_t size = rng() % 4 ? rng() % 100 : 1000 + rng() % 5000;
+            if ((int) blocks.size() >= n_first) {
+                live.push_back(blocks.size());
+            }
+            blocks.push_back({ size, 0, time++, INT_MAX });
+            used += size;
+            bound = std::max(bound, used);
+        }
+
+        size_t size = 0;
+        for (int pass = 0; pass < 2; ++pass) {
+            const size_t size_ok = size;
+            size = ggml_alloc_plan(blocks.data(), n, size_ok);
+            GGML_ASSERT(size >= bound && size <= bound + bound/2);
+            GGML_ASSERT(pass == 0 || size <= size_ok);
+            for (int i = 0; i < n; ++i) {
+                const auto & a = blocks[i];
+                GGML_ASSERT(a.offset + a.size <= size);
+                GGML_ASSERT(i > 0 || n_first == 0 || a.offset == 0);
+                for (int j = 0; j < i; ++j) {
+                    const auto & b = blocks[j];
+                    GGML_ASSERT(b.t_end <= a.t_begin || a.offset >= b.offset + b.size || b.offset >= a.offset + a.size);
+                }
+            }
+        }
+    }
+}
+
+// In the order of the sizes the last block takes the lowest place, and the third one does not fit between it and the first one
+static void test_plan_orders() {
+    ggml_alloc_block blocks[] = {
+        { 17000, 0, 1,  7 },
+        { 34000, 0, 2,  5 },
+        { 17000, 0, 6,  9 },
+        { 18000, 0, 8, 10 },
+    };
+    const size_t size = ggml_alloc_plan(blocks, 4, 0);
+    GGML_ASSERT(size >= 51000 && size <= 51000 + 2*51000/200);
+}
+
+// Best fit leaves the hole of x0 unused: x3 does not fit in it, and x1 and x2 keep it from growing
+static void test_plan_graph() {
+    for (bool is_host : { true, false }) {
+        dummy_backend backend = dummy_backend_init(SIZE_MAX);
+        backend.context->is_host = is_host;
+        auto [ctx, graph, ctx_ptr] = make_context();
+
+        ggml_tensor * x[5];
+        x[0] = make_input_with_size(ctx, 16);
+        x[1] = make_input_with_size(ctx, 8);
+        x[2] = ggml_mean(ctx, x[0]);
+        x[3] = ggml_pad(ctx, x[2], 5, 0, 0, 0);
+        x[4] = ggml_add(ctx, x[3], x[1]);
+        assign_names(ctx);
+
+        ggml_gallocr_ptr galloc = allocate_graph(graph, x[4], &backend.buffer_type);
+        check_all_allocated(graph);
+        check_no_overlap(graph);
+        GGML_ASSERT(backend.context->allocated_total() == (is_host ? 56 : 40));
+    }
+}
+
+// A graph of another shape that needs less memory uses the buffer that is there
+static void test_plan_keep_buffer() {
+    dummy_backend backend = dummy_backend_init(SIZE_MAX);
+    backend.context->is_host = false;
+
+    ggml_gallocr_ptr galloc(ggml_gallocr_new(&backend.buffer_type));
+    ggml_backend_buffer_t buffer = nullptr;
+    for (int n_pad : { 100, 99, 50, 1 }) {
+        auto [ctx, graph, ctx_ptr] = make_context();
+        ggml_tensor * x = make_input_with_size(ctx, 400);
+        for (int i = n_pad; i < 104; i += 4) {
+            x = ggml_scale(ctx, x, 2.0f);
+        }
+        x = ggml_add(ctx, ggml_pad(ctx, x, n_pad, 0, 0, 0), make_input_1d(ctx, 1));
+        ggml_set_output(x);
+        ggml_build_forward_expand(graph, x);
+        GGML_ASSERT(ggml_gallocr_alloc_graph(galloc.get(), graph));
+        check_all_allocated(graph);
+        check_no_overlap(graph);
+        GGML_ASSERT(buffer == nullptr || x->buffer == buffer);
+        buffer = x->buffer;
+    }
+}
+
 static void run(const char * name, void (*f)()) {
     printf("%s ", name);
     fflush(stdout);
@@ -1451,6 +1564,10 @@ int main() {
     run("test_reallocation", test_reallocation);
     run("test_graph_optimize_alloc_dep", test_graph_optimize_alloc_dep);
     run("test_graph_optimize_scratch", test_graph_optimize_scratch);
+    run("test_plan_blocks", test_plan_blocks);
+    run("test_plan_orders", test_plan_orders);
+    run("test_plan_graph", test_plan_graph);
+    run("test_plan_keep_buffer", test_plan_keep_buffer);
     run("test_sched_grow_graph_size", test_sched_grow_graph_size);
     run("test_sched_share_buffers", test_sched_share_buffers);
     run("test_sched_share_buffers_reset", test_sched_share_buffers_reset);
