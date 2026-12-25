@@ -1894,8 +1894,8 @@ private:
     std::deque<prefill_run> prefill_runs;
     bool prefill_run_open = false;
 
-    // the plan in force (solved again before every pass), under prefill_timing_mutex: its steps that are not done, the first one
-    // runs. the slot_idxs of the steps are slot ids
+    // the plan in force, under prefill_timing_mutex: its steps that are not done, the first one runs. the slot_idxs of the steps are
+    // slot ids. every solve gets it back (server_prefill_plan_input::rest)
     struct prefill_plan_left {
         std::vector<server_prefill_step> steps;
         int64_t t_step_us = 0; // since when the first one runs
@@ -1910,6 +1910,9 @@ private:
             for (auto & idx : st.slot_idxs) {
                 idx = active[idx]->id;
             }
+            if (st.type == SERVER_PREFILL_STEP_DEDUP_COPY) {
+                st.src_slot_idx = active[st.src_slot_idx]->id;
+            }
         }
         std::lock_guard<std::mutex> lock(prefill_timing_mutex);
         auto & left = prefill_left;
@@ -1919,6 +1922,25 @@ private:
             });
         left = { std::move(steps), ggml_time_us(), costs.gap_us, costs.priced };
         return !same;
+    }
+
+    // what is left of it, for these slots. empty: one of its prompts is gone
+    std::vector<server_prefill_step> prefill_left_of(const std::vector<server_slot *> & active) {
+        std::lock_guard<std::mutex> lock(prefill_timing_mutex);
+        std::vector<server_prefill_step> steps = prefill_left.steps;
+        bool all = true;
+        const auto to_idx = [&](int32_t & id) {
+            const auto it = std::find_if(active.begin(), active.end(), [&](const auto * slot) { return slot->id == id; });
+            all = all && it != active.end();
+            id  = (int32_t) (it - active.begin());
+        };
+        for (auto & st : steps) {
+            std::for_each(st.slot_idxs.begin(), st.slot_idxs.end(), to_idx);
+            if (st.type == SERVER_PREFILL_STEP_DEDUP_COPY) {
+                to_idx(st.src_slot_idx);
+            }
+        }
+        return all ? steps : std::vector<server_prefill_step> {};
     }
 
     void prefill_left_step_done() {
@@ -6977,12 +6999,6 @@ private:
                 const int32_t rp_len = slot.n_swa_replay_rem();
                 const int32_t first_user_pos = slot.task->params.message_spans.first_user_message_pos();
                 const bool ckpt_on = model.two_parts ? params_base.n_ctx_checkpoints > 0 : rs_ckpt && slot.task->params.cache_prompt;
-                // the checkpoint of the system prompt is made as the prompt passes it: past it (the oldest checkpoint
-                // is dropped first at --ctx-checkpoints) it cannot be made again, a step for it would make one where the
-                // prompt is, again before every pass
-                const bool has_sys_ckpt = !ckpt_on || cached > first_user_pos || (first_user_pos > sys_min && std::any_of(
-                        slot.prompt.checkpoints.begin(), slot.prompt.checkpoints.end(),
-                        [&](const auto & ckpt) { return ckpt->n_tokens == first_user_pos; }));
                 const bool mix_mtmd = mtmd_mixed_causal && input_tokens.has_mtmd && !slot.need_embd();
 
                 server_prefill_slot_desc d;
@@ -6992,26 +7008,25 @@ private:
                 d.swa_replay_len  = rp_len;
                 d.deferred_tokens = model.two_parts ? (int32_t) llama_dsv4_ced_deferred_tokens(ctx_tgt, slot.id) : 0;
                 d.total_tokens    = slot.task->n_tokens();
-                d.first_user_pos  = ckpt_on && first_user_pos > sys_min ? first_user_pos : -1;
-                d.has_sys_ckpt    = has_sys_ckpt;
-                // once the system prompt has its checkpoint, a model in two parts cuts before the last token of the prompt:
-                // its second part runs and is checkpointed there, the last token runs as a decode step, and a regenerate
-                // resumes there (the reply is too long to roll back)
-                const int32_t n_total = slot.task->n_tokens();
-                if (model.two_parts && ckpt_on && (has_sys_ckpt || first_user_pos <= sys_min || n_total <= first_user_pos) &&
-                        n_total - 1 > 16 && cached < n_total) {
-                    d.first_user_pos = n_total - 1;
-                    d.has_sys_ckpt   = std::any_of(slot.prompt.checkpoints.begin(), slot.prompt.checkpoints.end(),
-                        [&](const auto & ckpt) { return ckpt->n_tokens == n_total - 1; });
-                }
-                // a recurrent model cuts 4 tokens before the end, as with one slot: a regenerate resumes there (the 4
-                // tokens run as a decode step), and the prompt splits as it does with -np 1
-                const int32_t n_tail = ckpt_tail(input_tokens);
-                if (!model.two_parts && ckpt_on && (has_sys_ckpt || first_user_pos <= sys_min || n_total <= first_user_pos) &&
-                        n_tail > 16 && cached < n_tail) {
-                    d.first_user_pos = n_tail;
-                    d.has_sys_ckpt   = std::any_of(slot.prompt.checkpoints.begin(), slot.prompt.checkpoints.end(),
-                        [&](const auto & ckpt) { return ckpt->n_tokens == n_tail; });
+                if (ckpt_on) {
+                    const int32_t n_total = slot.task->n_tokens();
+                    const auto made = [&](int32_t n) {
+                        return std::any_of(slot.prompt.checkpoints.begin(), slot.prompt.checkpoints.end(), [&](const auto & ckpt) { return ckpt->n_tokens == n; });
+                    };
+                    // at the end of the system prompt, as the prompt passes it: past it (the oldest checkpoint is dropped first at
+                    // --ctx-checkpoints) it cannot be made again
+                    const int32_t n_sys = first_user_pos > sys_min && first_user_pos < n_total && cached <= first_user_pos && !made(first_user_pos) ? first_user_pos : 0;
+                    if (n_sys > 0) {
+                        d.ckpts.push_back(n_sys);
+                    }
+                    // and near the end of the prompt, where a regenerate resumes (the reply is too long to roll back). a model in two parts
+                    // cuts before the last token: its second part runs and is checkpointed there, the last token runs as a decode step. a
+                    // recurrent model cuts 4 tokens before the end, so that the prompt splits as it does with -np 1. the pass of these
+                    // tokens makes its checkpoint
+                    const int32_t n_end = model.two_parts ? n_total - 1 : ckpt_tail(input_tokens);
+                    if (n_end > std::max(16, n_sys) && cached < n_end + (model.two_parts ? 1 : 0) && !made(n_end)) {
+                        d.ckpts.push_back(n_end);
+                    }
                 }
                 d.can_split       = slot.can_split();
                 d.has_media       = input_tokens.has_mtmd;
@@ -7069,6 +7084,9 @@ private:
                     }
                 }
             }
+
+            // the prompts go on with the plan they have
+            pin.rest = prefill_left_of(active);
 
             update_mmproj_reserve();
 
@@ -7131,7 +7149,7 @@ private:
                 }
             }
             {
-                // the plan (solved again before every step): kind k x tokens per batch pass, the planned estimate
+                // the plan: kind k x tokens per batch pass, the planned estimate
                 std::string desc;
                 int n_shown = 0;
                 for (const auto & st : plan.steps) {
@@ -7150,11 +7168,11 @@ private:
                     }
                 }
                 SRV_INF("prefill plan: %d prompts,%s, %s (%lld passes, %lld reservations), tier %lld MiB, DEC up to %d rows (%d without the tier), "
-                        "planned in %.0f ms (%lld states, %lld tries, %lld queries in %.0f ms)\n", K, desc.c_str(),
+                        "planned in %.0f ms (%lld states, %lld tries, %lld queries in %.0f ms)%s\n", K, desc.c_str(),
                         pin.costs.priced ? string_format("est %.1f s", plan.cost.est_us/1e6).c_str() : "not priced (STREAM not ready)",
                         (long long) plan.cost.total_passes(), (long long) plan.cost.n_reservations, (long long) tier_mib,
                         std::max(tier_rows, cpu_rows), cpu_rows, (ggml_time_us() - t_plan)/1000.0,
-                        (long long) plan.n_states, (long long) plan.n_tries, (long long) n_query, t_query/1000.0);
+                        (long long) plan.n_states, (long long) plan.n_tries, (long long) n_query, t_query/1000.0, plan.kept ? ", goes on as planned" : "");
             }
 
             const auto & step = plan.steps[0];

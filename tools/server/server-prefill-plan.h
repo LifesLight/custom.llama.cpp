@@ -36,8 +36,7 @@ struct server_prefill_slot_desc {
     int32_t swa_replay_len  = 0;
     int32_t deferred_tokens = 0; // its rows that wait for the second part of the model (two_parts)
     int32_t total_tokens    = 0;
-    int32_t first_user_pos  = -1;    // where a checkpoint is due (-1: none)
-    bool    has_sys_ckpt    = false; // it is there, or none is wanted
+    std::vector<int32_t> ckpts;  // where it still gets checkpoints: at so many tokens, ascending
     bool    can_split       = true;
     bool    has_media       = false;
     std::vector<server_prefill_media_span> media_spans;
@@ -264,6 +263,7 @@ struct server_prefill_plan {
     server_prefill_cost cost;
     bool used_dedup = false;
     bool ws_used    = false; // a pass of the plan took the prompt workspace
+    bool kept       = false; // it is the rest of the plan before (server_prefill_plan_input::rest)
     int64_t n_states = 0;    // the search states the solve went through
     int64_t n_tries  = 0;    // the passes its searches tried (what its time goes into)
     // with_greedy: the plan of the greedy passes alone (the same solve without the DP and the search), for the monitor
@@ -281,6 +281,9 @@ struct server_prefill_plan_input {
     // the prompt workspace in place (llama_ubatch_reserved): its ubatch and the slots it is reserved for, 0: none
     int32_t res_seqs   = 0;
     int32_t res_ubatch = 0;
+    // what is left of the plan before, for the slots above: it stays unless another plan is clearly faster, so that the passes run as
+    // they were shown. ignored when it is no plan for them any more (a prompt came or went, a pass does not fit)
+    std::vector<server_prefill_step> rest;
     bool    with_greedy = false; // also solve the greedy plan (server_prefill_plan::greedy_steps)
 };
 

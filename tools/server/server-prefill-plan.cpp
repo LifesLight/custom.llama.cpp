@@ -144,11 +144,10 @@ struct slot_work_view {
     int32_t cached_tokens  = 0;
     int32_t swa_replay_len = 0;
     int32_t total_tokens   = 0;
-    int32_t first_user_pos = -1;
-    bool    has_sys_ckpt   = false;
     bool    can_split      = true;
     bool    has_media      = false;
     std::vector<server_prefill_media_span> media_spans;
+    std::vector<int32_t> ckpt_w; // the work done where its checkpoints are due, ascending
 
     int32_t work_len() const {
         const int32_t new_tok = total_tokens > cached_tokens ? total_tokens - cached_tokens : 0;
@@ -236,8 +235,6 @@ static slot_work_view make_view(const server_prefill_slot_desc & s) {
     v.cached_tokens  = s.cached_tokens;
     v.swa_replay_len = s.swa_replay_len;
     v.total_tokens   = s.total_tokens;
-    v.first_user_pos = s.first_user_pos;
-    v.has_sys_ckpt   = s.has_sys_ckpt;
     v.can_split      = s.can_split;
     v.has_media      = s.has_media;
     v.media_spans    = s.media_spans;
@@ -245,21 +242,30 @@ static slot_work_view make_view(const server_prefill_slot_desc & s) {
             [](const server_prefill_media_span & a, const server_prefill_media_span & b) {
                 return a.start < b.start;
             });
+    for (const int32_t n : s.ckpts) {
+        const int32_t w = s.swa_replay_len + std::max(0, n - s.cached_tokens);
+        if (n > 0 && n < s.total_tokens && !v.pos_inside_media(w)) {
+            v.ckpt_w.push_back(w);
+        }
+    }
     return v;
 }
 
-static bool slot_needs_sys_ckpt(const slot_work_view & v) {
-    if (v.has_sys_ckpt || v.first_user_pos <= 0 || v.total_tokens <= v.first_user_pos) {
-        return false;
+// a slot (without SWA replay) as it is with so many tokens cached. it is past its checkpoints up to there
+static server_prefill_slot_desc slot_after(server_prefill_slot_desc s, int32_t cached_tokens) {
+    const int32_t shift = cached_tokens - s.cached_tokens;
+    s.cached_tokens = cached_tokens;
+    std::vector<server_prefill_media_span> spans;
+    for (auto sp : s.media_spans) {
+        if (sp.start >= shift) {
+            sp.start -= shift;
+            spans.push_back(sp);
+        }
     }
-    const int32_t delta = v.first_user_pos > v.cached_tokens ? v.first_user_pos - v.cached_tokens : 0;
-    const int32_t ckpt_w = v.swa_replay_len + delta;
-    return !v.pos_inside_media(ckpt_w);
-}
-
-static int32_t slot_sys_ckpt_work(const slot_work_view & v) {
-    const int32_t delta = v.first_user_pos > v.cached_tokens ? v.first_user_pos - v.cached_tokens : 0;
-    return v.swa_replay_len + delta;
+    s.media_spans = std::move(spans);
+    s.has_media   = !s.media_spans.empty();
+    s.ckpts.erase(std::remove_if(s.ckpts.begin(), s.ckpts.end(), [&](int32_t n) { return n <= cached_tokens; }), s.ckpts.end());
+    return s;
 }
 
 // the last tokens that a prompt of a model in two parts can hold back, so that all prompts end in one pass and run their second
@@ -1503,9 +1509,8 @@ static server_prefill_plan solve_phase_optimal(
     std::vector<int64_t> key = { (int64_t) views.size(), ws_before, res_before.k, res_before.ub };
     for (size_t i = 0; i < views.size(); ++i) {
         const auto & v = views[i];
-        key.insert(key.end(), { v.slot_idx, v.cached_tokens, v.swa_replay_len, v.total_tokens, v.first_user_pos,
-                v.has_sys_ckpt, v.can_split, v.has_media, (int64_t) v.media_spans.size(),
-                start_w[i], goal_w[i], flushed_base_w[i] });
+        key.insert(key.end(), { v.slot_idx, v.cached_tokens, v.swa_replay_len, v.total_tokens, v.can_split, v.has_media,
+                (int64_t) v.media_spans.size(), start_w[i], goal_w[i], flushed_base_w[i] });
         for (const auto & sp : v.media_spans) {
             key.insert(key.end(), { sp.start, sp.len, sp.mixable });
         }
@@ -1553,112 +1558,92 @@ static void append_ckpt(server_prefill_plan & plan, const std::vector<slot_work_
     plan.cost += c;
 }
 
-static server_prefill_plan solve_with_sys_ckpts(
+// the passes that take the slots from start_w to goal_w, through the checkpoints on their way: next[i] is the next one of slot i
+static server_prefill_plan solve_prompts(
+        const std::vector<slot_work_view> & views,
+        const std::vector<int32_t>        & start_w,
+        const std::vector<int32_t>        & goal_w,
+        const std::vector<int32_t>        & flushed_w,
+        const std::vector<size_t>         & next,
+        cached_oracle                     & oracle,
+        bool                                ws_before,
+        pass_res                            res_before) {
+    const int K = (int) views.size();
+    std::vector<int>     due;     // the slots with a checkpoint on their way
+    std::vector<int>     due_now; // those that are there
+    std::vector<int32_t> ckpt_w = start_w;
+    for (int i = 0; i < K; ++i) {
+        const auto & at = views[i].ckpt_w;
+        if (next[i] < at.size() && at[next[i]] <= goal_w[i]) {
+            ckpt_w[i] = at[next[i]];
+            due.push_back(i);
+            if (ckpt_w[i] <= start_w[i]) {
+                due_now.push_back(i);
+            }
+        }
+    }
+    if (due.empty()) {
+        return solve_phase_optimal(views, start_w, goal_w, flushed_w, oracle, ws_before, res_before);
+    }
+
+    // plan, then one checkpoint step of the slots ids at end_w, then the rest
+    const auto through_ckpt = [&](server_prefill_plan plan, const std::vector<int> & ids, const std::vector<int32_t> & end_w) {
+        append_ckpt(plan, views, ids, flushed_w, end_w, oracle);
+        std::vector<int32_t> flushed = flushed_w;
+        std::vector<size_t>  after   = next;
+        for (int i : ids) {
+            flushed[i] = end_w[i];
+            after[i]++;
+        }
+        append_plan(plan, solve_prompts(views, end_w, goal_w, flushed, after, oracle, plan.ws_used, {}));
+        return plan;
+    };
+
+    // the slots with a checkpoint go there, the others wait
+    server_prefill_plan best = through_ckpt(solve_phase_optimal(views, start_w, ckpt_w, flushed_w, oracle, ws_before, res_before), due, ckpt_w);
+    const auto consider = [&](server_prefill_plan plan) {
+        if (plan.cost < best.cost) {
+            best = std::move(plan);
+        }
+    };
+    // some are there already: their checkpoint first, then they go on together with the others
+    if (!due_now.empty() && due_now.size() < due.size()) {
+        server_prefill_plan now;
+        now.ws_used = ws_before;
+        consider(through_ckpt(std::move(now), due_now, start_w));
+    }
+    // the others come along, almost to their ends
+    if ((int) due.size() < K) {
+        std::vector<int32_t> joint_w = ckpt_w;
+        for (int i = 0; i < K; ++i) {
+            if (std::find(due.begin(), due.end(), i) == due.end()) {
+                const int32_t hold = goal_w[i] == views[i].work_len() ? slot_hold_tokens(views[i], goal_w[i]) : 0;
+                joint_w[i] = std::max(start_w[i], goal_w[i] - hold);
+            }
+        }
+        consider(through_ckpt(solve_phase_optimal(views, start_w, joint_w, flushed_w, oracle, ws_before, res_before), due, joint_w));
+    }
+    return best;
+}
+
+// the slots from where they are to the end, or so many tokens of their work (goal_w)
+static server_prefill_plan solve_slots(
         const std::vector<server_prefill_slot_desc> & slots,
-        const std::vector<int32_t>                  & initial_deferred,
+        const std::vector<int32_t>                  & deferred,
+        const std::vector<int32_t>                  * goal_w,
         cached_oracle                               & oracle,
         bool                                          ws_before,
         pass_res                                      res_before) {
-    const int K = (int) slots.size();
     std::vector<slot_work_view> views;
-    views.reserve(K);
-    for (const auto & s : slots) {
-        views.push_back(make_view(s));
+    std::vector<int32_t> full_w;
+    std::vector<int32_t> flushed_w;
+    for (size_t i = 0; i < slots.size(); ++i) {
+        views.push_back(make_view(slots[i]));
+        full_w.push_back(views[i].work_len());
+        flushed_w.push_back(-deferred[i]);
     }
-
-    std::vector<int32_t> zero_w(K, 0);
-    std::vector<int32_t> flushed_init_w(K, 0);
-    std::vector<int32_t> full_w(K, 0);
-    std::vector<int32_t> ckpt_w(K, 0);
-    std::vector<int> need_ckpt;
-    for (int i = 0; i < K; ++i) {
-        flushed_init_w[i] = (i < (int) initial_deferred.size() && initial_deferred[i] > 0) ? -initial_deferred[i] : 0;
-        full_w[i] = views[i].work_len();
-        if (slot_needs_sys_ckpt(views[i])) {
-            ckpt_w[i] = slot_sys_ckpt_work(views[i]);
-            need_ckpt.push_back(i);
-        }
-    }
-
-    if (need_ckpt.empty()) {
-        return solve_phase_optimal(views, zero_w, full_w, flushed_init_w, oracle, ws_before, res_before);
-    }
-
-    // If a strict subset C0 is already sitting at ckpt_w == 0, evaluate flushing C0 immediately
-    // so those slots can continue in parallel with the rest instead of waiting stalled.
-    server_prefill_plan best_ck;
-    bool have_best_ck = false;
-    {
-        std::vector<int> ready_now;
-        for (int idx : need_ckpt) {
-            if (ckpt_w[idx] == 0) {
-                ready_now.push_back(idx);
-            }
-        }
-        if (!ready_now.empty() && ready_now.size() < need_ckpt.size()) {
-            server_prefill_plan plan_c;
-            plan_c.ws_used = ws_before;
-            append_ckpt(plan_c, views, ready_now, flushed_init_w, zero_w, oracle);
-            auto slots_after = slots;
-            auto def_after   = initial_deferred;
-            if (def_after.size() != (size_t) K) {
-                def_after.assign(K, 0);
-            }
-            for (int idx : ready_now) {
-                slots_after[idx].has_sys_ckpt = true;
-                def_after[idx] = 0;
-            }
-            auto tail_c = solve_with_sys_ckpts(slots_after, def_after, oracle, plan_c.ws_used, {});
-            append_plan(plan_c, tail_c);
-            best_ck = std::move(plan_c);
-            have_best_ck = true;
-        }
-    }
-
-    // Strategy A (SysCkpt-first): advance subset C together up to ckpt_w, run ONE merged
-    // STEP_CKPT, then solve full suffixes of all K slots.
-    server_prefill_plan plan_a = solve_phase_optimal(views, zero_w, ckpt_w, flushed_init_w, oracle, ws_before, res_before);
-    append_ckpt(plan_a, views, need_ckpt, flushed_init_w, ckpt_w, oracle);
-    {
-        std::vector<int32_t> flushed_a = flushed_init_w;
-        for (int idx : need_ckpt) {
-            flushed_a[idx] = ckpt_w[idx];
-        }
-        auto tail_a = solve_phase_optimal(views, ckpt_w, full_w, flushed_a, oracle, plan_a.ws_used, {});
-        append_plan(plan_a, tail_a);
-    }
-    if (!have_best_ck || plan_a.cost < best_ck.cost) {
-        best_ck = std::move(plan_a);
-        have_best_ck = true;
-    }
-
-    if ((int) need_ckpt.size() == K) {
-        return best_ck;
-    }
-
-    // Strategy B (Joint wavefront to sys ckpt): non-ckpt slots ride along up to work_len - hold
-    // while ckpt slots reach ckpt_w, emit ONE merged STEP_CKPT(C), then solve remaining suffixes.
-    std::vector<int32_t> joint_w(K, 0);
-    for (int i = 0; i < K; ++i) {
-        if (slot_needs_sys_ckpt(views[i])) {
-            joint_w[i] = ckpt_w[i];
-        } else {
-            const int32_t h = slot_hold_tokens(views[i], full_w[i]);
-            joint_w[i] = std::max<int32_t>(0, full_w[i] - h);
-        }
-    }
-    server_prefill_plan plan_b = solve_phase_optimal(views, zero_w, joint_w, flushed_init_w, oracle, ws_before, res_before);
-    std::vector<int32_t> flushed_b = flushed_init_w;
-    for (int idx : need_ckpt) {
-        flushed_b[idx] = ckpt_w[idx];
-    }
-    append_ckpt(plan_b, views, need_ckpt, flushed_init_w, ckpt_w, oracle);
-    {
-        auto tail_b = solve_phase_optimal(views, joint_w, full_w, flushed_b, oracle, plan_b.ws_used, {});
-        append_plan(plan_b, tail_b);
-    }
-
-    return (plan_b.cost < best_ck.cost) ? plan_b : best_ck;
+    return solve_prompts(views, std::vector<int32_t>(slots.size(), 0), goal_w ? *goal_w : full_w, flushed_w,
+            std::vector<size_t>(slots.size(), 0), oracle, ws_before, res_before);
 }
 
 } // namespace
@@ -1679,7 +1664,7 @@ static server_prefill_plan solve_input(const server_prefill_plan_input & input, 
 
     // 1. Exact solve without uncached prefix dedup.
     const pass_res res_in = { input.res_seqs, input.res_ubatch };
-    best_plan = solve_with_sys_ckpts(input.slots, init_deferred, oracle, false, res_in);
+    best_plan = solve_slots(input.slots, init_deferred, nullptr, oracle, false, res_in);
 
     // 2. Evaluate candidate shared-prefix deduplications via STEP_DEDUP_COPY (both initial
     // uncached pairs and multi-turn continuation from an already-advanced leader).
@@ -1722,8 +1707,10 @@ static server_prefill_plan solve_input(const server_prefill_plan_input & input, 
             const int32_t lcp = input.shared_prefix[i][j];
             if (lcp > 0) {
                 cand_cuts.push_back(lcp);
-                if (input.slots[i].first_user_pos > 0 && input.slots[i].first_user_pos <= lcp) {
-                    cand_cuts.push_back(input.slots[i].first_user_pos);
+                for (const int32_t n : input.slots[i].ckpts) {
+                    if (n > 0 && n <= lcp) {
+                        cand_cuts.push_back(n);
+                    }
                 }
             }
         }
@@ -1769,13 +1756,13 @@ static server_prefill_plan solve_input(const server_prefill_plan_input & input, 
                     }
                 }
                 if (any_uncached_below) {
-                    // Pick leader with largest cached_tokens (then has_sys_ckpt, then lowest slot_idx).
+                    // Pick leader with largest cached_tokens (then the fewest checkpoints to make, then lowest slot_idx).
                     std::sort(cl.begin(), cl.end(), [&](int a, int b) {
                         if (input.slots[a].cached_tokens != input.slots[b].cached_tokens) {
                             return input.slots[a].cached_tokens > input.slots[b].cached_tokens;
                         }
-                        if (input.slots[a].has_sys_ckpt != input.slots[b].has_sys_ckpt) {
-                            return input.slots[a].has_sys_ckpt;
+                        if (input.slots[a].ckpts.size() != input.slots[b].ckpts.size()) {
+                            return input.slots[a].ckpts.size() < input.slots[b].ckpts.size();
                         }
                         return input.slots[a].slot_idx < input.slots[b].slot_idx;
                     });
@@ -1788,84 +1775,37 @@ static server_prefill_plan solve_input(const server_prefill_plan_input & input, 
             continue;
         }
 
-        // Phase 1: run leaders that still need [cached_tokens .. L_cut) together (preserving real total_tokens
-        // so L_cut < total_tokens stays ENC_ONLY without premature tail output).
+        // Phase 1: run leaders that still need [cached_tokens .. L_cut) together, with their checkpoints up to there (preserving real
+        // total_tokens so L_cut < total_tokens stays ENC_ONLY without premature tail output).
         std::vector<server_prefill_slot_desc> leader_descs;
-        std::vector<int> leader_cluster_idx;
-        std::vector<int32_t> ld_goal_all;
-        for (size_t c = 0; c < clusters.size(); ++c) {
-            const auto & origin = input.slots[clusters[c][0]];
-            const int32_t goal_w = L_cut - origin.cached_tokens;
-            const bool need_ck_at_zero = (goal_w == 0 && !origin.has_sys_ckpt &&
-                    origin.first_user_pos > 0 && origin.first_user_pos <= L_cut);
-            if (goal_w > 0 || need_ck_at_zero) {
+        std::vector<int32_t> leader_deferred;
+        std::vector<int32_t> leader_goal_w;
+        std::vector<int32_t> cluster_deferred; // of each leader at L_cut
+        for (const auto & cl : clusters) {
+            const auto &  origin   = input.slots[cl[0]];
+            const int32_t deferred = init_deferred[cl[0]];
+            const int32_t goal_w   = L_cut - origin.cached_tokens;
+            int32_t last_ckpt = -deferred;
+            bool    has_ckpt  = false;
+            for (const int32_t w : make_view(origin).ckpt_w) {
+                if (w <= goal_w) {
+                    last_ckpt = w;
+                    has_ckpt  = true;
+                }
+            }
+            cluster_deferred.push_back(goal_w - last_ckpt);
+            if (goal_w > 0 || has_ckpt) {
                 leader_descs.push_back(origin);
-                leader_cluster_idx.push_back((int) c);
-                ld_goal_all.push_back(goal_w);
+                leader_deferred.push_back(deferred);
+                leader_goal_w.push_back(goal_w);
             }
         }
 
         server_prefill_plan plan_d;
-        plan_d.used_dedup = true;
-        std::vector<int32_t> cluster_deferred(clusters.size(), 0);
-        std::vector<bool> cluster_ckpted(clusters.size(), false);
-
-        for (size_t c = 0; c < clusters.size(); ++c) {
-            const auto & origin = input.slots[clusters[c][0]];
-            if (origin.has_sys_ckpt && origin.first_user_pos > 0 && origin.first_user_pos <= L_cut) {
-                cluster_ckpted[c] = true;
-                cluster_deferred[c] = (origin.cached_tokens >= origin.first_user_pos)
-                    ? (std::max<int32_t>(0, origin.deferred_tokens) + std::max<int32_t>(0, L_cut - origin.cached_tokens))
-                    : std::max<int32_t>(0, L_cut - origin.first_user_pos);
-            } else {
-                cluster_deferred[c] = std::max<int32_t>(0, origin.deferred_tokens) + std::max<int32_t>(0, L_cut - origin.cached_tokens);
-            }
-        }
-
         if (!leader_descs.empty()) {
-            std::vector<slot_work_view> ld_views;
-            for (const auto & ld : leader_descs) {
-                ld_views.push_back(make_view(ld));
-            }
-            const int L = (int) leader_descs.size();
-            std::vector<int32_t> ld_zero(L, 0);
-            std::vector<int32_t> ld_flushed_init(L, 0);
-            for (int li = 0; li < L; ++li) {
-                if (leader_descs[li].deferred_tokens > 0) {
-                    ld_flushed_init[li] = -leader_descs[li].deferred_tokens;
-                }
-            }
-
-            std::vector<int> ld_need_ckpt;
-            std::vector<int32_t> ld_ck_w = ld_goal_all;
-            for (int li = 0; li < L; ++li) {
-                const auto & origin = leader_descs[li];
-                const int32_t ck_rel = origin.first_user_pos - origin.cached_tokens;
-                if (!origin.has_sys_ckpt && origin.first_user_pos > 0 &&
-                        origin.first_user_pos <= L_cut && ck_rel >= 0 && ck_rel <= ld_goal_all[li] &&
-                        !ld_views[li].pos_inside_media(ck_rel)) {
-                    ld_need_ckpt.push_back(li);
-                    ld_ck_w[li] = ck_rel;
-                }
-            }
-
-            if (!ld_need_ckpt.empty()) {
-                auto p1 = solve_phase_optimal(ld_views, ld_zero, ld_ck_w, ld_flushed_init, oracle, plan_d.ws_used, res_in);
-                append_plan(plan_d, p1);
-                append_ckpt(plan_d, ld_views, ld_need_ckpt, ld_flushed_init, ld_ck_w, oracle);
-                std::vector<int32_t> ld_flushed = ld_flushed_init;
-                for (int li : ld_need_ckpt) {
-                    ld_flushed[li] = ld_ck_w[li];
-                    cluster_deferred[leader_cluster_idx[li]] = L_cut - leader_descs[li].first_user_pos;
-                    cluster_ckpted[leader_cluster_idx[li]] = true;
-                }
-                auto p2 = solve_phase_optimal(ld_views, ld_ck_w, ld_goal_all, ld_flushed, oracle, plan_d.ws_used, {});
-                append_plan(plan_d, p2);
-            } else {
-                auto p1 = solve_phase_optimal(ld_views, ld_zero, ld_goal_all, ld_flushed_init, oracle, plan_d.ws_used, res_in);
-                append_plan(plan_d, p1);
-            }
+            plan_d = solve_slots(leader_descs, leader_deferred, &leader_goal_w, oracle, false, res_in);
         }
+        plan_d.used_dedup = true;
 
         // Emit STEP_DEDUP_COPY from each leader to its cluster followers whose cached_tokens < L_cut.
         std::vector<server_prefill_slot_desc> post_slots = input.slots;
@@ -1889,30 +1829,12 @@ static server_prefill_plan solve_input(const server_prefill_plan_input & input, 
             }
 
             for (int pos_in_cl : cl) {
-                auto & ps = post_slots[pos_in_cl];
-                const int32_t prev_cached = ps.cached_tokens;
-                ps.cached_tokens = L_cut;
-                if (cluster_ckpted[c] && ps.first_user_pos > 0 && ps.first_user_pos <= L_cut) {
-                    ps.has_sys_ckpt = true;
-                }
+                post_slots[pos_in_cl]    = slot_after(post_slots[pos_in_cl], L_cut); // (the copy brings the checkpoints of the leader)
                 post_deferred[pos_in_cl] = cluster_deferred[c];
-                // Rebase remaining media spans relative to [L_cut .. total_tokens).
-                const int32_t shift = L_cut - prev_cached;
-                std::vector<server_prefill_media_span> rem_spans;
-                for (const auto & sp : ps.media_spans) {
-                    if (sp.start >= shift) {
-                        server_prefill_media_span ns = sp;
-                        ns.start -= shift;
-                        rem_spans.push_back(ns);
-                    }
-                }
-                ps.media_spans = std::move(rem_spans);
-                ps.has_media   = !ps.media_spans.empty();
             }
         }
 
-        auto suffix_plan = solve_with_sys_ckpts(post_slots, post_deferred, oracle, plan_d.ws_used,
-                plan_d.steps.empty() ? res_in : pass_res{});
+        auto suffix_plan = solve_slots(post_slots, post_deferred, nullptr, oracle, plan_d.ws_used, plan_d.steps.empty() ? res_in : pass_res{});
         append_plan(plan_d, suffix_plan);
 
         if (plan_d.cost < best_plan.cost) {
@@ -1921,6 +1843,113 @@ static server_prefill_plan solve_input(const server_prefill_plan_input & input, 
     }
 
     return solved();
+}
+
+// what is left of the plan before (input.rest) as a plan from the state of the input. no steps if it is none
+static server_prefill_plan solve_rest(const server_prefill_plan_input & input, cached_oracle & oracle) {
+    const int K = (int) input.slots.size();
+    std::vector<server_prefill_slot_desc> slots = input.slots;
+    std::vector<slot_work_view> views(K);
+    std::vector<int32_t> done(K);
+    std::vector<int32_t> flushed(K);
+    std::vector<size_t>  next(K);
+    std::vector<int>     pos(K, -1); // by slot_idx
+    const auto start = [&](int i, int32_t deferred) {
+        views[i]   = make_view(slots[i]);
+        done[i]    = 0;
+        flushed[i] = -deferred;
+        next[i]    = 0;
+    };
+    for (int i = 0; i < K; ++i) {
+        pos.at(slots[i].slot_idx) = i;
+        start(i, std::max(0, slots[i].deferred_tokens));
+    }
+
+    server_prefill_plan plan;
+    pass_res res = { input.res_seqs, input.res_ubatch };
+    for (size_t j = 0; j < input.rest.size(); ++j) {
+        const auto & st = input.rest[j];
+        std::vector<int> ids;
+        for (const int32_t idx : st.slot_idxs) {
+            ids.push_back(pos.at(idx));
+        }
+        if (st.type == SERVER_PREFILL_STEP_DEDUP_COPY) {
+            const int     src      = pos.at(st.src_slot_idx);
+            const int32_t deferred = done[src] - flushed[src];
+            const auto takes = [&](int i) {
+                return slots[i].swa_replay_len == 0 && slots[i].cached_tokens + done[i] < st.copy_tokens && st.copy_tokens < slots[i].total_tokens &&
+                    input.shared_prefix.size() == (size_t) K && input.shared_prefix[src][i] >= st.copy_tokens;
+            };
+            if (slots[src].swa_replay_len != 0 || slots[src].cached_tokens + done[src] != st.copy_tokens || !std::all_of(ids.begin(), ids.end(), takes)) {
+                return {};
+            }
+            plan.steps.push_back(st);
+            plan.used_dedup = true;
+            ids.push_back(src);
+            for (int i : ids) {
+                slots[i] = slot_after(slots[i], st.copy_tokens);
+                start(i, deferred);
+            }
+            res = {};
+            continue;
+        }
+        if (st.type == SERVER_PREFILL_STEP_CKPT) {
+            // (a recurrent model makes the last one with the pass after it: not due any more then)
+            ids.erase(std::remove_if(ids.begin(), ids.end(), [&](int i) {
+                return next[i] == views[i].ckpt_w.size() || views[i].ckpt_w[next[i]] != done[i];
+            }), ids.end());
+            if (!ids.empty()) {
+                append_ckpt(plan, views, ids, flushed, done, oracle);
+                for (int i : ids) {
+                    flushed[i] = done[i];
+                    next[i]++;
+                }
+                res = {};
+            }
+            continue;
+        }
+        // where the slots are at the next checkpoint or copy, as the plan was made
+        std::vector<int32_t> goal_w = done;
+        for (size_t z = j; z < input.rest.size() && input.rest[z].type == SERVER_PREFILL_STEP_BATCH; ++z) {
+            for (size_t x = 0; x < input.rest[z].slot_idxs.size(); ++x) {
+                goal_w[pos.at(input.rest[z].slot_idxs[x])] += input.rest[z].n_tokens_per[x];
+            }
+        }
+        const phase ph = { views, goal_w, flushed, oracle, K };
+        const int32_t k      = (int32_t) ids.size();
+        const int32_t n_rows = ph.rows(done, ids);
+        for (int x = 0; x < k; ++x) {
+            const auto &  v  = views[ids[x]];
+            const int32_t w  = done[ids[x]];
+            const int32_t n  = st.n_tokens_per[x];
+            const auto *  sp = v.span_at(w);
+            const bool    alone = k == 1 && sp && sp->len == n; // a picture
+            if (n <= 0 || goal_w[ids[x]] > v.work_len() || n != (k == 1 ? v.clamp_advance_solo(w, n) : v.clamp_advance(w, n)) ||
+                    (k > 1 && sp && !sp->mixable) || st.fits != (n_rows > 0) || (st.fits && !alone && (int64_t) k*n > n_rows)) {
+                return {};
+            }
+        }
+        phase_state ps = { done, res.k, res.ub, plan.ws_used };
+        const pass_price price = ph.run(ps, plan.cost, ids, st.n_tokens_per, n_rows);
+        done         = ps.done;
+        res          = { ps.res_k, ps.res_ub };
+        plan.ws_used = ps.ws_used;
+        plan.steps.push_back(ph.step(ids, st.n_tokens_per, done, price));
+    }
+    for (int i = 0; i < K; ++i) {
+        if (done[i] != views[i].work_len() || next[i] != views[i].ckpt_w.size()) {
+            return {};
+        }
+    }
+    return plan;
+}
+
+// another plan is worth it: at least 1 % faster (the prices move a little with every pass), or fewer passes when nothing is priced
+static bool clearly_cheaper(const server_prefill_cost & a, const server_prefill_cost & b) {
+    if (a.n_unfit == b.n_unfit && a.est_us > 0 && b.est_us > 0) {
+        return a.est_us < b.est_us - b.est_us/100;
+    }
+    return a < b;
 }
 
 server_prefill_plan server_prefill_plan_solve(
@@ -1949,6 +1978,15 @@ server_prefill_plan server_prefill_plan_solve(
     }
 
     server_prefill_plan plan = solve_input(input, oracle);
+    if (!input.rest.empty()) {
+        server_prefill_plan rest = solve_rest(input, oracle);
+        if (!rest.steps.empty() && !clearly_cheaper(plan.cost, rest.cost)) {
+            rest.kept     = true;
+            rest.n_states = plan.n_states;
+            rest.n_tries  = plan.n_tries;
+            plan = std::move(rest);
+        }
+    }
     if (input.with_greedy) {
         oracle.greedy_only = true;
         oracle.phases.clear();

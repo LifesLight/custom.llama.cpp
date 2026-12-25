@@ -5,6 +5,7 @@
 #include <cmath>
 #include <cstdio>
 #include <cstdlib>
+#include <deque>
 #include <limits>
 #include <map>
 #include <numeric>
@@ -112,12 +113,10 @@ static void verify_plan_invariants(
     std::vector<int32_t> cached(K);
     std::vector<int32_t> swa_rem(K);
     std::vector<int32_t> work_done(K, 0);
-    std::vector<bool>    has_ckpt(K, false);
 
     for (int i = 0; i < K; ++i) {
         cached[i]   = input.slots[i].cached_tokens;
         swa_rem[i]  = input.slots[i].swa_replay_len;
-        has_ckpt[i] = input.slots[i].has_sys_ckpt;
     }
 
     auto inside_media = [](const server_prefill_slot_desc & s, int32_t pos) {
@@ -128,6 +127,19 @@ static void verify_plan_invariants(
         }
         return false;
     };
+
+    // the checkpoints each slot still needs, by the work done there: every one is made exactly there. (not inside an image: the planner
+    // skips such a checkpoint, e.g. the 4-token tail cut of a prompt that ends with an image and a short template suffix)
+    std::vector<std::deque<int32_t>> ckpts(K);
+    for (int i = 0; i < K; ++i) {
+        const auto & sd = input.slots[i];
+        for (const int32_t n : sd.ckpts) {
+            const int32_t w = sd.swa_replay_len + std::max<int32_t>(0, n - sd.cached_tokens);
+            if (n < sd.total_tokens && !inside_media(sd, w)) {
+                ckpts[i].push_back(w);
+            }
+        }
+    }
 
     int64_t real_tokens_exec = 0;
     std::vector<int32_t> dec_pending(K, 0);
@@ -143,6 +155,7 @@ static void verify_plan_invariants(
             const int src = st.src_slot_idx;
             const int32_t src_pos = cached[src] + std::max<int32_t>(0, work_done[src] - swa_rem[src]);
             CHECK_COND(src_pos == st.copy_tokens);
+            CHECK_COND(ckpts[src].empty() || ckpts[src].front() > work_done[src]);
             CHECK_COND(swa_rem[src] == 0);
             for (int32_t dst : st.slot_idxs) {
                 CHECK_COND(dst >= 0 && dst < K && dst != src);
@@ -154,8 +167,8 @@ static void verify_plan_invariants(
                 const int32_t delta = st.copy_tokens - dst_pos;
                 work_done[dst] += delta;
                 dec_pending[dst] = dec_pending[src];
-                if (has_ckpt[src] && input.slots[dst].first_user_pos > 0 && input.slots[dst].first_user_pos <= st.copy_tokens) {
-                    has_ckpt[dst] = true;
+                while (!ckpts[dst].empty() && ckpts[dst].front() <= work_done[dst]) {
+                    ckpts[dst].pop_front(); // the copy brings those of the source
                 }
             }
             continue;
@@ -165,7 +178,8 @@ static void verify_plan_invariants(
             CHECK_COND(!st.slot_idxs.empty());
             for (int32_t idx : st.slot_idxs) {
                 CHECK_COND(idx >= 0 && idx < K);
-                has_ckpt[idx] = true;
+                CHECK_COND(!ckpts[idx].empty() && ckpts[idx].front() == work_done[idx]);
+                ckpts[idx].pop_front();
                 real_tokens_exec += clamp_dec(dec_pending[idx]);
                 dec_pending[idx] = 0;
             }
@@ -192,6 +206,7 @@ static void verify_plan_invariants(
             any_replay = any_replay || w0 < swa_rem[idx];
             const int32_t w1 = w0 + t;
             CHECK_COND(w1 <= sd.work_len());
+            CHECK_COND(ckpts[idx].empty() || w1 <= ckpts[idx].front());
             CHECK_COND(!inside_media(sd, w0));
             CHECK_COND(!inside_media(sd, w1));
             for (const auto & sp : sd.media_spans) {
@@ -226,12 +241,7 @@ static void verify_plan_invariants(
 
     for (int i = 0; i < K; ++i) {
         CHECK_COND(work_done[i] == input.slots[i].work_len());
-        // (not inside an image: the planner skips such a checkpoint, e.g. the 4-token tail cut of a prompt that ends
-        // with an image and a short template suffix)
-        const auto & sd = input.slots[i];
-        if (!sd.has_sys_ckpt && sd.first_user_pos > 0 && sd.total_tokens > sd.first_user_pos && !inside_media(sd, sd.swa_replay_len + std::max<int32_t>(0, sd.first_user_pos - sd.cached_tokens))) {
-            CHECK_COND(has_ckpt[i]);
-        }
+        CHECK_COND(ckpts[i].empty());
         real_tokens_exec += clamp_dec(dec_pending[i]);
     }
     CHECK_COND(real_tokens_exec == plan.cost.total_real_tokens);
@@ -351,16 +361,17 @@ static server_prefill_slot_desc make_slot(
         int32_t total,
         int32_t cached = 0,
         int32_t swa_replay = 0,
-        int32_t first_user_pos = -1,
-        bool has_sys_ckpt = false) {
+        int32_t ckpt = -1,
+        bool has_ckpt = false) {
     server_prefill_slot_desc s;
     s.slot_idx       = idx;
     s.slot_id        = idx;
     s.cached_tokens  = cached;
     s.swa_replay_len = swa_replay;
     s.total_tokens   = total;
-    s.first_user_pos = first_user_pos;
-    s.has_sys_ckpt   = has_sys_ckpt;
+    if (ckpt > 0 && !has_ckpt) {
+        s.ckpts = { ckpt };
+    }
     s.can_split      = true;
     s.has_media      = false;
     return s;
@@ -2023,7 +2034,7 @@ static void test_server_loop_fuzz() {
     const int c_from  = env_from ? atoi(env_from) : 0;
     std::printf("Running server loop tests (%d random cases from %d: plans solved again before every step)...\n", n_cases, c_from);
 
-    int64_t n_steps = 0, n_more = 0, n_solves = 0, n_full = 0, n_reserves = 0, n_planned_reserves = 0;
+    int64_t n_steps = 0, n_more = 0, n_solves = 0, n_full = 0, n_reserves = 0, n_planned_reserves = 0, n_changed = 0;
     double  t_max_ms = 0.0;
     for (int c = c_from; c < c_from + n_cases; ++c) {
         std::mt19937 rng(1000 + c);
@@ -2100,7 +2111,10 @@ static void test_server_loop_fuzz() {
             costs.priced = true;
             costs.price[SERVER_PREFILL_PASS_STREAM] = { rnd(2000, 17000) * 1000LL, rnd(500, 5000) * 1.0 };
             costs.price_no_tier                     = { rnd(500, 3000) * 1000LL, rnd(5000, 140000) * 1.0 };
-            costs.price[SERVER_PREFILL_PASS_DEC]    = { rnd(50, 500) * 1000LL, rnd(1000, 30000) * 1.0 };
+            // (with the tier: never slower than without)
+            const int64_t fixed_us = rnd(50, 500) * 1000LL;
+            const double  row_us   = rnd(1000, 30000) * 1.0;
+            costs.price[SERVER_PREFILL_PASS_DEC]    = { fixed_us, std::min(row_us, costs.price_no_tier.row_us) };
             costs.reserve_us = rnd(0, 1500) * 1000LL;
         }
 
@@ -2117,6 +2131,8 @@ static void test_server_loop_fuzz() {
         int step_i = 0;
         int64_t planned_first = -1;
         int64_t passes_run    = 0;
+        std::vector<server_prefill_step> rest; // of the plan, with the slots of the server
+        int64_t rest_us = -1;                  // the most it takes, -1: not every prompt fits
         for (; step_i < max_steps; ++step_i) {
             std::vector<int> active;
             for (int i = 0; i < K; ++i) {
@@ -2144,17 +2160,13 @@ static void test_server_loop_fuzz() {
                 d.cached_tokens   = x.cached;
                 d.total_tokens    = x.total;
                 d.deferred_tokens = ds ? x.deferred : 0;
-                const bool sys_ck = x.cached > x.first_user || (x.first_user > sys_min && has_ckpt(x.first_user));
-                d.first_user_pos  = x.first_user > sys_min ? x.first_user : -1;
-                d.has_sys_ckpt    = sys_ck;
-                const bool past   = sys_ck || x.first_user <= sys_min || x.total <= x.first_user;
-                if (ds && past && x.total - 1 > 16 && x.cached < x.total) {
-                    d.first_user_pos = x.total - 1;
-                    d.has_sys_ckpt   = has_ckpt(x.total - 1);
+                const int32_t n_sys = x.first_user > sys_min && x.first_user < x.total && x.cached <= x.first_user && !has_ckpt(x.first_user) ? x.first_user : 0;
+                const int32_t n_end = ds ? x.total - 1 : x.total - 4;
+                if (n_sys > 0) {
+                    d.ckpts.push_back(n_sys);
                 }
-                if (!ds && past && x.total - 4 > 16 && x.cached < x.total - 4) {
-                    d.first_user_pos = x.total - 4;
-                    d.has_sys_ckpt   = has_ckpt(x.total - 4);
+                if (n_end > std::max(16, n_sys) && x.cached < n_end + (ds ? 1 : 0) && !has_ckpt(n_end)) {
+                    d.ckpts.push_back(n_end);
                 }
                 d.can_split = true;
                 d.has_media = !x.media.empty();
@@ -2172,6 +2184,17 @@ static void test_server_loop_fuzz() {
                         in.shared_prefix[a][b] = shared[active[a]][active[b]];
                     }
                 }
+            }
+
+            // the plan in force, for the prompts that are left
+            for (auto st : rest) {
+                for (auto & v : st.slot_idxs) {
+                    v = (int32_t) (std::find(active.begin(), active.end(), v) - active.begin());
+                }
+                if (st.type == SERVER_PREFILL_STEP_DEDUP_COPY) {
+                    st.src_slot_idx = (int32_t) (std::find(active.begin(), active.end(), st.src_slot_idx) - active.begin());
+                }
+                in.rest.push_back(std::move(st));
             }
 
             const std::clock_t t0 = std::clock();
@@ -2198,6 +2221,24 @@ static void test_server_loop_fuzz() {
 
             const auto & st = plan.steps[0];
             n_steps++;
+            // nothing comes from outside here: the prompts go on as planned, or faster. (a plan does not know how many cells the workspace
+            // in place covers: the next pass can make a reservation more)
+            if (rest_us >= 0) {
+                CHECK_COND(plan.cost.est_us <= rest_us + costs.reserve_us);
+                CHECK_COND(plan.kept || !costs.priced || plan.cost.est_us < rest_us + costs.reserve_us);
+                n_changed += !plan.kept;
+            }
+            rest.assign(plan.steps.begin() + 1, plan.steps.end());
+            for (auto & r : rest) {
+                for (auto & v : r.slot_idxs) {
+                    v = active[v];
+                }
+                if (r.type == SERVER_PREFILL_STEP_DEDUP_COPY) {
+                    r.src_slot_idx = active[r.src_slot_idx];
+                }
+            }
+            // (with the reservation of this step, if it makes one. a plan that leaves fewer prompts out may take longer)
+            rest_us = plan.cost.n_unfit > 0 ? -1 : plan.cost.est_us - st.est_us - st.dec_us;
             if (st.type == SERVER_PREFILL_STEP_DEDUP_COPY) {
                 for (int32_t dst : st.slot_idxs) {
                     sl[active[dst]].cached   = st.copy_tokens;
@@ -2218,6 +2259,8 @@ static void test_server_loop_fuzz() {
                 CHECK_COND(rows_of(in, std::vector<int32_t>(KA, 0), { st.slot_idxs[0] }, oracle) == 0);
                 sl[active[st.slot_idxs[0]]].cached = 0;
                 sl[active[st.slot_idxs[0]]].total  = 0;
+                rest    = {};
+                rest_us = -1;
                 n_full++;
                 continue;
             }
@@ -2280,8 +2323,8 @@ static void test_server_loop_fuzz() {
         CHECK_COND(step_i < max_steps);
         n_more += !full && passes_run > planned_first;
     }
-    std::printf("  [PASS] %lld steps of %d cases ran as planned (%lld solves, slowest %.0f ms; %lld cases ran more passes than first planned; "
-            "%lld reservations, %lld planned at first; %lld prompts did not fit)\n", (long long) n_steps, n_cases, (long long) n_solves, t_max_ms,
+    std::printf("  [PASS] %lld steps of %d cases ran as planned (%lld solves, %lld found a faster plan, slowest %.0f ms; %lld cases ran more passes than first planned; "
+            "%lld reservations, %lld planned at first; %lld prompts did not fit)\n", (long long) n_steps, n_cases, (long long) n_solves, (long long) n_changed, t_max_ms,
             (long long) n_more, (long long) n_reserves, (long long) n_planned_reserves, (long long) n_full);
 }
 
