@@ -1895,22 +1895,41 @@ private:
     // together until none is pending, with its first plan, the greedy plan then and the passes as they ran
     struct prefill_run {
         int64_t t_start_us = 0;
-        // slot id, tokens to compute, tokens cached, media tokens and SWA replay rows among those to compute
-        std::vector<std::array<int32_t, 5>> prompts;
+        // slot id, tokens to compute, tokens cached, media tokens and SWA replay rows among those to compute, tokens left, task id
+        std::vector<std::array<int32_t, 7>> prompts;
         int32_t n_first = 0;      // the prompts of the first plan (later ones joined the run)
         bool    priced  = false;
         int64_t gap_us  = 0;      // G of the first plan: its time per pass beyond the curve
-        server_prefill_plan plan; // the first plan (and its greedy_steps), the slot_idxs of its steps made slot ids
+        server_prefill_plan plan; // the first plan (and its greedy_steps), the slot_idxs of its steps are indices of prompts
         struct pass {
             // offset from t_start_us, time, kind (3: a checkpoint's decoder flush), planned kind, rows, planned rows,
             // planned us, reservation us, event flags, the most rows with the tier, tier MiB, the most rows without it, the CED decoder of the planned us
             std::array<int64_t, 13> v;
-            std::vector<std::array<int32_t, 2>> slots; // slot id, tokens (a flush: its decoder rows)
+            std::vector<std::array<int32_t, 2>> rows; // index of the prompt, tokens (a flush: its decoder rows)
         };
         std::vector<pass> passes;
+
+        // rows: slot id, tokens. a slot can have several prompts in a run (one was cancelled), the last of them ran
+        void add_pass(const std::array<int64_t, 13> & v, std::vector<std::array<int32_t, 2>> rows) {
+            for (auto & r : rows) {
+                const auto it = std::find_if(prompts.rbegin(), prompts.rend(), [&](const auto & pr) { return pr[0] == r[0]; });
+                r[0] = (int32_t) (prompts.rend() - it) - 1;
+            }
+            passes.push_back({ v, std::move(rows) });
+        }
     };
     std::deque<prefill_run> prefill_runs;
     bool prefill_run_open = false;
+
+    // no prompt that has started is left: the next one begins a run, without a gap since the last pass
+    void prefill_run_end() {
+        prefill_gap_t0 = -1;
+        {
+            std::lock_guard<std::mutex> lock(prefill_timing_mutex);
+            prefill_run_open = false;
+        }
+        prefill_timing_save();
+    }
 
     int64_t moe_hot_mib() const {
         return (int64_t) (llama_moe_hot_bytes(ctx_tgt) >> 20);
@@ -5951,6 +5970,7 @@ private:
             if (all_idle) {
                 SRV_TRC("%s", "all slots are idle\n");
 
+                prefill_run_end();
                 metrics_flush_idle();
 
                 return; // skip further processing
@@ -6142,7 +6162,7 @@ private:
         for (auto it = prefill_runs.rbegin(); it != prefill_runs.rend(); ++it) {
             json prompts = json::array();
             for (const auto & pr : it->prompts) {
-                prompts.push_back(json::array({ pr[0], pr[1], pr[2], pr[3], pr[4] }));
+                prompts.push_back(json::array({ pr[0], pr[1], pr[2], pr[3], pr[4], pr[5] }));
             }
             json passes = json::array();
             for (const auto & ps : it->passes) {
@@ -6150,7 +6170,7 @@ private:
                 for (int64_t v : ps.v) {
                     a.push_back(v);
                 }
-                a.push_back(slots_json(ps.slots));
+                a.push_back(slots_json(ps.rows));
                 passes.push_back(a);
             }
             runs.push_back({
@@ -6230,8 +6250,11 @@ private:
             if (prefill_run_open) {
                 std::lock_guard<std::mutex> lock(prefill_timing_mutex);
                 auto & run = prefill_runs.back();
-                run.passes.push_back({ { p.t_start_us - run.t_start_us, us, p.kind, p.plan_kind, p.rows, p.plan_rows, p.plan_us,
-                                         p.reserve_us, ev.flags, p.tier_rows, p.tier_mib, p.cpu_rows, p.plan_dec_us }, p.slots });
+                run.add_pass({ p.t_start_us - run.t_start_us, us, p.kind, p.plan_kind, p.rows, p.plan_rows, p.plan_us,
+                               p.reserve_us, ev.flags, p.tier_rows, p.tier_mib, p.cpu_rows, p.plan_dec_us }, p.slots);
+                for (const auto & r : run.passes.back().rows) {
+                    run.prompts[r[0]][5] -= r[1];
+                }
             }
         }
         if (!ok) {
@@ -7028,23 +7051,20 @@ private:
                     }
                     prefill_runs.push_back({ ggml_time_us(), {}, K, pin.costs.priced, pin.costs.gap_us, plan, {} });
                     prefill_run_open = true;
-                    for (auto * steps : { &prefill_runs.back().plan.steps, &prefill_runs.back().plan.greedy_steps }) {
-                        for (auto & st : *steps) {
-                            for (auto & idx : st.slot_idxs) {
-                                idx = active[idx]->id;
-                            }
-                        }
-                    }
                 }
                 auto & prompts = prefill_runs.back().prompts;
-                for (const auto & sd : pin.slots) {
-                    if (std::none_of(prompts.begin(), prompts.end(), [&](const auto & pr) { return pr[0] == sd.slot_id; })) {
+                for (int i = 0; i < K; ++i) {
+                    const auto & sd = pin.slots[i];
+                    const int32_t id_task = active[i]->task->id;
+                    auto it = std::find_if(prompts.begin(), prompts.end(), [&](const auto & pr) { return pr[6] == id_task; });
+                    if (it == prompts.end()) {
                         int32_t n_media = 0;
                         for (const auto & sp : sd.media_spans) {
                             n_media += sp.len;
                         }
-                        prompts.push_back({ sd.slot_id, sd.work_len(), sd.cached_tokens, n_media, sd.swa_replay_len });
+                        it = prompts.insert(it, { sd.slot_id, sd.work_len(), sd.cached_tokens, n_media, sd.swa_replay_len, 0, id_task });
                     }
+                    (*it)[5] = sd.work_len();
                 }
             }
             {
@@ -7190,8 +7210,7 @@ private:
                         }
                         if (prefill_run_open) {
                             auto & run = prefill_runs.back();
-                            run.passes.push_back({ { t_flush - run.t_start_us, us, 3, 3, 0, 0, step.dec_us, 0, 0, 0, 0, 0, step.dec_us },
-                                                   std::move(flush_rows) });
+                            run.add_pass({ t_flush - run.t_start_us, us, 3, 3, 0, 0, step.dec_us, 0, 0, 0, 0, 0, step.dec_us }, std::move(flush_rows));
                         }
                         prefill_gap_priced_us += us;
                     }
@@ -7506,13 +7525,16 @@ private:
         std::vector<server_slot *> prompting = prompt_alone ? prompt_slots() : std::vector<server_slot *>();
         const bool prompt_pending = !prompting.empty();
 
+        // no prompt of the last group is left. after a cancel or an answer of one token the next prompt can come without a
+        // step in between that has none
+        const bool fresh = std::all_of(prompting.begin(), prompting.end(), [](const server_slot * p) { return p->state == SLOT_STATE_STARTED; });
+        if (fresh) {
+            prefill_run_end();
+        }
+
         // a new group (no prompt of it has started) waits for prompts sent with it, while a slot is free. a kv_append
         // waits too: the next turn of its chat often comes with it and copies the chat from its slot in the same plan
         if (prompt_pending && group_wait_us > 0 && ggml_time_us() - t_prompt_started_us < group_wait_us) {
-            bool fresh = true;
-            for (const auto * p : prompting) {
-                fresh = fresh && p->state == SLOT_STATE_STARTED;
-            }
             bool free_slot = false;
             for (const auto & slot : slots) {
                 free_slot = free_slot || slot.state == SLOT_STATE_IDLE;
@@ -7526,12 +7548,6 @@ private:
         if (prompt_pending) {
             flush_idle_slots();
         } else {
-            prefill_gap_t0 = -1;
-            {
-                std::lock_guard<std::mutex> lock(prefill_timing_mutex);
-                prefill_run_open = false;
-            }
-            prefill_timing_save();
             // the decode steps that follow do not need what the workspace grew to for short prompt batches: the tier
             // takes it back
             llama_short_workspace_release(ctx_tgt);
