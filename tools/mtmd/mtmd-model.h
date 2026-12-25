@@ -1277,7 +1277,6 @@ struct mtmd_model {
     // runtime requirements declared by the model, applied by mtmd_subcontext
     int max_nodes        = 8192;
     bool flash_attn_auto = true; // false: MTMD_FLASH_ATTN_TYPE_AUTO resolves to disabled
-    bool compute_f32     = false; // no flash attention (its K and V are F16) and no BF16 activations: the encoder amplifies their rounding to errors of 5-15 %
 
     // weights
     ggml_context_ptr        ctx_data;

@@ -67,11 +67,7 @@ mtmd_graph::mtmd_graph(const mtmd_graph & parent) :
 }
 
 ggml_tensor * mtmd_graph::build_mm(ggml_tensor * w, ggml_tensor * x) const {
-    ggml_tensor * cur = ggml_mul_mat(ctx0, w, x);
-    if (model.compute_f32) {
-        ggml_prec_set_acc(cur, GGML_PREC_F32);
-    }
-    return cur;
+    return ggml_mul_mat(ctx0, w, x);
 }
 
 void mtmd_graph::cb(ggml_tensor * cur, const char * name, int il) const {
@@ -604,30 +600,18 @@ ggml_tensor * mtmd_graph::build_attn(
         ggml_tensor * v = ggml_permute(ctx0, v_cur, 1, 2, 0, 3);
         v = ggml_cont(ctx0, v);
 
-        // the scores of a large image take GiBs: compute them for a part of the queries at a time, 256 MiB of them or in 24 steps
-        const int64_t n_q    = q->ne[1];
-        const int64_t n_step = std::min(n_q, std::max(n_q/24 + 1, 64*1024*1024/(k->ne[1]*q->ne[2]*q->ne[3])));
+        ggml_tensor * kq = ggml_mul_mat(ctx0, k, q);
+        // TODO: this most likely requires GGML_PREC_BF16, but will enable it later to avoid scope-creep
+        // ggml_prec_set_acc(kq, GGML_PREC_BF16);
 
-        cur = nullptr;
-        for (int64_t i = 0; i < n_q; i += n_step) {
-            const auto rows = [&](ggml_tensor * t) {
-                return n_step == n_q ? t : ggml_view_4d(ctx0, t, t->ne[0], std::min(n_step, n_q - i), t->ne[2], t->ne[3], t->nb[1], t->nb[2], t->nb[3], i*t->nb[1]);
-            };
-
-            ggml_tensor * kq = mtmd_graph::build_mm(k, rows(q));
-            // TODO: this most likely requires GGML_PREC_BF16, but will enable it later to avoid scope-creep
-            // ggml_prec_set_acc(kq, GGML_PREC_BF16);
-
-            kq = ggml_soft_max_ext(ctx0, kq, kq_mask ? rows(kq_mask) : nullptr, kq_scale, 0.0f);
-            if (sinks != nullptr) {
-                ggml_soft_max_add_sinks(kq, sinks);
-            }
-
-            ggml_tensor * kqv = mtmd_graph::build_mm(v, kq);
-            kqv = ggml_cont(ctx0, ggml_permute(ctx0, kqv, 0, 2, 1, 3));
-            cur = cur ? ggml_concat(ctx0, cur, kqv, 2) : kqv;
+        kq = ggml_soft_max_ext(ctx0, kq, kq_mask, kq_scale, 0.0f);
+        if (sinks != nullptr) {
+            ggml_soft_max_add_sinks(kq, sinks);
         }
-        cur = ggml_reshape_2d(ctx0, cur, cur->ne[0] * cur->ne[1], cur->ne[2] * cur->ne[3]);
+
+        ggml_tensor * kqv = ggml_mul_mat(ctx0, v, kq);
+        cur = ggml_permute(ctx0, kqv, 0, 2, 1, 3);
+        cur = ggml_cont_2d(ctx0, cur, cur->ne[0] * cur->ne[1], cur->ne[2] * cur->ne[3]);
     }
 
     cb(cur, "kqv_out", il);

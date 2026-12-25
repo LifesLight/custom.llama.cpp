@@ -213,7 +213,7 @@ mtmd_subcontext::mtmd_subcontext(const mtmd_model & model, mtmd_backends & backe
         max_nodes(model.max_nodes),
         flash_attn_type(params.flash_attn_type),
         warmup_max(params.warmup_max) {
-    if (model.compute_f32 || (flash_attn_type == MTMD_FLASH_ATTN_TYPE_AUTO && !model.flash_attn_auto)) {
+    if (flash_attn_type == MTMD_FLASH_ATTN_TYPE_AUTO && !model.flash_attn_auto) {
         flash_attn_type = MTMD_FLASH_ATTN_TYPE_DISABLED;
     }
 
