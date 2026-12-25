@@ -350,7 +350,7 @@ std::string server_cache_model_key(const common_params & params, llama_context *
     // Only settings that change the stored KV values or the token sequence belong here.
     // Context size, batch sizes and the build do not: the native loader validates the state
     // version and cache layout, n_tokens is checked against n_ctx, and a snapshot that still
-    // fails to restore is skipped rather than deleted.
+    // fails to restore ends its request with an error.
     (void) ctx;
     json data = {
         {"version", CACHE_VERSION}, {"state_version", LLAMA_STATE_SEQ_VERSION},
@@ -529,8 +529,7 @@ bool server_disk_cache::save(const std::string & cache_key, const server_prompt 
         {
             cache_lock lock(root / ".lock");
             if (fs::exists(entry)) {
-                // An identical snapshot that failed to restore in this process is rewritten.
-                if (cache_regular(entry / "meta.json") && !failed.count(entry.filename().string())) {
+                if (cache_regular(entry / "meta.json")) {
                     try {
                         const auto meta = cache_read_json(entry / "meta.json");
                         if (cache_regular(entry / "state.bin") && fs::file_size(entry / "state.bin") == meta.at("state_bytes").get<uint64_t>()) {
@@ -620,7 +619,6 @@ bool server_disk_cache::save(const std::string & cache_key, const server_prompt 
                 return false;
             }
         }
-        failed.erase(entry.filename().string());
         {
             auto & entries = index_of(cache_key, prompt.tokens.has_mtmd);
             const auto name = entry.filename().string();
@@ -693,90 +691,75 @@ std::vector<std::shared_ptr<server_disk_cache::index_entry>> & server_disk_cache
 
 bool server_disk_cache::load(const std::string & cache_key, const server_tokens & input, size_t n_ctx, bool has_mtmd,
                              int32_t n_swa, size_t min_reuse, size_t n_reusable,
-                             const std::function<bool(const std::string &, const server_prompt &)> & read_state, uint32_t swa_rollback_win) {
+                             const std::function<void(const std::string &, const server_prompt &)> & read_state, uint32_t swa_rollback_win) {
     const fs::path root = fs::u8path(path);
     const size_t n_live_eff = n_reusable;
-    try {
-        auto & entries = index_of(cache_key, has_mtmd);
-        while (true) {
-            // the snapshots that save more than the live slot, best first (ties: the longer reuse)
-            struct candidate {
-                std::shared_ptr<index_entry> e;
-                size_t eff;
-                size_t reuse;
-            };
-            std::vector<candidate> best;
-            for (const auto & e : entries) {
-                const auto & prompt = e->prompt;
-                if (prompt.tokens.size() <= n_live_eff || prompt.tokens.size() < min_reuse || prompt.tokens.size() > n_ctx ||
-                        failed.count(e->name)) {
-                    continue;
-                }
-                const llama_pos pos_min = cache_restored_pos_min(prompt, e->pos_min, n_swa);
-                const size_t eff = server_cache_effective_reuse(prompt, input, pos_min, n_swa, swa_rollback_win);
-                if (eff > n_live_eff && eff >= min_reuse) {
-                    best.push_back({e, eff, server_cache_reusable(prompt, input, pos_min, n_swa, swa_rollback_win)});
-                }
+    auto & entries = index_of(cache_key, has_mtmd);
+    while (true) {
+        // the snapshots that save more than the live slot, best first (ties: the longer reuse)
+        struct candidate {
+            std::shared_ptr<index_entry> e;
+            size_t eff;
+            size_t reuse;
+        };
+        std::vector<candidate> best;
+        for (const auto & e : entries) {
+            const auto & prompt = e->prompt;
+            if (prompt.tokens.size() <= n_live_eff || prompt.tokens.size() < min_reuse || prompt.tokens.size() > n_ctx) {
+                continue;
             }
-            std::sort(best.begin(), best.end(), [](const candidate & a, const candidate & b) {
-                return a.eff != b.eff ? a.eff > b.eff : a.reuse > b.reuse;
-            });
-            bool rerank = false;
-            for (const auto & c : best) {
-                const fs::path entry = root / c.e->name;
-                std::unique_ptr<cache_lock> entry_lock;
-                {
-                    cache_lock lock(root / ".lock");
-                    // removed by another pool instance (LRU), or broken on the disk
-                    if (!cache_regular(entry / "meta.json") || !cache_regular(entry / "state.bin") ||
-                            fs::file_size(entry / "state.bin") != c.e->state_bytes) {
-                        entries.erase(std::find(entries.begin(), entries.end(), c.e));
-                        continue;
-                    }
-                    if (!cache_state_header_ok(entry / "state.bin")) {
-                        SRV_WRN("removing disk cache entry '%s': invalid state header\n", entry.filename().u8string().c_str());
-                        cache_lock invalid(entry / ".lock", false);
-                        if (invalid) {
-                            fs::remove_all(entry);
-                        }
-                        entries.erase(std::find(entries.begin(), entries.end(), c.e));
-                        continue;
-                    }
-                    // a checkpoint entry the LRU removed: the snapshot resumes from its other checkpoints, rank it again
-                    auto & ckpts = c.e->prompt.checkpoints;
-                    const size_t n_ckpts = ckpts.size();
-                    ckpts.remove_if([](const auto & ckpt) { return !cache_regular(fs::u8path(ckpt->file)); });
-                    if (ckpts.size() != n_ckpts) {
-                        rerank = true;
-                        break;
-                    }
-                    entry_lock = std::make_unique<cache_lock>(entry / ".lock", false, false);
-                    if (!*entry_lock) {
-                        continue;
-                    }
-                    cache_touch(entry);
-                    cache_touch_checkpoints(c.e->prompt);
-                }
-                if (!read_state((entry / "state.bin").u8string(), c.e->prompt)) {
-                    // The header and size were valid, so this may be a transient or configuration-specific
-                    // failure (KV space, allocation, a changed cache layout). Keep the snapshot for a later
-                    // run, but do not re-read it for every request in this process. LRU eviction removes
-                    // it if it is never usable again.
-                    SRV_WRN("keeping disk cache entry '%s' after a failed restore; skipping it until restart\n",
-                            entry.filename().u8string().c_str());
-                    failed.insert(c.e->name);
-                    return false;
-                }
-                SRV_INF("disk cache restored a prefix of %zu tokens (%zu saved net of replay)\n", c.reuse, c.eff);
-                return true;
-            }
-            if (!rerank) {
-                return false;
+            const llama_pos pos_min = cache_restored_pos_min(prompt, e->pos_min, n_swa);
+            const size_t eff = server_cache_effective_reuse(prompt, input, pos_min, n_swa, swa_rollback_win);
+            if (eff > n_live_eff && eff >= min_reuse) {
+                best.push_back({e, eff, server_cache_reusable(prompt, input, pos_min, n_swa, swa_rollback_win)});
             }
         }
-    } catch (const std::exception & error) {
-        SRV_WRN("disk cache restore failed: %s\n", error.what());
-        return false;
+        std::sort(best.begin(), best.end(), [](const candidate & a, const candidate & b) {
+            return a.eff != b.eff ? a.eff > b.eff : a.reuse > b.reuse;
+        });
+        bool rerank = false;
+        for (const auto & c : best) {
+            const fs::path entry = root / c.e->name;
+            std::unique_ptr<cache_lock> entry_lock;
+            {
+                cache_lock lock(root / ".lock");
+                // removed by another pool instance (LRU), or broken on the disk
+                if (!cache_regular(entry / "meta.json") || !cache_regular(entry / "state.bin") ||
+                        fs::file_size(entry / "state.bin") != c.e->state_bytes) {
+                    entries.erase(std::find(entries.begin(), entries.end(), c.e));
+                    continue;
+                }
+                if (!cache_state_header_ok(entry / "state.bin")) {
+                    SRV_WRN("removing disk cache entry '%s': invalid state header\n", entry.filename().u8string().c_str());
+                    cache_lock invalid(entry / ".lock", false);
+                    if (invalid) {
+                        fs::remove_all(entry);
+                    }
+                    entries.erase(std::find(entries.begin(), entries.end(), c.e));
+                    continue;
+                }
+                // a checkpoint entry the LRU removed: the snapshot resumes from its other checkpoints, rank it again
+                auto & ckpts = c.e->prompt.checkpoints;
+                const size_t n_ckpts = ckpts.size();
+                ckpts.remove_if([](const auto & ckpt) { return !cache_regular(fs::u8path(ckpt->file)); });
+                if (ckpts.size() != n_ckpts) {
+                    rerank = true;
+                    break;
+                }
+                entry_lock = std::make_unique<cache_lock>(entry / ".lock", false, false);
+                if (!*entry_lock) {
+                    continue;
+                }
+                cache_touch(entry);
+                cache_touch_checkpoints(c.e->prompt);
+            }
+            read_state((entry / "state.bin").u8string(), c.e->prompt);
+            SRV_INF("disk cache restored a prefix of %zu tokens (%zu saved net of replay)\n", c.reuse, c.eff);
+            return true;
+        }
+        if (!rerank) {
+            return false;
+        }
     }
 }
 

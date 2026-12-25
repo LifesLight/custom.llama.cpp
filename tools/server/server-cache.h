@@ -27,10 +27,11 @@ public:
     bool save(const std::string & cache_key, const server_prompt & prompt, llama_pos pos_min, int32_t n_swa, uint64_t reserve_bytes,
               const std::function<bool(const std::string &)> & write_state, uint32_t swa_rollback_win = 0);
 
-    // read_state gets the state file and the prompt of the entry, whose checkpoints name their files on the pool
+    // read_state gets the state file and the prompt of the entry, whose checkpoints name their files on the pool.
+    // false: no entry helps. A failure throws
     bool load(const std::string & cache_key, const server_tokens & input, size_t n_ctx, bool has_mtmd,
               int32_t n_swa, size_t min_reuse, size_t n_reusable,
-              const std::function<bool(const std::string &, const server_prompt &)> & read_state, uint32_t swa_rollback_win = 0);
+              const std::function<void(const std::string &, const server_prompt &)> & read_state, uint32_t swa_rollback_win = 0);
 
     // A context checkpoint is an entry of its own, named by its key and the tokens before it, so an equal checkpoint
     // (the same system prompt in another chat) is written once. The slot snapshots list the checkpoint entries they
@@ -47,8 +48,6 @@ public:
 private:
     std::string path;
     uint64_t limit_bytes;
-    // Entries whose restore failed in this process. They stay on disk but are not re-read.
-    std::unordered_set<std::string> failed;
 
     // The snapshots of a cache key, read once (on its first save or load): a load compares the prompt with the tokens
     // in RAM (4 bytes a token, next to the state of the snapshot on disk) instead of reading every snapshot of the pool.

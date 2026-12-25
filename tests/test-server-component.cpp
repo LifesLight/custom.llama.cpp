@@ -1944,32 +1944,20 @@ static void test_disk_cache(testing & t) {
         t.assert_equal("fork retained", (size_t) 2, cache_test_count(dir.path));
     });
 
-    t.test("failed restores keep the snapshot", [](testing & t) {
+    t.test("failed restores throw and keep the snapshot", [](testing & t) {
         cache_test_directory dir;
-        auto prompt = cache_test_prompt({1, 2, 3});
         server_tokens input(llama_tokens{1, 2, 3, 4}, false);
-        size_t writes = 0;
-        auto writer = [&](const std::string & path) {
-            ++writes;
-            return cache_test_write(path);
-        };
-        {
-            server_disk_cache cache(dir.path.u8string(), 65536);
-            t.assert_true("save", cache.save("model", prompt, 0, 0, 2300, writer));
-            size_t reads = 0;
-            auto failing = [&](const std::string &, const server_prompt &) { ++reads; return false; };
-            t.assert_true("restore fails", !cache.load("model", input, 64, false, 0, 1, 0, failing));
-            t.assert_equal("snapshot kept", (size_t) 1, cache_test_count(dir.path));
-            t.assert_true("not retried in this process", !cache.load("model", input, 64, false, 0, 1, 0, failing));
-            t.assert_equal("one failed read", (size_t) 1, reads);
-            t.assert_true("identical save rewrites it", cache.save("model", prompt, 0, 0, 2300, writer));
-            t.assert_equal("rewritten", (size_t) 2, writes);
-            t.assert_true("usable after rewrite", cache.load("model", input, 64, false, 0, 1, 0,
-                [](const std::string &, const server_prompt &) { return true; }));
+        server_disk_cache cache(dir.path.u8string(), 65536);
+        t.assert_true("save", cache.save("model", cache_test_prompt({1, 2, 3}), 0, 0, 2300, cache_test_write));
+        bool thrown = false;
+        try {
+            cache.load("model", input, 64, false, 0, 1, 0, [](const std::string &, const server_prompt &) { throw std::runtime_error("no memory"); });
+        } catch (const std::exception &) {
+            thrown = true;
         }
-        server_disk_cache restarted(dir.path.u8string());
-        t.assert_true("retried after restart", restarted.load("model", input, 64, false, 0, 1, 0,
-            [](const std::string &, const server_prompt &) { return true; }));
+        t.assert_true("the failure reaches the caller", thrown);
+        t.assert_equal("snapshot kept", (size_t) 1, cache_test_count(dir.path));
+        t.assert_true("the next load reads it again", cache.load("model", input, 64, false, 0, 1, 0, [](const std::string &, const server_prompt &) {}));
     });
 
     t.test("checkpoint entries are written once and outlive their snapshots", [](testing & t) {

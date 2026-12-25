@@ -46,10 +46,12 @@ static size_t cuda_pool_held(ggml_backend_t backend) {
     return pool_size ? pool_size(backend) : 0;
 }
 
+// what can be allocated: the driver counts the last 2 to 3 MiB as free (RTX 3060 and 4060 Ti) but does not hand them out
 static size_t device_free(ggml_backend_dev_t dev) {
+    constexpr size_t REFUSED = 4*1024*1024;
     size_t free = 0, total = 0;
     ggml_backend_dev_memory(dev, &free, &total);
-    return free;
+    return free - std::min(free, REFUSED);
 }
 
 //
@@ -741,9 +743,8 @@ std::vector<uint32_t> llama_context::kv_caps() const {
     return res;
 }
 
-std::map<ggml_backend_buffer_type_t, int64_t> llama_context::kv_growth(const std::vector<uint32_t> & seq_caps) const {
+static std::map<ggml_backend_buffer_type_t, int64_t> caps_growth(const llama_memory_caps & caps) {
     std::map<ggml_backend_buffer_type_t, int64_t> res;
-    const llama_memory_caps caps = kv_split(seq_caps);
     for (const auto & [buft, n] : llama_memory_caps_bytes(caps)) {
         res[buft] += (int64_t) n;
     }
@@ -751,6 +752,10 @@ std::map<ggml_backend_buffer_type_t, int64_t> llama_context::kv_growth(const std
         res[buft] -= (int64_t) n;
     }
     return res;
+}
+
+std::map<ggml_backend_buffer_type_t, int64_t> llama_context::kv_growth(const std::vector<uint32_t> & seq_caps) const {
+    return caps_growth(kv_split(seq_caps));
 }
 
 bool llama_context::kv_set_caps(const std::vector<uint32_t> & seq_caps) {
@@ -804,13 +809,7 @@ void llama_context::kv_request(const std::vector<uint32_t> & want, const std::ve
 }
 
 void llama_context::kv_room(const llama_memory_caps & caps) {
-    std::map<ggml_backend_buffer_type_t, int64_t> grows;
-    for (const auto & [buft, n] : llama_memory_caps_bytes(caps)) {
-        grows[buft] += (int64_t) n;
-    }
-    for (const auto & [buft, n] : llama_memory_mapped_bytes(caps)) {
-        grows[buft] -= (int64_t) n;
-    }
+    const auto grows = caps_growth(caps);
     const auto fits = [&]() {
         return std::all_of(grows.begin(), grows.end(), [](const auto & it) {
             return it.second <= 0 || it.second <= (int64_t) device_free(ggml_backend_buft_get_device(it.first));
@@ -835,9 +834,21 @@ void llama_context::kv_op(const char * what, const std::function<void()> & op) {
     const int64_t t_start_us = ggml_time_us();
     const uint32_t cap = memory->get_cap();
     const llama_memory_bytes before = llama_memory_mapped_bytes(kv_split({}));
-    {
-        llama_memory_room_scope scope([this](const llama_memory_caps & caps) { kv_room(caps); });
+    llama_memory_caps asked; // the last cells that were mapped
+    try {
+        llama_memory_room_scope scope([&](const llama_memory_caps & caps) {
+            asked = caps;
+            kv_room(caps);
+        });
         op();
+    } catch (const std::exception &) {
+        for (const auto & [buft, n] : caps_growth(asked)) {
+            if (n > 0) {
+                LLAMA_LOG_ERROR("kv_op: no memory%s: %.1f MiB more on %s, %.1f MiB are free\n", what, n/1048576.0,
+                        ggml_backend_buft_name(buft), device_free(ggml_backend_buft_get_device(buft))/1048576.0);
+            }
+        }
+        throw;
     }
     kv_log(cap, before, t_start_us, what);
 }

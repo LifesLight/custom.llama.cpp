@@ -3475,7 +3475,14 @@ private:
                 send_error(task, "Prompt contains invalid tokens", ERROR_TYPE_INVALID_REQUEST);
                 return false;
             }
-            prepare_disk_cache(slot, task);
+            // a saved chat has to load: processing its prompt again would hide the bug
+            try {
+                prepare_disk_cache(slot, task);
+            } catch (const std::exception & error) {
+                slot.prompt_clear();
+                send_error(task, std::string("Cannot load the saved chat: ") + error.what(), ERROR_TYPE_SERVER);
+                return false;
+            }
         }
 
         auto task_loras = get_task_lora(task);
@@ -5402,25 +5409,18 @@ private:
         snap_wait();
         disk_cache->load(key, task.tokens, slot.n_ctx, mctx != nullptr, n_swa_reuse,
             params_base.cache_disk_min_reuse, n_live_eff, [&](const std::string & filepath, const server_prompt & meta) {
-                try {
-                    restore_slot_file(slot, filepath);
-                    // the checkpoints of the snapshot are entries of the disk cache, the newest n_ctx_checkpoints
-                    for (const auto & ckpt : meta.checkpoints) {
-                        auto ck = std::make_shared<common_prompt_checkpoint>(*ckpt);
-                        ck->id_task = -1;
-                        slot.prompt.checkpoints.push_back(std::move(ck));
-                        if (slot.prompt.checkpoints.size() > (size_t) params_base.n_ctx_checkpoints) {
-                            slot.prompt.checkpoints.pop_front();
-                        }
+                restore_slot_file(slot, filepath);
+                // the checkpoints of the snapshot are entries of the disk cache, the newest n_ctx_checkpoints
+                for (const auto & ckpt : meta.checkpoints) {
+                    auto ck = std::make_shared<common_prompt_checkpoint>(*ckpt);
+                    ck->id_task = -1;
+                    slot.prompt.checkpoints.push_back(std::move(ck));
+                    if (slot.prompt.checkpoints.size() > (size_t) params_base.n_ctx_checkpoints) {
+                        slot.prompt.checkpoints.pop_front();
                     }
-                    // the restored state was processed with the adapters of its key
-                    slot.prompt.lora = adapters;
-                    return true;
-                } catch (const std::exception & error) {
-                    SLT_WRN(slot, "cannot restore disk cache: %s\n", error.what());
-                    slot.prompt_clear();
-                    return false;
                 }
+                // the restored state was processed with the adapters of its key
+                slot.prompt.lora = adapters;
             }, swa_win);
     }
 
