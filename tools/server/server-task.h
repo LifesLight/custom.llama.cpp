@@ -371,6 +371,7 @@ struct result_prompt_progress {
     int32_t cache = 0;
     int32_t processed = 0;
     int64_t time_ms = 0;
+    int64_t remaining_ms = -1; // the time until the prompt is done, -1: not known
 
     json to_json() const;
 };

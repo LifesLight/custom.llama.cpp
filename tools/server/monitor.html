@@ -193,6 +193,7 @@ canvas { display: block; }
 #pl-fits .xs-tbl { margin-top: 6px; }
 #pl-fits .xs-tbl tr.now td { color: var(--fg-hi); }
 #pl-tbl td i { display: inline-block; width: 8px; height: 8px; margin-right: 6px; }
+#pl-tbl tr.left td { color: var(--dim); }
 #pl-runs tr[data-id] { cursor: pointer; }
 #pl-runs tr.on td { background: var(--bg-alt); color: var(--fg-hi); }
 #pl-run canvas { cursor: default; margin-bottom: 6px; }
@@ -3266,14 +3267,21 @@ $("pl-fits").addEventListener("mouseleave", hideTip);
 // among those to compute, tokens left), the passes as they ran (offset, time, kind, planned kind, rows, planned rows,
 // planned us, reservation us, flags, tier rows, tier MiB, CPU rows, the CED decoder of the planned us, [prompt, tokens]...)
 // and the steps of its plans (type, kind, rows, est us, decoder us, [prompt, tokens]...)
-// the time from the start of the first pass (before it: the planning and its reservation) to the end of the last
-const runT0 = (r) => r.passes.length ? r.passes[0][0] : 0;
-const runEnd = (r) => Math.max(0, ...r.passes.map((p) => p[0] + p[1] - runT0(r)));
+// left: the steps of the plan in force that are not done (a run that is open), the first one runs since left_us
+const runLeft = (r) => (r.left ? r.left.steps : []).filter((st) => st[3] + st[4] > 0);
+// the time from the start of the first pass (before it: the planning and its reservation) to the end of the last, or to now
+const runT0 = (r) => r.passes.length ? r.passes[0][0] : r.open ? r.age_us - r.left_us : 0;
+const runEnd = (r) => Math.max(runLeft(r).length ? r.age_us - runT0(r) : 0, ...r.passes.map((p) => p[0] + p[1] - runT0(r)));
 // G (gap_us): what the plan adds to a pass beyond its curve (the gap before it, the reservations inside it); here between
 // the passes, as "ran" starts at the first pass (a run's first pass has no gap sample either)
 const gapsEst = (r, n) => Math.max(0, n - 1) * (r.gap_us || 0);
-const runEst = (r) => r.passes.reduce((a, p) => a + p[6], 0) + gapsEst(r, r.passes.filter((p) => p[2] !== 3).length); // the passes that ran
-const greedyEst = (r) => r.greedy.steps.reduce((a, st) => a + st[3] + st[4], 0) + gapsEst(r, r.greedy.steps.filter((st) => st[0] === 0).length); // the greedy plan
+const nBatch = (steps) => steps.filter((st) => st[0] === 0).length;
+const stepsEst = (steps) => steps.reduce((a, st) => a + st[3] + st[4], 0);
+const runEst = (r) => r.passes.reduce((a, p) => a + p[6], 0) + stepsEst(runLeft(r)) +
+  gapsEst(r, r.passes.filter((p) => p[2] !== 3).length + nBatch(runLeft(r))); // the passes that ran, then those the plan has left
+const planEst = (r, steps) => stepsEst(steps) + gapsEst(r, nBatch(steps));
+const greedyEst = (r) => planEst(r, r.greedy.steps);
+const leftEst = (r) => Math.max(0, stepsEst(runLeft(r)) + (nBatch(runLeft(r)) - 1) * (r.gap_us || 0) - r.left_us);
 const runTok = (r) => { // "12k of 18k": it still runs, or was stopped
   const n = r.prompts.reduce((a, p) => a + p[1], 0), done = n - r.prompts.reduce((a, p) => a + p[5], 0);
   return (done > 0 && done < n ? fmtTok(done) + " of " : "") + fmtTok(n);
@@ -3284,9 +3292,9 @@ const runCol = (k) => css(k === 3 ? "--dim" : PK_COL[k]);
 const estMs = (r, us) => r.priced ? fmtMs(us / 1000) : "-";
 
 // the run as three timelines of its prompts on one time axis, like the slots of the timeline: the greedy plan and the
-// passes that ran, both at their estimates back to back, then the passes that ran as long as they took. a pass is a
-// cell on each of its prompts, its rows filled and its padding hatched; grey: a CED decoder flush (+ced: the pass runs
-// the decoder of the prompts it ends)
+// plan (the passes that ran and, pale, those it has left), both at their estimates back to back, then the passes that ran
+// as long as they took. a pass is a cell on each of its prompts, its rows filled and its padding hatched; grey: a CED
+// decoder flush (+ced: the pass runs the decoder of the prompts it ends)
 function drawPlanRun(c, r) {
   const n = r.prompts.length, RH = 13, GW = 118, HH = 16, CH = HH + n * RH + 8;
   const w = c.parentElement.clientWidth - 16, h = 3 * CH + 10, g = sizeCanvas(c, w, h);
@@ -3308,9 +3316,11 @@ function drawPlanRun(c, r) {
   const most = (sl) => Math.max(1, ...sl.map((x) => x[1]));
   const label = (sl) => (sl.length > 1 ? `${sl.length}×` : "") + most(sl);  // a pass: its prompts × the rows of each
   const decRows = (sl) => sl.reduce((a, x) => a + x[1], 0);                   // a decoder: its rows (no padding)
+  let pale = false; // what did not run yet
   // the cells of t..t+d on the prompts sl ([prompt, tokens]); pad: the rows of each prompt in it (0: no padding)
   const cells = (y0, t, d, sl, col, pad, txt) => {
     const xa = X(t), bw = Math.max(1, X(t + d) - xa - 1);
+    g.globalAlpha = pale ? 0.45 : 1;
     let ly = -1, lt = -1; // the label goes on the prompt with the most rows (no padding there)
     for (const [i, tok] of sl) {
       const y = y0 + i * RH, hh = RH - 2, hr = pad > tok ? Math.max(2, hh * tok / pad) : hh;
@@ -3318,7 +3328,8 @@ function drawPlanRun(c, r) {
       if (hr < hh) { g.fillStyle = getPadStripe(g, col); g.fillRect(xa, y + hr, bw, hh - hr); }
       if (tok > lt) { lt = tok; ly = y; }
     }
-    if (ly >= 0 && g.measureText(txt).width + 6 < bw) { g.fillStyle = css("--bg"); g.fillText(txt, xa + 3, ly + (RH - 2) / 2); }
+    g.globalAlpha = 1;
+    if (ly >= 0 && g.measureText(txt).width + 6 < bw) { g.fillStyle = css(pale ? "--fg" : "--bg"); g.fillText(txt, xa + 3, ly + (RH - 2) / 2); }
   };
   const pass = (y0, t, d, kind, rows, sl, sfx = "") => {
     const pad = sl.length && rows >= sl.length * most(sl) ? most(sl) : 0;
@@ -3334,7 +3345,8 @@ function drawPlanRun(c, r) {
     });
   };
   title(yG, "greedy", r.priced ? `est ${fmtMs(gEnd / 1000)}` : "not priced");
-  title(yP, "plan", r.priced ? `est ${fmtMs(pEnd / 1000)}` : "not priced");
+  const left = runLeft(r);
+  title(yP, "plan", r.priced ? `est ${fmtMs(pEnd / 1000)}` + (left.length ? `, ${fmtMs(leftEst(r) / 1000)} left` : "") : "not priced");
   title(yR, "ran", fmtMs(rEnd / 1000));
   if (r.priced) {
     // a pass that ends prompts runs their decoder in the same decode: one block (+ced), as it can only be timed whole
@@ -3354,8 +3366,22 @@ function drawPlanRun(c, r) {
       else { t += n++ ? gap : 0; pass(yP, t, p[6], p[3], p[5], sl, p[12] > 0 ? " +ced" : ""); }
       t += p[6];
     }
+    pale = true;
+    for (const st of left) {
+      if (st[0] === 0) { t += n++ ? gap : 0; pass(yP, t, st[3] + st[4], st[1], st[2], st[5], st[4] > 0 ? " +ced" : ""); }
+      else cells(yP, t, st[4], st[5], css("--dim"), 0, `ced ${decRows(st[5])}`);
+      t += st[3] + st[4];
+    }
+    pale = false;
   }
   const t0 = runT0(r);
+  if (left.length) { // the pass that runs, up to now
+    const st = left[0], at = r.age_us - r.left_us - t0;
+    pale = true;
+    if (st[0] === 0) pass(yR, at, r.left_us, st[1], st[2], st[5]);
+    else cells(yR, at, r.left_us, st[5], css("--dim"), 0, `ced ${decRows(st[5])}`);
+    pale = false;
+  }
   for (const p of r.passes) {
     const sl = p[13] || [];
     if (p[2] === 3) cells(yR, p[0] - t0, p[1], sl, css("--dim"), 0, `ced ${decRows(sl)}`);
@@ -3365,7 +3391,8 @@ function drawPlanRun(c, r) {
 
 function drawPlan() {
   const d = PL.d;
-  const key = [d ? JSON.stringify(d).length : -1, d ? d.reserves.length + ":" + d.reserve_us + ":" + d.runs.length : "", PL.sel, $("pl-body").clientWidth].join();
+  const key = [d ? JSON.stringify(d).length : -1, d ? d.reserves.length + ":" + d.reserve_us + ":" + d.runs.length : "",
+    d && d.runs.length && d.runs[0].open ? d.runs[0].left_us : "", PL.sel, $("pl-body").clientWidth].join();
   if (key === PL.drawn) return;
   PL.drawn = key;
   if (!d) { setText($("pl-sum"), "No passes yet."); return; }
@@ -3392,13 +3419,14 @@ function drawPlan() {
     const n = x.prompts.length;
     html += `<tr data-id="${x.id}"${x === r ? ' class="on"' : ""}><td>${runAt(x)}</td><td>${n > x.n_first ? `${x.n_first}+${n - x.n_first}` : n}</td>` +
       `<td>${runTok(x)}</td><td>${estMs(x, greedyEst(x))}</td><td>${estMs(x, runEst(x))}</td>` +
-      `<td>${x.passes.length ? fmtMs(runEnd(x) / 1000) : "-"}${x.open ? " …" : ""}</td><td>${x.passes.length}</td></tr>`;
+      `<td>${runEnd(x) > 0 ? fmtMs(runEnd(x) / 1000) : "-"}${x.open ? " …" : ""}</td><td>${x.passes.length}${runLeft(x).length ? ` of ${x.passes.length + runLeft(x).length}` : ""}</td></tr>`;
   }
   $("pl-runs").innerHTML = html;
   $("pl-run").classList.toggle("hidden", !r);
   if (!r) return;
   setText($("pl-run-h"), `${runAt(r)} · ${r.prompts.length} prompts, ${runTok(r)} tokens` +
-    (r.prompts.length > r.n_first ? ` · greedy: the first ${r.n_first} prompts` : ""));
+    (r.priced ? ` · first plan: ${fmtMs(planEst(r, r.plan.steps) / 1000)}` : "") +
+    (r.prompts.length > r.n_first ? ` · it and greedy: the first ${r.n_first} prompts` : ""));
   drawPlanRun($("pl-run").querySelector("canvas"), r);
   html = `<tr><th>at</th><th>planned</th><th>rows</th><th>est</th><th>ran</th><th>rows</th><th>took</th><th>DEC up to</th><th>tier MiB</th>` +
     `<th>without tier</th><th>reservation</th><th></th></tr>`;
@@ -3409,6 +3437,10 @@ function drawPlan() {
       (p[2] === 3 ? "<td></td><td></td><td></td>" : `<td>${p[9]}</td><td>${p[10]}</td><td>${p[11]}</td>`) +
       `<td>${p[7] > 0 ? fmtMs(p[7] / 1000) : ""}</td><td>${esc([(e.fl & 16) ? "decoder" : "", (e.fl & 8) ? "media" : "", (e.fl & 64) ? "no sample: RAM refilling" : passWhyNot(e) ? "no sample" : ""].filter(Boolean).join(" · "))}</td></tr>`;
   }
+  runLeft(r).forEach((st, i) => {
+    html += `<tr class="left"><td>${i ? "" : "now"}</td><td>${runKind(st[0] === 0 ? st[1] : 3)}</td><td>${st[0] === 0 ? st[2] : ""}</td>` +
+      `<td>${fmtMs((st[3] + st[4]) / 1000)}</td><td></td><td></td><td>${i ? "" : fmtMs(r.left_us / 1000) + " …"}</td><td colspan="5"></td></tr>`;
+  });
   $("pl-tbl").innerHTML = html;
 }
 $("pl-runs").addEventListener("click", (ev) => {

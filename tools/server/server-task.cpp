@@ -233,12 +233,16 @@ common_chat_msg task_result_state::update_chat_msg(
 // result_prompt_progress
 //
 json result_prompt_progress::to_json() const {
-    return json {
+    json res = {
         {"total",     total},
         {"cache",     cache},
         {"processed", processed},
         {"time_ms",   time_ms},
     };
+    if (remaining_ms >= 0) {
+        res["remaining_ms"] = remaining_ms;
+    }
+    return res;
 }
 
 static std::string string_lstrip_space(const std::string & str) {

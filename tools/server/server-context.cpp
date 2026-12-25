@@ -1911,11 +1911,16 @@ private:
         };
         std::vector<pass> passes;
 
-        // rows: slot id, tokens. a slot can have several prompts in a run (one was cancelled), the last of them ran
+        // the prompt of a slot: it can have several in a run (one was cancelled), the last of them runs
+        int32_t prompt_of(int32_t id_slot) const {
+            const auto it = std::find_if(prompts.rbegin(), prompts.rend(), [&](const auto & pr) { return pr[0] == id_slot; });
+            return (int32_t) (prompts.rend() - it) - 1;
+        }
+
+        // rows: slot id, tokens
         void add_pass(const std::array<int64_t, 13> & v, std::vector<std::array<int32_t, 2>> rows) {
             for (auto & r : rows) {
-                const auto it = std::find_if(prompts.rbegin(), prompts.rend(), [&](const auto & pr) { return pr[0] == r[0]; });
-                r[0] = (int32_t) (prompts.rend() - it) - 1;
+                r[0] = prompt_of(r[0]);
             }
             passes.push_back({ v, std::move(rows) });
         }
@@ -1923,12 +1928,81 @@ private:
     std::deque<prefill_run> prefill_runs;
     bool prefill_run_open = false;
 
+    // the plan in force (solved again before every pass), under prefill_timing_mutex: its steps that are not done, the first one
+    // runs. the slot_idxs of the steps are slot ids
+    struct prefill_plan_left {
+        std::vector<server_prefill_step> steps;
+        int64_t t_step_us = 0; // since when the first one runs
+        int64_t gap_us    = 0;
+        bool    priced    = false;
+    } prefill_left;
+
+    // the plan before the next pass, false if it is what was left of the one before
+    bool prefill_left_set(const server_prefill_plan & plan, const std::vector<server_slot *> & active, const server_prefill_costs & costs) {
+        std::vector<server_prefill_step> steps = plan.steps;
+        for (auto & st : steps) {
+            for (auto & idx : st.slot_idxs) {
+                idx = active[idx]->id;
+            }
+        }
+        std::lock_guard<std::mutex> lock(prefill_timing_mutex);
+        auto & left = prefill_left;
+        const bool same = left.priced == costs.priced && std::equal(steps.begin(), steps.end(), left.steps.begin(), left.steps.end(),
+            [](const auto & a, const auto & b) {
+                return a.type == b.type && a.kind == b.kind && a.slot_idxs == b.slot_idxs && a.n_tokens_per == b.n_tokens_per;
+            });
+        left = { std::move(steps), ggml_time_us(), costs.gap_us, costs.priced };
+        return !same;
+    }
+
+    void prefill_left_step_done() {
+        std::lock_guard<std::mutex> lock(prefill_timing_mutex);
+        if (!prefill_left.steps.empty()) {
+            prefill_left.steps.erase(prefill_left.steps.begin());
+            prefill_left.t_step_us = ggml_time_us();
+        }
+    }
+
+    // the time until the prompt of a slot is done (ms): as planned, or at its speed so far without a (priced) plan. -1: not known
+    int64_t prompt_remaining_ms(const server_slot & slot) {
+        const int64_t n_left = (int64_t) slot.task->n_tokens() - slot.prompt.n_tokens();
+        if (n_left <= 0) {
+            return 0;
+        }
+        {
+            std::lock_guard<std::mutex> lock(prefill_timing_mutex);
+            int64_t sum = 0;
+            int64_t us  = -1; // with the last step of the slot
+            for (size_t i = 0; prefill_left.priced && i < prefill_left.steps.size(); ++i) {
+                const auto & st = prefill_left.steps[i];
+                const int64_t step_us = st.est_us + st.dec_us + (i > 0 && st.type == SERVER_PREFILL_STEP_BATCH ? prefill_left.gap_us : 0);
+                sum += i > 0 ? step_us : std::max<int64_t>(0, step_us - (ggml_time_us() - prefill_left.t_step_us));
+                if (std::find(st.slot_idxs.begin(), st.slot_idxs.end(), slot.id) != st.slot_idxs.end()) {
+                    us = sum;
+                }
+            }
+            if (us >= 0) {
+                return us/1000;
+            }
+        }
+        const int64_t n_done = (int64_t) slot.prompt.n_tokens() - (int64_t) slot.stats.n_prompt_cached;
+        return n_done > 0 ? (int64_t) ((double) slot.stats.t_elapsed_us()/1000*n_left/n_done) : -1;
+    }
+
+    // prompt processing progress, for the clients that asked for it
+    void send_progress(server_slot & slot) {
+        if (slot.task->params.stream && slot.task->params.return_progress) {
+            send_partial_response(slot, {}, true);
+        }
+    }
+
     // no prompt that has started is left: the next one begins a run, without a gap since the last pass
     void prefill_run_end() {
         prefill_gap_t0 = -1;
         {
             std::lock_guard<std::mutex> lock(prefill_timing_mutex);
             prefill_run_open = false;
+            prefill_left     = {};
         }
         prefill_timing_save();
     }
@@ -3852,6 +3926,7 @@ private:
             res->progress.cache     = slot.stats.n_prompt_cached;
             res->progress.processed = slot.prompt.tokens.size();
             res->progress.time_ms   = slot.stats.t_elapsed_us() / 1000;
+            res->progress.remaining_ms = prompt_remaining_ms(slot);
         }
         if (is_begin) {
             res->is_begin = true;
@@ -6162,6 +6237,18 @@ private:
         json runs = json::array();
         const int64_t now = ggml_time_us();
         for (auto it = prefill_runs.rbegin(); it != prefill_runs.rend(); ++it) {
+            const bool open = prefill_run_open && it == prefill_runs.rbegin();
+            std::vector<server_prefill_step> left;
+            server_prefill_cost left_cost;
+            if (open) {
+                left = prefill_left.steps;
+                for (auto & st : left) {
+                    for (auto & idx : st.slot_idxs) {
+                        idx = it->prompt_of(idx);
+                    }
+                    left_cost.est_us += st.est_us + st.dec_us;
+                }
+            }
             json prompts = json::array();
             for (const auto & pr : it->prompts) {
                 prompts.push_back(json::array({ pr[0], pr[1], pr[2], pr[3], pr[4], pr[5] }));
@@ -6178,7 +6265,7 @@ private:
             runs.push_back({
                 { "id",      it->t_start_us },
                 { "age_us",  now - it->t_start_us },
-                { "open",    prefill_run_open && it == prefill_runs.rbegin() },
+                { "open",    open },
                 { "priced",  it->priced },
                 { "gap_us",  it->gap_us },
                 { "n_first", it->n_first },
@@ -6186,6 +6273,9 @@ private:
                 { "plan",    plan_json(it->plan.steps, it->plan.cost) },
                 { "greedy",  plan_json(it->plan.greedy_steps, it->plan.greedy_cost) },
                 { "passes",  passes },
+                // the steps of the plan in force that are not done, the first one runs since so many us
+                { "left",    plan_json(left, left_cost) },
+                { "left_us", left.empty() ? 0 : now - prefill_left.t_step_us },
             });
         }
         return json {
@@ -6259,7 +6349,9 @@ private:
                 }
             }
         }
-        if (!ok) {
+        if (ok) {
+            prefill_left_step_done();
+        } else {
             prefill_gap_t0 = -1;
         }
         prefill_pass.t_start_us = -1;
@@ -7106,6 +7198,13 @@ private:
                 continue;
             }
 
+            // another plan than the clients were told the time of (the first one, or a prompt came or went)
+            if (prefill_left_set(plan, active, pin.costs) && pin.costs.priced) {
+                for (auto * s : active) {
+                    send_progress(*s);
+                }
+            }
+
             if (step.type == SERVER_PREFILL_STEP_DEDUP_COPY) {
                 // each copy makes room for what it maps (llama_seq_cp: a shrinkable GPU tier gives it back)
                 server_slot & src = *active[step.src_slot_idx];
@@ -7152,6 +7251,7 @@ private:
                 if (ctx_dft) {
                     llama_memory_flush(ctx_dft);
                 }
+                prefill_left_step_done();
                 continue;
             }
 
@@ -7238,6 +7338,7 @@ private:
                         create_checkpoint(*fs, /* n_tokens_cur = */ 0, pmin, pmax);
                     }
                 }
+                prefill_left_step_done();
                 continue;
             }
 
@@ -8579,9 +8680,7 @@ private:
         iterate(slots, [&](server_slot & slot) {
             // optionally send prompt processing progress
             if (slot.state == SLOT_STATE_PROCESSING_PROMPT || slot.state == SLOT_STATE_DONE_PROMPT) {
-                if (slot.task->params.stream && slot.task->params.return_progress) {
-                    send_partial_response(slot, {}, true);
-                }
+                send_progress(slot);
             }
 
             if (!is_inside_view(slot.i_batch)) {
