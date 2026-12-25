@@ -347,14 +347,17 @@ static void ggml_cuda_mul_mat_via_type(ggml_backend_cuda_context & ctx, ggml_ten
     }
 }
 
-// returns true if the GEMM applied the weight scale of dst
-static bool ggml_cuda_mul_mat_cublas(ggml_backend_cuda_context & ctx, const ggml_tensor * src0, const ggml_tensor * src1, ggml_tensor * dst) {
-    const int cc = ggml_cuda_info().devices[ctx.device].cc;
+// weights that are converted to F32 for the GEMM are converted in chunks of this size
+static constexpr size_t max_src0_convert_size = 32ull * 1024 * 1024;
+
+// the type that the GEMM computes in
+static ggml_type ggml_cuda_cublas_compute_type(const ggml_tensor * src0, const ggml_tensor * src1, const ggml_tensor * dst, const int device) {
+    const int cc = ggml_cuda_info().devices[device].cc;
     const ggml_prec prec = ggml_prec_get_acc(dst);
     ggml_type compute_type = src0->type;
     if (ggml_is_quantized(compute_type) || ggml_needs_scale(compute_type)) {
         compute_type = fast_fp16_hardware_available(cc) ? GGML_TYPE_F16 : GGML_TYPE_F32;
-        if (ggml_cuda_info().devices[ctx.device].prefer_fp32_acc) {
+        if (ggml_cuda_info().devices[device].prefer_fp32_acc) {
             compute_type = GGML_TYPE_BF16;
         }
     } else if (compute_type == GGML_TYPE_F16 && !fast_fp16_hardware_available(cc)) {
@@ -390,6 +393,13 @@ static bool ggml_cuda_mul_mat_cublas(ggml_backend_cuda_context & ctx, const ggml
             GGML_LOG_WARN("%s: unknown value for GGML_CUDA_CUBLAS_COMPUTE_TYPE: %s", __func__, env_cpp.c_str());
         }
     }
+    return compute_type;
+}
+
+// returns true if the GEMM applied the weight scale of dst
+static bool ggml_cuda_mul_mat_cublas(ggml_backend_cuda_context & ctx, const ggml_tensor * src0, const ggml_tensor * src1, ggml_tensor * dst) {
+    const int cc = ggml_cuda_info().devices[ctx.device].cc;
+    const ggml_type compute_type = ggml_cuda_cublas_compute_type(src0, src1, dst, ctx.device);
 
     // if the GEMM writes another type than dst, it writes a temporary tensor that is then converted into dst;
     // the temporary tensor takes this function again so that the F32 GEMM below is chunked for it as well
@@ -402,7 +412,6 @@ static bool ggml_cuda_mul_mat_cublas(ggml_backend_cuda_context & ctx, const ggml
         return scale_applied;
     }
 
-    constexpr size_t max_src0_convert_size = 32ull * 1024 * 1024;
     const size_t src0_f32_size = ggml_nelements(src0) * sizeof(float);
 
     if (compute_type == GGML_TYPE_F32 &&
@@ -871,6 +880,39 @@ static void ggml_cuda_op_mul_mat_scale(ggml_backend_cuda_context & ctx, ggml_ten
         default:
             GGML_ABORT("fatal error");
     }
+}
+
+size_t ggml_cuda_op_mul_mat_scratch(const ggml_tensor * dst, const int device) {
+    const ggml_tensor * src0 = dst->src[0];
+    const ggml_tensor * src1 = dst->src[1];
+
+    const int     cc     = ggml_cuda_info().devices[device].cc;
+    const bool    id     = dst->op == GGML_OP_MUL_MAT_ID;
+    const int64_t n_rows = id ? ggml_nelements(dst->src[2]) : ggml_nrows(src1);
+
+    if (ggml_cuda_should_use_mmq(src0->type, cc, src1->ne[id ? 2 : 1], id ? src0->ne[2] : 0)) {
+        // the quantized rows, the lists of their ids
+        return n_rows*(GGML_PAD(src1->ne[0], MATRIX_ROW_PADDING)/QK8_1*sizeof(block_q8_1) + 4*sizeof(int32_t));
+    }
+    const ggml_type type = ggml_cuda_cublas_compute_type(src0, src1, dst, device);
+    // a copy of n weights in the type of the GEMM
+    const auto weights = [&](int64_t n) {
+        const size_t all = src0->type == type ? 0 : n*ggml_type_size(type);
+        return src0->type == GGML_TYPE_F16 || src0->type == GGML_TYPE_BF16 ? std::min(all, max_src0_convert_size) : all;
+    };
+    if (id) {
+        // the rows sorted by their experts, the lists of their ids, the weights of one expert
+        return n_rows*(src1->ne[0] + dst->ne[0] + 2)*sizeof(float) + weights(src0->ne[0]*src0->ne[1]);
+    }
+    if (src0->type == GGML_TYPE_F8_E4M3 && fp8_mma_hardware_available(cc) && ggml_prec_get_acc(dst) != GGML_PREC_F32 &&
+            src0->ne[0] % 16 == 0 && src0->ne[1] % 16 == 0) {
+        return ggml_nelements(src1);
+    }
+    // cuBLAS: a copy of what does not have the type of the GEMM
+    const ggml_type type_dst = ggml_cuda_cublas_preferred_type(type, dst->type, cc);
+    return weights(ggml_nelements(src0)) +
+        (src1->type != type     ? ggml_nelements(src1)*ggml_type_size(type)    : 0) +
+        (dst->type  != type_dst ? ggml_nelements(dst)*ggml_type_size(type_dst) : 0);
 }
 
 void ggml_cuda_op_mul_mat(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {

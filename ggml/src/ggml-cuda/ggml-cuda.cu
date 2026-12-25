@@ -5201,6 +5201,14 @@ static size_t ggml_backend_cuda_pool_size(ggml_backend_t backend) {
     return size;
 }
 
+// the most that a node takes from them. only the matrix multiplications count, the other operations take little
+static size_t ggml_backend_cuda_op_scratch(ggml_backend_t backend, const ggml_tensor * node) {
+    if (!ggml_backend_is_cuda(backend) || (node->op != GGML_OP_MUL_MAT && node->op != GGML_OP_MUL_MAT_ID)) {
+        return 0;
+    }
+    return ggml_cuda_op_mul_mat_scratch(node, ((const ggml_backend_cuda_context *) backend->context)->device);
+}
+
 static void ggml_backend_cuda_set_abort_callback(ggml_backend_t backend, ggml_abort_callback abort_callback, void * abort_callback_data) {
     ggml_backend_cuda_context * cuda_ctx = (ggml_backend_cuda_context *) backend->context;
     cuda_ctx->abort_callback      = abort_callback;
@@ -5249,6 +5257,9 @@ static void * ggml_backend_cuda_reg_get_proc_address(ggml_backend_reg_t reg, con
     GGML_UNUSED(reg);
     if (strcmp(name, "ggml_backend_cuda_pool_size") == 0) {
         return (void *)ggml_backend_cuda_pool_size;
+    }
+    if (strcmp(name, "ggml_backend_cuda_op_scratch") == 0) {
+        return (void *)ggml_backend_cuda_op_scratch;
     }
     if (strcmp(name, "ggml_backend_comm_init") == 0) {
         return (void *)ggml_backend_cuda_comm_init;

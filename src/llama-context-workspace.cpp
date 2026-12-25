@@ -33,10 +33,16 @@ static bool is_gpu(ggml_backend_t backend) {
     return type == GGML_BACKEND_DEVICE_TYPE_GPU || type == GGML_BACKEND_DEVICE_TYPE_IGPU;
 }
 
+// a procedure of the CUDA backend, nullptr for the other backends
+template <typename T>
+static T cuda_proc(ggml_backend_t backend, const char * name) {
+    ggml_backend_reg_t reg = ggml_backend_dev_backend_reg(ggml_backend_get_device(backend));
+    return reg ? (T) ggml_backend_reg_get_proc_address(reg, name) : nullptr;
+}
+
 // what the scratch pool of a CUDA backend holds
 static size_t cuda_pool_held(ggml_backend_t backend) {
-    ggml_backend_reg_t reg = ggml_backend_dev_backend_reg(ggml_backend_get_device(backend));
-    auto pool_size = reg ? (ggml_backend_cuda_pool_size_t) ggml_backend_reg_get_proc_address(reg, "ggml_backend_cuda_pool_size") : nullptr;
+    const auto pool_size = cuda_proc<ggml_backend_cuda_pool_size_t>(backend, "ggml_backend_cuda_pool_size");
     return pool_size ? pool_size(backend) : 0;
 }
 
@@ -261,28 +267,22 @@ uint32_t llama_context::ws_cells(uint64_t n_cells) const {
     return res >= cparams.n_ctx_seq ? 0 : (uint32_t) res;
 }
 
-// the matrix multiplications of a GPU take their src1 copies from the scratch pool of the backend, outside of the compute
-// buffers: the quantized rows of MMQ, or the sorted f32 rows (with the dst rows) of the other paths. the pool keeps its
-// largest size, only the growth beyond it needs free memory
+// the matrix multiplications of a GPU take copies of their rows from the scratch pool of the backend, outside of the compute
+// buffers. the pool keeps its largest size, only the growth beyond it needs free memory
 void llama_context::graph_scratch(ggml_cgraph * gf, std::vector<size_t> & scratch) const {
+    std::vector<ggml_backend_cuda_op_scratch_t> op_scratch;
+    for (auto * backend : backend_ptrs) {
+        op_scratch.push_back(cuda_proc<ggml_backend_cuda_op_scratch_t>(backend, "ggml_backend_cuda_op_scratch"));
+    }
     for (int i = 0; i < ggml_graph_n_nodes(gf); ++i) {
-        const ggml_tensor * node = ggml_graph_node(gf, i);
+        ggml_tensor * node = ggml_graph_node(gf, i);
         if (node->op != GGML_OP_MUL_MAT && node->op != GGML_OP_MUL_MAT_ID) {
             continue;
         }
-        const ggml_tensor * src0 = node->src[0];
-        const ggml_tensor * src1 = node->src[1];
-        const int64_t rows = node->op == GGML_OP_MUL_MAT_ID ? ggml_nelements(node->src[2]) : ggml_nrows(src1);
-        if (rows <= 8) {
-            continue;
-        }
-        const size_t size = ggml_is_quantized(src0->type) ?
-            (size_t) rows*(GGML_PAD(src1->ne[0], 512)*9/8 + 16) :
-            (size_t) rows*(src1->ne[0] + node->ne[0])*sizeof(float);
-        ggml_backend_t backend = ggml_backend_sched_get_tensor_backend(sched.get(), const_cast<ggml_tensor *>(node));
+        ggml_backend_t backend = ggml_backend_sched_get_tensor_backend(sched.get(), node);
         for (size_t b = 0; b < backend_ptrs.size(); ++b) {
-            if (backend_ptrs[b] == backend && is_gpu(backend)) {
-                scratch[b] = std::max(scratch[b], size);
+            if (backend_ptrs[b] == backend && op_scratch[b]) {
+                scratch[b] = std::max(scratch[b], op_scratch[b](backend, node));
             }
         }
     }

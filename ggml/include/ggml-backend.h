@@ -269,6 +269,8 @@ extern "C" {
 
     // Optional CUDA registry procedure: the device memory held by the scratch pools of a backend
     typedef size_t (*ggml_backend_cuda_pool_size_t)(ggml_backend_t backend);
+    // Optional CUDA registry procedure: the most that a node takes from the scratch pool when it is computed
+    typedef size_t (*ggml_backend_cuda_op_scratch_t)(ggml_backend_t backend, const struct ggml_tensor * node);
 
     // Optional CUDA registry procedures for memory that grows (KV caches): a buffer whose address range is reserved,
     // with the device memory mapped in chunks for the committed ranges only
