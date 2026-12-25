@@ -6,6 +6,7 @@
 #include "mtmd-audio.h"
 #include "mtmd-image.h"
 #include "debug/mtmd-debug.h"
+#include "hash/xxhash/xxhash.h"
 
 #include "llama.h"
 #include "llama-cpp.h"
@@ -5357,6 +5358,70 @@ const char * mtmd_input_chunk_get_id(const mtmd_input_chunk * chunk) {
     return nullptr;
 }
 
+bool mtmd_input_chunk_encode_hash(const mtmd_input_chunk * chunk, uint8_t out_hash[16]) {
+    if (!chunk || !out_hash || chunk->type != MTMD_INPUT_CHUNK_TYPE_IMAGE ||
+            !chunk->tokens_image || chunk->tokens_image->is_placeholder()) {
+        return false;
+    }
+
+    XXH3_state_t * st = XXH3_createState();
+    if (!st) {
+        return false;
+    }
+    XXH3_128bits_reset(st);
+
+    const auto * t = chunk->tokens_image.get();
+    const uint32_t nx = t->nx;
+    const uint32_t ny = t->ny;
+    const uint32_t pos = (uint32_t) t->pos;
+    const uint32_t n_tm = t->n_temporal_merge;
+    const uint8_t is_video = t->batch_f32.is_video ? 1 : 0;
+    const uint64_t n_entries = (uint64_t) t->batch_f32.entries.size();
+
+    XXH3_128bits_update(st, &nx, sizeof(nx));
+    XXH3_128bits_update(st, &ny, sizeof(ny));
+    XXH3_128bits_update(st, &pos, sizeof(pos));
+    XXH3_128bits_update(st, &n_tm, sizeof(n_tm));
+    XXH3_128bits_update(st, &is_video, sizeof(is_video));
+    XXH3_128bits_update(st, &n_entries, sizeof(n_entries));
+
+    for (const auto & entry : t->batch_f32.entries) {
+        const int32_t enx = entry.nx();
+        const int32_t eny = entry.ny();
+        const uint8_t flags = (uint8_t) ((entry.add_viewsep ? 1 : 0) | (entry.add_newline ? 2 : 0));
+        const int32_t lead_pad = entry.lead_pad;
+        const int32_t audio_n_ctx = entry.audio_n_ctx;
+        const int32_t suffix_type = (int32_t) entry.suffix_type;
+        const int32_t gx = entry.anyres.grid_x;
+        const int32_t gy = entry.anyres.grid_y;
+        const int32_t onx = entry.anyres.orig_nx;
+        const int32_t ony = entry.anyres.orig_ny;
+        const auto & buf = entry.get_ro_buf();
+        const uint64_t buf_bytes = (uint64_t) (buf.size() * sizeof(float));
+
+        XXH3_128bits_update(st, &enx, sizeof(enx));
+        XXH3_128bits_update(st, &eny, sizeof(eny));
+        XXH3_128bits_update(st, &flags, sizeof(flags));
+        XXH3_128bits_update(st, &lead_pad, sizeof(lead_pad));
+        XXH3_128bits_update(st, &audio_n_ctx, sizeof(audio_n_ctx));
+        XXH3_128bits_update(st, &suffix_type, sizeof(suffix_type));
+        XXH3_128bits_update(st, &gx, sizeof(gx));
+        XXH3_128bits_update(st, &gy, sizeof(gy));
+        XXH3_128bits_update(st, &onx, sizeof(onx));
+        XXH3_128bits_update(st, &ony, sizeof(ony));
+        XXH3_128bits_update(st, &buf_bytes, sizeof(buf_bytes));
+        if (buf_bytes > 0) {
+            XXH3_128bits_update(st, buf.data(), (size_t) buf_bytes);
+        }
+    }
+
+    const XXH128_hash_t h = XXH3_128bits_digest(st);
+    XXH3_freeState(st);
+    std::memcpy(out_hash, &h.low64, sizeof(h.low64));
+    std::memcpy(out_hash + sizeof(h.low64), &h.high64, sizeof(h.high64));
+    return true;
+}
+
 mtmd_input_chunk * mtmd_input_chunk_copy(const mtmd_input_chunk * chunk) {
     mtmd_input_chunk * copy = new mtmd_input_chunk{
         chunk->type,
@@ -5728,6 +5793,36 @@ mtmd_input_chunks * mtmd_test_create_input_chunks() {
     chunks->entries.emplace_back(std::move(chunk_image));
 
     return chunks;
+}
+
+mtmd_input_chunk * mtmd_test_create_image_chunk(int nx, int ny, const float * data,
+                                                const char * id, int32_t lead_pad,
+                                                uint32_t image_idx, int32_t suffix_type,
+                                                int32_t grid_x, int32_t grid_y) {
+    mtmd_image_f32 img;
+    img.set_size({ nx, ny }, data == nullptr, false);
+    if (data != nullptr) {
+        const size_t n = (size_t) nx * (size_t) ny * 3;
+        img.cpy_buf(std::vector<float>(data, data + n));
+    }
+    img.lead_pad = lead_pad;
+    img.suffix_type = (mtmd_suffix_type) suffix_type;
+    img.anyres.grid_x = grid_x;
+    img.anyres.grid_y = grid_y;
+
+    mtmd_image_tokens_ptr image_tokens(new mtmd_image_tokens);
+    image_tokens->nx = (uint32_t) nx;
+    image_tokens->ny = (uint32_t) ny;
+    image_tokens->image_idx = image_idx;
+    image_tokens->id = id ? id : "";
+    image_tokens->batch_f32.entries.push_back(std::move(img));
+
+    return new mtmd_input_chunk{
+        MTMD_INPUT_CHUNK_TYPE_IMAGE,
+        {},
+        std::move(image_tokens),
+        nullptr,
+    };
 }
 
 struct mtmd_logger_state g_logger_state = {mtmd_log_callback_default, NULL};

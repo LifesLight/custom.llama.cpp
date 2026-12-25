@@ -1699,6 +1699,48 @@ MAKE_TEST(test_qwen3a_tokens_for_frames) {
     }
 }
 
+MAKE_TEST(test_input_chunk_encode_hash) {
+    const int nx = 4;
+    const int ny = 4;
+    std::vector<float> px_a((size_t) nx * ny * 3, 0.25f);
+    std::vector<float> px_b = px_a;
+    px_b[7] = 0.75f;
+
+    mtmd::input_chunk_ptr placeholder(mtmd_test_create_image_chunk(nx, ny, nullptr, "id-a", 0, 0, 0, 0, 0));
+    uint8_t h_tmp[16] = {};
+    t.assert_true("placeholder rejected", !mtmd_input_chunk_encode_hash(placeholder.get(), h_tmp));
+    t.assert_true("null chunk rejected", !mtmd_input_chunk_encode_hash(nullptr, h_tmp));
+
+    mtmd::input_chunk_ptr base(mtmd_test_create_image_chunk(nx, ny, px_a.data(), "id-a", 0, 0, 0, 0, 0));
+    mtmd::input_chunk_ptr same(mtmd_test_create_image_chunk(nx, ny, px_a.data(), "id-a", 0, 0, 0, 0, 0));
+    mtmd::input_chunk_ptr diff_meta(mtmd_test_create_image_chunk(nx, ny, px_a.data(), "id-b", 0, 5, 0, 0, 0));
+    mtmd::input_chunk_ptr diff_px(mtmd_test_create_image_chunk(nx, ny, px_b.data(), "id-a", 0, 0, 0, 0, 0));
+    mtmd::input_chunk_ptr diff_lead(mtmd_test_create_image_chunk(nx, ny, px_a.data(), "id-a", 2, 0, 0, 0, 0));
+    mtmd::input_chunk_ptr diff_suffix(mtmd_test_create_image_chunk(nx, ny, px_a.data(), "id-a", 0, 0, 1, 0, 0));
+    mtmd::input_chunk_ptr diff_anyres(mtmd_test_create_image_chunk(nx, ny, px_a.data(), "id-a", 0, 0, 0, 2, 1));
+
+    auto hash_of = [&](const mtmd::input_chunk_ptr & c) {
+        std::array<uint8_t, 16> h{};
+        t.assert_true("hash succeeds", mtmd_input_chunk_encode_hash(c.get(), h.data()));
+        return h;
+    };
+
+    const auto h_base      = hash_of(base);
+    const auto h_same      = hash_of(same);
+    const auto h_diff_meta = hash_of(diff_meta);
+    const auto h_diff_px   = hash_of(diff_px);
+    const auto h_diff_lead = hash_of(diff_lead);
+    const auto h_diff_suf  = hash_of(diff_suffix);
+    const auto h_diff_any  = hash_of(diff_anyres);
+
+    t.assert_true("identical chunks match", h_base == h_same);
+    t.assert_true("decoder-only id/image_idx ignored", h_base == h_diff_meta);
+    t.assert_true("pixel change alters hash", h_base != h_diff_px);
+    t.assert_true("lead_pad change alters hash", h_base != h_diff_lead);
+    t.assert_true("suffix_type change alters hash", h_base != h_diff_suf);
+    t.assert_true("anyres grid change alters hash", h_base != h_diff_any);
+}
+
 //
 // main
 //

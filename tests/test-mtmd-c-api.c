@@ -36,6 +36,11 @@ int main(void) {
         printf("Chunk %zu type: %d\n", i, type);
 
         if (type == MTMD_INPUT_CHUNK_TYPE_TEXT) {
+            uint8_t hash[16];
+            if (mtmd_input_chunk_encode_hash(chunk, hash)) {
+                fprintf(stderr, "Expected encode_hash to reject text chunk\n");
+                return 1;
+            }
             size_t n_tokens;
             const llama_token * tokens = mtmd_input_chunk_get_tokens_text(chunk, &n_tokens);
             printf("    Text chunk with %zu tokens\n", n_tokens);
@@ -47,6 +52,12 @@ int main(void) {
             }
 
         } else if (type == MTMD_INPUT_CHUNK_TYPE_IMAGE) {
+            uint8_t hash[16];
+            // test fixture image chunk is a placeholder (empty f32 buffers)
+            if (mtmd_input_chunk_encode_hash(chunk, hash)) {
+                fprintf(stderr, "Expected encode_hash to reject placeholder image chunk\n");
+                return 1;
+            }
             const mtmd_image_tokens * image_tokens = mtmd_input_chunk_get_tokens_image(chunk);
             size_t n_tokens = mtmd_image_tokens_get_n_tokens(image_tokens);
             // get position of the last token, which should be (nx - 1, ny - 1)

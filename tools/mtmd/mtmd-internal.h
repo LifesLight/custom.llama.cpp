@@ -30,3 +30,9 @@ mtmd_video_config mtmd_video_config_init(mtmd_video_template tmpl, const mtmd_im
 // MiniCPM-V 4.7 canvas chunk with no pixels, for decoder-position tests.
 // n_col * n_row == 0 means overview only.
 mtmd_input_chunk * mtmd_test_create_canvas_chunk(int ov_nx, int ov_ny, int n_col, int n_row, int nx, int ny);
+
+// Image chunk for encode-hash unit tests (data == nullptr creates a placeholder).
+mtmd_input_chunk * mtmd_test_create_image_chunk(int nx, int ny, const float * data,
+                                                const char * id, int32_t lead_pad,
+                                                uint32_t image_idx, int32_t suffix_type,
+                                                int32_t grid_x, int32_t grid_y);

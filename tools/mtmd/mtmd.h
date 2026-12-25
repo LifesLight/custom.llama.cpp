@@ -288,6 +288,9 @@ MTMD_API const mtmd_image_tokens *  mtmd_input_chunk_get_tokens_image(const mtmd
 MTMD_API size_t                     mtmd_input_chunk_get_n_tokens    (const mtmd_input_chunk * chunk);
 // returns nullptr for ID on text chunk
 MTMD_API const char *               mtmd_input_chunk_get_id          (const mtmd_input_chunk * chunk);
+// content hash of the encoder inputs for a non-placeholder image chunk (16 bytes, XXH3-128)
+// returns false for non-image chunks or placeholder chunks
+MTMD_API bool                       mtmd_input_chunk_encode_hash     (const mtmd_input_chunk * chunk, uint8_t out_hash[16]);
 // number of temporal positions (equals to max(t,h,w) for M-RoPE; equals to n_tokens otherwise)
 MTMD_API llama_pos                  mtmd_input_chunk_get_n_pos       (const mtmd_input_chunk * chunk);
 
