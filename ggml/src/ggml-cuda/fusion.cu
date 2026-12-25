@@ -2638,17 +2638,23 @@ void ggml_cuda_fusion_add_alloc_deps(ggml_backend_cuda_context * cuda_ctx, ggml_
         }
     }
     for (int i = 0; i < cgraph->n_nodes; ++i) {
-        // Keep the inputs of the fused gate/up/GLU MMQ kernel alive until the GLU so that they cannot alias its output (under op offload the weights are buffer copies).
+        // Keep the inputs of a fused gate/up/GLU, with or without bias, alive until the GLU so that they cannot alias its output (under op offload the weights are buffer copies).
         if (i + 2 < cgraph->n_nodes && cgraph->nodes[i + 2]->op == GGML_OP_GLU) {
             ggml_tensor * glu  = cgraph->nodes[i + 2];
             ggml_tensor * gate = glu->src[0];
             ggml_tensor * up   = glu->src[1];
             const bool ok = (gate == cgraph->nodes[i] && up == cgraph->nodes[i + 1]) || (gate == cgraph->nodes[i + 1] && up == cgraph->nodes[i]);
-            if (ok && ggml_cuda_mul_mat_q_fusion_matches(up, gate, glu, cuda_ctx->device)) {
+            if (ok && ggml_cuda_should_fuse_mul_mat(up, gate, glu)) {
                 add_alloc_deps(i, i + 2);
                 i += 2;
                 continue;
             }
+        }
+        if (i + 4 < cgraph->n_nodes && cgraph->nodes[i + 4]->op == GGML_OP_GLU &&
+                ggml_cuda_should_fuse_mul_mat(cgraph->nodes[i + 2], cgraph->nodes[i], cgraph->nodes[i + 4], cgraph->nodes[i + 3], cgraph->nodes[i + 1])) {
+            add_alloc_deps(i, i + 4);
+            i += 4;
+            continue;
         }
 
         // Keep the inputs of the fused depth mix alive until its output so that they cannot alias it.
