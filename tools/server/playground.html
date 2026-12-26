@@ -157,7 +157,7 @@ input:disabled { color: var(--muted); }
 <div id="hdr">
   <button class="tab on" data-p="model">Model</button><button class="tab" data-p="output">Output</button><button class="tab" id="b-mon">Monitor ↗</button>
   <span class="sp"></span>
-  <label data-tip="How random the choice of the next token is. 0 always takes the most likely one.">Temperature <input type="number" id="s-temp" value="1" step="0.1" min="0"></label>
+  <label data-tip="How random the choice of the next token is. 0 always takes the most likely one.">Temperature <input type="number" id="s-temp" value="0" step="0.1" min="0"></label>
   <label data-tip="Only the most likely tokens that together reach this probability can be chosen.">Top P <input type="number" id="s-topp" placeholder="off" step="0.05" min="0" max="1"></label>
   <label data-tip="Drops tokens that are less likely than this share of the best one.">Min P <input type="number" id="s-minp" placeholder="off" step="0.01" min="0" max="1"></label>
   <label data-tip="Only this many of the most likely tokens can be chosen.">Top K <input type="number" id="s-topk" placeholder="off" min="0"></label>
@@ -225,6 +225,7 @@ function toast(text) {
   $("toast").style.display = "block";
   clearTimeout(toastTimer);
   toastTimer = setTimeout(() => $("toast").style.display = "none", 7000);
+  return false; // the edit was not made, see edit()
 }
 
 // the start screen, "" hides it. buttons: [text, function]
@@ -294,10 +295,8 @@ function receive(e) {
       freeze(null);
       break;
     case "model":    setModel(e); break;
-    case "sampling":
-      $("s-temp").value = +e.temp.toFixed(3);
+    case "sampling": // of the recorded request. temperature and min p stay at 0: the same answer every time
       $("s-topp").value = e.top_p < 1 ? +e.top_p.toFixed(3) : "";
-      $("s-minp").value = e.min_p > 0 ? +e.min_p.toFixed(3) : "";
       $("s-topk").value = e.top_k > 0 ? e.top_k : "";
       break;
     case "prompt":   prompt = e; $("scope").disabled = e.media; $("tail").innerHTML = `<span data-tip="The end of the recorded prompt of ${int(e.n)} tokens">${esc(e.tail)}</span>`; break;
@@ -429,8 +428,8 @@ function keep() {
 }
 function edit(fn) {
   keep();
+  if (fn() === false) return restore(undo.pop());
   heat = null;
-  fn();
   mark(rows);
   model();
 }
@@ -458,7 +457,7 @@ function changes(R, I, g) {
   const byText = {};
   for (const q of Object.values(I).filter(ixEd)) {
     const t = [q.how === "rnd" ? "random rows" : q.how === "new" ? "newest rows" : "", q.k !== M.k ? (q.k ? q.k + " rows" : "all rows") : "",
-      q.all ? "searches all rows" : q.l === M.blkix && q.blk !== M.blk ? q.blk + " blocks" : ""].filter(Boolean).join(", ");
+      q.all ? "all blocks" : q.l === M.blkix && q.blk !== M.blk ? q.blk + " blocks" : ""].filter(Boolean).join(", ");
     (byText[t] ||= []).push(q.l);
   }
   for (const [t, l] of Object.entries(byText)) out.push((l.length > 1 ? (l.length === Object.keys(I).length ? "all" : l.length) + " indexers " : "indexer " + l[0] + " ") + t);
@@ -751,34 +750,54 @@ function inPlace(a, b, fn) { // the layers a to b of each section in another ord
     i.forEach((j, q) => rows[j] = v[q]);
   }
 }
-function repeat(a, b) {
-  const out = [];
+function repeat(a, b, times) {
+  const out = [], more = clamp(Math.round(times), 1, 2 * M.rows.length) - 1;
   rows.forEach((r, i) => {
     out.push(r);
     const x = rows[i + 1];
-    if (inR(a, b)(r) && !(x && x.sec === r.sec && inR(a, b)(x))) out.push(...rows.filter((q) => q.sec === r.sec && !q.extra && inR(a, b)(q)).map((q) => ({ ...q })));
+    if (!inR(a, b)(r) || (x && x.sec === r.sec && inR(a, b)(x))) return;
+    const block = rows.filter((q) => q.sec === r.sec && !q.extra && inR(a, b)(q));
+    for (let k = 0; k < more; k++) out.push(...block.map((q) => ({ ...q })));
   });
   if (out.length > 2 * M.rows.length) return toast("At most twice as many layers as the model has");
   rows = out;
 }
 
+function least(k, ok, fn) { // the k rows that matter least, as measured
+  const l = rows.map((r, i) => i).filter((i) => !isOff(rows[i]) && ok(rows[i]));
+  if (!heat || l.some((i) => heat[i] < 0)) return toast("Click “Which layers matter” first");
+  l.sort((a, b) => heat[a] - heat[b]).slice(0, Math.max(0, k)).forEach((i) => fn(rows[i]));
+}
+
 function PRE() {
   const n = M.n, g = M.loop, d = M.blkix >= 0, lin = M.rows.some((r) => r.lin), all = Object.values(ixs);
   const loopEnd = g ? Math.max(...M.rows.filter((r) => r.round).map((r) => r.l)) : 0;
+  const few = Math.max(1, Math.min(M.exp - 1, Math.round(M.exp * .75))), most = Math.min(32, M.nexp), tenth = Math.max(1, Math.round(M.rows.length / 10));
+  const experts = (k) => clamp(Math.round(k), 1, most), str = (k) => clamp(k, 0, 10);
+  const scale = (key) => (k, a, b) => rows.filter(inR(a, b)).forEach((r) => { for (const q of key) r[q] = str(k); });
   const m = g ? [30, 40].map((l) => Math.min(l, loopEnd)) : [Math.round(n * .25), Math.round(n * .35)];
   const list = [["Layers", [
     ["Exit after # , then the last #", [g ? loopEnd : Math.round(n * .67), 0], (a, y) => rows.forEach((r) => { if (r.l > a && r.l < n - y) off(r); }), "Skips the layers after the first number. The second number brings back that many at the end, which often matters for readable text."],
     ["Skip # to #", m, (a, b) => rows.filter(inR(a, b)).forEach(off), "Leaves out a block of layers."],
     ["Skip 1 of every #", [4], (k) => rows.forEach((r) => { if (r.l % k === k - 1) off(r); }), "Leaves out single layers, evenly spread over the model."],
     ["Skip # at random", [Math.max(1, Math.round(n / 10))], (k) => shuffle(rows).slice(0, k).forEach(off), "Other layers each time you click."],
-    ["Every layer at strength #", [.9], (k) => rows.forEach((r) => r.a = r.f = clamp(k, 0, 10)), "Scales what every layer adds to the stream."],
+    ["Skip the # that matter least", [tenth], (k) => least(k, () => true, off), "Uses what “Which layers matter” measured, so click that first."],
     ...(M.full ? [
-      ["Repeat # to #", m, repeat, "Runs this block of layers twice in a row."],
+      ["Run # to # , # times", [...m, 2], repeat, "Runs this block of layers several times in a row."],
       ["Reverse # to #", m, (a, b) => inPlace(a, b, (l) => l.reverse()), "Runs these layers in the opposite order."],
       ["Shuffle # to #", m, (a, b) => inPlace(a, b, shuffle), "Runs these layers in a random order, another one each time you click."],
       ["No attention from # on", [Math.round(n * .75)], (k) => rows.forEach((r) => { if (r.l >= k) r.a = 0; }), "From this layer on, the model cannot look at earlier tokens any more. It has to finish with what it has collected."]] : [])]]];
+  list.push(["Strength", [
+    ...(M.full ? [
+      ["Attention × # in # to #", [1.2, 0, n - 1], scale("a"), "Scales what the attention of these layers adds to the stream. 0 skips it, 1 is as trained."],
+      ["Experts × # in # to #", [1.2, 0, n - 1], scale("f"), "Scales what the experts of these layers add to the stream, in dense layers the FFN. 0 skips them, 1 is as trained."]] : []),
+    ["Layers × # in # to #", [.9, 0, n - 1], scale("af"), "Scales everything that these layers add to the stream. 0 skips them, 1 is as trained."],
+    ...(lin ? [
+      ["Linear attention × #", [0], (k) => rows.forEach((r) => { if (r.lin) r.a = str(k); }), "The layers that keep a running summary of the text. 0 skips their attention, 1 is as trained."],
+      ["Sparse attention × #", [0], (k) => rows.forEach((r) => { if (!r.lin) r.a = str(k); }), "The layers that look up single earlier tokens. With 0 only the running summary is left, 1 is as trained."]] : [])]]);
   if (M.moe) list.push(["Experts", [
-    ["# in every layer", [M.exp], (k) => moeAll((r) => r.x = clamp(Math.round(k), 1, Math.min(32, M.nexp))), `How many experts work on each token. Trained with ${M.exp} of ${M.nexp}.`],
+    ["# in layers # to #", [few, 0, n - 1], (k, a, b) => moeAll((r) => { if (inR(a, b)(r)) r.x = experts(k); }), `How many experts work on each token. Trained with ${M.exp} of ${M.nexp}.`],
+    ["# in the # that matter least", [few, Math.round(M.rows.length / 3)], (k, c) => least(c, (r) => !r.dense, (r) => r.x = experts(k)), "Uses what “Which layers matter” measured, so click that first."],
     ["Only the best one", [], () => moeAll((r) => { r.x = 1; r.w = "best"; }), "One expert per token and layer, the one the router likes most."],
     ["Skip the best one", [], () => moeAll((r) => r.w = "skip"), "Takes the runners-up instead. Shows how much depends on the first choice."],
     ["Random ones", [], () => moeAll((r) => r.w = "rnd"), "Ignores the router, every token gets random experts."]]]);
@@ -790,19 +809,19 @@ function PRE() {
     [d ? "The decoder only uses #" : "Everyone after it uses #", [d ? M.blkix : g ? Math.min(...M.rows.filter((r) => r.round && r.idx === r.l).map((r) => r.l)) : all[Math.min(1, all.length - 1)].l], (k) => {
       if (!ixs[k]) return toast("There is no indexer in layer " + k);
       rows.forEach((r) => { if (r.ix >= 0 && (r.l > k || r.round > 1) && (!d || k >= M.blkix)) r.ix = k; });
-    }, "All later layers read the rows that this one indexer picked, instead of getting new ones."]]]);
+    }, "All later layers read the rows that this one indexer picked, instead of getting new ones."],
+    ...(d ? [["The decoder searches all rows", [], () => all.forEach((q) => { if (q.l > M.blkix) q.all = true; }), `As trained, the later decoder indexers only search the blocks that indexer ${M.blkix} picked.`]] : [])]]);
   if (g) list.push(["Loop", [
     ["# rounds", [3], (k) => { for (let i = nRounds(rows); i < clamp(k, 1, 4); i++) grow(1); for (let i = nRounds(rows); i > clamp(k, 1, 4); i--) grow(-1); }, "How often the looped layers run. Trained with 2."],
     ["Gate open", [], () => gate = 1, "Each round passes on its whole result, not the part that a learned gate lets through."],
-    ["Round 2 without attention", [], () => rows.forEach((r) => { if (r.round === 2) r.a = 0; }), "The second round only thinks, it cannot look at the text again."],
-    ["Round 2 without experts", [], () => rows.forEach((r) => { if (r.round === 2) r.f = 0; }), "The second round only looks at the text again."]]]);
-  if (lin) list.push(["Attention kinds", [
-    ["No linear attention", [], () => rows.forEach((r) => { if (r.lin) r.a = 0; }), "Switches off the layers that keep a running summary of the text."],
-    ["No sparse attention", [], () => rows.forEach((r) => { if (!r.lin) r.a = 0; }), "Switches off the layers that look up single earlier tokens. Only the running summary is left."]]]);
+    ["Round # with # experts", [2, Math.max(1, M.exp >> 1)], (q, k) => moeAll((r) => { if (r.round === q) r.x = experts(k); }), `How many experts work on each token in this round. Trained with ${M.exp}.`],
+    ["Round # only to layer #", [2, m[1]], (q, k) => rows.forEach((r) => { if (r.round === q && r.l > k) off(r); }), "Skips the rest of this round."],
+    ["Round # attention × #", [2, 0], (q, k) => rows.forEach((r) => { if (r.round === q) r.a = str(k); }), "With 0 this round only thinks, it cannot look at the text again. 1 is as trained."],
+    ["Round # experts × #", [2, 0], (q, k) => rows.forEach((r) => { if (r.round === q) r.f = str(k); }), "With 0 this round only looks at the text again. 1 is as trained."]]]);
   if (d) list.push(["Engram and decoder", [
     ...(M.rows.some((r) => r.engram) ? [
       ["No Engram", [], () => rows.forEach((r) => { if (r.engram) r.e = 0; }), "Switches off the lookup table for known word sequences."],
-      ["Engram at strength #", [2], (k) => rows.forEach((r) => { if (r.engram) r.e = clamp(k, 0, 10); }), "Scales what the lookup table adds."],
+      ["Engram at strength #", [2], (k) => rows.forEach((r) => { if (r.engram) r.e = str(k); }), "Scales what the lookup table adds."],
       ["Engram gate open", [], () => rows.forEach((r) => { if (r.engram) r.g = 1; }), "Always adds everything the lookup finds, also where it does not fit the text."]] : []),
     ["Skip the whole decoder", [], () => rows.forEach((r) => { if (r.l >= M.blkix) off(r); }), "Goes from the encoder straight to the output."]]]);
   return list;
@@ -1082,8 +1101,8 @@ function grid() {
 
 // which of the candidates the sampling could take, as the server does it
 function possible(c) {
-  const T = num("s-temp", 1), P = num("s-topp", 1), m = num("s-minp", 0), K = num("s-topk", 0);
-  if (T <= 0 || K === 1) return c.map((_, i) => i === 0);
+  const T = num("s-temp", 0), P = num("s-topp", 1), m = num("s-minp", 0), K = num("s-topk", 0);
+  if (T <= 0) return c.map(() => true); // nothing is drawn, so nothing is marked as cut
   let sum = 0;
   return c.map((q, i) => {
     const ok = q.p >= m * c[0].p && (K <= 0 || i < K) && sum < P;
@@ -1154,7 +1173,7 @@ async function run(o = {}) {
   const start = o.tokens ? "" : $("begin").value, list = changes(rows, ixs, gate);
   const data = {
     edits: o.edits || editsOf(rows, ixs, gate), prompt: o.prompt ?? $("scope").checked,
-    temp: num("s-temp", 1), top_p: num("s-topp", 1), min_p: num("s-minp", 0), top_k: num("s-topk", 0), n: o.n ?? num("s-n", 400),
+    temp: num("s-temp", 0), top_p: num("s-topp", 1), min_p: num("s-minp", 0), top_k: num("s-topk", 0), n: o.n ?? num("s-n", 400),
     start, tokens: o.tokens || [], label: o.label || summary(list) + (start ? `, “${show(start).slice(0, 20)}”` : ""),
   };
   if ($("s-seed").value !== "") data.seed = Math.abs(Math.round(+$("s-seed").value));
@@ -1231,7 +1250,7 @@ $("presets").onclick = (e) => {
   sel.s = new Set();
   if (q.dataset.k === "heat") return measure();
   const [a, b] = q.dataset.k.split(",");
-  if (a === "m") return edit(() => { try { restore(mine()[+b].s); } catch (x) { toast("This preset does not fit the model any more"); } });
+  if (a === "m") return edit(() => { try { restore(mine()[+b].s); } catch (x) { return toast("This preset does not fit the model any more"); } });
   const v = [...q.querySelectorAll("input")].map((x) => +x.value);
   edit(() => PRE()[a][1][b][2](...v));
 };
