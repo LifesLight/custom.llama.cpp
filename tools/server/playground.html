@@ -171,7 +171,7 @@ input:disabled { color: var(--muted); }
   <div id="m-bar">
     <h1 id="m-name"></h1><span class="sp"></span>
     <span id="heat">Brighter: the answer needs it more <button id="b-heat">Clear</button></span>
-    <label data-tip="Off: the prompt stays as the original model read it, the edits only act on the answer.&#10;On: the edited model reads the whole prompt again first."><input type="checkbox" id="scope">Edit the prompt too</label>
+    <label id="l-scope"><input type="checkbox" id="scope">Edit the prompt too</label>
     <button id="b-undo">Undo</button><button id="b-all">Reset all</button><button id="b-pre">Presets</button>
   </div>
   <div id="m-row"><div id="net"><div id="svg"></div><div id="card"></div></div><div id="presets"></div></div>
@@ -299,7 +299,14 @@ function receive(e) {
       $("s-topp").value = e.top_p < 1 ? +e.top_p.toFixed(3) : "";
       $("s-topk").value = e.top_k > 0 ? e.top_k : "";
       break;
-    case "prompt":   prompt = e; $("scope").disabled = e.media; $("tail").innerHTML = `<span data-tip="The end of the recorded prompt of ${int(e.n)} tokens">${esc(e.tail)}</span>`; break;
+    case "prompt":
+      prompt = e;
+      $("scope").disabled = !e.again;
+      if (!e.again) $("scope").checked = false;
+      $("l-scope").dataset.tip = e.again ? "Off: the prompt stays as the original model read it, the edits only act on the answer.\nOn: the edited model reads the whole prompt again first."
+        : "Not with this prompt: the model reads images in a way that cannot be repeated here.";
+      $("tail").innerHTML = `<span data-tip="The end of the recorded prompt of ${int(e.n)} tokens">${esc(e.tail)}</span>`;
+      break;
     case "progress": progress = e; draw(); break;
     case "mode":     setMode(e); break;
     case "run":

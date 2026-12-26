@@ -2355,6 +2355,50 @@ private:
         return true;
     }
 
+#ifdef LLAMA_PLAYGROUND
+    // the images of the prompt that is processed now, for the playground to compute it again. the cache has the ones that were
+    // encoded for it. the others, whose KV came from the disk cache, are encoded now. nothing if it does not work with this model
+    std::vector<server_playground::media> playground_media(server_slot & slot) {
+        std::vector<server_playground::media> res;
+        const auto & tokens = slot.task->tokens;
+        if (!mtmd_mixed_causal || tokens.n_media() == 0) {
+            return res;
+        }
+        for (size_t idx = 0; ; ) {
+            const auto next = tokens.find_next_media_chunk(idx);
+            if (next.first == nullptr) {
+                break;
+            }
+            const auto * chunk = next.first->get();
+            const auto * image = mtmd_input_chunk_get_tokens_image(chunk);
+            idx = next.second;
+            const auto embd = resolve_mtmd_embd(slot, idx);
+            if (!embd) {
+                res.clear();
+                break;
+            }
+            server_playground::media m;
+            const llama_pos pos_0 = tokens.pos_next(idx);
+            m.start   = idx;
+            m.pos_end = pos_0 + mtmd_input_chunk_get_n_pos(chunk);
+            m.embd    = { embd, &embd->data };
+            // the positions of add_mtmd_chunk()
+            for (size_t i = 0; i < mtmd_input_chunk_get_n_tokens(chunk); ++i) {
+                const llama_pos p = pos_0 + (llama_pos) i;
+                m.pos.push_back({ p, p, p, p });
+                if (image && mtmd_decode_use_mrope(mctx)) {
+                    const auto rel = mtmd_image_tokens_get_decoder_pos(image, pos_0, i);
+                    m.pos.back() = { (llama_pos) rel.t, (llama_pos) rel.y, (llama_pos) rel.x, (llama_pos) rel.z };
+                }
+            }
+            res.push_back(std::move(m));
+        }
+        mtmd_embd_cache.clear();
+        release_mmproj_if_unused();
+        return res;
+    }
+#endif
+
     // Called by the inference loop after all active slots have drained.
     void suspend_gpu_if_idle() {
         if (gpu_suspend_tasks.empty() ||
@@ -2701,6 +2745,9 @@ private:
         } else {
             mtmd_embd_cache.configure(0);
         }
+#ifdef LLAMA_PLAYGROUND
+        mtmd_embd_cache.configure((size_t) 64 << 30); // all images of the recorded prompt, see playground_media()
+#endif
 
         mtmd_cap = mtmd_helper_get_capabilities(model_tgt, mctx);
         // the helper only knows about the built-in video decoder
@@ -8768,7 +8815,7 @@ private:
                 GGML_ASSERT(slot.task->need_sampling());
 
 #ifdef LLAMA_PLAYGROUND
-                server_playground::get().lock(slot.prompt.tokens);
+                server_playground::get().lock(slot.prompt.tokens, playground_media(slot));
                 send_error(slot, "The prompt was recorded in the playground", ERROR_TYPE_UNAVAILABLE);
                 slot.release();
                 slot.i_batch = -1;

@@ -8,9 +8,11 @@
 #include "server-common.h"
 #include "server-task.h"
 
+#include <array>
 #include <atomic>
 #include <functional>
 #include <memory>
+#include <vector>
 
 // The playground: the first prompt that arrives is processed as always and stays in its slot. Its sender gets an error, as does
 // everybody else from then on. The page (--playground-port) generates answers from it with edits of the model (llama-playground.h),
@@ -54,8 +56,15 @@ struct server_playground {
     void failed(int id_task, const std::string & error);
     // the page wants another prompt than the one that is processed
     bool dropped();
-    // the prompt is in the KV of sequence 0
-    void lock(const server_tokens & tokens);
+    // an image of the prompt, as it is needed to compute the prompt again
+    struct media {
+        size_t                                                  start = 0; // its first token
+        std::vector<std::array<llama_pos, GGML_MROPE_SECTIONS>> pos;       // of its tokens
+        llama_pos                                               pos_end = 0;
+        std::shared_ptr<const std::vector<float>>               embd;      // of its tokens
+    };
+    // the prompt is in the KV of sequence 0. it can be computed again if images has all of its images
+    void lock(const server_tokens & tokens, std::vector<media> images);
     bool locked() const;
     // the work of the page in place of the slots, true if there is more
     bool step();

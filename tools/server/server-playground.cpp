@@ -215,10 +215,15 @@ struct server_playground::impl {
     std::atomic<bool>        held { false }; // a prompt waits for the model
     int                      id_task = -1;
     llama_token              last_token = LLAMA_TOKEN_NULL; // of the prompt, it is not in the KV
-    llama_tokens             prompt;    // without it, text only
+    struct row {
+        llama_token                                id;
+        const float *                              embd; // of a token of an image, else nullptr
+        std::array<llama_pos, GGML_MROPE_SECTIONS> pos;
+    };
+    std::vector<row>         prompt;    // without it. empty: it cannot be computed again
+    std::vector<media>       images;    // of the prompt, in its order
     int                      n_prompt = 0;
     llama_pos                pos = 0;
-    bool                     media = false;
     bool                     fresh = false; // the prompt is locked, its state is not saved yet
     common_prompt_checkpoint ckpt;      // the parts of its state that cannot be cut back to it
     common_prompt_checkpoint recorded;  // all of its state, while the KV holds the prompt as edited layers computed it
@@ -439,10 +444,16 @@ struct server_playground::impl {
     }
 
     // 0, or an error of llama_process()
-    int decode(const llama_token * toks, int n, llama_pos p0, bool output) {
+    int decode(const row * rows, int n, bool output) {
+        const size_t n_embd = llama_model_n_embd_inp(llama_get_model(h.ctx));
         common_batch batch(h.ctx, n);
         for (int i = 0; i < n; ++i) {
-            batch.add(toks[i], p0 + i, 0, output && i + 1 == n);
+            const auto & r = rows[i];
+            if (r.embd) {
+                batch.add_embd({ r.embd, 1, n_embd }, r.pos.data(), 0, output && i + 1 == n);
+            } else {
+                batch.add(r.id, r.pos[0], 0, output && i + 1 == n);
+            }
         }
         return llama_process(h.ctx, LLAMA_PROCESS_TYPE_DECODE, batch.get());
     }
@@ -482,8 +493,8 @@ struct server_playground::impl {
 
         const std::string want = run->req.prompt ? key_of(run->req) : "";
         if (want != kv_edits) {
-            if (media) {
-                throw std::runtime_error("a prompt with images cannot be computed again");
+            if (prompt.empty()) {
+                throw std::runtime_error("this model reads images in a way that cannot be repeated here");
             }
             if (kv_edits.empty()) {
                 keep_recorded();
@@ -507,8 +518,14 @@ struct server_playground::impl {
     }
 
     void refill_step() {
-        const int n = std::min<int>(llama_n_batch(h.ctx), (int) prompt.size() - refill);
-        const int rc = decode(prompt.data() + refill, n, refill, false);
+        int n = std::min<int>(llama_n_batch(h.ctx), (int) prompt.size() - refill);
+        for (const auto & m : images) { // one batch per image, if it fits
+            const int beg = (int) m.start - refill;
+            if (beg > 0 && beg < n && beg + (int) m.pos.size() > n) {
+                n = beg;
+            }
+        }
+        const int rc = decode(prompt.data() + refill, n, false);
         if (rc != 0) {
             refill = -1;
             if (cancel) {
@@ -581,8 +598,8 @@ struct server_playground::impl {
 
     // the next token of the run: its input is the last one of the prompt, or of the answer
     std::vector<float> next_token() {
-        const llama_token in = run->toks.empty() ? last_token : run->toks.back();
-        const int rc = decode(&in, 1, pos + (llama_pos) run->toks.size(), true);
+        const row in = { run->toks.empty() ? last_token : run->toks.back(), nullptr, { pos + (llama_pos) run->toks.size() } };
+        const int rc = decode(&in, 1, true);
         if (rc != 0) {
             if (!cancel) {
                 throw std::runtime_error("the edited model cannot be computed, see the server log");
@@ -1087,10 +1104,27 @@ void server_playground::progress(int n, int n_total) {
     }
 }
 
-void server_playground::lock(const server_tokens & tokens) {
+void server_playground::lock(const server_tokens & tokens, std::vector<media> images) {
     auto & p = *pimpl;
-    p.media    = tokens.n_media() > 0;
-    p.prompt   = p.media ? llama_tokens {} : tokens.get_text_tokens();
+    p.images = std::move(images);
+    p.prompt.clear();
+    if (p.images.size() == tokens.n_media()) {
+        const size_t n_embd = llama_model_n_embd_inp(llama_get_model(p.h.ctx));
+        p.prompt.reserve(tokens.size());
+        auto next = p.images.begin();
+        for (llama_pos pos = 0; p.prompt.size() < tokens.size(); ) {
+            if (next != p.images.end() && next->start == p.prompt.size()) {
+                for (size_t i = 0; i < next->pos.size(); ++i) {
+                    p.prompt.push_back({ LLAMA_TOKEN_NULL, next->embd->data() + i*n_embd, next->pos[i] });
+                }
+                pos = next->pos_end;
+                ++next;
+            } else {
+                p.prompt.push_back({ tokens[p.prompt.size()], nullptr, { pos } });
+                ++pos;
+            }
+        }
+    }
     p.n_prompt = (int) tokens.size();
     p.pos      = tokens.pos_next();
     p.kv_edits = "";
@@ -1106,7 +1140,7 @@ void server_playground::lock(const server_tokens & tokens) {
         tail.insert(tail.begin(), tokens[i]);
     }
     tail.push_back(p.last_token);
-    p.emit(json {{"e", "prompt"}, {"n", p.n_prompt + 1}, {"media", p.media}, {"tail", common_detokenize(p.vocab, tail, true)}});
+    p.emit(json {{"e", "prompt"}, {"n", p.n_prompt + 1}, {"again", !p.prompt.empty()}, {"tail", common_detokenize(p.vocab, tail, true)}});
     LOG_INF("playground: recorded a prompt of %d tokens\n", p.n_prompt + 1);
 }
 
