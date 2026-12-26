@@ -5203,7 +5203,15 @@ static size_t ggml_backend_cuda_pool_size(ggml_backend_t backend) {
 
 // the most that a node takes from them. only the matrix multiplications count, the other operations take little
 static size_t ggml_backend_cuda_op_scratch(ggml_backend_t backend, const ggml_tensor * node) {
-    if (!ggml_backend_is_cuda(backend) || (node->op != GGML_OP_MUL_MAT && node->op != GGML_OP_MUL_MAT_ID)) {
+    if (!ggml_backend_is_cuda(backend)) {
+        return 0;
+    }
+#if !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA)
+    if (node->op == GGML_OP_MUL_MAT_FP8_BLOCK) {
+        return ggml_cuda_mul_mat_fp8_block_scratch(node);
+    }
+#endif
+    if (node->op != GGML_OP_MUL_MAT && node->op != GGML_OP_MUL_MAT_ID) {
         return 0;
     }
     return ggml_cuda_op_mul_mat_scratch(node, ((const ggml_backend_cuda_context *) backend->context)->device);

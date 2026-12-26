@@ -85,6 +85,19 @@ static __global__ void dequantize_fp8_block_rows(
     out[i] = ggml_cuda_f8_e4m3_to_fp32(weights[(int64_t) row*k + col]) * d;
 }
 
+// up to so many rows the vector kernel computes from the FP8 weights, in passes of at most 16
+static constexpr int FP8_BLOCK_VEC_ROWS = 32;
+
+// more rows: a part of the weights is dequantized for cuBLAS at a time, at most 512 rows and 32 MiB
+static int fp8_block_chunk(const ggml_tensor * weight) {
+    return (int) std::min({ weight->ne[1], (int64_t) 512, (8 * 1024 * 1024) / weight->ne[0] });
+}
+
+size_t ggml_cuda_mul_mat_fp8_block_scratch(const ggml_tensor * dst) {
+    const ggml_tensor * weight = dst->src[0];
+    return dst->src[1]->ne[1] <= FP8_BLOCK_VEC_ROWS ? 0 : weight->ne[0]*fp8_block_chunk(weight)*sizeof(float);
+}
+
 void ggml_cuda_mul_mat_fp8_block(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {
     const ggml_tensor * weight = dst->src[0];
     const ggml_tensor * input = dst->src[1];
@@ -106,9 +119,8 @@ void ggml_cuda_mul_mat_fp8_block(ggml_backend_cuda_context & ctx, ggml_tensor * 
         return;
     }
 
-    // the vector kernel reads 16-byte words; up to 32 tokens in passes of at most 16
-    // to avoid the FP32 dequantize + cuBLAS fallback on batched decode (-np > 1)
-    if (tokens <= 32 && ((uintptr_t) inputs | (uintptr_t) weights | input->nb[1] | input->nb[2]) % 16 == 0) {
+    // the vector kernel reads 16-byte words; it avoids the FP32 dequantize + cuBLAS fallback on batched decode (-np > 1)
+    if (tokens <= FP8_BLOCK_VEC_ROWS && ((uintptr_t) inputs | (uintptr_t) weights | input->nb[1] | input->nb[2]) % 16 == 0) {
         constexpr int threads = 128;
         constexpr int rows_per_block = threads/WARP_SIZE*8;
         const dim3 grid((n + rows_per_block - 1)/rows_per_block, 1, n_batch);
@@ -140,10 +152,8 @@ void ggml_cuda_mul_mat_fp8_block(ggml_backend_cuda_context & ctx, ggml_tensor * 
         return;
     }
 
-    // Dequantize at most 512 rows and 32 MiB at a time.
-    constexpr int max_rows = 512;
     constexpr int threads = 256;
-    const int chunk = std::min({ n, max_rows, (8 * 1024 * 1024) / k });
+    const int chunk = fp8_block_chunk(weight);
     ggml_cuda_pool_alloc<float> scratch(ctx.pool(), (size_t) k*chunk);
     const float alpha = 1.0f;
     const float beta = 0.0f;

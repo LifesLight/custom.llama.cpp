@@ -278,7 +278,7 @@ void llama_context::graph_scratch(ggml_cgraph * gf, std::vector<size_t> & scratc
     }
     for (int i = 0; i < ggml_graph_n_nodes(gf); ++i) {
         ggml_tensor * node = ggml_graph_node(gf, i);
-        if (node->op != GGML_OP_MUL_MAT && node->op != GGML_OP_MUL_MAT_ID) {
+        if (node->op != GGML_OP_MUL_MAT && node->op != GGML_OP_MUL_MAT_ID && node->op != GGML_OP_MUL_MAT_FP8_BLOCK) {
             continue;
         }
         ggml_backend_t backend = ggml_backend_sched_get_tensor_backend(sched.get(), node);
