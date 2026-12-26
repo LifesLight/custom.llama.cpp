@@ -1,16 +1,18 @@
 // llama-moe-router-record: records what the prefetch of llama_moe_stream can see of the next layer, to fit the
 // router adapters with fit.py
 //
-// usage: LLAMA_MOE_ROUTER_RECORD=1 LLAMA_DSV41_CED=0 llama-moe-router-record -m MODEL [model/context flags]
-//            -c CTX -b CTX -ub CTX --in-file a.txt --in-file b.txt [--chunks N] -o DIR
+// usage: LLAMA_MOE_ROUTER_RECORD=1 LLAMA_MOE_STREAM_FORECAST=1 LLAMA_DSV41_CED=0 llama-moe-router-record -m MODEL [model/context flags]
+//            -c CTX -b CTX -ub CTX --in-file a.txt,b.txt [--chunks N] -o DIR
 //
 // The files are cut in chunks of CTX tokens, each one a new sequence, a rest of less than 64 tokens is dropped.
-// --chunks limits the chunks of each file. DIR gets, with one row per token, all F16:
-//   inp.IL         [n_embd]    the input of the router of layer IL
-//   next.IL        [n_embd]    the estimate of the input of the router of layer IL + 1 (build_moe_next_inp)
-//   log_streams.IL [n_expert]  the logits of the router of layer IL + 1 for the estimate without the shared experts
+// --chunks limits the chunks of each file. DIR gets, with one row per token, F16 except for next.IL (Q8_0):
+//   next.IL        [n_embd]    the estimate of the input of the router of the layer after IL (build_moe_next_inp)
+//   logits.IL      [n_expert]  the logits of the router of layer IL
+//   log_today.IL   [n_expert]  the logits of the router of the layer after IL for the input of the one of IL (the forecast)
+//   log_streams.IL [n_expert]  the same for the estimate without the shared experts (hyper-connection models)
 //   log_ffn.IL     [n_expert]  the same with the output of all the experts (only the attention is missing)
-//   meta.json                  the sizes, and the tokens of each file
+//   meta.json                  the sizes, the tokens of each file, and the layers in the order in which they are computed, with the
+//                              layer whose weights they use: a looped model computes some layers twice
 
 #include "arg.h"
 #include "common.h"
@@ -38,16 +40,18 @@ struct recorder {
 
     std::string                  dir;
     std::map<std::string, out>   outs;
+    std::string                  layers; // [layer, the layer of its weights], in the order of the graph
     std::vector<uint8_t>         raw;
-    std::vector<ggml_fp16_t>     half;
+    std::vector<uint8_t>         data;
 
     // the output name of a node, empty if it is not recorded
     static std::string name_of(const ggml_tensor * t) {
         static const std::pair<const char *, const char *> names[] = {
-            { "ffn_moe_logits-",       "inp."         },
-            { "moe_next_inp-",         "next."        },
-            { "moe_next_log_streams-", "log_streams." },
-            { "moe_next_log_ffn-",     "log_ffn."     },
+            { "ffn_moe_logits-",          "logits."      },
+            { "ffn_moe_prefetch_logits-", "log_today."   },
+            { "moe_next_inp-",            "next."        },
+            { "moe_next_log_streams-",    "log_streams." },
+            { "moe_next_log_ffn-",        "log_ffn."     },
         };
         for (const auto & [node, name] : names) {
             const size_t n = strlen(node);
@@ -65,8 +69,10 @@ struct recorder {
         }
         raw.resize(ggml_nbytes(t));
         ggml_backend_tensor_get(t, raw.data(), 0, raw.size());
-        half.resize(ggml_nelements(t));
-        ggml_fp32_to_fp16_row((const float *) raw.data(), half.data(), half.size());
+        // the estimates are nearly all of the data, 8 bits are enough for them
+        const ggml_type type = name.compare(0, 5, "next.") == 0 ? GGML_TYPE_Q8_0 : GGML_TYPE_F16;
+        data.resize(ggml_row_size(type, t->ne[0])*ggml_nrows(t));
+        ggml_quantize_chunk(type, (const float *) raw.data(), data.data(), 0, ggml_nrows(t), t->ne[0], nullptr);
 
         auto & o = outs[name];
         if (!o.f) {
@@ -77,7 +83,7 @@ struct recorder {
                 exit(1);
             }
         }
-        if (o.ne != t->ne[0] || fwrite(half.data(), sizeof(ggml_fp16_t), half.size(), o.f) != half.size()) {
+        if (o.ne != t->ne[0] || fwrite(data.data(), 1, data.size(), o.f) != data.size()) {
             LOG_ERR("%s: failed to write %s/%s\n", __func__, dir.c_str(), name.c_str());
             exit(1);
         }
@@ -89,12 +95,16 @@ struct recorder {
         if (ask || name.empty()) {
             return !name.empty();
         }
-        const bool router = name.compare(0, 4, "inp.") == 0;
-        if (router && t->op != GGML_OP_MUL_MAT) {
-            LOG_ERR("%s: %s is not a matrix product\n", __func__, t->name);
-            exit(1);
+        auto * rec = static_cast<recorder *>(data);
+        if (name.compare(0, 7, "logits.") == 0 && rec->outs.find(name) == rec->outs.end()) {
+            int il = -1;
+            if (t->op != GGML_OP_MUL_MAT || sscanf(t->src[0]->name, "blk.%d.ffn_gate_inp.weight", &il) != 1) {
+                LOG_ERR("%s: %s is not the product with a router\n", __func__, t->name);
+                exit(1);
+            }
+            rec->layers += (rec->layers.empty() ? "[" : ", [") + name.substr(7) + ", " + std::to_string(il) + "]";
         }
-        static_cast<recorder *>(data)->write(name, router ? t->src[1] : t);
+        rec->write(name, t);
         return true;
     }
 };
@@ -118,6 +128,7 @@ int main(int argc, char ** argv) {
     params.cb_eval           = recorder::callback;
     params.cb_eval_user_data = &rec;
     params.warmup            = false;
+    params.n_outputs_max     = 1;
 
     llama_backend_init();
     llama_numa_init(params.numa);
@@ -128,6 +139,7 @@ int main(int argc, char ** argv) {
     if (!model || !ctx) {
         return 1;
     }
+    llama_set_embeddings_nextn(ctx, true, /*masked=*/ false); // else the last layer computes only the rows of the outputs
     const auto * vocab  = llama_model_get_vocab(model);
     const int    n_ctx  = (int) llama_n_ctx_seq(ctx);
 
@@ -171,7 +183,7 @@ int main(int argc, char ** argv) {
     }
 
     std::ofstream meta(rec.dir + "/meta.json");
-    meta << "{\n  \"tokens\": " << n_total << ",\n  \"files\": [\n" << files.str() << "\n  ],\n  \"tensors\": {";
+    meta << "{\n  \"tokens\": " << n_total << ",\n  \"files\": [\n" << files.str() << "\n  ],\n  \"layers\": [" << rec.layers << "],\n  \"tensors\": {";
     bool first = true;
     for (auto & [name, o] : rec.outs) {
         if (fclose(o.f) != 0) {

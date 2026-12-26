@@ -5,7 +5,7 @@ recording of llama-moe-router-record.
 usage: fit.py DIR MODEL.gguf [SHARD.gguf ...] [-o ADAPTER.gguf]
 
 For every pair of MoE layers the picks of the router of layer L + 1 are predicted from what is known at layer L:
-  today    the router of L + 1 on the router input of L, with the ratio of the norm weights
+  today    the router of L + 1 on the router input of L, with the ratio of the norm weights (only for L + 1)
   next     the router of L + 1 on the estimate of its input
   adapter  a matrix and an offset fitted by ridge regression, from the estimate to the logits of the router of L + 1
   ffn      the estimate with the output of all the experts of L: a ceiling, not available in time
@@ -13,7 +13,8 @@ The same for the picks of layer L + 2 (--ahead), without the ceiling: a prefetch
 The files of the recording named "train" are for training, the others are only scored.
 
 Only the experts outside of a cache matter: a prefetch reads nothing for the others. The cache is simulated as the CACHED
-part of the experts with the most use, half-life 48 tokens. A logistic function per layer turns the margin of a score to
+part of the experts with the most use, half-life 48 tokens. The two visits of a looped layer share it, and what the first one
+reads is there for the second. A logistic function per layer turns the margin of a score to
 the predicted cut into the probability of a pick, the experts above one probability are read. The table shows the share of
 the picks outside of the cache that are found, by the share of the reads that are in vain.
 """
@@ -43,6 +44,8 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "gguf-py"))
 import gguf
 
 META   = json.load(open(f"{args.dir}/meta.json"))
+ORDER  = [il for il, _ in META["layers"]]  # the layers in the order in which they are computed
+WEIGHT = dict(META["layers"])              # the layer whose weights each one uses: a looped model computes some twice
 VAIN   = (0.1, 0.2, 0.3, 0.4, 0.5)
 KS     = (4, 6, 8)
 SPANS  = {}
@@ -61,8 +64,8 @@ class Model:
                 if len(f.data) == 1 and (k == "general.architecture" or ".expert_" in k):
                     kv[k] = f.contents()
             for t in r.tensors:
-                if t.name.endswith((".ffn_gate_inp.weight", ".ffn_norm.weight", ".exp_probs_b.bias")):
-                    self.t[t.name] = np.squeeze(np.array(t.data, np.float32))
+                if t.name.endswith((".ffn_gate_inp.weight", ".exp_probs_b.bias")):
+                    self.t[t.name] = np.squeeze(gguf.quants.dequantize(t.data, t.tensor_type).astype(np.float32))
         self.arch   = kv["general.architecture"]
         self.n_used = kv[f"{self.arch}.expert_used_count"]
         self.func   = kv[f"{self.arch}.expert_gating_func"]
@@ -71,12 +74,16 @@ class Model:
 
     def score(self, logits, il):
         p = 1/(1 + np.exp(-logits)) if self.func == 2 else np.sqrt(np.logaddexp(0, logits))
-        return p + self.t.get(f"blk.{il}.exp_probs_b.bias", 0)
+        return p + self.t.get(f"blk.{WEIGHT[il]}.exp_probs_b.bias", 0)
 
 
 def load(name, a, b):
     ne = META["tensors"][name]
-    return np.fromfile(f"{args.dir}/{name}", np.float16, (b - a)*ne, offset=a*ne*2).reshape(-1, ne).astype(np.float32)
+    if not name.startswith("next."):
+        return np.fromfile(f"{args.dir}/{name}", np.float16, (b - a)*ne, offset=a*ne*2).reshape(-1, ne).astype(np.float32)
+    row = np.dtype([("d", np.float16), ("q", np.int8, 32)]) # Q8_0
+    x   = np.fromfile(f"{args.dir}/{name}", row, (b - a)*ne//32, offset=a*ne//32*row.itemsize)
+    return (x["q"]*x["d"].astype(np.float32)[:, None]).reshape(-1, ne)
 
 
 def topk(s, k):
@@ -90,16 +97,22 @@ def mask(ids, n):
     return m
 
 
-def cold_mask(picks, freq):
-    """picks [n, n_expert]: the experts that are not cached before each token"""
-    n, ne = picks.shape
+def cold_mask(visits, freq, at):
+    """visits: the picks [n, n_expert] of every visit of a layer, in their order: the experts that are not cached before visit at"""
+    n, ne = visits[0].shape
     c     = max(1, int(args.cached*ne))
     decay = 2**(-1/48)
-    s     = freq/max(freq.sum(), 1e-9)*picks[0].sum()/(1 - decay)
-    cold  = np.ones_like(picks)
+    s     = freq/max(freq.sum(), 1e-9)*sum(v[0].sum() for v in visits)/(1 - decay)
+    cold  = np.ones_like(visits[0])
     for i in range(n):
+        s = s*decay
+        for v in visits[:at]:
+            s = s + v[i]
         cold[i, np.argpartition(-s, c)[:c]] = False
-        s = s*decay + picks[i]
+        for v in visits[:at]:
+            cold[i, v[i]] = False
+        for v in visits[at:]:
+            s = s + v[i]
     return cold
 
 
@@ -153,18 +166,22 @@ def layer(job):
     ahead, il = job
     t0 = time.time()
     M  = Model(args.model)
-    nx = il + ahead
-    W0 = M.t[f"blk.{nx}.ffn_gate_inp.weight"]
+    nx = ORDER[ORDER.index(il) + ahead]
+    W0 = M.t[f"blk.{WEIGHT[nx]}.ffn_gate_inp.weight"]
     ne = W0.shape[0]
-    ratio = M.t[f"blk.{nx}.ffn_norm.weight"]/M.t[f"blk.{il}.ffn_norm.weight"]
+    visits = [v for v in ORDER if WEIGHT[v] == WEIGHT[nx]]
 
-    def data(name):
-        Y = load(f"inp.{nx}", *SPANS[name]) @ W0.T
-        return Y, mask(topk(M.score(Y, nx), M.n_used), ne)
+    def picks(v, name):
+        return mask(topk(M.score(load(f"logits.{v}", *SPANS[name]), v), M.n_used), ne)
 
-    Y, P = data("train")
-    freq = P.sum(0).astype(np.float64)
-    cold = cold_mask(P, freq)
+    def data(name, freq=None):
+        Ps   = [picks(v, name) for v in visits]
+        at   = visits.index(nx)
+        freq = sum(P.sum(0) for P in Ps).astype(np.float64) if freq is None else freq
+        return Ps[at], cold_mask(Ps, freq, at), freq
+
+    Y = load(f"logits.{nx}", *SPANS["train"])
+    P, cold, freq = data("train")
 
     X      = load(f"next.{il}", *SPANS["train"])
     mx     = X.mean(0)
@@ -177,9 +194,9 @@ def layer(job):
     held   = {"adapter": base[-nh:] + (X[-nh:] - mx) @ Dh + my, "next": base[-nh:]}
     del X, base
     b, e   = SPANS["train"]
-    held["today"] = (load(f"inp.{il}", e - nh, e)*ratio) @ W0.T
     if ahead == 1:
-        held["ffn"] = load(f"log_ffn.{il}", e - nh, e)
+        held["today"] = load(f"log_today.{il}", e - nh, e)
+        held["ffn"]   = load(f"log_ffn.{il}", e - nh, e)
     cal    = {n: calibrate(*candidates(M, l, nx, cold[-nh:], P[-nh:])[:2]) for n, l in held.items()}
 
     out = {}
@@ -187,10 +204,10 @@ def layer(job):
     for name in SPANS:
         if name == "train":
             continue
-        Ye, Pe = data(name)
-        ce = cold_mask(Pe, freq)
+        Pe, ce, _ = data(name, freq)
         Xe = load(f"next.{il}", *SPANS[name])
-        lg = {"today": (load(f"inp.{il}", *SPANS[name])*ratio) @ W0.T, "next": Xe @ W0.T, "adapter": Xe @ W.T + c}
+        lg = {"today": load(f"log_today.{il}", *SPANS[name])} if ahead == 1 else {}
+        lg.update({"next": Xe @ W0.T, "adapter": Xe @ W.T + c})
         for t, qt in q.items():
             lg[f"adapter {t}"] = Xe @ gguf.quants.dequantize(gguf.quants.quantize(W, qt), qt).T + c
         if ahead == 1:
@@ -224,11 +241,11 @@ def table(R):
 
 
 def main():
-    ils = sorted(int(n.split(".")[1]) for n in META["tensors"] if n.startswith("next."))
+    ils = [il for il in ORDER if f"next.{il}" in META["tensors"]]
     if args.layers:
         ils = [il for il in ils if str(il) in args.layers.split(",")]
     aheads = [int(a) for a in args.ahead.split(",")]
-    jobs   = [(a, il) for a in aheads for il in ils if f"inp.{il + a}" in META["tensors"]]
+    jobs   = [(a, il) for a in aheads for il in ils if ORDER.index(il) + a < len(ORDER)]
     with ProcessPoolExecutor(args.j) as ex:
         R = list(ex.map(layer, jobs))
     for a in aheads:

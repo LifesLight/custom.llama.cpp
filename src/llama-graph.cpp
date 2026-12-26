@@ -2769,6 +2769,18 @@ ggml_tensor * llm_graph_context::build_moe_next_inp(
     return ggml_mul(ctx0, cur, next.ffn_norm);
 }
 
+ggml_tensor * llm_graph_context::build_moe_next_inp(ggml_tensor * out, int il) const {
+    const int il_next = model.layer_next(il);
+    if (il_next < 0 || !model.layers[il_next].ffn_gate_inp) {
+        return nullptr;
+    }
+    // as above. a recording does not run at full speed anyway, and its adapter fits every split of the layers
+    if (model.dev_layer(il) != model.dev_layer(il_next) && !moe_router_record()) {
+        return nullptr;
+    }
+    return build_norm(out, model.layers[il_next].ffn_norm, nullptr, LLM_NORM_RMS, il);
+}
+
 bool llm_graph_context::moe_next_inp_used(int il, int64_t n_rows) const {
     llama_moe_stream_prefetch pf;
     return moe_router_record() ||
@@ -2785,10 +2797,13 @@ void llm_graph_context::record_moe_next_inp(ggml_tensor * est, const char * name
         return;
     }
     if (logits) {
-        est = ggml_mul_mat(ctx0, model.layers[il + 1].ffn_gate_inp, est);
+        est = ggml_mul_mat(ctx0, model.layers[model.layer_next(il)].ffn_gate_inp, est);
     }
     cb(est, name, il);
     ggml_build_forward_expand(gf, est);
+    if (!logits) {
+        ggml_build_forward_expand(gf, ggml_sum(ctx0, est)); // a tensor without a reader keeps its memory until the end of the graph
+    }
 }
 
 ggml_tensor * llm_graph_context::build_moe_ffn(
@@ -3049,6 +3064,7 @@ ggml_tensor * llm_graph_context::build_moe_ffn(
             if (bias) {
                 pf_logits = ggml_add(ctx0, pf_logits, bias);
             }
+            cb(pf_logits, "ffn_moe_prefetch_logits", il);
             ggml_tensor * pf_probs = pf_logits;
             switch (gating_op) {
                 case LLAMA_EXPERT_GATING_FUNC_TYPE_SOFTMAX:       pf_probs = ggml_soft_max(ctx0, pf_logits); break;

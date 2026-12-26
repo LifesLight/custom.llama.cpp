@@ -590,6 +590,15 @@ llama_model_glm_dsa::graph::graph(const llm_graph_params & params) :
         cur = build_norm(ffn_inp, model.layers[il].ffn_norm, NULL, LLM_NORM_RMS, il);
         cb(cur, "ffn_norm", il);
 
+        auto layer_out = [&](ggml_tensor * ffn_out) {
+            ggml_tensor * out = ggml_add(ctx0, ffn_out, ffn_inp);
+            if (loop_attn && (visit + 1 == end || visit + 1 == end + width)) {
+                ggml_tensor * delta = ggml_sub(ctx0, out, cycle_input);
+                out = ggml_add(ctx0, cycle_input, ggml_mul(ctx0, delta, beta));
+            }
+            return out;
+        };
+
         if ((uint32_t) (second ? visit - width : il) < hparams.n_layer_dense_lead) {
             cur = build_ffn(cur,
                 model.layers[il].ffn_up, NULL,
@@ -599,6 +608,20 @@ llama_model_glm_dsa::graph::graph(const llm_graph_params & params) :
             cb(cur, "ffn_out", il);
         } else {
             // MoE branch
+            ggml_tensor * ffn_shexp =
+                build_ffn(cur,
+                    model.layers[il].ffn_up_shexp, NULL,
+                    model.layers[il].ffn_gate_shexp, NULL,
+                    model.layers[il].ffn_down_shexp, NULL,
+                    NULL, LLM_FFN_SILU, LLM_FFN_PAR, il);
+            cb(ffn_shexp, "ffn_shexp", il);
+
+            // the output of the layer is known before the experts are computed, except for their part
+            if (moe_next_inp_used(il, n_tokens)) {
+                moe_stream_next_inp = build_moe_next_inp(layer_out(ffn_shexp), il);
+                record_moe_next_inp(moe_stream_next_inp, "moe_next_inp", false, il);
+            }
+
             ggml_tensor * moe_out = build_moe_ffn(cur,
                 model.layers[il].ffn_gate_inp,
                 model.layers[il].ffn_up_exps,
@@ -613,27 +636,16 @@ llama_model_glm_dsa::graph::graph(const llm_graph_params & params) :
                 nullptr,
                 model.layers[il].ffn_gate_up_exps);
             cb(moe_out, "ffn_moe_out", il);
+            moe_stream_next_inp = nullptr;
 
-            // FFN shared expert
-            {
-                ggml_tensor * ffn_shexp =
-                    build_ffn(cur,
-                        model.layers[il].ffn_up_shexp, NULL,
-                        model.layers[il].ffn_gate_shexp, NULL,
-                        model.layers[il].ffn_down_shexp, NULL,
-                        NULL, LLM_FFN_SILU, LLM_FFN_PAR, il);
-                cb(ffn_shexp, "ffn_shexp", il);
+            cur = ggml_add(ctx0, moe_out, ffn_shexp);
+            cb(cur, "ffn_out", il);
 
-                cur = ggml_add(ctx0, moe_out, ffn_shexp);
-                cb(cur, "ffn_out", il);
+            if (moe_router_record()) { // with all the experts
+                record_moe_next_inp(build_moe_next_inp(layer_out(cur), il), "moe_next_log_ffn", true, il);
             }
         }
-        cur = ggml_add(ctx0, cur, ffn_inp);
-
-        if (loop_attn && (visit + 1 == end || visit + 1 == end + width)) {
-            ggml_tensor * delta = ggml_sub(ctx0, cur, cycle_input);
-            cur = ggml_add(ctx0, cycle_input, ggml_mul(ctx0, delta, beta));
-        }
+        cur = layer_out(cur);
         cur = build_cvec(cur, il);
         cb(cur, "l_out", il);
 

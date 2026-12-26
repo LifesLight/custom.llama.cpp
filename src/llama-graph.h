@@ -1259,6 +1259,9 @@ struct llm_graph_context {
                    bool   ffn_pre_attn,
                     int   il) const;
 
+    // the same for models with one residual stream: out is the output of layer il without its experts
+    ggml_tensor * build_moe_next_inp(ggml_tensor * out, int il) const;
+
     // true if build_moe_next_inp is used for the prefetch of layer il + 1
     bool moe_next_inp_used(int il, int64_t n_rows) const;
 
