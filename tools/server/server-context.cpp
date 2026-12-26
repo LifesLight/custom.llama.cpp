@@ -3475,12 +3475,12 @@ private:
                 send_error(task, "Prompt contains invalid tokens", ERROR_TYPE_INVALID_REQUEST);
                 return false;
             }
-            // a saved chat has to load: processing its prompt again would hide the bug
+            // a saved chat has to load, and the state of another slot to copy: processing the prompt again would hide the bug
             try {
                 prepare_disk_cache(slot, task);
             } catch (const std::exception & error) {
                 slot.prompt_clear();
-                send_error(task, std::string("Cannot load the saved chat: ") + error.what(), ERROR_TYPE_SERVER);
+                send_error(task, std::string("Cannot load the state of the chat: ") + error.what(), ERROR_TYPE_SERVER);
                 return false;
             }
         }
@@ -5339,27 +5339,15 @@ private:
         }
 
         const int64_t t_start = ggml_time_us();
-        try {
-            // the copy makes room for what it maps (llama_seq_cp); without that memory the disk cache is looked up
-            best->copy_prompt_to(slot);
-            slot.prompt.tokens.keep_first(n_mem_best);
-            if (spec) {
-                std::vector<uint8_t> spec_state;
-                common_speculative_get_state(spec.get(), best->id, spec_state);
-                if (!spec_state.empty()) {
-                    common_speculative_set_state(spec.get(), slot.id, spec_state);
-                }
+        // the copy makes room for what it maps (llama_seq_cp)
+        best->copy_prompt_to(slot);
+        slot.prompt.tokens.keep_first(n_mem_best);
+        if (spec) {
+            std::vector<uint8_t> spec_state;
+            common_speculative_get_state(spec.get(), best->id, spec_state);
+            if (!spec_state.empty()) {
+                common_speculative_set_state(spec.get(), slot.id, spec_state);
             }
-            // now: the prompt restores a checkpoint into the copy before its first batch
-            llama_memory_flush(ctx_tgt);
-            if (ctx_dft) {
-                llama_memory_flush(ctx_dft);
-            }
-        } catch (const std::exception & error) {
-            SLT_WRN(slot, "cannot copy the state of slot %d: %s\n", best->id, error.what());
-            slot.prompt_clear();
-            n_live = 0;
-            return;
         }
         n_live = n_best;
         SLT_INF(slot, "copied the state of slot %d (%zu tokens, %s) to reuse %zu tokens, in %.1f ms\n", best->id, n_mem_best,
@@ -7219,7 +7207,15 @@ private:
                 for (int32_t fol_i : step.slot_idxs) {
                     server_slot & dst = *active[fol_i];
                     const int32_t prev_cached = dst.prompt.n_tokens();
-                    src.copy_prompt_to(dst);
+                    try {
+                        src.copy_prompt_to(dst);
+                    } catch (const std::exception & error) {
+                        SLT_ERR(dst, "cannot copy the state of slot %d: %s\n", src.id, error.what());
+                        send_error(dst, std::string("Cannot copy the start of the prompt: ") + error.what(), ERROR_TYPE_SERVER);
+                        dst.prompt_clear();
+                        dst.release();
+                        continue;
+                    }
                     if (dst.task && dst.task->tokens.has_mtmd && !dst.media_embds.empty()) {
                         const auto & dt = dst.task->tokens;
                         const size_t covered_end = (size_t) dst.prompt.n_tokens();
@@ -7248,11 +7244,6 @@ private:
                     }
                     SLT_INF(dst, "deduplicated prefix (%d tokens, prev %d) from slot %d via seq_cp\n",
                             step.copy_tokens, prev_cached, src.id);
-                }
-                // flush pending cross-stream copies before the next step's compact_streams swaps streams
-                llama_memory_flush(ctx_tgt);
-                if (ctx_dft) {
-                    llama_memory_flush(ctx_dft);
                 }
                 prefill_left_step_done();
                 continue;
@@ -8658,13 +8649,6 @@ private:
 
                     slot.copy_state_to(*child);
                     child->state = SLOT_STATE_DONE_PROMPT;
-                }
-
-                // now: a copy to another stream is queued by stream, and the next step reads (the checkpoint of a
-                // child) and swaps (compact_streams) the streams before a decode would run it
-                llama_memory_flush(ctx_tgt);
-                if (ctx_dft) {
-                    llama_memory_flush(ctx_dft);
                 }
             }
         }

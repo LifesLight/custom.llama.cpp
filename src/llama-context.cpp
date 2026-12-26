@@ -8357,13 +8357,6 @@ bool llama_kv_grow_due(const struct llama_context * ctx, llama_seq_id seq_id) {
     return ctx->kv_grow_due(seq_id);
 }
 
-void llama_memory_flush(struct llama_context * ctx) {
-    if (ctx) {
-        ctx->memory_update(false);
-        ctx->synchronize();
-    }
-}
-
 bool llama_kv_can_grow(const struct llama_context * ctx) {
     const llama_memory_t mem = ctx->get_memory();
     return mem && mem->get_can_cap();

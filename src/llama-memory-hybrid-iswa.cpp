@@ -157,8 +157,9 @@ bool llama_memory_hybrid_iswa::seq_rm(llama_seq_id seq_id, llama_pos p0, llama_p
 }
 
 void llama_memory_hybrid_iswa::seq_cp(llama_seq_id seq_id_src, llama_seq_id seq_id_dst, llama_pos p0, llama_pos p1) {
-    mem_attn->seq_cp(seq_id_src, seq_id_dst, p0, p1);
+    // the recurrent cell first, as in llama_memory_hybrid
     mem_recr->seq_cp(seq_id_src, seq_id_dst, p0, p1);
+    mem_attn->seq_cp(seq_id_src, seq_id_dst, p0, p1);
 }
 
 void llama_memory_hybrid_iswa::seq_keep(llama_seq_id seq_id) {

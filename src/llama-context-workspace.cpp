@@ -886,23 +886,14 @@ void llama_context::seq_cp(llama_seq_id seq_id_src, llama_seq_id seq_id_dst, lla
     if (!memory) {
         return;
     }
-    // (what is copied later is mapped with the cells of the next batch)
-    kv_op(" for a copy", [&]() { memory->seq_cp(seq_id_src, seq_id_dst, p0, p1); });
-}
-
-void llama_context::release_workspace_for_kv() {
+    // the last decode must be done with the cells
     synchronize();
-    gf_res_prev_active = nullptr;
-    for (auto & res : gf_res_prev) {
-        res->reset();
-    }
-    copy_experts.reset();
-    sched.reset();
-    moe_hot_free("the KV cells");
-    moe_hot_drop = false;
-    sched_workspace_recreate = false;
-    sched_need_reserve = true;
-    ws_cur = {};
+    // the cells of another stream are queued by the numbers of the streams: copied now, before anything can swap, remove or
+    // read these streams
+    kv_op(" for a copy", [&]() {
+        memory->seq_cp(seq_id_src, seq_id_dst, p0, p1);
+        memory_update(false);
+    });
 }
 
 //

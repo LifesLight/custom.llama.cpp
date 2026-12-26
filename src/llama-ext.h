@@ -145,9 +145,6 @@ LLAMA_API bool llama_kv_can_grow(const struct llama_context * ctx);
 // LLAMA_KV_GROW: whether the next decode step of seq_id (up to the tokens of the decode workspace) maps more cells
 LLAMA_API bool llama_kv_grow_due(const struct llama_context * ctx, llama_seq_id seq_id);
 
-// flush pending memory cache updates (such as cross-stream sequence copies) and synchronize
-LLAMA_API void llama_memory_flush(struct llama_context * ctx);
-
 // the states with LLAMA_STATE_SEQ_FLAGS_PARTIAL_ONLY are written as they were before position p1 of seq_id, from cells of the
 // window that are still there, until this is called with p1 = -1. false: the cells are gone, or the memory cannot do it
 LLAMA_API bool llama_memory_seq_state_end(llama_memory_t mem, llama_seq_id seq_id, llama_pos p1);

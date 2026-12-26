@@ -555,12 +555,12 @@ std::vector<uint32_t> llama_kv_cache::get_stream_caps() const {
 }
 
 void llama_kv_cache::add_stream_bytes(const std::vector<uint32_t> & caps, llama_memory_bytes & out) const {
-    const auto cells = stream_cells(caps);
+    // (these cells only: a stream can have cells in use that are about to be copied, and no memory yet)
     for (const auto & buf : sparse_bufs) {
         size_t sum = 0;
         for (const auto & [row, n] : buf.n_tensors) {
-            for (const uint32_t c : cells) {
-                sum += n*GGML_PAD(c*row, buf.chunk); // (each range of stream_ranges() starts a chunk)
+            for (const uint32_t c : caps) {
+                sum += n*GGML_PAD(std::min(get_size(), GGML_PAD(c, 256u))*row, buf.chunk); // (each range of stream_ranges() starts a chunk)
             }
         }
         out[buf.buft] += sum;
@@ -610,7 +610,8 @@ void llama_kv_cache::split_caps(const std::vector<uint32_t> & seq_caps, llama_me
             caps[strm] = std::max(caps[strm], seq_caps[s]);
         }
     }
-    out.emplace_back(const_cast<llama_kv_cache *>(this), std::move(caps));
+    // the cells in use keep their memory (set_stream_caps)
+    out.emplace_back(const_cast<llama_kv_cache *>(this), stream_cells(caps));
 }
 
 void llama_kv_cache::read_cells(const slot_info & sinfo, uint32_t n_cells) {
@@ -1168,8 +1169,6 @@ bool llama_kv_cache::update(llama_context * lctx, bool do_shift, const stream_co
 
     bool updated = false;
 
-    auto * sched = lctx->get_sched();
-
     if (!sc_info.empty()) {
         assert(n_stream > 1 && "stream copy should never happen with a single stream");
 
@@ -1193,17 +1192,11 @@ bool llama_kv_cache::update(llama_context * lctx, bool do_shift, const stream_co
                 const uint32_t used_src = hint == UINT32_MAX
                     ? std::min(v_cap[ssrc], v_cells[ssrc].used_max_p1())
                     : std::min(v_cap[ssrc], hint);
-                // (usually mapped with the cells of the batch that follows)
                 if (used_src > v_cap[sdst]) {
                     auto caps = v_cap;
                     caps[sdst] = used_src;
-                    if (!set_stream_caps(caps)) {
-                        if (lctx) {
-                            lctx->release_workspace_for_kv();
-                        }
-                        if (!set_stream_caps(caps)) {
-                            throw std::runtime_error("failed to map sparse KV cache for stream copy");
-                        }
+                    if (!llama_memory_map(*this, caps)) {
+                        throw std::runtime_error("failed to map the cells of a sequence copy");
                     }
                 }
                 const uint32_t n_rows = used_src;
@@ -1249,6 +1242,8 @@ bool llama_kv_cache::update(llama_context * lctx, bool do_shift, const stream_co
                 std::any_of(layers.begin(), layers.end(), [&](const auto & layer) {
                     return hparams.has_rope(layer.il);
                 })) {
+            auto * sched = lctx->get_sched();
+
             ggml_backend_sched_reset(sched);
 
             auto * res = lctx->get_gf_res_reserve();

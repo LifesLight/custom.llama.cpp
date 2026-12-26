@@ -653,6 +653,31 @@ static void run_suite(ggml_backend_dev_t dev, const char * dev_name, bool is_gpu
             r.pos[1] = 70;
         }
         r.run({ 0, 1, 2 }, { 1, 2, 1 }, "4 reused");
+
+        // a copy to another stream is complete when llama_seq_cp returns: what happens to the streams before the next decode does not
+        // matter (it was queued by the numbers of the streams once, and overwrote what was in them by then)
+        mem = llama_get_memory(ctx_np2.get());
+        const auto fresh = [&](llama_seq_id s, uint32_t seed) {
+            one.push_back(make_ctx(model.get(), 1, 4));
+            r.ctx_one[s] = one.back().get();
+            const auto p = make_tokens(70, n_vocab, seed);
+            feed(r.ctx_one[s], p, 0, 0, { 70 }, n_vocab);
+            std::vector<uint8_t> state(llama_state_seq_get_size(r.ctx_one[s], 0));
+            GGML_ASSERT(llama_state_seq_get_data(r.ctx_one[s], state.data(), state.size(), 0) == state.size());
+            GGML_ASSERT(llama_state_seq_set_data(ctx_np2.get(), state.data(), state.size(), s) == state.size());
+            r.pos[s] = 70;
+        };
+        GGML_ASSERT(llama_memory_seq_rm(mem, 1, -1, -1));
+        llama_seq_cp(ctx_np2.get(), 0, 1, -1, -1);
+        GGML_ASSERT(llama_memory_seq_rm(mem, 1, -1, -1));
+        fresh(1, 460); // loaded, not decoded
+        r.run({ 0, 1, 2 }, { 1, 2, 1 }, "4 a copy that was dropped");
+        GGML_ASSERT(llama_memory_seq_rm(mem, 1, -1, -1));
+        llama_seq_cp(ctx_np2.get(), 0, 1, -1, -1);
+        llama_seq_stream_swap(ctx_np2.get(), 1, 2);
+        GGML_ASSERT(llama_memory_seq_rm(mem, 1, -1, -1));
+        fresh(1, 470);
+        r.run({ 0, 1, 2 }, { 2, 1, 1 }, "4 a copy that was swapped");
         printf("[PASS] 4: state restore into another stream, checkpoint, seq_cp, full state after a swap, reuse\n");
     }
 

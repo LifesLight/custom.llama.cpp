@@ -773,7 +773,6 @@ public:
     uint32_t ubatch_prepare(const llama_prompt_pass & pass, uint32_t n_rows, uint32_t n_rows_ws);
     uint32_t ubatch_reserved(uint32_t * n_seqs) const;
     int32_t  ubatch_measure(uint32_t n_cells, uint32_t n_ubatch, ggml_backend_dev_t * devs, size_t * sizes, int32_t n_max);
-    void     release_workspace_for_kv();
 
 private:
 
