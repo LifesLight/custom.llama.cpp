@@ -45,11 +45,9 @@ constexpr size_t THP_SIZE = 2ull*1024*1024;
 #define MADV_COLLAPSE 25
 #endif
 
-// size of one read request into a staging buffer, large enough to be efficient, small enough to be spread over the IO threads
-constexpr size_t STREAM_CHUNK = 4ull*1024*1024;
-
-// size of one read request into the cache: an expert is split into several, so that its reads run in parallel
-constexpr size_t BOUNCE_CHUNK = 1ull*1024*1024;
+// the reads in flight at once, split over the IO threads: an expert is read in several parts. an NVMe drive (Samsung 990 PRO) gives
+// 28 % less when 6 MiB or more are requested at the same time (8 threads x 1 MiB 5.7 GB/s, x 512 KiB 7.3 GB/s, 12 x 512 KiB 6.1 GB/s)
+constexpr size_t READ_INFLIGHT = 4ull*1024*1024;
 
 constexpr double GiB = 1024.0*1024.0*1024.0;
 
@@ -466,6 +464,7 @@ struct llama_moe_stream::impl {
     bool fc_on           = false;
     int  pf_max_inflight = 1; // prefetch reads in progress at most (LLAMA_MOE_STREAM_PREFETCH_INFLIGHT)
     int  pf_inflight_env = 1;
+    size_t read_chunk = 0; // the size of one read request
     int  n_slots_env     = 3; // staging buffers (LLAMA_MOE_STREAM_SLOTS)
     bool pin_env         = false; // LLAMA_MOE_STREAM_PIN
     bool pf_norm         = true;
@@ -680,6 +679,7 @@ struct llama_moe_stream::impl {
         being_read.assign(max_n_expert, 0);
 
         const int n_threads = std::max(1, params.n_threads);
+        read_chunk = std::clamp(align_down(READ_INFLIGHT/n_threads, (size_t) 64*1024), (size_t) 64*1024, (size_t) 1024*1024);
 
         plan(params.resident, params.reserve, n_threads);
         ram_reserve = params.reserve;
@@ -1201,7 +1201,7 @@ struct llama_moe_stream::impl {
             size_t arc = 0;
             const size_t avail  = ram_available(&arc);
             const size_t cg     = cgroup_available();
-            const size_t bounce = n_threads*(BOUNCE_CHUNK + 2*STREAM_ALIGN);
+            const size_t bounce = n_threads*(read_chunk + 2*STREAM_ALIGN);
             frac = 0.0;
             for (int i = 0; i < 8; ++i) {
                 const double budget = (double) avail - (double) reserve - (double) staging_size(frac) - (double) bounce;
@@ -3482,7 +3482,7 @@ struct llama_moe_stream::impl {
             const size_t end = beg + ti.expert_size;
             uint8_t *    dst = ti.bank_data + s*ti.expert_size;
             for (size_t o = beg; o < end; ) {
-                size_t e_end = std::min(end, o + BOUNCE_CHUNK);
+                size_t e_end = std::min(end, o + read_chunk);
                 if (e_end < end && align_down(e_end, a) > o) {
                     e_end = align_down(e_end, a);
                 }
@@ -4236,7 +4236,7 @@ struct llama_moe_stream::impl {
         const size_t end = offs + len;
         std::lock_guard<std::mutex> lk(mtx);
         for (size_t o = offs; o < end; ) {
-            size_t e = std::min(end, o + BOUNCE_CHUNK);
+            size_t e = std::min(end, o + read_chunk);
             if (e < end && align_down(e, a) > o) {
                 e = align_down(e, a);
             }
@@ -4361,7 +4361,7 @@ struct llama_moe_stream::impl {
 
     void worker() {
         void * bounce = nullptr;
-        if (posix_memalign(&bounce, STREAM_ALIGN, BOUNCE_CHUNK + 2*STREAM_ALIGN) != 0) {
+        if (posix_memalign(&bounce, STREAM_ALIGN, read_chunk + 2*STREAM_ALIGN) != 0) {
             bounce = nullptr;
         }
 
@@ -4522,11 +4522,11 @@ struct llama_moe_stream::impl {
         }
         sl.state[e] = EXP_PLACED;
 
-        for (size_t o = beg; o < end; o += STREAM_CHUNK) {
+        for (size_t o = beg; o < end; o += read_chunk) {
             job j;
             j.file    = ti.file;
             j.offs    = o;
-            j.len     = std::min(STREAM_CHUNK, end - o);
+            j.len     = std::min(read_chunk, end - o);
             j.dst     = dst + (o - beg);
             j.wg      = &sl.wg[e];
             j.aligned = true;
@@ -5807,7 +5807,7 @@ bool llama_moe_stream::read_expert(int il, int expert, std::vector<uint8_t> & bu
             const size_t beg = t.file_offs + expert*t.expert_size;
             const size_t end = beg + t.expert_size;
             for (size_t o = beg; o < end; ) {
-                size_t e = std::min(end, o + BOUNCE_CHUNK);
+                size_t e = std::min(end, o + m.read_chunk);
                 if (e < end && align_down(e, a) > o) {
                     e = align_down(e, a);
                 }
