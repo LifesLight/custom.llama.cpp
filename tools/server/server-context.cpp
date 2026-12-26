@@ -4532,26 +4532,29 @@ private:
         }
     }
 
-    // restores a context checkpoint of the slot, from RAM or from its file on the disk cache
-    bool ckpt_restore(server_slot & slot, const common_prompt_checkpoint & ckpt) {
-        common_prompt_checkpoint tmp;
-        const common_prompt_checkpoint * cur = &ckpt;
-        if (ckpt.data_tgt.empty()) {
-            std::ifstream ifs(ckpt.file, std::ios::binary | std::ios::ate);
-            const size_t n_avail = ifs ? (size_t) ifs.tellg() : 0;
-            size_t n_read = 0;
-            if (ckpt.file.empty() || !ifs || !ifs.seekg(0) || !ckpt_read_file(ifs, tmp, n_avail, n_read) ||
-                    tmp.n_tokens != ckpt.n_tokens || tmp.pos_max != ckpt.pos_max || tmp.data_tgt.empty()) {
-                SLT_WRN(slot, "cannot read the context checkpoint '%s'\n", ckpt.file.c_str());
-                return false;
-            }
-            cur = &tmp;
+    // a context checkpoint with its data, in tmp if that is on the disk. nullptr if it is not there any more: the disk cache
+    // drops its oldest entries
+    const common_prompt_checkpoint * ckpt_read(const server_slot & slot, const common_prompt_checkpoint & ckpt, common_prompt_checkpoint & tmp) {
+        if (!ckpt.data_tgt.empty()) {
+            return &ckpt;
         }
-        if (!cur->load_tgt(ctx_tgt, slot.id, LLAMA_STATE_SEQ_FLAGS_PARTIAL_ONLY) ||
-            !cur->load_dft(ctx_dft, slot.id, LLAMA_STATE_SEQ_FLAGS_PARTIAL_ONLY)) {
+        std::ifstream ifs(ckpt.file, std::ios::binary | std::ios::ate);
+        const size_t n_avail = ifs ? (size_t) ifs.tellg() : 0;
+        size_t n_read = 0;
+        if (ckpt.file.empty() || !ifs || !ifs.seekg(0) || !ckpt_read_file(ifs, tmp, n_avail, n_read) ||
+                tmp.n_tokens != ckpt.n_tokens || tmp.pos_max != ckpt.pos_max || tmp.data_tgt.empty()) {
+            SLT_WRN(slot, "cannot read the context checkpoint '%s'\n", ckpt.file.c_str());
+            return nullptr;
+        }
+        return &tmp;
+    }
+
+    bool ckpt_load(server_slot & slot, const common_prompt_checkpoint & ckpt) {
+        if (!ckpt.load_tgt(ctx_tgt, slot.id, LLAMA_STATE_SEQ_FLAGS_PARTIAL_ONLY) ||
+            !ckpt.load_dft(ctx_dft, slot.id, LLAMA_STATE_SEQ_FLAGS_PARTIAL_ONLY)) {
             return false;
         }
-        common_speculative_set_state(spec.get(), slot.id, cur->data_spec);
+        common_speculative_set_state(spec.get(), slot.id, ckpt.data_spec);
         return true;
     }
 
@@ -6776,12 +6779,17 @@ private:
                 if (reuse.ckpt) {
                     const auto & cur = *reuse.ckpt;
                     const int64_t t_rest_us = llama_monitor_now_us();
-                    if (!ckpt_restore(slot, cur)) {
-                        if (cur.id_task != -1 && !cur.data_tgt.empty()) {
-                            GGML_ABORT("failed to restore context checkpoint\n");
-                        }
-                        SLT_WRN(slot, "%s", "failed to load context checkpoint restored from a slot file or the disk cache\n");
+                    common_prompt_checkpoint tmp;
+                    const auto * data = ckpt_read(slot, cur, tmp);
+                    if (data == nullptr) {
                         reuse = {};
+                    } else if (!ckpt_load(slot, *data)) {
+                        // as a saved chat that does not load: processing the prompt again would hide the bug
+                        SLT_ERR(slot, "failed to restore the context checkpoint at %" PRId64 " tokens\n", cur.n_tokens);
+                        send_error(slot, "Cannot restore a context checkpoint of the chat", ERROR_TYPE_SERVER);
+                        slot.prompt_clear();
+                        slot.release();
+                        return false;
                     } else {
                         monitor_state(slot.id, 1, t_rest_us, (int32_t) cur.n_tokens, cur.size());
                         SLT_TRC(slot, "restored context checkpoint (pos_min = %d, pos_max = %d, n_tokens = %" PRId64 ", n_past = %d, size = %.3f MiB)\n",
@@ -6881,14 +6889,10 @@ private:
                             req.n_target, req.target_pos);
                 }
             } else {
-                SLT_WRN(slot, "SWA rollback prepare failed (rc = %d), falling back to full prefill\n", rc);
-                if (ctx_dft) {
-                    llama_memory_seq_rm(llama_get_memory(ctx_dft), slot.id, -1, -1);
-                }
+                SLT_ERR(slot, "SWA rollback prepare failed (rc = %d)\n", rc);
+                send_error(slot, "Cannot roll the state of the chat back", ERROR_TYPE_SERVER);
                 slot.prompt_clear();
-                slot.stats.n_prompt_cached = 0;
-                slot.media_pre_encoded = false;
-                slot.media_embds.clear();
+                slot.release();
             }
         }
         reqs.clear();
@@ -8539,8 +8543,9 @@ private:
                         if (cur.pos_max >= pos_abort || cur.n_tokens > (int64_t) slot.prompt.tokens.size()) {
                             continue;
                         }
-                        const bool ok_rest = ckpt_restore(slot, cur);
-                        if (ok_rest &&
+                        common_prompt_checkpoint tmp;
+                        const auto * data = ckpt_read(slot, cur, tmp);
+                        if (data != nullptr && ckpt_load(slot, *data) &&
                                 llama_memory_seq_rm(llama_get_memory(ctx_tgt), slot.id, cur.pos_max + 1, -1) &&
                                 (ctx_dft == nullptr || llama_memory_seq_rm(llama_get_memory(ctx_dft), slot.id, cur.pos_max + 1, -1))) {
                             slot.prompt.tokens.keep_first(cur.n_tokens);
