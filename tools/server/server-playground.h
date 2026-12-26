@@ -32,6 +32,9 @@ struct server_playground {
     bool start(const common_params & params);
     void stop();
 
+    // a request that arrives while the model is loaded, in its HTTP thread: the first prompt waits until ready, true if it is
+    bool hold(const std::string & path, const std::atomic<bool> & ready);
+
     //
     // for the server context, in its main thread
     //

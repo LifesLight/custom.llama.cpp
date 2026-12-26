@@ -13,6 +13,7 @@
 #include <cinttypes>
 #include <cmath>
 #include <condition_variable>
+#include <set>
 #include <csignal>
 #include <cstdlib>
 #include <cstring>
@@ -211,6 +212,7 @@ struct server_playground::impl {
     const llama_vocab *      vocab = nullptr;
     llama_pg_model           model;
     std::atomic<mode_t>      mode { LOADING };
+    std::atomic<bool>        held { false }; // a prompt waits for the model
     int                      id_task = -1;
     llama_token              last_token = LLAMA_TOKEN_NULL; // of the prompt, it is not in the KV
     llama_tokens             prompt;    // without it, text only
@@ -997,6 +999,25 @@ void server_playground::stop() {
     if (p.t_listen.joinable()) {
         p.t_listen.join();
     }
+}
+
+bool server_playground::hold(const std::string & path, const std::atomic<bool> & ready) {
+    static const std::set<std::string> prompts = {
+        "/completion", "/completions", "/v1/completions", "/chat/completions", "/v1/chat/completions", "/responses", "/v1/responses", "/v1/messages",
+    };
+    auto & p = *pimpl;
+    if (prompts.count(path) == 0 || p.held.exchange(true)) {
+        return false;
+    }
+    LOG_INF("playground: got the prompt, it waits for the model\n");
+    if (p.mode == impl::LOADING) {
+        p.emit(json {{"e", "mode"}, {"mode", "loading"}, {"error", ""}, {"held", true}});
+    }
+    std::unique_lock<std::mutex> lk(p.mtx);
+    while (!ready && !p.stopping) {
+        p.cv.wait_for(lk, std::chrono::milliseconds(50));
+    }
+    return ready;
 }
 
 void server_playground::attach(host h) {

@@ -911,6 +911,9 @@ static int server_run_instance(common_params & params, server_role & role, commo
 
     if (!ctx_server.load_model(params)) {
         notify_status(SERVER_MODEL_STATUS_UNLOADED, {{"exit_code", 1}});
+#ifdef LLAMA_PLAYGROUND
+        server_playground::get().stop();
+#endif
         clean_up();
         ctx_http.join();
         SRV_ERR("%s", "exiting due to model loading error\n");

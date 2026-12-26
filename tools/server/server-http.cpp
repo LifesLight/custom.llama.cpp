@@ -1,6 +1,9 @@
 #include "common.h"
 #include "http.h"
 #include "server-http.h"
+#ifdef LLAMA_PLAYGROUND
+#include "server-playground.h"
+#endif
 #include "server-common.h"
 #include "ui.h"
 
@@ -399,6 +402,11 @@ bool server_http_context::init_listener(const common_params & params) {
             if (req.path == "/models/sse") {
                 return true; // reports the download and loading progress
             }
+#ifdef LLAMA_PLAYGROUND
+            if (req.method == "POST" && server_playground::get().hold(req.path, is_ready)) {
+                return true;
+            }
+#endif
             // no endpoints are allowed to be accessed when the server is not ready
             // this is to prevent any data races or inconsistent states
             res.status = 503;

@@ -253,7 +253,7 @@ async function poll() {
     } else if (asked) {
       screen(`<span>${asked === 1 ? "An answer is" : asked + " answers are"} still being generated</span>`, [["End it and record", () => record(true)], ["Back", () => { asked = 0; poll(); }]]);
     } else {
-      screen(errLine(st.error) + `<span class="dim">Everyone else gets an error until you stop the playground</span>`, [["Record next prompt", () => record(false), "main"]]);
+      screen(errLine(st.error) + `<span class="dim">The model is loaded again first. Everyone gets an error until you stop the playground</span>`, [["Record next prompt", () => record(false), "main"]]);
     }
   }
   clearTimeout(poll.timer);
@@ -263,7 +263,7 @@ async function record(force) {
   const r = await post("record" + (force ? "?force=1" : ""));
   if (!r) return;
   asked = r.running || 0;
-  if (!asked) waiting = "Starting the playground";
+  if (!asked) waiting = "Starting the playground, do not send the prompt yet";
   poll();
 }
 async function stop() {
@@ -333,7 +333,8 @@ function setMode(e) {
   if (e.error && performance.now() - tHello > 1500 && before === "measuring") toast(e.error);
   const busy = mode === "running" || mode === "measuring";
   runButton();
-  if (mode === "loading") screen(`<span>Loading the model</span>`);
+  if (mode === "loading") screen(e.held ? `<span>Got the prompt, the model is still loading</span>` :
+    `<span>Waiting for the next prompt</span><span class="dim">The model is still loading, the prompt can already be sent</span>`, [["Stop playground", stop]]);
   if (mode === "armed")   screen(errLine(e.error) + `<span>Waiting for the next prompt</span>`, [["Stop playground", stop]]);
   if (mode === "prefill") progress = null;
   if (mode === "ready") {
