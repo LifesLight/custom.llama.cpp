@@ -243,6 +243,7 @@ struct server_playground::impl {
     int                      epoch = 0;
     std::optional<request>   next;
     bool                     record = false;
+    std::atomic<bool>        drop { false };
     std::vector<bool>        named;     // the ids whose text the page has
 
     void emit(const std::string & text, int run = -1) {
@@ -766,7 +767,8 @@ struct server_playground::impl {
             std::lock_guard<std::mutex> lk(mtx);
             rec = std::exchange(record, false);
         }
-        if (rec) {
+        if (drop.exchange(false) || rec) {
+            fresh = false;
             if (run) {
                 end_run("cancel");
             }
@@ -859,7 +861,7 @@ struct server_playground::impl {
             out = ": ping\n\n";
             return true;
         }
-        if (stopping) {
+        if (stopping && ep == epoch && n >= events.size()) {
             return false;
         }
         if (ep != epoch) {
@@ -899,6 +901,13 @@ struct server_playground::impl {
 
     void routes() {
         svr.new_task_queue = [] { return new httplib::ThreadPool(8); };
+        svr.set_pre_routing_handler([](const httplib::Request & req, httplib::Response & res) {
+            if (req.method == "GET" || req.has_header("X-Playground")) { // see server-playground-switch.cpp
+                return httplib::Server::HandlerResponse::Unhandled;
+            }
+            res.status = 403;
+            return httplib::Server::HandlerResponse::Handled;
+        });
         svr.Get("/", [](const httplib::Request &, httplib::Response & res) {
             res.set_content((const char *) playground_page, sizeof(playground_page), "text/html; charset=utf-8");
         });
@@ -928,6 +937,8 @@ struct server_playground::impl {
                     cancel = true;
                 }
                 h.wake();
+            } else if (mode == PREFILL) {
+                drop = true;
             }
             res.set_content("{}", "application/json");
         });
@@ -990,6 +1001,10 @@ bool server_playground::start(const common_params & params) {
 
 void server_playground::stop() {
     auto & p = *pimpl;
+    if (!p.stopping) {
+        LOG_INF("playground: ended by a signal\n");
+        p.emit(json {{"e", "ended"}});
+    }
     {
         std::lock_guard<std::mutex> lk(p.mtx);
         p.stopping = true;
@@ -1059,6 +1074,7 @@ const char * server_playground::take(server_task & task) {
     p.id_task = task.id;
     const auto & s = task.params.sampling;
     p.emit(json {{"e", "sampling"}, {"temp", s.temp}, {"top_p", s.top_p}, {"min_p", s.min_p}, {"top_k", s.top_k}});
+    p.drop = false;
     p.set_mode(impl::PREFILL);
     return nullptr;
 }
@@ -1097,8 +1113,12 @@ void server_playground::lock(const server_tokens & tokens) {
 void server_playground::failed(int id_task, const std::string & error) {
     auto & p = *pimpl;
     if (p.mode == impl::PREFILL && id_task == p.id_task && !p.fresh) {
-        p.set_mode(impl::ARMED, error);
+        p.set_mode(impl::ARMED, p.drop.exchange(false) ? "" : error);
     }
+}
+
+bool server_playground::dropped() {
+    return pimpl->mode == impl::PREFILL && pimpl->drop;
 }
 
 bool server_playground::locked() const {

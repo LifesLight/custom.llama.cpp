@@ -71,6 +71,14 @@ server_playground_switch::~server_playground_switch() {
 bool server_playground_switch::start() {
     auto & p = *pimpl;
     p.svr.new_task_queue = [] { return new httplib::ThreadPool(2); };
+    // only the page can press the button: another website in the same browser cannot send this header
+    p.svr.set_pre_routing_handler([](const httplib::Request & req, httplib::Response & res) {
+        if (req.method == "GET" || req.has_header("X-Playground")) {
+            return httplib::Server::HandlerResponse::Unhandled;
+        }
+        res.status = 403;
+        return httplib::Server::HandlerResponse::Handled;
+    });
     p.svr.Get("/", [](const httplib::Request &, httplib::Response & res) {
         res.set_content((const char *) playground_page, sizeof(playground_page), "text/html; charset=utf-8");
     });

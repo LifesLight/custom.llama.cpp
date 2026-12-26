@@ -974,10 +974,10 @@ static int server_run_instance(common_params & params, server_role & role, commo
             server_task task(SERVER_TASK_TYPE_METRICS);
             task.id = rd.get_new_id();
             rd.post_task(std::move(task), true);
-            const int64_t t_end = ggml_time_ms() + 2000;
+            const int64_t t_end = ggml_time_ms() + 3000;
             const auto res = rd.next([&]() { return ggml_time_ms() > t_end; });
             const auto * m = dynamic_cast<const server_task_result_metrics *>(res.get());
-            return m ? m->n_processing_slots : 0;
+            return m ? m->n_processing_slots : 1; // no answer: it computes a long batch
         }, [&ctx_server]() {
             ctx_server.terminate();
         });

@@ -10,7 +10,7 @@ struct common_params;
 // when it stops. everything else of the playground is only in llama-server-playground
 class server_playground_switch {
 public:
-    // n_running: the answers in progress, stop: ends the server as a signal does
+    // n_running: the answers in progress (1 if that is not clear), stop: ends the server as a signal does
     server_playground_switch(const common_params & params, std::function<int()> n_running, std::function<void()> stop);
     ~server_playground_switch();
 

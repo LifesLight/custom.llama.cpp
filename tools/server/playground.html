@@ -203,12 +203,13 @@ const asc   = (set) => [...set].sort((a, b) => a - b);
 //
 
 let mode = "", prompt = null, progress = null, monitorPort = 0; // of the playground, see server-playground.cpp
-let waiting = ""; // what a server that does not answer is doing
+let waiting = ""; // what the server that is started is doing
+let note = "";    // why the last playground ended
 let tHello = 0;
 
 async function post(path, data) {
   try {
-    const r = await fetch("api/" + path, { method: "POST", body: JSON.stringify(data || {}) });
+    const r = await fetch("api/" + path, { method: "POST", headers: { "X-Playground": "1" }, body: JSON.stringify(data || {}) });
     const j = await r.json().catch(() => ({}));
     if (!r.ok) throw new Error(j.error || "The server answered with an error (" + r.status + ")");
     return j;
@@ -239,47 +240,50 @@ function screen(html, buttons = []) {
 const errLine = (e) => e ? `<span class="err">${esc(e)}</span>` : "";
 
 // llama-server (records nothing yet), the playground, or a restart from one to the other
-let asked = 0; // answers that would end
+let asked = 0;                       // answers that would end
+let want = "", gone = false, t0 = 0; // the server that is started ("on": the playground, "off": llama-server), the old one has ended, since when
+function start(mode, text) {
+  want = mode; waiting = text; gone = false; t0 = Date.now(); note = "";
+}
+const since = () => Math.round((Date.now() - t0) / 1000) + " s";
 async function poll() {
+  clearTimeout(poll.timer);
   let st = null;
-  try { st = await (await fetch("api/state", { cache: "no-store" })).json(); } catch (e) { /* it is starting */ }
-  if (st && st.mode === "on") return connect();
+  try { st = await (await fetch("api/state", { cache: "no-store" })).json(); } catch (e) { gone = true; }
+  if (st && want && st.mode !== want && !gone) st = null; // still the old one
+  if (st && st.mode === "on") { want = ""; return connect(); }
   if (!st) {
-    screen(`<span>${waiting || "The server does not answer, trying again"}</span>`);
-  } else if (!waiting || st.error) {
-    waiting = "";
+    screen(want ? `<span>${waiting}</span><span class="dim">${since()}</span>` : `<span>${note || "The server does not answer, trying again"}</span>`);
+  } else {
+    want = "";
     if (!st.ready) {
       screen(`<span>llama-server-playground is missing next to llama-server</span><span class="dim">Build the target llama-server-playground too</span>`);
     } else if (asked) {
       screen(`<span>${asked === 1 ? "An answer is" : asked + " answers are"} still being generated</span>`, [["End it and record", () => record(true)], ["Back", () => { asked = 0; poll(); }]]);
     } else {
-      screen(errLine(st.error) + `<span class="dim">The model is loaded again first. Everyone gets an error until you stop the playground</span>`, [["Record next prompt", () => record(false), "main"]]);
+      screen(errLine(st.error || note) + `<span class="dim">The model is loaded again first. Everyone gets an error until you stop the playground</span>`, [["Record next prompt", () => record(false), "main"]]);
     }
   }
-  clearTimeout(poll.timer);
   poll.timer = setTimeout(poll, st ? 2000 : 600);
 }
 async function record(force) {
+  clearTimeout(poll.timer);
+  screen(`<span>One moment</span>`);
   const r = await post("record" + (force ? "?force=1" : ""));
-  if (!r) return;
-  asked = r.running || 0;
-  if (!asked) waiting = "Starting the playground, do not send the prompt yet";
+  asked = (r && r.running) || 0;
+  if (r && !asked) start("on", "Starting the playground, do not send the prompt yet");
   poll();
 }
 async function stop() {
   if (!await post("stop")) return;
-  waiting = "Starting the normal server again";
+  start("off", "Starting the normal server again");
   screen(`<span>${waiting}</span>`);
 }
 
 function connect() {
   const es = new EventSource("api/events");
-  es.onmessage = (m) => { waiting = ""; receive(JSON.parse(m.data)); };
-  es.onerror = () => {
-    es.close();
-    // the first request after a stop can still reach the old process
-    setTimeout(() => { if (waiting.includes("normal")) { setTimeout(() => waiting = "", 5000); } poll(); }, 500);
-  };
+  es.onmessage = (m) => receive(JSON.parse(m.data));
+  es.onerror = () => { es.close(); setTimeout(poll, 500); };
 }
 
 function receive(e) {
@@ -301,6 +305,7 @@ function receive(e) {
     case "mode":     setMode(e); break;
     case "run":
       runs.push({ id: e.id, label: e.label, edits: e.edits, prompt: e.prompt, seed: e.seed, rows: rowsOf(e.edits), toks: [], why: "" });
+      if (sessionStorage.getItem("playground-frozen") === e.id + "/" + e.seed) freeze(runs[runs.length - 1]);
       cur = runs.length - 1; tok = 0; cell = null; progress = null; gs.scrollLeft = 0;
       draw();
       break;
@@ -313,6 +318,9 @@ function receive(e) {
       const r = runs.find((r) => r.id === e.id);
       if (r) { r.why = e.why; r.error = e.error; draw(); }
     } break;
+    case "ended":
+      if (!want) note = "The playground was ended from outside, for example by llama-swap for another model";
+      break;
     case "heat":
       if (e.n !== undefined) heat = Array(e.n).fill(-1);
       else if (heat) heat[e.i] = e.v;
@@ -333,8 +341,17 @@ function setMode(e) {
   if (e.error && performance.now() - tHello > 1500 && before === "measuring") toast(e.error);
   const busy = mode === "running" || mode === "measuring";
   runButton();
-  if (mode === "loading") screen(e.held ? `<span>Got the prompt, the model is still loading</span>` :
-    `<span>Waiting for the next prompt</span><span class="dim">The model is still loading, the prompt can already be sent</span>`, [["Stop playground", stop]]);
+  clearInterval(setMode.timer);
+  if (mode === "loading") {
+    if (before !== "loading") setMode.t0 = Date.now();
+    const show = () => {
+      const s = Math.round((Date.now() - setMode.t0) / 1000);
+      screen(e.held ? `<span>Got the prompt, the model is still loading, ${s} s</span>` :
+        `<span>Waiting for the next prompt</span><span class="dim">The model is still loading, ${s} s. The prompt can already be sent</span>`, [["Stop playground", stop]]);
+    };
+    show();
+    setMode.timer = setInterval(show, 1000);
+  }
   if (mode === "armed")   screen(errLine(e.error) + `<span>Waiting for the next prompt</span>`, [["Stop playground", stop]]);
   if (mode === "prefill") progress = null;
   if (mode === "ready") {
@@ -917,7 +934,7 @@ function draw() {
     drawing = false;
     if (mode === "prefill") {
       const p = progress;
-      screen(`<span>Processing the prompt${p ? `, ${int(p.n)} of ${int(p.total)} tokens` : ""}</span><div class="bar"><i style="width:${p ? 100 * p.n / p.total : 0}%"></i></div>`, [["Stop playground", stop]]);
+      screen(`<span>Processing the prompt${p ? `, ${int(p.n)} of ${int(p.total)} tokens` : ""}</span><div class="bar"><i style="width:${p ? 100 * p.n / p.total : 0}%"></i></div>`, [["Another prompt", () => post("record")], ["Stop playground", stop]]);
     }
     if ($("p-output").classList.contains("on")) output();
   });
@@ -1229,7 +1246,11 @@ $("runs").onclick = (e) => {
 };
 $("fz").onclick = (e) => {
   const d = e.target.dataset;
-  if (d.f) freeze(+d.f ? runs[cur] : null);
+  if (d.f) {
+    const r = +d.f ? runs[cur] : null;
+    freeze(r);
+    sessionStorage.setItem("playground-frozen", r ? r.id + "/" + r.seed : ""); // for a reload
+  }
   if (d.v) { change = !!+d.v; output(); }
 };
 $("ans").onclick = (e) => {

@@ -6047,6 +6047,10 @@ private:
             }
             return;
         }
+        if (slots[0].is_processing() && server_playground::get().dropped()) {
+            send_error(slots[0], "The playground records another prompt", ERROR_TYPE_UNAVAILABLE);
+            slots[0].release();
+        }
 #endif
         suspend_gpu_if_idle();
         if (gpu_suspended) {

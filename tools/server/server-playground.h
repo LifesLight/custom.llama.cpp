@@ -52,6 +52,8 @@ struct server_playground {
     void progress(int n, int n_total);
     // a request gets an error: if it is the one to record, the next one is recorded
     void failed(int id_task, const std::string & error);
+    // the page wants another prompt than the one that is processed
+    bool dropped();
     // the prompt is in the KV of sequence 0
     void lock(const server_tokens & tokens);
     bool locked() const;
