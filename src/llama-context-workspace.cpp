@@ -865,6 +865,31 @@ uint32_t llama_context::cells_used() const {
     return (uint32_t) (has_streams() ? res : std::max<uint64_t>(res, memory->get_cells_end()));
 }
 
+void llama_context::kv_trim() {
+    if (kv_grow_step == 0 || !memory) {
+        return;
+    }
+    std::vector<uint32_t> caps = kv_caps();
+    bool idle = false;
+    for (size_t s = 0; s < caps.size(); ++s) {
+        if (caps[s] > 0 && memory->get_seq_cells_end((llama_seq_id) s) == 0) {
+            caps[s] = 0;
+            idle    = true;
+        }
+    }
+    if (!idle) {
+        return;
+    }
+    synchronize();
+    for (auto * f : kv_followers) {
+        f->synchronize();
+    }
+    kv_set_caps(caps); // (this only unmaps)
+    if (llama_context * hc = hot_ctx()) {
+        hc->sched_need_reserve = true; // the tier takes the memory with the next reservation
+    }
+}
+
 bool llama_context::kv_grow_due(llama_seq_id seq_id) const {
     if (kv_grow_step == 0 || cparams.training || !memory || seq_id < 0 || (uint32_t) seq_id >= cparams.n_seq_max) {
         return false;

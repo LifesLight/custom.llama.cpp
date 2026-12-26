@@ -714,6 +714,10 @@ static void run_suite(ggml_backend_dev_t dev, const char * dev_name, bool is_gpu
             r.run({ 2 }, { 1 }, "5 stream 0 unmapped");
         }
         GGML_ASSERT(!rs_mapped(ctx_np.get(), 0));
+        // the memory of a cleared sequence, without waiting for the next prompt
+        GGML_ASSERT(llama_memory_seq_rm(mem, 2, -1, -1) && rs_mapped(ctx_np.get(), 2) && mem->get_seq_cap(2) > 0);
+        llama_kv_trim(ctx_np.get());
+        GGML_ASSERT(!rs_mapped(ctx_np.get(), 2) && mem->get_seq_cap(2) == 0);
         printf("[PASS] 5: recurrent cells mapped and unmapped with their sequences\n");
     }
 

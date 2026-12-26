@@ -621,8 +621,9 @@ public:
     void monitor_set_topics(uint32_t topics);
     void monitor_layout(llama_monitor_layout * out) const;
     void monitor_snapshot(llama_monitor_layer * layers, uint32_t * counts, uint8_t * where);
-    // llama_kv_grow_due
+    // llama_kv_grow_due, llama_kv_trim
     bool kv_grow_due(llama_seq_id seq_id) const;
+    void kv_trim();
 private:
     // the graph kind of the next process_ubatch, for the monitor
     uint8_t monitor_ub_kind = LLAMA_MONITOR_UB_FULL;

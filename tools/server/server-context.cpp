@@ -3416,6 +3416,7 @@ private:
     // a slot whose handle cannot, stays. With a new prompt (and its slot, which stays): only the idle slots that share
     // at least --cache-disk-min-reuse tokens with it, before it looks up the disk cache, see prepare_disk_cache()
     void flush_idle_slots(const server_tokens * prompt = nullptr, int id_slot_keep = -1) {
+        bool flushed = false;
         if (slots.size() < 2 || !llama_memory_is_sparse(llama_get_memory(ctx_tgt)) ||
                 llama_memory_seq_stream(llama_get_memory(ctx_tgt), 0) < 0) {
             return;
@@ -3440,6 +3441,10 @@ private:
             SLT_INF(slot, "idle slot flushed (%zu tokens, %s) in %.1f ms\n", slot.prompt.tokens.size(),
                     saved ? "copied to RAM for the disk cache" : "not saved", (ggml_time_us() - t_start)/1000.0);
             slot.prompt_clear();
+            flushed = true;
+        }
+        if (flushed) {
+            llama_kv_trim(ctx_tgt); // (with the cells of its MTP context)
         }
     }
 
@@ -3480,6 +3485,7 @@ private:
                 prepare_disk_cache(slot, task);
             } catch (const std::exception & error) {
                 slot.prompt_clear();
+                llama_kv_trim(ctx_tgt); // what was mapped until then
                 send_error(task, std::string("Cannot load the state of the chat: ") + error.what(), ERROR_TYPE_SERVER);
                 return false;
             }
