@@ -5,6 +5,9 @@
 #include "llama-batch.h"
 #include "llama-io.h"
 #include "llama-model.h"
+#ifdef LLAMA_PLAYGROUND
+#include "llama-playground.h"
+#endif
 
 #include <algorithm>
 #include <cassert>
@@ -747,6 +750,11 @@ static llama_kv_cache_dsv4_context::comp_plan dsv4_build_comp_plan(
         const uint32_t strm = n_stream > 1 ? seq_map[seq_id] : 0;
         const uint32_t cap  = (kv && kv->is_sparse()) ? kv->get_stream_cap(strm) : kv_size;
         GGML_ASSERT(cap > 0);
+#ifdef LLAMA_PLAYGROUND
+        if (const int64_t n_rows = llama_playground::get().own_rows; n_rows > 0) {
+            return std::min<int64_t>(cap, n_rows) - 1; // the KV of a repeated layer can be shorter
+        }
+#endif
         return (int64_t) cap - 1;
     };
 
@@ -1411,6 +1419,9 @@ void llama_dsv4_comp_state::state_read(llama_io_read_i & io, llama_seq_id seq_id
 ggml_tensor * llama_dsv4_comp_state::get_kv_all(ggml_context * ctx, int32_t il) const {
     const int32_t ids = map_layer_ids.at(il);
     ggml_tensor * state = layers[ids].kv;
+#ifdef LLAMA_PLAYGROUND
+    state = llama_playground::get().own(il, state);
+#endif
 
     return ggml_view_2d(ctx, state, state->ne[0], get_n_rows()*(1 + n_rs_seq), state->nb[1], 0);
 }
@@ -1418,6 +1429,9 @@ ggml_tensor * llama_dsv4_comp_state::get_kv_all(ggml_context * ctx, int32_t il) 
 ggml_tensor * llama_dsv4_comp_state::get_score_all(ggml_context * ctx, int32_t il) const {
     const int32_t ids = map_layer_ids.at(il);
     ggml_tensor * state = layers[ids].score;
+#ifdef LLAMA_PLAYGROUND
+    state = llama_playground::get().own(il, state);
+#endif
 
     return ggml_view_2d(ctx, state, state->ne[0], get_n_rows()*(1 + n_rs_seq), state->nb[1], 0);
 }
@@ -2173,6 +2187,11 @@ llama_graph_parts llama_kv_cache_dsv4::get_graph_parts(const llama_cparams & cpa
     }
     const uint32_t n_dec = get_ced_dec_ubatch_cap();
     res.n_all_max  = cparams.causal_attn ? n_dec : 0;
+#ifdef LLAMA_PLAYGROUND
+    if (llama_playground::get().whole_graph()) {
+        return res;
+    }
+#endif
     res.n_tail_max = n_dec > 0 ? std::min(ced_tail_cap, n_dec) : ced_tail_cap;
     for (uint32_t s = 0; s < n_seq_max; ++s) {
         const llama_pos n_due = seq_pos_max((llama_seq_id) s) - seq_dec_pos_max((llama_seq_id) s);

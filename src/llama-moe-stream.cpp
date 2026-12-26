@@ -2567,6 +2567,9 @@ struct llama_moe_stream::impl {
     }
 
     void save_state() {
+#ifdef LLAMA_PLAYGROUND
+        return; // the usage of an edited model
+#endif
         if (state_path.empty()) {
             return;
         }

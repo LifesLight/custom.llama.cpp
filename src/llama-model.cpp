@@ -22,6 +22,10 @@
 #include "llama.h"
 #include "models/models.h"
 
+#ifdef LLAMA_PLAYGROUND
+#include "llama-playground.h"
+#endif
+
 #include "ggml.h"
 #include "ggml-cpp.h"
 
@@ -3772,6 +3776,10 @@ ggml_cgraph * llama_model::build_graph(const llm_graph_params & params) const {
     llm->build_h_nextn_dev();
 
     llm->res->set_outputs(params);
+
+#ifdef LLAMA_PLAYGROUND
+    llama_playground::keep_inputs(llm->ctx0, llm->gf);
+#endif
 
     return llm->res->get_gf();
 }

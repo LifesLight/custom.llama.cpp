@@ -1121,6 +1121,11 @@ public:
     // the routing ids of the layers computed by the GPU tier alone (il, ids [k, n]), outputs read after the graph
     std::vector<std::pair<int, ggml_tensor *>> t_hot_routes;
 
+#ifdef LLAMA_PLAYGROUND
+    std::vector<std::pair<int, ggml_tensor *>> t_pg_rows;    // the hidden state after every pass of the layers
+    std::vector<std::pair<int, ggml_tensor *>> t_pg_experts; // the experts of the pass
+#endif
+
     std::vector<llm_graph_input_ptr> inputs;
     std::vector<llm_graph_fused_node> fused_nodes;
 

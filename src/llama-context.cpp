@@ -14,6 +14,9 @@
 #include "llama-ext.h"
 #include "llama-sampler.h"
 #include "llama.h"
+#ifdef LLAMA_PLAYGROUND
+#include "llama-playground.h"
+#endif
 
 #include <algorithm>
 #include <cinttypes>
@@ -3754,6 +3757,9 @@ llm_graph_result * llama_context::process_ubatch(const llama_ubatch & ubatch, ll
 
         ggml_backend_sched_reset(sched.get());
         ggml_backend_sched_set_eval_callback(sched.get(), cparams.cb_eval, cparams.cb_eval_user_data);
+#ifdef LLAMA_PLAYGROUND
+        pg_plan_graph();
+#endif
 
         //const auto t_start_us = ggml_time_us();
 
@@ -3877,6 +3883,12 @@ llm_graph_result * llama_context::process_ubatch(const llama_ubatch & ubatch, ll
     }
 
     ret = GGML_STATUS_SUCCESS;
+
+#ifdef LLAMA_PLAYGROUND
+    if (llama_playground::get().lens && ubatch.n_tokens == 1) {
+        pg_lens(*res);
+    }
+#endif
 
     monitor_kv();
     if (mon_t0 != 0) {
@@ -4357,7 +4369,11 @@ int llama_context::decode(const llama_batch_ext & batch_inp, bool startup_probe)
     const prompt_pass pass   = pass_of_batch(batch_inp.n_embd > 0);
     const uint32_t    n_rows = pass_left(pass);
 
+#ifdef LLAMA_PLAYGROUND
+    const bool ced_active = !startup_probe && kv_dsv4 && kv_dsv4->ced_enabled() && !llama_playground::get().whole_graph();
+#else
     const bool ced_active = !startup_probe && kv_dsv4 && kv_dsv4->ced_enabled();
+#endif
 
     bool has_any_li = false;
     bool has_enc_li = false;
@@ -5536,6 +5552,10 @@ uint32_t llama_context::graph_max_nodes() const {
     if (cparams.training) {
         res *= 4;
     }
+
+#ifdef LLAMA_PLAYGROUND
+    res *= 3; // every layer can run twice, with edits
+#endif
 
     // the expert branches of the GPU tier
     if (moe_hot) {

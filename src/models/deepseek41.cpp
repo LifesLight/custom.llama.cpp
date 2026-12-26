@@ -3,6 +3,10 @@
 
 #include "llama-kv-cache-dsv4.h"
 
+#ifdef LLAMA_PLAYGROUND
+#include "llama-playground.h"
+#endif
+
 #include <algorithm>
 #include <cinttypes>
 #include <cmath>
@@ -541,6 +545,12 @@ ggml_tensor * llama_model_deepseek41::graph::build_engram(
     ggml_tensor * mag  = ggml_sqrt(ctx0, ggml_clamp(ctx0, ggml_abs(ctx0, dot), 1e-6f, INFINITY));
     ggml_tensor * sign = ggml_scale_bias(ctx0, ggml_step(ctx0, ggml_neg(ctx0, dot)), -2.0f, 1.0f);
     ggml_tensor * gate = ggml_sigmoid(ctx0, ggml_mul(ctx0, mag, sign));
+#ifdef LLAMA_PLAYGROUND
+    const auto * pg_pass = llama_playground::get().pass(il);
+    if (pg_pass && pg_pass->engram_open) {
+        gate = ggml_fill(ctx0, gate, 1.0f);
+    }
+#endif
     if (keep) {
         gate = ggml_mul(ctx0, gate, keep);
     }
@@ -643,6 +653,11 @@ void llama_model_deepseek41::graph::build_comp_kv_write(
             ggml_set_rows_nvfp4_e8m0_from(k_set, (int32_t) n_embd_head);
         }
         ggml_build_forward_expand(gf, k_set);
+#ifdef LLAMA_PLAYGROUND
+        if (llama_playground::get().repeated()) {
+            row = comp_row_of[il]; // its rows are its own, the other layers read the ones of the first run
+        }
+#endif
         comp_row_of[il] = row;
     }
 
@@ -736,6 +751,11 @@ ggml_tensor * llama_model_deepseek41::graph::build_attention41(
         GGML_ASSERT(hparams.dsv41_kv_src[il] >= 0 && (int64_t) comp_state->get_ratio() == ratio);
         GGML_ASSERT(ks == 0);
         build_comp_kv_write(model, inp_dsv4, cur_k, il);
+#ifdef LLAMA_PLAYGROUND
+        if (llama_playground::get().active && !llama_playground::get().repeated() && hparams.dsv41_kv_src[il] == il) {
+            build_comp_kv_mirrors(model, inp_dsv4, il); // now: the first reader can run before the layer of the mirror
+        }
+#endif
 
         if (rd == il && hparams.dsv41_kv_src[il] != il && comp_row_of[hparams.dsv41_kv_src[il]]) {
             // first consumer on this device: append the source's new rows to the local mirror
@@ -850,7 +870,14 @@ ggml_tensor * llama_model_deepseek41::graph::build_attention41(
 
             const int32_t cand_src = hparams.dsv41_cand_src;
             const bool    pick_blk = cand_src == il && cand_pin_o;              // level one: pick the candidate blocks
+#ifdef LLAMA_PLAYGROUND
+            auto &     pg    = llama_playground::get();
+            const auto * pg_ix = pg.indexer(il);
+            const bool use_blk = cand_src >= 0 && cand_src < il && cand_sel &&
+                !(pg_ix && (pg_ix->all_blocks || pg_ix->n_rows == 0 || pg_ix->pick != LLAMA_PG_BEST));
+#else
             const bool    use_blk  = cand_src >= 0 && cand_src < il && cand_sel; // level two: score inside them
+#endif
             const int64_t bs       = hparams.dsv41_cand_block_size;
             const int64_t n_blk    = pick_blk || use_blk ? (n_comp + bs - 1)/bs : 0;
             GGML_ASSERT(!pick_blk || cand_pin_o->ne[0] == n_blk);
@@ -865,6 +892,9 @@ ggml_tensor * llama_model_deepseek41::graph::build_attention41(
 
             ggml_tensor * ik_p = fused_idx ? nullptr : ggml_permute(ctx0, ik, 0, 2, 1, 3);
             std::vector<ggml_tensor *> parts_top_k;
+#ifdef LLAMA_PLAYGROUND
+            std::vector<ggml_tensor *> parts_score;
+#endif
             std::vector<ggml_tensor *> parts_sel;
             for (int64_t t0 = 0; t0 < n_tok; t0 += chunk) {
                 const int64_t nc = std::min(chunk, n_tok - t0);
@@ -896,6 +926,11 @@ ggml_tensor * llama_model_deepseek41::graph::build_attention41(
                     ggml_tensor * bmax = ggml_pool_1d(ctx0, s2, GGML_OP_POOL_MAX, bs, bs, 0);
                     bmax = ggml_add(ctx0, ggml_reshape_4d(ctx0, bmax, n_blk, nc, 1, n_stream), rows(cand_pin_o));
                     cb(bmax, "cand_block_score", il);
+#ifdef LLAMA_PLAYGROUND
+                    if (pg_ix && pg_ix->n_blocks > 0) {
+                        parts_sel.push_back(ggml_top_k(ctx0, bmax, std::min<int64_t>(pg_ix->n_blocks, n_blk)));
+                    } else
+#endif
                     parts_sel.push_back(ggml_top_k(ctx0, bmax, std::min<int64_t>(hparams.dsv41_cand_topk_blocks, n_blk)));
                 } else if (use_blk) {
                     // own scores, restricted to the source's candidate blocks: 0 inside them, -inf elsewhere
@@ -922,7 +957,17 @@ ggml_tensor * llama_model_deepseek41::graph::build_attention41(
                     }
                 }
 
+#ifdef LLAMA_PLAYGROUND
+                uint32_t n_top = (uint32_t) std::min<int64_t>(n_comp, hparams.indexer_top_k);
+                score = pg.pick_rows(*this, score, rows(comp_mask), n_top);
+                if (use_blk) {
+                    n_top = (uint32_t) std::min<int64_t>(n_top, cand_sel_cur->ne[0]*bs);
+                }
+                parts_score.push_back(score);
+                parts_top_k.push_back(ggml_top_k(ctx0, score, n_top));
+#else
                 parts_top_k.push_back(ggml_top_k(ctx0, score, std::min<int64_t>(n_comp, hparams.indexer_top_k)));
+#endif
             }
 
             const auto join = [&](std::vector<ggml_tensor *> v) {
@@ -942,11 +987,17 @@ ggml_tensor * llama_model_deepseek41::graph::build_attention41(
                 // compute it here: else the scores of this layer stay allocated until the first consumer layer
                 ggml_build_forward_expand(gf, cand_sel);
             }
+#ifdef LLAMA_PLAYGROUND
+            pg.set_scores(join(parts_score));
+#endif
             top_k = ggml_cont(ctx0, join(parts_top_k));
             cb(top_k, "idx_top_k", il);
             topk_of[il]      = top_k;
             topk_o_start[il] = os;
         }
+#ifdef LLAMA_PLAYGROUND
+        top_k = llama_playground::get().rows_used(*this, top_k, comp_mask, hparams.indexer_top_k);
+#endif
         GGML_ASSERT(top_k && "DeepSeek-V4.1: top-k source layer produced no top-k");
 
         // a quantized K cache stores the window Hadamard-rotated (as build_raw_attention)
@@ -1211,12 +1262,48 @@ llama_model_deepseek41::graph::graph(const llm_graph_params & params) :
     const bool has_bounds = !ced.k_start.empty() && !ced.o_start.empty();
 
     // 1) Encoder loop: [0 .. enc_end) (FULL: [0 .. n_layer); ENC_ONLY: [0 .. L_dec); DEC_ONLY: empty)
+#ifdef LLAMA_PLAYGROUND
+    auto & pg = llama_playground::get();
+    for (int il = 0; il < n_layer && pg.active; ++il) {
+        // a layer can run without the one that writes the compressed row it reads, or before it: it finds zeros, not the row
+        // of the last answer
+        const int64_t ratio = hparams.dsv4_compress_ratios[il];
+        const auto  & ci    = ratio == 2 ? inp_dsv4->get_csa() : inp_dsv4->get_hca();
+        if (ratio == 0 || hparams.dsv41_kv_src[il] != il || !ci.state_write_idxs) {
+            continue;
+        }
+        comp_row_of[il] = ggml_fill(ctx0, ggml_new_tensor_3d(ctx0, GGML_TYPE_F32,
+                    hparams.n_embd_head_k() + hparams.indexer_head_size, 1, ci.state_write_pos->ne[0]), 0.0f);
+        const auto * comp_ctx = ratio == 2 ? inp_dsv4->mctx->get_csa() : inp_dsv4->mctx->get_hca();
+        ggml_build_forward_expand(gf, comp_ctx->cpy_k(ctx0, comp_row_of[il], ci.state_write_idxs, il));
+        build_comp_kv_mirrors(model, inp_dsv4, il);
+    }
+    for (const auto & pass : pg.passes(enc_end)) {
+        const int il = pass.visit;
+        pg.begin(pass, il);
+        if (pg.active) {
+            // they hold for the KV and the rows of one pass
+            gather_k_of.clear();
+            gather_sel_of.clear();
+            gather_mask_of.clear();
+        }
+        ggml_tensor * pre_before = pre_prev;
+#else
     for (int il = 0; il < enc_end; ++il) {
+#endif
         const auto & layer = model.layers[il];
 
         const int e = model.engram_index(il);
+#ifdef LLAMA_PLAYGROUND
+        ggml_tensor * before = inpL;
+        if (e >= 0 && !engram_rows.empty() && pass.engram != 0.0f) {
+#else
         if (e >= 0 && !engram_rows.empty()) {
+#endif
             inpL = build_engram(model, inpL, engram_rows[e], engram_keep, il);
+#ifdef LLAMA_PLAYGROUND
+            inpL = pg.mix(ctx0, inpL, before, pass.engram);
+#endif
             cb(inpL, "engram_out", il);
         }
 
@@ -1247,6 +1334,9 @@ llama_model_deepseek41::graph::graph(const llm_graph_params & params) :
                 raw_mask, nullptr, cand_pin, 0, 0, false, false, il);
 
         inpL = build_hc_post(cur, residual, attn_mix.post, attn_mix.comb, il);
+#ifdef LLAMA_PLAYGROUND
+        inpL = pg.mix(ctx0, inpL, residual, pass.attn);
+#endif
         cb(inpL, "hc_attn_post", il);
 
         residual = inpL;
@@ -1316,9 +1406,21 @@ llama_model_deepseek41::graph::graph(const llm_graph_params & params) :
         }
 
         inpL = build_hc_post(cur, residual, ffn_mix.post, ffn_mix.comb, il);
+#ifdef LLAMA_PLAYGROUND
+        inpL     = pg.mix(ctx0, inpL, residual, pass.ffn);
+        pre_prev = pass.off() ? pre_before : pre_prev;
+#endif
         inpL = build_cvec(inpL, il);
         cb(inpL, "l_out", il);
+#ifdef LLAMA_PLAYGROUND
+        if (pg.lens) {
+            pg.lens_row(*this, pre_prev ? build_hc_pre(inpL, pre_prev, -1) : build_hc_mean(inpL));
+        }
+#endif
     }
+#ifdef LLAMA_PLAYGROUND
+    pg.end();
+#endif
 
     // 2) ENC_ONLY: export encoder tail + compute global KV write & mirrors at L_dec, then return early
     if (ced_mode == LLAMA_DSV4_CED_ENC_ONLY) {
@@ -1597,6 +1699,9 @@ llama_model_deepseek41::graph::graph(const llm_graph_params & params) :
         inp_out_ids = build_inp_out_ids();
         if (inp_out_ids) {
             inpL     = ggml_reshape_3d(ctx0, ggml_get_rows(ctx0, ggml_reshape_2d(ctx0, inpL, n_embd*hc, n_cur), inp_out_ids), n_embd, hc, inp_out_ids->ne[0]);
+#ifdef LLAMA_PLAYGROUND
+            if (pre_prev)
+#endif
             pre_prev = ggml_get_rows(ctx0, pre_prev, inp_out_ids);
         }
     } else if (n_outputs < n_cur) {
@@ -1613,6 +1718,11 @@ llama_model_deepseek41::graph::graph(const llm_graph_params & params) :
 
     res->add_input(std::move(inp41));
 
+#ifdef LLAMA_PLAYGROUND
+    if (!pre_prev) { // every layer is off
+        pre_prev = ggml_fill(ctx0, ggml_new_tensor_2d(ctx0, GGML_TYPE_F32, hc, n_outputs), 1.0f/hc);
+    }
+#endif
     // no hc_head: collapse with the last FFN's pre-mix
     ggml_tensor * cur = build_hc_pre(inpL, pre_prev, -1);
     cb(cur, "hc_out", -1);

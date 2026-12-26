@@ -4,6 +4,9 @@
 #include "llama-io.h"
 #include "llama-model.h"
 #include "llama-context.h"
+#ifdef LLAMA_PLAYGROUND
+#include "llama-playground.h"
+#endif
 
 #include <algorithm>
 #include <array>
@@ -1689,6 +1692,9 @@ std::vector<uint32_t> llama_kv_cache::get_layer_ids() const {
 ggml_tensor * llama_kv_cache::get_k_storage(int32_t il) const {
     const int32_t ikv = map_layer_ids.at(il);
 
+#ifdef LLAMA_PLAYGROUND
+    return llama_playground::get().own(il, layers[ikv].k);
+#endif
     return layers[ikv].k;
 }
 
@@ -1817,6 +1823,9 @@ ggml_tensor * llama_kv_cache::get_k(ggml_context * ctx, int32_t il, uint32_t n_k
     const int32_t ikv = map_layer_ids.at(il);
 
     auto * k = layers[ikv].k;
+#ifdef LLAMA_PLAYGROUND
+    k = llama_playground::get().own(il, k);
+#endif
 
     const uint64_t n_embd_k_gqa = k->ne[0];
 
@@ -1836,6 +1845,9 @@ ggml_tensor * llama_kv_cache::get_v(ggml_context * ctx, int32_t il, uint32_t n_k
     const int32_t ikv = map_layer_ids.at(il);
 
     auto * v = layers[ikv].v;
+#ifdef LLAMA_PLAYGROUND
+    v = llama_playground::get().own(il, v);
+#endif
 
     const uint64_t kv_size      = get_size();
     const uint64_t n_embd_v_gqa = v->ne[0];
@@ -1890,6 +1902,9 @@ ggml_tensor * llama_kv_cache::cpy_k(ggml_context * ctx, ggml_tensor * k_cur, ggm
     const int32_t ikv = map_layer_ids.at(il);
 
     ggml_tensor * k = layers[ikv].k;
+#ifdef LLAMA_PLAYGROUND
+    k = llama_playground::get().own(il, k);
+#endif
 
     const int64_t n_embd_head = k_cur->ne[0];
     const int64_t n_head      = k_cur->ne[1];
@@ -1923,6 +1938,9 @@ ggml_tensor * llama_kv_cache::cpy_v(ggml_context * ctx, ggml_tensor * v_cur, ggm
     const int32_t ikv = map_layer_ids.at(il);
 
     auto * v = layers[ikv].v;
+#ifdef LLAMA_PLAYGROUND
+    v = llama_playground::get().own(il, v);
+#endif
 
     const int64_t n_embd_head = v_cur->ne[0];
     const int64_t n_head      = v_cur->ne[1];

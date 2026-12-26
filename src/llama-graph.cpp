@@ -19,6 +19,10 @@
 #include "llama-memory-hybrid-iswa.h"
 #include "llama-memory-recurrent.h"
 
+#ifdef LLAMA_PLAYGROUND
+#include "llama-playground.h"
+#endif
+
 #include <cassert>
 #include <cmath>
 #include <algorithm>
@@ -1823,6 +1827,10 @@ void llm_graph_result::reset() {
     t_sampling_all.clear();
     t_moe_ids.clear();
     t_hot_routes.clear();
+#ifdef LLAMA_PLAYGROUND
+    t_pg_rows.clear();
+    t_pg_experts.clear();
+#endif
 
     params = {};
 
@@ -2023,6 +2031,9 @@ void llm_graph_context::cb(ggml_tensor * cur, const char * name, int il) const {
 ggml_tensor * llm_graph_context::build_cvec(
          ggml_tensor * cur,
                  int   il) const {
+#ifdef LLAMA_PLAYGROUND
+    return llama_playground::get().layer_out(*this, cvec->apply_to(ctx0, cur, il), il);
+#endif
     return cvec->apply_to(ctx0, cur, il);
 }
 
@@ -2326,6 +2337,11 @@ ggml_tensor * llm_graph_context::build_norm(
          ggml_tensor * mb,
        llm_norm_type   type,
                  int   il) const {
+#ifdef LLAMA_PLAYGROUND
+    if (mw && mw == model.output_norm) {
+        llama_playground::get().norm_type = type;
+    }
+#endif
     switch (type) {
         case LLM_NORM:       cur = ggml_norm    (ctx0, cur, hparams.f_norm_eps);     break;
         case LLM_NORM_RMS:   cur = ggml_rms_norm(ctx0, cur, hparams.f_norm_rms_eps); break;
@@ -2782,6 +2798,11 @@ ggml_tensor * llm_graph_context::build_moe_next_inp(ggml_tensor * out, int il) c
 }
 
 bool llm_graph_context::moe_next_inp_used(int il, int64_t n_rows) const {
+#ifdef LLAMA_PLAYGROUND
+    if (!llama_playground::get().in_order()) {
+        return false;
+    }
+#endif
     llama_moe_stream_prefetch pf;
     return moe_router_record() ||
         (moe_stream != nullptr && moe_stream->prefetch_info(il, n_rows, pf, moe_stream_next_n_tokens) && pf.adapter);
@@ -2835,6 +2856,17 @@ ggml_tensor * llm_graph_context::build_moe_ffn(
     const int64_t n_embd   = cur->ne[0];
     const int64_t n_tokens = cur->ne[1];
     const bool weight_before_ffn = arch == LLM_ARCH_LLAMA4; // for llama4, we apply the sigmoid-ed weights before the FFN
+
+#ifdef LLAMA_PLAYGROUND
+    const auto & pg      = llama_playground::get();
+    const auto * pg_pass = pg.pass(il);
+    if (pg_pass && pg_pass->ffn == 0.0f) {
+        return cur; // the caller drops it
+    }
+    if (pg_pass && pg_pass->n_expert > 0) {
+        n_expert_used = std::min<int64_t>(pg_pass->n_expert, n_expert);
+    }
+#endif
 
     // the last layer of a batch without outputs has no rows. on the CPU path of the MoE stream (a short pass inside of a prompt) it
     // would take the GPU path, which moves whole expert tensors there: more than the decode workspace has
@@ -2937,6 +2969,11 @@ ggml_tensor * llm_graph_context::build_moe_ffn(
 
     // select experts
     ggml_tensor * selected_experts = selected_experts_in;
+#ifdef LLAMA_PLAYGROUND
+    if (selected_experts == nullptr && pg_pass) {
+        selected_experts = pg.pick_experts(*this, selection_probs, n_expert_used, il);
+    }
+#endif
     if (selected_experts == nullptr) {
         selected_experts = ggml_argsort_top_k(ctx0, selection_probs, n_expert_used); // [n_expert_used, n_tokens]
         cb(selected_experts->src[0], "ffn_moe_argsort", il);
@@ -2994,6 +3031,15 @@ ggml_tensor * llm_graph_context::build_moe_ffn(
     //call early so that topk-moe can be used
     ggml_build_forward_expand(gf, weights);
 
+#ifdef LLAMA_PLAYGROUND
+    if (pg.lens && n_tokens == 1 && ubatch.n_tokens == 1) {
+        ggml_tensor * ids = ggml_cont(ctx0, selected_experts);
+        ggml_set_output(ids);
+        ggml_build_forward_expand(gf, ids);
+        res->t_pg_experts.emplace_back(pg.pass_idx(il), ids);
+    }
+#endif
+
     // benchmark only: the expert GEMMs use random ids, the router above is not changed
     if (cparams.moe_random_routing && n_expert == hparams.n_expert && n_expert_used <= hparams.n_expert_used_max() && n_tokens <= ubatch.n_tokens) {
         // fused top-k kernels write the router ids together with the weights, so keep the ids alive until here
@@ -3042,6 +3088,11 @@ ggml_tensor * llm_graph_context::build_moe_ffn(
 
     bool pf_cpu = false;
     bool pf_gpu = false;
+#ifdef LLAMA_PLAYGROUND
+    if (!pg.in_order()) {
+        // another layer comes next, or none
+    } else
+#endif
     if (moe_stream != nullptr && moe_cache == nullptr && moe_stream_next_n_tokens != 0 && !hot_full) {
         pf_cpu = moe_stream->prefetch_info(il, n_tokens, pf, moe_stream_next_n_tokens);
         pf_gpu = !pf_cpu && moe_stream->forecast_info(il, n_tokens, pf, moe_stream_next_n_tokens);
@@ -3431,7 +3482,11 @@ ggml_tensor * llm_graph_context::build_moe_ffn(
             }
             const int64_t n_out = t->ne[0];
             // the per-layer count bounds the sum, as in the path below (ref: https://github.com/ggml-org/llama.cpp/pull/14753)
+#ifdef LLAMA_PLAYGROUND
+            const int64_t n_exp = t->ne[1];
+#else
             const int64_t n_exp = std::min<int64_t>(t->ne[1], hparams.n_expert_used(il));
+#endif
             ggml_tensor * out = ggml_view_2d(ctx0, t, n_out, n_tokens, t->nb[2], 0);
             for (int64_t i = 1; i < n_exp; ++i) {
                 ggml_tensor * slice = ggml_view_2d(ctx0, t, n_out, n_tokens, t->nb[2], i*t->nb[1]);
@@ -3590,7 +3645,11 @@ ggml_tensor * llm_graph_context::build_moe_ffn(
         // Use per-layer n_expert_used to bound the graph even during warmup (avoids
         // the large-add-nodes issue for uniform arches; for Puzzle the per-layer
         // value is correct). ref: https://github.com/ggml-org/llama.cpp/pull/14753
+#ifdef LLAMA_PLAYGROUND
+        const uint32_t n_expert_used_il = (uint32_t) (pg_pass ? n_expert_used : hparams.n_expert_used(il));
+#else
         const uint32_t n_expert_used_il = hparams.n_expert_used(il);
+#endif
         for (uint32_t i = 0; i < n_expert_used_il; ++i) {
             cur_experts[i] = ggml_view_2d(ctx0, experts, n_embd, n_tokens, experts->nb[2], i*experts->nb[1]);
 
@@ -3753,6 +3812,10 @@ ggml_tensor * llm_graph_context::build_inp_embd(ggml_tensor * tok_embd, float to
 
     // vector embeddings path (ubatch.embd != nullptr)
     inps[1] = embd1;
+
+#ifdef LLAMA_PLAYGROUND
+    llama_playground::get().layer_inp = ubatch.token && !has_mixed ? inps[0] : nullptr;
+#endif
 
     assert(ggml_are_same_shape (inps[0], inps[1]));
     assert(ggml_are_same_stride(inps[0], inps[1]));

@@ -2,6 +2,9 @@
 
 #include "llama-kv-cache-dsa.h"
 #include "llama-kv-cache-dsa-iswa.h"
+#ifdef LLAMA_PLAYGROUND
+#include "llama-playground.h"
+#endif
 
 #include <limits>
 
@@ -384,10 +387,21 @@ llama_model_glm_dsa::graph::graph(const llm_graph_params & params) :
     // Difference vs Deepseek 3.2: shared indexer layers reuse the top_k from the previous full indexer layers
     // See https://huggingface.co/zai-org/GLM-5.2/blob/main/config.json#L30
     ggml_tensor * prev_top_k = nullptr;
+#ifdef LLAMA_PLAYGROUND
+    auto & pg = llama_playground::get();
+    for (const auto & pass : pg.passes(n_layer, start, end, width)) {
+        const int visit = pass.visit;
+#else
     for (int visit = 0; visit < n_layer; ++visit) {
+#endif
         const bool second = visit >= end && visit < end + width;
         const int il = second ? (int) glm.n_phys + visit - end : visit < end ? visit : visit - width;
+#ifdef LLAMA_PLAYGROUND
+        pg.begin(pass, il);
+        if (loop_attn && pass.round_first) {
+#else
         if (loop_attn && (visit == start || visit == end)) {
+#endif
             const int cycle = second ? 1 : 0;
             cycle_input = inpL;
             // Torch rms_norm defaults to the accumulation type epsilon, including for BF16 inputs.
@@ -468,15 +482,26 @@ llama_model_glm_dsa::graph::graph(const llm_graph_params & params) :
 
                 // get indices of top k indexer scores
                 uint32_t n_top_k = indexer_score->ne[0] < n_indexer_top_k ? indexer_score->ne[0] : n_indexer_top_k;
+#ifdef LLAMA_PLAYGROUND
+                indexer_score = pg.pick_rows(*this, indexer_score, inp_attn_dsa->self_attn_mask_lid.raw, n_top_k);
+#endif
                 top_k = ggml_cont(ctx0, ggml_top_k(ctx0, indexer_score, n_top_k));
                 prev_top_k = top_k;
                 cb(top_k, "top_k", il);
+#ifdef LLAMA_PLAYGROUND
+            } else if (pg.active) {
+                // looked up below
+#endif
             } else {
                 // "shared" indexer layer - reuse top-k from a previous full layer
                 GGML_ASSERT(prev_top_k != nullptr && "shared indexer layer must follow a previous full indexer layer");
                 top_k = prev_top_k;
                 cb(top_k, "top_k", il);
             }
+
+#ifdef LLAMA_PLAYGROUND
+            top_k = pg.rows_used(*this, top_k, inp_attn_dsa->self_attn_mask_lid.raw, n_indexer_top_k);
+#endif
 
             if (visit >= start && visit < end) {
                 loop_indices[visit - start] = top_k;
@@ -580,11 +605,24 @@ llama_model_glm_dsa::graph::graph(const llm_graph_params & params) :
         }
         // when unmasked nextn embeddings are requested, t_h_nextn must keep all rows,
         // so the early output masking has to be skipped (it is applied after the final norm instead)
+#ifdef LLAMA_PLAYGROUND
+        if (pass.last && crop_before_nextn(inp_out_ids)) {
+#else
         if (visit == n_layer - 1 && crop_before_nextn(inp_out_ids)) {
+#endif
             cur   = ggml_get_rows(ctx0, cur, inp_out_ids);
             inpSA = ggml_get_rows(ctx0, inpSA, inp_out_ids);
+#ifdef LLAMA_PLAYGROUND
+            if (loop_attn && pass.round_last) { // every layer after the loop is off
+                cycle_input = ggml_get_rows(ctx0, cycle_input, inp_out_ids);
+                beta        = ggml_get_rows(ctx0, beta,        inp_out_ids);
+            }
+#endif
         }
         ggml_tensor * ffn_inp = ggml_add(ctx0, cur, inpSA);
+#ifdef LLAMA_PLAYGROUND
+        ffn_inp = pg.mix(ctx0, ffn_inp, inpSA, pass.attn);
+#endif
         cb(ffn_inp, "ffn_inp", il);
 
         cur = build_norm(ffn_inp, model.layers[il].ffn_norm, NULL, LLM_NORM_RMS, il);
@@ -592,7 +630,12 @@ llama_model_glm_dsa::graph::graph(const llm_graph_params & params) :
 
         auto layer_out = [&](ggml_tensor * ffn_out) {
             ggml_tensor * out = ggml_add(ctx0, ffn_out, ffn_inp);
+#ifdef LLAMA_PLAYGROUND
+            out = pg.mix(ctx0, out, ffn_inp, pass.ffn);
+            if (loop_attn && pass.round_last && !pg.edits.gate_open) {
+#else
             if (loop_attn && (visit + 1 == end || visit + 1 == end + width)) {
+#endif
                 ggml_tensor * delta = ggml_sub(ctx0, out, cycle_input);
                 out = ggml_add(ctx0, cycle_input, ggml_mul(ctx0, delta, beta));
             }
@@ -648,10 +691,16 @@ llama_model_glm_dsa::graph::graph(const llm_graph_params & params) :
         cur = layer_out(cur);
         cur = build_cvec(cur, il);
         cb(cur, "l_out", il);
+#ifdef LLAMA_PLAYGROUND
+        pg.lens_row(*this, cur);
+#endif
 
         // input for next layer
         inpL = cur;
     }
+#ifdef LLAMA_PLAYGROUND
+    pg.end();
+#endif
     cur = inpL;
 
     cur = build_norm(cur, model.output_norm, NULL, LLM_NORM_RMS, -1);

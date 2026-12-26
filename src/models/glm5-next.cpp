@@ -1,5 +1,8 @@
 #include "models.h"
 #include "llama-memory-hybrid-idx.h"
+#ifdef LLAMA_PLAYGROUND
+#include "llama-playground.h"
+#endif
 
 // GLM5-Next (GLM-5.3-Flash): hybrid KDA (linear) + nope MLA with a k-pool DSA indexer,
 // mHC residual streams, DeepSeek-style MoE.
@@ -715,7 +718,14 @@ llama_model_glm5_next::graph::graph(const llm_graph_params & params) :
 
     ggml_tensor * prev_sel = nullptr;
 
+#ifdef LLAMA_PLAYGROUND
+    auto & pg = llama_playground::get();
+    for (const auto & pass : pg.passes(n_layer)) {
+        const int il = pass.visit;
+        pg.begin(pass, il);
+#else
     for (int il = 0; il < n_layer; ++il) {
+#endif
         const auto & layer = model.layers[il];
 
         ggml_tensor * residual = inpL;
@@ -737,6 +747,9 @@ llama_model_glm5_next::graph::graph(const llm_graph_params & params) :
         }
 
         inpL = build_hc_post(cur, residual, attn_hc.post, attn_hc.comb, il);
+#ifdef LLAMA_PLAYGROUND
+        inpL = pg.mix(ctx0, inpL, residual, pass.attn);
+#endif
         cb(inpL, "hc_attn_post", il);
 
         residual = inpL;
@@ -792,9 +805,20 @@ llama_model_glm5_next::graph::graph(const llm_graph_params & params) :
         }
 
         inpL = build_hc_post(cur, residual, ffn_hc.post, ffn_hc.comb, il);
+#ifdef LLAMA_PLAYGROUND
+        inpL = pg.mix(ctx0, inpL, residual, pass.ffn);
+#endif
         inpL = build_cvec(inpL, il);
         cb(inpL, "l_out", il);
+#ifdef LLAMA_PLAYGROUND
+        if (pg.lens) {
+            pg.lens_row(*this, build_hc_mean(inpL));
+        }
+#endif
     }
+#ifdef LLAMA_PLAYGROUND
+    pg.end();
+#endif
 
     // narrow to the output tokens, then collapse the streams
     // Unmasked nextn embeddings need all rows.
@@ -972,6 +996,13 @@ ggml_tensor * llama_model_glm5_next::graph::build_kpool_select(
         ggml_tensor * score = ggml_lightning_indexer(ctx0, iq, pooled, weights, inp_kpool->pool_mask);
         cb(score, "indexer_score", il);
 
+#ifdef LLAMA_PLAYGROUND
+        if (llama_playground::get().active) {
+            uint32_t n_top = (uint32_t) std::min<int64_t>(n_pool, hparams.indexer_top_k / kpool);
+            llama_playground::get().pick_rows(*this, score, inp_kpool->pool_mask, n_top, (int) kpool);
+            return nullptr; // build_dsa_layer makes the mask of the pass
+        }
+#endif
         const int64_t n_top_pool = std::min<int64_t>(n_pool, hparams.indexer_top_k / kpool);
         ggml_tensor * top_k = ggml_top_k(ctx0, score, n_top_pool); // [n_top_pool, n_tokens], UNORDERED
 
@@ -1080,6 +1111,21 @@ llama_model_glm5_next::graph::build_dsa_layer(
     ggml_tensor * v = ggml_view_4d(ctx0, k, kv_lora_rank, k->ne[1], k->ne[2], k->ne[3], k->nb[1], k->nb[2], k->nb[3], 0);
 
     ggml_tensor * sel = prev_sel;
+#ifdef LLAMA_PLAYGROUND
+    int64_t n_sel = inp_kpool->n_sel;
+    if (auto & pg = llama_playground::get(); pg.active) {
+        if (hparams.is_indexer_full(il)) {
+            build_kpool_select(cur, qr, layer, mctx_hyb, inp_kpool, il);
+        }
+        const int64_t kpool = hparams.indexer_kpool;
+        const auto [score, n_top] = pg.scores_used(*this, inp_kpool->pool_mask, hparams.indexer_top_k / kpool, (int) kpool);
+        ggml_tensor * tail = hparams.indexer_kpool_select_tail ? inp_kpool->tail_idxs : nullptr;
+        ggml_tensor * keep = ggml_fill(ctx0, ggml_new_tensor_1d(ctx0, cparams.flash_attn ? GGML_TYPE_F16 : GGML_TYPE_F32, k->ne[2]), 0.0f);
+        sel   = ggml_top_k_mask(ctx0, keep, ggml_top_k(ctx0, score, n_top), score, inp_kpool->pool_idxs, tail);
+        sel   = ggml_reshape_4d(ctx0, sel, sel->ne[0], sel->ne[1]/k->ne[3], 1, k->ne[3]);
+        n_sel = std::min<int64_t>(k->ne[2], kpool*n_top + (tail ? tail->ne[0] : 0));
+    } else
+#endif
     if (il >= (int) hparams.n_layer() || hparams.is_indexer_full(il)) { // the NextN block always has a full indexer
         sel = build_kpool_select(cur, qr, layer, mctx_hyb, inp_kpool, il);
 
@@ -1097,7 +1143,11 @@ llama_model_glm5_next::graph::build_dsa_layer(
 
     cb(sel, "kq_mask_dsa", il);
 
+#ifdef LLAMA_PLAYGROUND
+    ggml_tensor * out = build_attn_mha(q_absorbed, k, v, sel, nullptr, nullptr, nullptr, nullptr, layer.wv_b, n_sel, kq_scale, il);
+#else
     ggml_tensor * out = build_attn_mha(q_absorbed, k, v, sel, nullptr, nullptr, nullptr, nullptr, layer.wv_b, inp_kpool->n_sel, kq_scale, il);
+#endif
     cb(out, "kqv_out", il);
 
     out = build_lora_mm(layer.wo, out);

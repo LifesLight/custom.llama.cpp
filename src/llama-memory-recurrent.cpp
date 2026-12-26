@@ -8,6 +8,9 @@
 #include "llama-io.h"
 #include "llama-batch.h"
 #include "llama-model.h"
+#ifdef LLAMA_PLAYGROUND
+#include "llama-playground.h"
+#endif
 
 #include <algorithm>
 #include <array>
@@ -1947,26 +1950,44 @@ uint32_t llama_memory_recurrent_context::get_size() const {
 }
 
 ggml_tensor * llama_memory_recurrent_context::get_r_l(int32_t il) const {
+#ifdef LLAMA_PLAYGROUND
+    return llama_playground::get().own(il, mem->r_l[il]);
+#endif
     return mem->r_l[il];
 }
 
 ggml_tensor * llama_memory_recurrent_context::get_s_l(int32_t il) const {
+#ifdef LLAMA_PLAYGROUND
+    return llama_playground::get().own(il, mem->s_l[il]);
+#endif
     return mem->s_l[il];
 }
 
 ggml_tensor * llama_memory_recurrent_context::get_p_l(int32_t il) const {
+#ifdef LLAMA_PLAYGROUND
+    return llama_playground::get().own(il, mem->p_l[il]);
+#endif
     return mem->p_l[il];
 }
 
 ggml_tensor * llama_memory_recurrent_context::get_spk_l(int32_t il) const {
+#ifdef LLAMA_PLAYGROUND
+    return llama_playground::get().own(il, mem->spk_l[il]);
+#endif
     return mem->spk_l[il];
 }
 
 ggml_tensor * llama_memory_recurrent_context::get_spv_l(int32_t il) const {
+#ifdef LLAMA_PLAYGROUND
+    return llama_playground::get().own(il, mem->spv_l[il]);
+#endif
     return mem->spv_l[il];
 }
 
 ggml_tensor * llama_memory_recurrent_context::get_spgb_l(int32_t il) const {
+#ifdef LLAMA_PLAYGROUND
+    return llama_playground::get().own(il, mem->spgb_l[il]);
+#endif
     return mem->spgb_l[il];
 }
 

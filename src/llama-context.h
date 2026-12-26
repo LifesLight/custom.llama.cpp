@@ -331,6 +331,16 @@ public:
     // returns the result of ggml_backend_sched_graph_compute_async execution
     ggml_status graph_compute(ggml_cgraph * gf, bool batched);
 
+#ifdef LLAMA_PLAYGROUND
+    void pg_changed(bool resize);
+    void pg_own_kv(uint32_t n_cells); // the KV of the repeated passes
+    void pg_own_copy();
+    void pg_lens(const llm_graph_result & res);
+    void pg_plan_graph();
+
+    std::shared_ptr<struct llama_pg_head> pg_head; // computes the next token after every pass
+#endif
+
     // reserve a graph with a dummy ubatch of the specified size
     ggml_cgraph * graph_reserve(
         uint32_t n_tokens, uint32_t n_seqs, uint32_t n_outputs, const llama_memory_context_i * mctx, bool split_only = false, size_t * sizes = nullptr);
