@@ -399,6 +399,7 @@ llama_model_glm_dsa::graph::graph(const llm_graph_params & params) :
 #ifdef LLAMA_PLAYGROUND
         pg.begin(pass, il);
         if (loop_attn && pass.round_first) {
+            const bool second = pass.round > 1; // the first pass of a round can be an indexer of round 1
 #else
         if (loop_attn && (visit == start || visit == end)) {
 #endif

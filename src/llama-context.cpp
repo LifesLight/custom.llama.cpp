@@ -5554,7 +5554,7 @@ uint32_t llama_context::graph_max_nodes() const {
     }
 
 #ifdef LLAMA_PLAYGROUND
-    res *= 3; // every layer can run twice, with edits
+    res *= LLAMA_PG_MAX_TIMES*3/2; // every layer can run so often, with edits
 #endif
 
     // the expert branches of the GPU tier

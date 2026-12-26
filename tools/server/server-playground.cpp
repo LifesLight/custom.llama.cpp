@@ -328,8 +328,8 @@ struct server_playground::impl {
             }
             res.passes.push_back(p);
         }
-        if (res.passes.empty() || res.passes.size() > 2*model.rows.size()) {
-            throw std::runtime_error("too many layers, at most twice as many as the model has");
+        if (res.passes.empty() || res.passes.size() > LLAMA_PG_MAX_TIMES*model.rows.size()) {
+            throw std::runtime_error(string_format("too many layers, at most %zu times as many as the model has", LLAMA_PG_MAX_TIMES));
         }
         if (!model.full) {
             for (size_t i = 0; i < res.passes.size(); ++i) {

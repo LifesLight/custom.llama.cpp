@@ -404,11 +404,14 @@ void llama_pg_own_load(llama_context * ctx) {
 //
 
 struct llama_pg_head {
+    static constexpr int N_MAX = 128; // passes computed at once, each has a probability for every token of the vocabulary
+
     ggml_backend_sched_ptr            sched;
     std::unique_ptr<llm_graph_result> res;
     ggml_tensor *                     inp    = nullptr;
     ggml_tensor *                     out    = nullptr;
-    int                               n_pass = 0;
+    int                               n    = 0; // passes of the graph
+    size_t                            size = 0; // of host
     std::vector<float>                rows;
     ggml_backend_buffer_ptr           host; // of the probabilities
     std::vector<float>                heap;
@@ -442,19 +445,20 @@ void llama_context::pg_lens(const llm_graph_result & res) {
         ggml_backend_tensor_get(t, ids.data(), 0, ggml_nbytes(t));
     }
 
-    if (h.n_pass != n_pass) {
-        h.n_pass = 0;
+    const int n = std::min(n_pass, llama_pg_head::N_MAX);
+    if (h.n != n) {
+        h.n = 0;
         h.sched.reset(ggml_backend_sched_new(backend_ptrs.data(), backend_buft.data(), backend_ptrs.size(), 256, false, false));
         h.res.reset(new llm_graph_result(256));
         h.res->reset();
 
         llama_batch_allocr balloc(model.hparams.n_pos_per_embd());
-        const llama_ubatch ubatch = balloc.ubatch_reserve(n_pass, 1);
+        const llama_ubatch ubatch = balloc.ubatch_reserve(n, 1);
         llm_graph_params gparams = graph_params(h.res.get(), ubatch, nullptr, LLM_GRAPH_TYPE_DECODER);
         gparams.sched = h.sched.get();
         llm_graph_context g(gparams);
 
-        h.inp = ggml_new_tensor_2d(g.ctx0, GGML_TYPE_F32, n_embd, n_pass);
+        h.inp = ggml_new_tensor_2d(g.ctx0, GGML_TYPE_F32, n_embd, n);
         ggml_set_input(h.inp);
         ggml_tensor * cur = h.inp;
         if (model.output_norm && pg.norm_type >= 0) {
@@ -476,20 +480,26 @@ void llama_context::pg_lens(const llm_graph_result & res) {
             h.sched.reset();
             return;
         }
-        const size_t size = ggml_nbytes(h.out);
+        h.n = n;
+    }
+    const size_t size = ggml_nbytes(h.out)/n*n_pass;
+    if (h.size != size) {
         ggml_backend_dev_t dev = ggml_backend_get_device(ggml_backend_sched_get_tensor_backend(h.sched.get(), h.out));
         ggml_backend_buffer_type_t buft = dev ? ggml_backend_dev_host_buffer_type(dev) : nullptr;
         h.host.reset(buft ? ggml_backend_buft_alloc_buffer(buft, size) : nullptr);
         h.heap.resize(h.host ? 0 : size/sizeof(float));
-        h.n_pass = n_pass;
+        h.size = size;
     }
 
     float * probs = h.host ? (float *) ggml_backend_buffer_get_base(h.host.get()) : h.heap.data();
-    ggml_backend_tensor_set(h.inp, h.rows.data(), 0, ggml_nbytes(h.inp));
-    if (ggml_backend_sched_graph_compute(h.sched.get(), h.res->get_gf()) != GGML_STATUS_SUCCESS) {
-        return;
+    for (int i = 0; i < n_pass; i += n) {
+        const int i0 = std::min(i, n_pass - n); // the last ones are full too, the graph stays the same
+        ggml_backend_tensor_set(h.inp, h.rows.data() + i0*n_embd, 0, ggml_nbytes(h.inp));
+        if (ggml_backend_sched_graph_compute(h.sched.get(), h.res->get_gf()) != GGML_STATUS_SUCCESS) {
+            return;
+        }
+        ggml_backend_tensor_get(h.out, probs + i0*n_vocab, 0, ggml_nbytes(h.out));
     }
-    ggml_backend_tensor_get(h.out, probs, 0, ggml_nbytes(h.out));
 
     pg.result.n_pass  = n_pass;
     pg.result.n_vocab = (int) n_vocab;

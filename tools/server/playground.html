@@ -8,6 +8,7 @@
 :root {
   --bg: #141518; --bg-alt: #181a1e; --panel: #1b1d21; --elev: #222429; --elev-hi: #2d3037; --rule: #2a2d33; --rule-hi: #3a3e47;
   --fg: #cfd2d7; --fg-hi: #eceef1; --dim: #8a8f98; --muted: #5f646d; --gpu: #5a9a7c; --edit: #c99a5b; --stream: #96a6b8; --err: #c4726a;
+  --ix0: #7993e8; --ix1: #975d92; --ix2: #1ab28c; --ix3: #5a8325; /* the runs of the indexers, all pairs can be told apart */
   --mono: ui-monospace, "Cascadia Mono", "DejaVu Sans Mono", Menlo, Consolas, monospace;
   --sans: system-ui, -apple-system, "Segoe UI", Roboto, sans-serif;
 }
@@ -64,10 +65,13 @@ input:disabled { color: var(--muted); }
 #net text.lane { pointer-events: auto; cursor: pointer; }
 #net text.lane:hover { fill: var(--fg-hi); }
 .bx { fill: var(--elev-hi); stroke: transparent; cursor: pointer; }
-.bx.ref { fill: transparent; stroke: var(--rule-hi); }
+.bx.low { fill: var(--elev); }
+.bx.ix { fill: color-mix(in srgb, var(--h) 40%, var(--bg)); }
+.bx.ref { fill: transparent; stroke: var(--h); }
 .bx:hover { stroke: var(--dim); }
 .bx.off { fill: transparent; stroke: var(--muted); stroke-dasharray: 3 3; }
 .bx.ed { stroke: var(--edit); }
+.bx.lit { stroke: var(--fg); }
 .bx.sel { stroke: var(--fg-hi); stroke-width: 2; stroke-dasharray: none; }
 .num { fill: transparent; cursor: pointer; }
 .num:hover { fill: var(--elev); }
@@ -374,7 +378,8 @@ function setMode(e) {
 //
 
 // rows: the layers as they run, the looped ones once per round. a, f: strength of attention and experts, x: experts per token,
-// w: which ones, k: rows used of the ones picked, ix: the indexer that picks them, e: strength of the Engram, g: its gate is open
+// w: which ones, k: rows used of the ones picked, ix: the indexer that picks them, e: strength of the Engram, g: its gate is open,
+// o: only its indexer runs, once more: nothing is added to the stream
 let M = null, rows = [], ixs = {}, gate = 0, undo = [];
 let sel = { p: "", s: new Set() }; // the kind of the selected parts, and their rows
 let heat = null;                   // how much the next tokens change without each row, -1: not measured yet
@@ -385,16 +390,38 @@ const fresh  = (r) => ({ ...r, a: 1, f: 1, x: M.exp, w: "best", k: 0, ix: r.idx,
 const base   = () => M.rows.map(fresh);
 const baseIx = () => Object.fromEntries(asc(new Set(M.rows.map((r) => r.idx).filter((l) => l >= 0)))
   .map((l) => [l, { l, k: M.k, how: "best", blk: l === M.blkix ? M.blk : 0, all: false }]));
-const editsOf = (R, I, g) => ({ rows: R.map(({ v, round, a, f, x, w, k, ix, e, g }) => ({ v, round, a, f, x, w, k, ix, e, g })), ixs: Object.values(I), gate: g });
-const secOf   = (r) => r.round > 2 ? "r" + r.round : M.rows[r.v].sec;
-const rowsOf  = (edits) => mark(edits.rows.map((r) => ({ ...fresh(M.rows[r.v]), ...r, sec: secOf(r) })));
+const MOST = 4; // times as many rows as the model has, as in the server
+const editsOf = (R, I, g) => ({ rows: R.map(({ v, round, a, f, x, w, k, ix, e, g, o, sec }) => ({ v, round, a, f, x, w, k, ix, e, g, o, sec })), ixs: Object.values(I), gate: g });
+const rowsOf  = (edits) => mark(edits.rows.map((r) => ({ ...fresh(M.rows[r.v]), ...r })));
 
 // extra: not the first run of its layer in this order
 function mark(R) {
   const seen = new Set();
-  for (const r of R) { r.extra = seen.has(r.v); seen.add(r.v); }
+  for (const r of R) {
+    r.extra = seen.has(r.v);
+    seen.add(r.v);
+    if (r.o) r.a = r.f = r.e = 0;
+  }
   return R;
 }
+
+// the indexers. each run of one picks rows, by the state of the stream there. an attention reads the rows of the last run before it
+const hasIx = (r) => r.idx === r.l && M.rows[r.v].round < 2;
+function sources(R) { // the row whose indexer picks, for every row. -1: none
+  const last = {};
+  let any = -1;
+  return R.map((r, i) => {
+    if (hasIx(r)) any = last[r.l] = i;
+    return r.ix < 0 ? -1 : last[r.ix] ?? any;
+  });
+}
+function hueOf(R, i) { // the color of a run: neighbours differ, and the ones of the model keep theirs
+  const nth = R.slice(0, i).filter((r) => r.l === R[i].l && hasIx(r)).length;
+  return `var(--ix${(Object.keys(ixs).indexOf(String(R[i].l)) + 2 * nth) % 4})`;
+}
+// indexer l once more, right before row r
+const again = (l, r) => ({ ...fresh(M.rows.find((q) => q.l === l && q.idx === l && q.round < 2)), a: 0, f: 0, e: 0, o: 1, round: r.round, sec: r.sec });
+const tooMany = () => toast(`At most ${MOST} times as many layers as the model has`);
 
 function setModel(e) {
   M = e;
@@ -418,9 +445,9 @@ const aEd   = (r) => r.a !== 1 || r.k > 0 || r.ix !== r.idx;
 const fEd   = (r) => r.f !== 1 || (!r.dense && (r.x !== M.exp || r.w !== "best"));
 const eEd   = (r) => r.engram && (r.e !== 1 || r.g > 0);
 const changed = (r) => aEd(r) || fEd(r) || r.extra || eEd(r);
-const where   = (r) => "layer " + r.l + (r.round ? ", round " + r.round : "") + (r.extra && r.round < 3 ? " (copy)" : "");
+const where   = (r) => r.o ? `indexer ${r.l}, once more` + (r.round ? ", round " + r.round : "") : "layer " + r.l + (r.round ? ", round " + r.round : "") + (r.extra && r.round < 3 ? " (copy)" : "");
 const cap     = (s) => s[0].toUpperCase() + s.slice(1);
-const picked  = () => asc(sel.s).map((i) => rows[i]).filter((r) => r && (sel.p !== "e" || r.engram));
+const picked  = () => asc(sel.s).map((i) => rows[i]).filter((r) => r && (sel.p !== "e" || r.engram) && (!r.o || "il".includes(sel.p)));
 const pickIx  = () => [...new Set(picked().map((r) => r.ix))].filter((l) => l >= 0).map((l) => ixs[l]);
 const nRounds = (R) => Math.max(...R.map((r) => r.round));
 
@@ -453,7 +480,10 @@ function changes(R, I, g) {
     r.ix !== r.idx ? "indexer " + r.ix : "",
     r.k ? r.k + " rows" : "",
     engram(r)].filter(Boolean).join(", ");
-  const out = [];
+  const out = [], more = R.map((r, i) => r.o ? [r, R.slice(i).find((q) => !q.o)] : null).filter(Boolean);
+  if (more.length > 3) out.push(`${more.length} more indexers`);
+  else for (const [r, q] of more) out.push(`indexer ${r.l} again` + (q ? ` before L${q.l}` + (q.round ? " r" + q.round : "") : ""));
+  R = R.filter((r) => !r.o);
   for (let i = 0; i < R.length;) {
     const w = what(R[i]);
     let j = i;
@@ -505,9 +535,9 @@ function layout(W) {
 }
 
 // what fits into a bar
-function ixLabel(q, own, round, w) {
+function ixLabel(q, own, extra, from, w) {
   const long = (q.how === "rnd" ? "random " : q.how === "new" ? "newest " : "") + (q.k || "all");
-  const all = own ? [`${q.l}: ${long} rows`, `${q.l}: ${long}`, long, String(q.l)] : [...(round > 1 ? [`${q.l}, from round 1`] : []), String(q.l)];
+  const all = own ? [...(extra ? [`${q.l} again: ${long} rows`, `${q.l} again`] : [`${q.l}: ${long} rows`, `${q.l}: ${long}`]), String(q.l)] : [...(from ? [`${q.l}, from round ${from}`] : []), String(q.l)];
   return all.find((t) => t.length * 6.7 + 8 <= w) || "";
 }
 
@@ -516,7 +546,7 @@ function model() {
   sessionStorage.setItem("playground-now-" + M.name, state());
   const W = Math.max(1000, $("net").clientWidth), loops = [];
   layout(W);
-  const isLoop = (q) => /^r\d/.test(q.key);
+  const isLoop = (q) => /^r\d/.test(q.key), src = sources(rows), hue = src.map((i) => i < 0 ? C["rule-hi"] : hueOf(rows, i));
   let y = 14, s = "";
   lines.forEach((q) => {
     if (isLoop(q) && !loops.length) y += 40;
@@ -533,7 +563,7 @@ function model() {
     const a = loops[0].y - 40, b = loops[loops.length - 1].y + RH + 24, n = nRounds(rows);
     s += `<rect x="8" y="${a}" width="${W - 16}" height="${b - a}" rx="8" fill="${C["bg-alt"]}" stroke="${C["rule-hi"]}"/><text class="hi" x="20" y="${a + 26}">Loop</text>` +
       `<foreignObject x="${X0 + 4}" y="${a + 6}" width="520" height="32"><div xmlns="http://www.w3.org/1999/xhtml" style="display:flex">` +
-      `<span class="step" data-tip="The layers in this frame run again, starting from the result of the round before."><button data-loop="-1"${n < 2 ? " disabled" : ""}>−</button><span>${n} round${n > 1 ? "s" : ""}</span><button data-loop="1"${n > 3 ? " disabled" : ""}>+</button></span>` +
+      `<span class="step" data-tip="The layers in this frame run again, starting from the result of the round before."><button data-loop="-1"${n < 2 ? " disabled" : ""}>−</button><span>${n} round${n > 1 ? "s" : ""}</span><button data-loop="1"${n > 9 ? " disabled" : ""}>+</button></span>` +
       `<span class="seg" style="margin-left:18px" data-tip="After each round a learned gate decides how much of its result is kept. Open: all of it."><button data-gate="0" class="${gate ? "" : "on"}">Gate as trained</button><button data-gate="1" class="${gate ? "on" : ""}">Gate open</button></span></div></foreignObject>`;
   }
 
@@ -562,17 +592,19 @@ function model() {
     else if (M.full) s += lane("f", FT + 20, "FFN");
     if (q.i.some((i) => rows[i].engram)) s += lane("e", RH + 14, "Engram");
 
-    for (let c = 0; c < q.i.length;) { // one bar per indexer, over the layers that read the rows it picks
-      const l = rows[q.i[c]].ix;
+    for (let c = 0; c < q.i.length;) { // one bar per run of an indexer, over the layers that read the rows it picks. outlined: it ran further up
+      const l = rows[q.i[c]].ix, from = src[q.i[c]];
       let e = c;
-      while (e < q.i.length && rows[q.i[e]].ix === l) e++;
+      while (e < q.i.length && rows[q.i[e]].ix === l && src[q.i[e]] === from) e++;
       if (l >= 0) {
-        const here = q.i.slice(c, e), I = ixs[l], x = X0 + c * q.cw + 4, w = (e - c) * q.cw - 8;
-        const own = here.some((i) => rows[i].l === l && rows[i].round < 2 && !rows[i].extra);
-        const cls = "bx" + (own ? "" : " ref") + (ixEd(I) || here.some((i) => rows[i].ix !== rows[i].idx) ? " ed" : "") + (sel.p === "i" && picked().some((r) => r.ix === l) ? " sel" : "");
-        s += `<rect class="${cls}" data-i="${q.i[c]}" data-p="i" x="${x}" y="${q.y + IT}" width="${w}" height="${IH}" rx="4"/>` +
-          `<text class="n${own ? "" : " d"}" x="${x + w / 2}" y="${q.y + IT + 14}" text-anchor="middle">${ixLabel(I, own, rows[q.i[c]].round, w)}</text>`;
-        for (let j = c; j < e; j++) s += `<path d="M${X0 + (j + .5) * q.cw} ${q.y + IT + IH}V${q.y + AT}" stroke="${C["rule-hi"]}" stroke-width="1.2"/>`;
+        const here = q.i.slice(c, e), I = ixs[l], x = X0 + c * q.cw + 4, w = (e - c) * q.cw - 8, run = rows[from], own = here.includes(from), h = hue[q.i[c]];
+        const cls = "bx" + (own ? " ix" : " ref") + (ixEd(I) || here.some((i) => rows[i].ix !== rows[i].idx) ? " ed" : "") + (sel.p === "i" && picked().some((r) => r.ix === l) ? " sel" : "");
+        s += `<rect class="${cls}" style="--h:${h}" data-r="${from}" data-i="${q.i[c]}" data-p="i" x="${x}" y="${q.y + IT}" width="${w}" height="${IH}" rx="4"/>` +
+          `<text class="n${own ? "" : " d"}" x="${x + w / 2}" y="${q.y + IT + 14}" text-anchor="middle">${ixLabel(I, own, own && run.extra, run && run.round && run.round < rows[q.i[c]].round ? run.round : 0, w)}</text>`;
+        for (let j = c; j < e; j++) {
+          const o = rows[q.i[j]].o; // that one only reads the stream
+          s += `<path d="M${X0 + (j + .5) * q.cw} ${q.y + IT + IH + (o ? 1 : 0)}V${o ? S : q.y + AT}" stroke="${o ? C.stream : h}" stroke-width="${o ? 1.2 : 2}"/>`;
+        }
       }
       c = e;
     }
@@ -588,16 +620,22 @@ function model() {
         const col = v === 1 ? C.stream : C.edit;
         return v ? `<path d="M${xa} ${S}V${yb}M${xb} ${yb}V${S}" stroke="${col}" stroke-width="${clamp(1.2 * v, .5, 3)}"/><circle cx="${xb}" cy="${S}" r="3.4" fill="${C.bg}" stroke="${col}" stroke-width="1.3"/>` : "";
       };
+      place[i] = { x, y: q.y, w: q.cw, line: n };
+      if (r.o) {
+        s += `<rect class="num${on("l")}" data-i="${i}" data-p="l" x="${x}" y="${q.y + 1}" width="${q.cw}" height="21" rx="3"/><text class="n" x="${x + h}" y="${q.y + 16}" text-anchor="middle" style="fill:${C.edit}">+</text>`;
+        return;
+      }
       s += M.full ? wire(r.a, x + 7, x + h - 3, q.y + AT + BH) + wire(r.f, x + h + 4, x + q.cw - 7, q.y + FT) : wire(r.a, x + 7, x + q.cw - 7, q.y + AT + BH);
 
       const hot = heat && heat[i] > 0 ? `<rect x="${x + 4}" y="${q.y + 2}" width="${w}" height="19" rx="3" fill="${C.stream}" opacity="${(.85 * Math.sqrt(heat[i])).toFixed(3)}" pointer-events="none"/>` : "";
       s += `<rect class="num${on("l")}" data-i="${i}" data-p="l" x="${x}" y="${q.y + 1}" width="${q.cw}" height="21" rx="3"/>${hot}` +
         `<text class="n" x="${x + h}" y="${q.y + 16}" text-anchor="middle" style="${r.extra ? "fill:" + C.edit : isOff(r) ? "fill:" + C.muted : ""}">${r.l}</text>`;
 
-      const box = (p, y, cls, t, st = "") => `<rect class="bx${cls}${on(p)}" data-i="${i}" data-p="${p}" x="${x + 4}" y="${q.y + y}" width="${w}" height="${BH}" rx="4"/><text class="n" x="${x + h}" y="${q.y + y + 20}" text-anchor="middle" style="${st}">${t}</text>`;
+      const box = (p, y, cls, t, st = "") => `<rect class="bx${cls}${on(p)}"${p === "a" && r.ix >= 0 ? ` data-r="${src[i]}"` : ""} data-i="${i}" data-p="${p}" x="${x + 4}" y="${q.y + y}" width="${w}" height="${BH}" rx="4"/><text class="n" x="${x + h}" y="${q.y + y + 20}" text-anchor="middle" style="${st}">${t}</text>`;
       if (M.full) {
-        const at = !r.a ? "" : r.a !== 1 ? "×" + r.a : r.k ? r.k : q.cw < 48 ? "" : r.lin ? "linear" : r.win ? "window" : "";
-        s += box("a", AT, (r.a ? "" : " off") + (aEd(r) ? " ed" : ""), at, r.a === 1 && !r.k ? "fill:" + C.dim : "");
+        const at = !r.a ? "" : r.a !== 1 ? "×" + r.a : r.k ? r.k : r.lin ? (q.cw < 50 ? "lin" : "linear") : r.win ? (q.cw < 50 ? "win" : "window") : "";
+        s += box("a", AT, (r.a ? r.ix < 0 ? " low" : "" : " off") + (aEd(r) ? " ed" : ""), at, r.a === 1 && !r.k ? "fill:" + C.dim : "");
+        if (r.ix >= 0) s += `<path d="M${x + 7} ${q.y + AT + 1.5}h${w - 6}" stroke="${hue[i]}" stroke-width="3" stroke-linecap="round" opacity="${r.a ? 1 : .4}" pointer-events="none"/>`;
       } else {
         s += box("w", AT, (r.a ? "" : " off") + (r.a !== 1 ? " ed" : ""), r.a && r.a !== 1 ? "×" + r.a : "");
       }
@@ -607,7 +645,6 @@ function model() {
         if (!M.full) s += `<path d="M${x + h} ${S + 3}V${q.y + FT}" stroke="${C["rule-hi"]}" stroke-width="1.2"/>`;
       }
       if (r.engram) s += `<rect class="bx${r.e ? "" : " off"}${eEd(r) ? " ed" : ""}${on("e")}" data-i="${i}" data-p="e" x="${x + 4}" y="${q.y + RH + 1}" width="${w}" height="18" rx="4"/><text class="n" x="${x + h}" y="${q.y + RH + 14}" text-anchor="middle">${!r.e ? "" : r.e !== 1 ? "×" + r.e : r.g ? "open" : ""}</text>`;
-      place[i] = { x, y: q.y, w: q.cw, line: n };
     });
   });
   $("svg").innerHTML = `<svg width="${W}" height="${H}">${s}</svg>`;
@@ -636,6 +673,10 @@ function card() {
   let sub = one ? where(p[0]) : span(p.map((r) => r.l)) + (rounds.size === 1 && p[0].round ? ", round " + p[0].round : rounds.size > 1 ? ", all rounds" : "");
   let h = "";
   if (P === "l") { title = cap(sub); sub = ""; }
+  if (P === "l" && p.every((r) => r.o)) {
+    title = one ? `Indexer ${p[0].l}, once more` : "Indexers, once more";
+    sub = "picks again by the state of the stream here";
+  }
 
   if (P === "w" || P === "e" || (M.full && (P === "a" || P === "f"))) {
     const v = same(p, P === "w" ? "a" : P);
@@ -646,6 +687,8 @@ function card() {
     const o = Object.keys(ixs).map(Number).filter((l) => l <= top && (M.blkix < 0 || (l >= M.blkix) === (p[0].l >= M.blkix)));
     h += line("Rows from", `<select data-do="ix">${v === null ? "<option selected>mixed</option>" : ""}${o.map((l) => `<option value="${l}"${l === v ? " selected" : ""}>indexer ${l}</option>`).join("")}</select>`, "The indexer that picks what this attention reads.");
     h += line("Rows used", `<input type="number" data-do="k" min="0" placeholder="all" value="${same(p, "k") || ""}">`, "Reads only this many of the picked rows, the best ones first.");
+    const at = rows.indexOf(p[0]), new_ = at > 0 && rows[at - 1].o && rows[at - 1].l === p[0].ix;
+    if (M.full && v !== null && sources(rows)[at] !== at && !new_) h += `<div class="btns"><button data-do="again" data-tip="Runs indexer ${v} once more right before ${one ? "this layer" : "these layers"}: it picks new rows by the state of the stream here. Later layers that read from indexer ${v} get the new rows too.&#10;This layer has no indexer weights of its own, so it borrows the ones of layer ${v}. Any other can be chosen above.">New indexer here</button></div>`;
   }
   if (P === "e") h += line("Gate", seg({ 0: "As trained", 1: "Open" }, String(same(p, "g")), "g", { 0: "Adds what it found only as far as it fits the current state.", 1: "Always adds all of it." }), "A learned factor that multiplies what the Engram adds.");
   if (P === "a" && one && p[0].win) h += `<div class="r"><span>Rows</span>the newest tokens</div>`;
@@ -657,22 +700,23 @@ function card() {
   if (P === "i") {
     const q = pickIx();
     if (!q.length) { c.style.display = "none"; return; }
-    const users = rows.filter((r) => q.some((z) => z.l === r.ix));
+    const users = rows.filter((r) => !r.o && q.some((z) => z.l === r.ix)), runs = q.length === 1 ? rows.filter((r) => r.l === q[0].l && hasIx(r)).length : 0;
     title = q.length === 1 ? "Indexer " + q[0].l : q.length + " indexers";
-    sub = q.length === 1 && users.length ? "used by " + span(users.map((r) => r.l)) + (users.some((r) => r.round > 1) ? " in every round" : "") : "";
+    sub = q.length === 1 && users.length ? "used by " + span(users.map((r) => r.l)) + (users.some((r) => r.round > 1) ? " in every round" : "") + (runs > 1 ? `. Runs ${runs} times, always with these settings` : "") : "";
     h += line("Picks", seg(HOW, same(q, "how"), "how", { best: "The rows with the highest score, as trained.", rnd: "Any rows, new ones for every token.", new: "The most recent rows." }), "How the rows are picked.");
     h += line("Rows", `<span class="step"><button data-do="q-">−</button><input type="number" data-do="q" placeholder="all" value="${same(q, "k") || ""}"><button data-do="q+">+</button></span><button data-do="qa" style="padding:5px 9px">All</button>`, `How many rows are picked. Trained with ${M.k}.`);
     if (q.length === 1 && q[0].l === M.blkix) h += line("Blocks", `<input type="number" data-do="blk" value="${q[0].blk}">`, "The later decoder indexers only search inside the blocks that this one picks.");
     else if (M.blkix >= 0 && q.every((z) => z.l > M.blkix)) h += line("Searches", seg({ 0: "Blocks of " + M.blkix, 1: "All rows" }, String(+q[0].all), "all"), `As trained it only searches the blocks that indexer ${M.blkix} picked.`);
   }
-  if (P === "l") {
+  if ((P === "l" || P === "i") && p.length && [...sel.s].every((i) => rows[i].o)) h += `<div class="btns"><button data-do="del">Remove</button></div>`;
+  else if (P === "l") {
     h += `<div class="btns"><button data-do="exit" data-tip="Skips everything after this layer.">Exit here</button>` +
       (M.full ? `<button data-do="rep" data-tip="Runs the selected layers once more, right after themselves.">Repeat</button><span class="step"><button data-do="mv-" aria-label="Move left" data-tip="Runs earlier">←</button><button data-do="mv+" aria-label="Move right" data-tip="Runs later">→</button></span>` : "") +
       (p.every((r) => r.extra) ? `<button data-do="del">Remove</button>` : "") + `</div>`;
   }
   if ("afl".includes(P) && p.every((r) => r.round) && rounds.size < nRounds(rows)) h += `<div class="btns"><button data-do="rounds">Select in every round</button></div>`;
 
-  const hasSwitch = P !== "i" && (M.full || P !== "f"), on = P === "l" ? !p.every(isOff) : p.some((r) => r[P === "w" ? "a" : P]);
+  const hasSwitch = P !== "i" && !p.every((r) => r.o) && (M.full || P !== "f"), on = P === "l" ? !p.every(isOff) : p.some((r) => r[P === "w" ? "a" : P]);
   c.innerHTML = `<div class="r" style="min-height:38px"><h2>${title}${sub ? `<small>${sub}</small>` : ""}</h2>${hasSwitch ? `<button class="sw${on ? " on" : ""}" data-do="sw" aria-label="On or off" data-tip="Off: skipped, the stream passes by unchanged."></button>` : ""}</div>` + h;
   c.style.display = "block";
   const a = place[ix[0]], b = place[ix[ix.length - 1]], net = $("net");
@@ -698,6 +742,14 @@ function act(d, el) {
     case "g":   each((r) => r.g = +v); break;
     case "k":   each((r) => r.k = Math.max(0, n)); break;
     case "ix":  each((r) => r.ix = n); break;
+    case "again": {
+      if (rows.length >= MOST * M.rows.length) return tooMany();
+      const at = rows.indexOf(p[0]);
+      edit(() => {
+        rows.splice(at, 0, again(p[0].ix, p[0]));
+        sel.s = new Set(ix.map((i) => i >= at ? i + 1 : i));
+      });
+    } break;
     case "how": eachIx((q) => q.how = v); break;
     case "q":   eachIx((q) => q.k = Math.max(0, n)); break;
     case "qa":  eachIx((q) => q.k = 0); break;
@@ -712,7 +764,7 @@ function act(d, el) {
     } break;
     case "exit": edit(() => rows.forEach((r, i) => { if (i > ix[ix.length - 1]) r.a = r.f = 0; })); break;
     case "rep":
-      if (rows.length + p.length > 2 * M.rows.length) return toast("At most twice as many layers as the model has");
+      if (rows.length + p.length > MOST * M.rows.length) return tooMany();
       edit(() => {
         const e = ix[ix.length - 1] + 1;
         rows.splice(e, 0, ...p.map((r) => ({ ...r })));
@@ -736,7 +788,7 @@ function grow(d) {
   const n = nRounds(rows);
   sel.s = new Set();
   if (d < 0) { rows = rows.filter((r) => r.round !== n); return; }
-  if (rows.length + M.rows.filter((r) => r.round === 2).length > 2 * M.rows.length) return toast("At most twice as many layers as the model has");
+  if (rows.length + M.rows.filter((r) => r.round === 2).length > MOST * M.rows.length) return tooMany();
   const at = rows.findLastIndex((r) => r.round === n) + 1;
   rows.splice(at, 0, ...M.rows.filter((r) => r.round === 2).map((r) => ({ ...fresh(r), round: n + 1, sec: "r" + (n + 1) })));
 }
@@ -758,15 +810,15 @@ function inPlace(a, b, fn) { // the layers a to b of each section in another ord
   }
 }
 function repeat(a, b, times) {
-  const out = [], more = clamp(Math.round(times), 1, 2 * M.rows.length) - 1;
+  const out = [], more = clamp(Math.round(times), 1, MOST * M.rows.length) - 1;
   rows.forEach((r, i) => {
     out.push(r);
     const x = rows[i + 1];
     if (!inR(a, b)(r) || (x && x.sec === r.sec && inR(a, b)(x))) return;
-    const block = rows.filter((q) => q.sec === r.sec && !q.extra && inR(a, b)(q));
+    const block = rows.filter((q) => q.sec === r.sec && (!q.extra || q.o) && inR(a, b)(q));
     for (let k = 0; k < more; k++) out.push(...block.map((q) => ({ ...q })));
   });
-  if (out.length > 2 * M.rows.length) return toast("At most twice as many layers as the model has");
+  if (out.length > MOST * M.rows.length) return tooMany();
   rows = out;
 }
 
@@ -774,6 +826,16 @@ function least(k, ok, fn) { // the k rows that matter least, as measured
   const l = rows.map((r, i) => i).filter((i) => !isOff(rows[i]) && ok(rows[i]));
   if (!heat || l.some((i) => heat[i] < 0)) return toast("Click “Which layers matter” first");
   l.sort((a, b) => heat[a] - heat[b]).slice(0, Math.max(0, k)).forEach((i) => fn(rows[i]));
+}
+
+function pickAgain(ok) { // new indexers before the rows that read what was picked further up
+  const src = sources(rows), out = [];
+  rows.forEach((r, i) => {
+    if (!r.o && r.ix >= 0 && src[i] !== i && !(i && rows[i - 1].o) && ok(r, i)) out.push(again(r.ix, r));
+    out.push(r);
+  });
+  if (out.length > MOST * M.rows.length) return tooMany();
+  rows = out;
 }
 
 function PRE() {
@@ -817,10 +879,12 @@ function PRE() {
       if (!ixs[k]) return toast("There is no indexer in layer " + k);
       rows.forEach((r) => { if (r.ix >= 0 && (r.l > k || r.round > 1) && (!d || k >= M.blkix)) r.ix = k; });
     }, "All later layers read the rows that this one indexer picked, instead of getting new ones."],
+    ...(M.full && M.rows.some((r) => r.idx >= 0 && r.idx !== r.l) ? [["A new indexer for every layer", [], () => pickAgain(() => true), "Layers that share the rows of an earlier one get new rows, picked by the state of the stream right before them. The weights are those of the indexer they share."]] : []),
     ...(d ? [["The decoder searches all rows", [], () => all.forEach((q) => { if (q.l > M.blkix) q.all = true; }), `As trained, the later decoder indexers only search the blocks that indexer ${M.blkix} picked.`]] : [])]]);
   if (g) list.push(["Loop", [
-    ["# rounds", [3], (k) => { for (let i = nRounds(rows); i < clamp(k, 1, 4); i++) grow(1); for (let i = nRounds(rows); i > clamp(k, 1, 4); i--) grow(-1); }, "How often the looped layers run. Trained with 2."],
+    ["# rounds", [3], (k) => { for (let i = nRounds(rows); i < clamp(k, 1, 10); i++) if (grow(1) === false) return; for (let i = nRounds(rows); i > clamp(k, 1, 10); i--) grow(-1); }, "How often the looped layers run. Trained with 2."],
     ["Gate open", [], () => gate = 1, "Each round passes on its whole result, not the part that a learned gate lets through."],
+    ["Round # picks its own rows", [2], (q) => pickAgain((r, i) => r.round === q && (!i || rows[i - 1].ix !== r.ix || rows[i - 1].round !== q)), "As trained, only round 1 searches the text and the others read the same rows. This runs the indexers again in this round."],
     ["Round # with # experts", [2, Math.max(1, M.exp >> 1)], (q, k) => moeAll((r) => { if (r.round === q) r.x = experts(k); }), `How many experts work on each token in this round. Trained with ${M.exp}.`],
     ["Round # only to layer #", [2, m[1]], (q, k) => rows.forEach((r) => { if (r.round === q && r.l > k) off(r); }), "Skips the rest of this round."],
     ["Round # attention × #", [2, 0], (q, k) => rows.forEach((r) => { if (r.round === q) r.a = str(k); }), "With 0 this round only thinks, it cannot look at the text again. 1 is as trained."],
@@ -866,17 +930,18 @@ function partTip(r, p, i) {
     case "f": return r.dense ? "Dense FFN: one network that works on every token." :
       `Experts: ${r.x} of ${M.nexp} small networks work on this token. A router chooses them.` + now([r.f !== 1 ? "strength " + r.f : "", r.w !== "best" ? WHICH[r.w].toLowerCase() : ""].filter(Boolean).join(", "));
     case "i": {
-      const q = ixs[r.ix], how = q.how === "best" ? "the best" : q.how === "rnd" ? "random" : "the newest";
-      return `Indexer ${q.l}: searches the earlier text and picks ${q.k ? `${how} ${q.k} rows` : "all rows"}. The attention of the layers below this bar reads only these.`;
+      const q = ixs[r.ix], how = q.how === "best" ? "the best" : q.how === "rnd" ? "random" : "the newest", src = sources(rows), s = rows[src[i]];
+      return src[i] === i ? `Indexer ${q.l}: searches the earlier text and picks ${q.k ? `${how} ${q.k} rows` : "all rows"}. Only the attentions in its color read them.` + (s.extra ? "\nIt runs again here and picks by the state of the stream at this point." : "") :
+        `These layers read the rows that indexer ${q.l} picked ${s && s.round && s.round < r.round ? "in round " + s.round : "further up"}. Nothing is searched here.`;
     }
     case "a": return r.lin ? "Linear attention: reads a running summary of the earlier text, not single tokens." :
       r.win ? "Attention over the newest tokens only." :
-      (r.ix >= 0 ? `Attention: collects information from the earlier text. It reads the rows that indexer ${r.ix} picked` + (r.kv >= 0 && r.kv !== r.l ? `, their content comes from layer ${r.kv}.` : ".") : "Attention: collects information from the earlier text.") +
+      (r.ix >= 0 ? `Attention: collects information from the earlier text. It reads the rows that indexer ${r.ix} picked${((s) => s && s.extra ? " when it ran again" : s && s.round && s.round < r.round ? " in round " + s.round : "")(rows[sources(rows)[i]])}` + (r.kv >= 0 && r.kv !== r.l ? `, their content comes from layer ${r.kv}.` : ".") : "Attention: collects information from the earlier text.") +
       now([r.a !== 1 ? "strength " + r.a : "", r.k ? r.k + " rows used" : ""].filter(Boolean).join(", "));
   }
 }
 const LANE = {
-  i: "Indexers search the earlier text and pick what the attention below them reads. Not every layer has its own.\nClick to select all in this row.",
+  i: "Indexers search the earlier text and pick what the attention reads. Each has a color, and so have the attentions that read its rows. Outlined: it ran further up, nothing is searched here.\nClick to select all in this row.",
   a: "Attention collects information from the earlier text.\nClick to select all in this row.",
   f: "The experts work on what the token has collected so far. This is where most of the model's knowledge is.\nClick to select all in this row.",
   e: "Engrams look up the last few tokens in a large table of known word sequences.\nClick to select all in this row.",
@@ -911,6 +976,10 @@ document.addEventListener("mousemove", (e) => {
   }, 450);
 });
 document.addEventListener("mousedown", hideTip);
+$("net").addEventListener("mouseover", (e) => { // an indexer and everything that reads its rows
+  const r = e.target.dataset && e.target.dataset.r;
+  for (const el of document.querySelectorAll("#net [data-r]")) el.classList.toggle("lit", el.dataset.r === r);
+});
 
 //
 // the output page
@@ -936,7 +1005,7 @@ function other(run) {
   if (!frozen || !run || run === frozen) return null;
   let q = run.other;
   if (!q || q.F !== frozen) {
-    const keys = (R) => { const n = {}; return R.map((r) => { const k = r.l + "/" + r.round; n[k] = (n[k] || 0) + 1; return k + "/" + n[k]; }); };
+    const keys = (R) => { const n = {}; return R.map((r) => { const k = (r.o ? "i" : "") + r.l + "/" + r.round; n[k] = (n[k] || 0) + 1; return k + "/" + n[k]; }); };
     const at = Object.fromEntries(keys(frozen.rows).map((k, i) => [k, i]));
     q = run.other = { F: frozen, n: 0, row: keys(run.rows).map((k) => at[k] ?? -1) };
   }
@@ -1091,7 +1160,7 @@ function grid() {
       g.textAlign = "left";
     }
     if (changed(r)) { g.fillStyle = C.edit; g.fillRect(AX - 7, y, 3, Math.max(1, rh - .5)); }
-    if ((r.l % 5 === 0 || (cell && cell.r === i)) && y - ly >= 12) {
+    if (!r.o && (r.l % 5 === 0 || (cell && cell.r === i)) && y - ly >= 12) {
       ly = y;
       g.font = `11px ${C.mono}`;
       g.fillStyle = C.dim;
@@ -1137,7 +1206,7 @@ function inspector() {
   if (T.k) h += `<h3>Over the layers</h3><canvas id="ch"></canvas>`;
   if (cell && cell.t === tok && T.l) {
     const r = run.rows[cell.r];
-    h += `<h3>After ${where(r)}</h3>` + (isOff(r) ? `<div class="dim">Off in this answer</div>` : "") + (O && O.l && o.row[cell.r] >= 0 ? both(T.l[cell.r], O.l[o.row[cell.r]], 6) : isOff(r) ? "" : pairs(T.l[cell.r]).slice(0, 6).map((q) => bar(q, q.id === T.t ? " got" : "")).join(""));
+    h += `<h3>After ${where(r)}</h3>` + (isOff(r) ? `<div class="dim">${r.o ? "It only picks rows, the stream stays as it was" : "Off in this answer"}</div>` : "") + (O && O.l && o.row[cell.r] >= 0 ? both(T.l[cell.r], O.l[o.row[cell.r]], 6) : isOff(r) ? "" : pairs(T.l[cell.r]).slice(0, 6).map((q) => bar(q, q.id === T.t ? " got" : "")).join(""));
     if (T.x && T.x[cell.r].length) h += `<h3>Experts used</h3><div class="x">${T.x[cell.r].map((x) => O && O.x && o.row[cell.r] >= 0 && !O.x[o.row[cell.r]].includes(x) ? `<span style="color:${C.edit}" data-tip="Not used in the frozen answer">${x}</span>` : x).join("&ensp;")}</div>`;
   }
   if (h === inspected) return;

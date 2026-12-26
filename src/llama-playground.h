@@ -21,6 +21,9 @@ struct llama_hparams;
 struct llm_graph_context;
 class  llm_graph_result;
 
+// at most so many passes, in times of the ones as trained
+static constexpr size_t LLAMA_PG_MAX_TIMES = 4;
+
 enum llama_pg_pick {
     LLAMA_PG_BEST,
     LLAMA_PG_RANDOM,
