@@ -3624,6 +3624,20 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
         }
     ).set_examples({LLAMA_EXAMPLE_SERVER}).set_env("LLAMA_ARG_MONITOR_HOST"));
     add_opt(common_arg(
+        {"--playground-port"}, "PORT",
+        "port of the playground page: records a prompt and generates answers from it with edited layers. it replaces the server by llama-server-playground until it is stopped (default: 0 = off)",
+        [](common_params & params, int value) {
+            params.playground_port = value;
+        }
+    ).set_examples({LLAMA_EXAMPLE_SERVER}).set_env("LLAMA_ARG_PLAYGROUND_PORT"));
+    add_opt(common_arg(
+        {"--playground-host"}, "HOST",
+        string_format("address the playground listens on (default: %s)", params.playground_host.c_str()),
+        [](common_params & params, const std::string & value) {
+            params.playground_host = value;
+        }
+    ).set_examples({LLAMA_EXAMPLE_SERVER}).set_env("LLAMA_ARG_PLAYGROUND_HOST"));
+    add_opt(common_arg(
         {"--reuse-port"},
         string_format("allow multiple sockets to bind to the same port (default: %s)", params.reuse_port ? "enabled" : "disabled"),
         [](common_params & params) {

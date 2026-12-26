@@ -7,6 +7,11 @@
 #include "server-cors-proxy.h"
 #include "server-stream.h"
 #include "server-tools.h"
+#ifdef LLAMA_PLAYGROUND
+#include "server-playground.h"
+#else
+#include "server-playground-switch.h"
+#endif
 
 #include "arg.h"
 #include "build-info.h"
@@ -778,6 +783,10 @@ static int server_run_instance(common_params & params, server_role & role, commo
         notify("status_change", data);
     };
 
+#ifdef LLAMA_PLAYGROUND
+    server_playground::get().patch(params);
+#endif
+
     // note: this is guaranteed to out-live ctx_http and tools
     server_mcp mcp_mgr;
 
@@ -833,6 +842,14 @@ static int server_run_instance(common_params & params, server_role & role, commo
         SRV_ERR("%s", "exiting due to HTTP server error\n");
         return 1;
     }
+
+#ifdef LLAMA_PLAYGROUND
+    if (!server_playground::get().start(params)) {
+        clean_up();
+        ctx_http.join();
+        return 1;
+    }
+#endif
 
     // -hf / docker: download if needed and resolve the local path; a router child relays the transfer to the router, a single-model server to its own SSE clients
     if (opts.resolve_model) {
@@ -945,6 +962,28 @@ static int server_run_instance(common_params & params, server_role & role, commo
         }
     }
 
+#ifndef LLAMA_PLAYGROUND
+    std::unique_ptr<server_playground_switch> playground;
+    if (params.playground_port > 0) {
+        playground = std::make_unique<server_playground_switch>(params, [&ctx_server]() {
+            // asked for once, when the button is pressed
+            auto rd = ctx_server.get_response_reader();
+            server_task task(SERVER_TASK_TYPE_METRICS);
+            task.id = rd.get_new_id();
+            rd.post_task(std::move(task), true);
+            const int64_t t_end = ggml_time_ms() + 2000;
+            const auto res = rd.next([&]() { return ggml_time_ms() > t_end; });
+            const auto * m = dynamic_cast<const server_task_result_metrics *>(res.get());
+            return m ? m->n_processing_slots : 0;
+        }, [&ctx_server]() {
+            ctx_server.terminate();
+        });
+        if (!playground->start()) {
+            playground.reset();
+        }
+    }
+#endif
+
     // optionally, notify router server that this instance is ready
     std::thread monitor_thread;
     if (managed) {
@@ -962,6 +1001,13 @@ static int server_run_instance(common_params & params, server_role & role, commo
     if (live_monitor) {
         live_monitor->stop();
     }
+#ifdef LLAMA_PLAYGROUND
+    server_playground::get().stop();
+#else
+    if (playground) {
+        playground->stop();
+    }
+#endif
     clean_up();
     ctx_http.join();
     if (monitor_thread.joinable()) {
@@ -1047,6 +1093,9 @@ int llama_server(int argc, char ** argv) {
 
     const int result = server_run(params, argc, argv, role, server_run_opts{});
     common_log_flush(common_log_main());
+#ifndef LLAMA_PLAYGROUND
+    server_playground_switch::run_playground(argv);
+#endif
     return result;
 }
 

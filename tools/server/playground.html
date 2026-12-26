@@ -1,0 +1,1281 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>Playground</title>
+<link rel="icon" href="data:,">
+<style>
+:root {
+  --bg: #141518; --bg-alt: #181a1e; --panel: #1b1d21; --elev: #222429; --elev-hi: #2d3037; --rule: #2a2d33; --rule-hi: #3a3e47;
+  --fg: #cfd2d7; --fg-hi: #eceef1; --dim: #8a8f98; --muted: #5f646d; --gpu: #5a9a7c; --edit: #c99a5b; --stream: #96a6b8; --err: #c4726a;
+  --mono: ui-monospace, "Cascadia Mono", "DejaVu Sans Mono", Menlo, Consolas, monospace;
+  --sans: system-ui, -apple-system, "Segoe UI", Roboto, sans-serif;
+}
+* { box-sizing: border-box; scrollbar-width: thin; scrollbar-color: var(--rule-hi) transparent; }
+html, body { margin: 0; height: 100%; overflow: hidden; background: var(--bg); color: var(--fg); font: 13px/1.4 var(--sans); }
+body { display: flex; flex-direction: column; }
+button {
+  font: 13px/1 var(--sans); color: var(--fg); background: transparent; border: 1px solid var(--rule-hi); border-radius: 4px;
+  padding: 6px 11px; cursor: pointer; white-space: nowrap;
+}
+button:hover { color: var(--fg-hi); background: var(--elev); }
+button:disabled { opacity: .35; cursor: default; background: none; }
+button.main { background: var(--fg); color: var(--bg); border-color: var(--fg); padding: 6px 20px; }
+button.main:hover { background: var(--fg-hi); }
+button.main.busy { background: transparent; color: var(--fg-hi); }
+button:focus-visible, input:focus-visible, textarea:focus-visible { outline: 1px solid var(--stream); outline-offset: 1px; }
+input[type=number] {
+  width: 54px; background: var(--bg); color: var(--fg-hi); border: 1px solid var(--rule-hi); border-radius: 4px; padding: 5px 6px;
+  font: 12px var(--mono); text-align: right; appearance: textfield; -moz-appearance: textfield;
+}
+input::-webkit-inner-spin-button { display: none; }
+input::placeholder, textarea::placeholder { color: var(--muted); }
+input[type=range] { accent-color: var(--stream); min-width: 0; }
+select { background: var(--bg); color: var(--fg-hi); border: 1px solid var(--rule-hi); border-radius: 4px; padding: 4px 6px; font: 13px var(--sans); }
+.sp { flex: 1; }
+.dim { color: var(--dim); }
+
+/* header */
+#hdr { flex: 0 0 46px; display: flex; align-items: center; gap: 12px; padding: 0 14px; background: var(--panel); border-bottom: 1px solid var(--rule); user-select: none; }
+.tab { border: 0; border-radius: 0; height: 46px; padding: 0 6px; font-size: 14px; color: var(--dim); border-bottom: 2px solid transparent; }
+.tab:hover { background: none; }
+.tab.on { color: var(--fg-hi); border-bottom-color: var(--fg-hi); }
+#hdr label { display: inline-flex; align-items: center; gap: 6px; color: var(--dim); white-space: nowrap; }
+#b-run { min-width: 84px; padding: 6px 12px; margin-right: 10px; }
+input:disabled { color: var(--muted); }
+.page { flex: 1; min-height: 0; display: none; position: relative; }
+.page.on { display: flex; }
+
+/* model page */
+#p-model { flex-direction: column; }
+#m-bar { flex: 0 0 48px; display: flex; align-items: center; gap: 8px; padding: 0 16px; }
+#m-bar h1 { font: 15px var(--sans); color: var(--fg-hi); margin: 0; }
+#m-bar label { display: inline-flex; align-items: center; gap: 6px; margin-right: 8px; cursor: pointer; }
+#m-bar input[type=checkbox] { accent-color: var(--stream); margin: 0; }
+#heat { display: none; align-items: center; gap: 8px; color: var(--dim); margin-right: 10px; }
+#heat.on { display: flex; }
+#m-row { flex: 1; min-height: 0; display: flex; }
+#net { flex: 1; min-height: 0; overflow: auto; position: relative; user-select: none; }
+#net svg { display: block; }
+#net text { font: 12px var(--sans); fill: var(--fg); pointer-events: none; }
+#net text.n { font: 11px var(--mono); }
+#net text.d { fill: var(--dim); }
+#net text.hi { fill: var(--fg-hi); }
+#net text.lane { pointer-events: auto; cursor: pointer; }
+#net text.lane:hover { fill: var(--fg-hi); }
+.bx { fill: var(--elev-hi); stroke: transparent; cursor: pointer; }
+.bx.ref { fill: transparent; stroke: var(--rule-hi); }
+.bx:hover { stroke: var(--dim); }
+.bx.off { fill: transparent; stroke: var(--muted); stroke-dasharray: 3 3; }
+.bx.ed { stroke: var(--edit); }
+.bx.sel { stroke: var(--fg-hi); stroke-width: 2; stroke-dasharray: none; }
+.num { fill: transparent; cursor: pointer; }
+.num:hover { fill: var(--elev); }
+.num.sel { fill: var(--elev-hi); }
+.step { display: inline-flex; align-items: center; border: 1px solid var(--rule-hi); border-radius: 4px; overflow: hidden; }
+.step button { border: 0; border-radius: 0; padding: 5px 9px; }
+.step input[type=number] { border: 0; border-radius: 0; width: 52px; text-align: center; }
+.step span { padding: 0 6px; font: 12px var(--mono); color: var(--fg-hi); text-align: center; }
+.seg { display: inline-flex; border: 1px solid var(--rule-hi); border-radius: 4px; overflow: hidden; }
+.seg button { border: 0; border-radius: 0; padding: 6px 8px; color: var(--dim); font-size: 12px; }
+.seg button.on { background: var(--elev-hi); color: var(--fg-hi); }
+.sw { width: 34px; height: 18px; border-radius: 9px; padding: 0; position: relative; background: var(--bg); }
+.sw::after { content: ""; position: absolute; top: 3px; left: 3px; width: 10px; height: 10px; border-radius: 50%; background: var(--dim); }
+.sw.on { background: var(--gpu); border-color: var(--gpu); }
+.sw.on::after { left: 19px; background: var(--fg-hi); }
+#card { position: absolute; z-index: 10; width: 300px; background: var(--panel); border: 1px solid var(--rule-hi); border-radius: 6px; padding: 12px 14px; box-shadow: 0 8px 24px #0008; display: none; }
+#card h2 { font: 14px var(--sans); color: var(--fg-hi); margin: 0; flex: 1; }
+#card h2 small { display: block; font-size: 12px; color: var(--dim); }
+#card .r { display: flex; align-items: center; gap: 10px; min-height: 34px; }
+#card .r > span:first-child { flex: 0 0 82px; color: var(--dim); }
+#card .r > .dim { white-space: nowrap; }
+#card .r input[type=range] { flex: 1; }
+#card .v { width: 34px; text-align: right; font: 12px var(--mono); }
+#card .btns { display: flex; flex-wrap: wrap; gap: 6px; padding-top: 8px; }
+#card .btns button { padding: 6px 10px; }
+#presets { flex: 0 0 316px; background: var(--panel); border-left: 1px solid var(--rule); overflow-y: auto; padding: 4px 8px 16px; display: none; }
+#presets.on { display: block; }
+#presets h3 { font: 13px var(--sans); color: var(--dim); margin: 16px 8px 4px; }
+.pre { display: flex; align-items: center; flex-wrap: wrap; gap: 6px; width: 100%; min-height: 32px; padding: 3px 8px; border-radius: 4px; cursor: pointer; }
+.pre:hover { background: var(--elev); color: var(--fg-hi); }
+.pre input[type=number] { width: 42px; padding: 3px 5px; }
+.pre .x { margin-left: auto; border: 0; padding: 4px 6px; color: var(--dim); }
+#presets input[type=text] { flex: 1; min-width: 0; background: var(--bg); color: var(--fg-hi); border: 1px solid var(--rule-hi); border-radius: 4px; padding: 5px 7px; font: 13px var(--sans); }
+
+/* output page */
+#o-main { flex: 1; min-width: 0; display: flex; flex-direction: column; }
+#rbar { flex: 0 0 auto; display: flex; align-items: flex-start; gap: 12px; padding: 12px 20px 0; }
+#runs { flex: 1; min-width: 0; display: flex; gap: 4px; overflow-x: auto; }
+#runs button.fz { border-color: var(--stream); }
+#fz { flex: 0 0 auto; display: flex; align-items: center; gap: 12px; }
+#runs button { border-color: transparent; color: var(--dim); }
+#runs button.on { color: var(--fg-hi); background: var(--elev-hi); }
+#txt { flex: 0 0 auto; max-height: 38%; overflow-y: auto; padding: 12px 28px 16px; font: 16px/1.7 var(--sans); color: var(--fg-hi); }
+#tail { font-size: 13px; color: var(--muted); white-space: pre-wrap; max-height: 66px; overflow: hidden; display: flex; flex-direction: column; justify-content: flex-end; }
+#begin { display: block; width: 100%; resize: none; overflow: hidden; background: transparent; color: var(--stream); border: 0; border-bottom: 1px dashed var(--rule-hi); padding: 4px 0; margin: 2px 0 8px; font: 16px/1.5 var(--sans); }
+#begin:focus { outline: none; border-bottom-color: var(--stream); }
+#ans span { cursor: pointer; white-space: pre-wrap; border-radius: 3px; padding: 2px 0; }
+#ans span:hover { background: var(--elev-hi); }
+#ans span.f { color: var(--stream); }
+#ans span.sel { background: var(--fg-hi) !important; color: var(--bg); }
+#ans i { font-style: normal; font-size: 13px; color: var(--dim); }
+#ans i.err { color: var(--err); }
+#gs { flex: 1; min-height: 0; overflow-x: auto; overflow-y: hidden; position: relative; border-top: 1px solid var(--rule); }
+#gc { position: sticky; left: 0; top: 0; display: block; }
+#insp { flex: 0 0 310px; background: var(--panel); border-left: 1px solid var(--rule); overflow-y: auto; padding: 16px 18px; }
+#insp h2 { font: 17px var(--mono); color: var(--fg-hi); margin: 0 0 12px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+#insp h3 { font: 13px var(--sans); color: var(--dim); margin: 22px 0 8px; }
+#insp .x { font: 12px/1.7 var(--mono); }
+.alt { display: grid; grid-template-columns: 96px 1fr 46px; align-items: center; gap: 8px; height: 25px; font: 12px var(--mono); position: relative; }
+.alt span { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.alt .b { height: 6px; background: var(--elev-hi); }
+.alt .b i { display: block; height: 100%; background: var(--stream); }
+.alt .p { text-align: right; }
+.alt.got .b i { background: var(--gpu); }
+.alt.two { grid-template-columns: 84px 1fr 98px; }
+.alt.two .b { height: 11px; background: transparent; }
+.alt.two .b i { height: 5px; margin-bottom: 1px; }
+.alt.two .b i.o { background: var(--muted); }
+.alt.cut { color: var(--muted); }
+.alt.cut .b i { background: var(--muted); }
+.alt button { display: none; position: absolute; right: 0; top: 0; height: 25px; padding: 0 8px; font-size: 12px; background: var(--elev-hi); }
+.alt:hover button { display: block; }
+#ch { width: 100%; height: 110px; display: block; }
+
+#tip { position: fixed; pointer-events: none; z-index: 60; display: none; background: var(--elev); border: 1px solid var(--rule-hi); border-radius: 4px; padding: 7px 10px; font: 12.5px/1.45 var(--sans); max-width: 300px; white-space: pre-line; }
+#tip.mono { white-space: pre; font: 12px/1.5 var(--mono); }
+#toast { position: fixed; left: 50%; bottom: 24px; transform: translateX(-50%); z-index: 70; display: none; max-width: 70%; background: var(--elev); border: 1px solid var(--err); border-radius: 4px; padding: 9px 14px; }
+#start { position: fixed; inset: 0; background: var(--bg); z-index: 50; display: flex; flex-direction: column; gap: 14px; align-items: center; justify-content: center; font-size: 15px; }
+#start button { font-size: 15px; padding: 11px 24px; }
+#start .row { display: flex; gap: 10px; }
+#start .err { color: var(--err); font-size: 13px; max-width: 640px; text-align: center; }
+#start .bar { width: 320px; height: 4px; background: var(--elev-hi); border-radius: 2px; overflow: hidden; }
+#start .bar i { display: block; height: 100%; background: var(--stream); }
+</style>
+</head>
+<body>
+<div id="hdr">
+  <button class="tab on" data-p="model">Model</button><button class="tab" data-p="output">Output</button><button class="tab" id="b-mon">Monitor ↗</button>
+  <span class="sp"></span>
+  <label data-tip="How random the choice of the next token is. 0 always takes the most likely one.">Temperature <input type="number" id="s-temp" value="1" step="0.1" min="0"></label>
+  <label data-tip="Only the most likely tokens that together reach this probability can be chosen.">Top P <input type="number" id="s-topp" placeholder="off" step="0.05" min="0" max="1"></label>
+  <label data-tip="Drops tokens that are less likely than this share of the best one.">Min P <input type="number" id="s-minp" placeholder="off" step="0.01" min="0" max="1"></label>
+  <label data-tip="Only this many of the most likely tokens can be chosen.">Top K <input type="number" id="s-topk" placeholder="off" min="0"></label>
+  <label data-tip="The same seed makes the same random choices again. The answer can still differ when experts have moved between GPU and CPU since, they round differently.">Seed <input type="number" id="s-seed" placeholder="random" style="width:66px"></label>
+  <label data-tip="The answer stops after this many tokens.">Length <input type="number" id="s-n" value="400" min="1" max="4096"></label>
+  <button class="main" id="b-run">Run</button>
+  <button id="b-new" data-tip="Drops this prompt and its answers. The next prompt that arrives is recorded.">New prompt</button>
+  <button id="b-stop" data-tip="Ends the playground. The normal server starts again.">Stop playground</button>
+</div>
+<div class="page on" id="p-model">
+  <div id="m-bar">
+    <h1 id="m-name"></h1><span class="sp"></span>
+    <span id="heat">Brighter: the answer needs it more <button id="b-heat">Clear</button></span>
+    <label data-tip="Off: the prompt stays as the original model read it, the edits only act on the answer.&#10;On: the edited model reads the whole prompt again first."><input type="checkbox" id="scope">Edit the prompt too</label>
+    <button id="b-undo">Undo</button><button id="b-all">Reset all</button><button id="b-pre">Presets</button>
+  </div>
+  <div id="m-row"><div id="net"><div id="svg"></div><div id="card"></div></div><div id="presets"></div></div>
+</div>
+<div class="page" id="p-output">
+  <div id="o-main">
+    <div id="rbar"><div id="runs"></div><div id="fz"></div></div>
+    <div id="txt"><div id="tail"></div><textarea id="begin" rows="1" spellcheck="false" placeholder="Start of the answer (optional)" data-tip="The answer begins with this text and the model continues it. Edits act on it like on the rest of the answer."></textarea><div id="ans"></div></div>
+    <div id="gs"><canvas id="gc"></canvas><div id="gsp"></div></div>
+  </div>
+  <div id="insp"></div>
+</div>
+<div id="start"></div><div id="tip"></div><div id="toast"></div>
+<script>
+"use strict";
+const $     = (id) => document.getElementById(id);
+const C     = Object.fromEntries(["bg", "bg-alt", "panel", "elev", "elev-hi", "rule", "rule-hi", "fg", "fg-hi", "dim", "muted", "gpu", "edit", "stream", "mono", "sans"]
+  .map((k) => [k, getComputedStyle(document.documentElement).getPropertyValue("--" + k).trim()]));
+const esc   = (s) => String(s).replace(/[&<>"]/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;" }[c]));
+const show  = (s) => s.replace(/\n/g, "⏎").trim() || "␣"; // a token on its own
+const clamp = (v, a, b) => Math.max(a, Math.min(b, v));
+const num   = (id, d) => $(id).value === "" || isNaN(+$(id).value) ? d : +$(id).value;
+const int   = (n) => n.toLocaleString("en-US");
+const pc    = (p) => p >= .0995 ? Math.round(p * 100) + "%" : p >= .001 ? (p * 100).toFixed(1) + "%" : p > 0 ? "<0.1%" : "0%";
+const asc   = (set) => [...set].sort((a, b) => a - b);
+
+//
+// the server
+//
+
+let mode = "", prompt = null, progress = null, monitorPort = 0; // of the playground, see server-playground.cpp
+let waiting = ""; // what a server that does not answer is doing
+let tHello = 0;
+
+async function post(path, data) {
+  try {
+    const r = await fetch("api/" + path, { method: "POST", body: JSON.stringify(data || {}) });
+    const j = await r.json().catch(() => ({}));
+    if (!r.ok) throw new Error(j.error || "The server answered with an error (" + r.status + ")");
+    return j;
+  } catch (e) {
+    toast(e instanceof TypeError ? "The server does not answer" : e.message);
+    return null;
+  }
+}
+
+let toastTimer = 0;
+function toast(text) {
+  $("toast").textContent = text;
+  $("toast").style.display = "block";
+  clearTimeout(toastTimer);
+  toastTimer = setTimeout(() => $("toast").style.display = "none", 7000);
+}
+
+// the start screen, "" hides it. buttons: [text, function]
+let screenNow = null;
+function screen(html, buttons = []) {
+  const key = html + buttons.map((b) => b[0]);
+  if (key === screenNow) return;
+  screenNow = key;
+  $("start").style.display = html ? "flex" : "none";
+  $("start").innerHTML = html + (buttons.length ? `<div class="row">${buttons.map((b, i) => `<button class="${i ? "" : b[2] || ""}">${b[0]}</button>`).join("")}</div>` : "");
+  [...$("start").querySelectorAll("button")].forEach((b, i) => b.onclick = buttons[i][1]);
+}
+const errLine = (e) => e ? `<span class="err">${esc(e)}</span>` : "";
+
+// llama-server (records nothing yet), the playground, or a restart from one to the other
+let asked = 0; // answers that would end
+async function poll() {
+  let st = null;
+  try { st = await (await fetch("api/state", { cache: "no-store" })).json(); } catch (e) { /* it is starting */ }
+  if (st && st.mode === "on") return connect();
+  if (!st) {
+    screen(`<span>${waiting || "The server does not answer, trying again"}</span>`);
+  } else if (!waiting || st.error) {
+    waiting = "";
+    if (!st.ready) {
+      screen(`<span>llama-server-playground is missing next to llama-server</span><span class="dim">Build the target llama-server-playground too</span>`);
+    } else if (asked) {
+      screen(`<span>${asked === 1 ? "An answer is" : asked + " answers are"} still being generated</span>`, [["End it and record", () => record(true)], ["Back", () => { asked = 0; poll(); }]]);
+    } else {
+      screen(errLine(st.error) + `<span class="dim">Everyone else gets an error until you stop the playground</span>`, [["Record next prompt", () => record(false), "main"]]);
+    }
+  }
+  clearTimeout(poll.timer);
+  poll.timer = setTimeout(poll, st ? 2000 : 600);
+}
+async function record(force) {
+  const r = await post("record" + (force ? "?force=1" : ""));
+  if (!r) return;
+  asked = r.running || 0;
+  if (!asked) waiting = "Starting the playground";
+  poll();
+}
+async function stop() {
+  if (!await post("stop")) return;
+  waiting = "Starting the normal server again";
+  screen(`<span>${waiting}</span>`);
+}
+
+function connect() {
+  const es = new EventSource("api/events");
+  es.onmessage = (m) => { waiting = ""; receive(JSON.parse(m.data)); };
+  es.onerror = () => {
+    es.close();
+    // the first request after a stop can still reach the old process
+    setTimeout(() => { if (waiting.includes("normal")) { setTimeout(() => waiting = "", 5000); } poll(); }, 500);
+  };
+}
+
+function receive(e) {
+  switch (e.e) {
+    case "hello":
+      runs = []; cur = -1; heat = null; prompt = null; progress = null; tHello = performance.now();
+      for (const k in TXT) delete TXT[k];
+      freeze(null);
+      break;
+    case "model":    setModel(e); break;
+    case "sampling":
+      $("s-temp").value = +e.temp.toFixed(3);
+      $("s-topp").value = e.top_p < 1 ? +e.top_p.toFixed(3) : "";
+      $("s-minp").value = e.min_p > 0 ? +e.min_p.toFixed(3) : "";
+      $("s-topk").value = e.top_k > 0 ? e.top_k : "";
+      break;
+    case "prompt":   prompt = e; $("scope").disabled = e.media; $("tail").innerHTML = `<span data-tip="The end of the recorded prompt of ${int(e.n)} tokens">${esc(e.tail)}</span>`; break;
+    case "progress": progress = e; draw(); break;
+    case "mode":     setMode(e); break;
+    case "run":
+      runs.push({ id: e.id, label: e.label, edits: e.edits, prompt: e.prompt, seed: e.seed, rows: rowsOf(e.edits), toks: [], why: "" });
+      cur = runs.length - 1; tok = 0; cell = null; progress = null; gs.scrollLeft = 0;
+      draw();
+      break;
+    case "names":    Object.assign(TXT, e.d); break;
+    case "tok": {
+      const r = runs.find((r) => r.id === e.r);
+      if (r) { r.toks.push(e); if (r === runs[cur]) draw(); }
+    } break;
+    case "end": {
+      const r = runs.find((r) => r.id === e.id);
+      if (r) { r.why = e.why; r.error = e.error; draw(); }
+    } break;
+    case "heat":
+      if (e.n !== undefined) heat = Array(e.n).fill(-1);
+      else if (heat) heat[e.i] = e.v;
+      if (heat && heat.length !== rows.length) heat = null;
+      model();
+      break;
+  }
+}
+
+function runButton() {
+  const busy = mode === "running" || mode === "measuring";
+  $("b-run").textContent = busy ? "Cancel" : frozen ? "Run frozen answer" : "Run";
+  $("b-run").classList.toggle("busy", busy);
+}
+function setMode(e) {
+  const before = mode;
+  mode = e.mode;
+  if (e.error && performance.now() - tHello > 1500 && before === "measuring") toast(e.error);
+  const busy = mode === "running" || mode === "measuring";
+  runButton();
+  if (mode === "loading") screen(`<span>Loading the model</span>`);
+  if (mode === "armed")   screen(errLine(e.error) + `<span>Waiting for the next prompt</span>`, [["Stop playground", stop]]);
+  if (mode === "prefill") progress = null;
+  if (mode === "ready") {
+    screen("");
+    // the first answer is the one of the original model, to compare with
+    if (!runs.length) setTimeout(() => { if (mode === "ready" && !runs.length) run({ edits: editsOf(base(), baseIx(), 0), label: "original", prompt: false }); }, 300);
+  }
+  if (busy) screen("");
+  draw();
+}
+
+//
+// the model
+//
+
+// rows: the layers as they run, the looped ones once per round. a, f: strength of attention and experts, x: experts per token,
+// w: which ones, k: rows used of the ones picked, ix: the indexer that picks them, e: strength of the Engram, g: its gate is open
+let M = null, rows = [], ixs = {}, gate = 0, undo = [];
+let sel = { p: "", s: new Set() }; // the kind of the selected parts, and their rows
+let heat = null;                   // how much the next tokens change without each row, -1: not measured yet
+const TXT = {};                    // text of the token ids
+const HOW = { best: "Best", rnd: "Random", new: "Newest" }, WHICH = { best: "Best", rnd: "Random", skip: "Skip best" };
+
+const fresh  = (r) => ({ ...r, a: 1, f: 1, x: M.exp, w: "best", k: 0, ix: r.idx, e: 1, g: 0 });
+const base   = () => M.rows.map(fresh);
+const baseIx = () => Object.fromEntries(asc(new Set(M.rows.map((r) => r.idx).filter((l) => l >= 0)))
+  .map((l) => [l, { l, k: M.k, how: "best", blk: l === M.blkix ? M.blk : 0, all: false }]));
+const editsOf = (R, I, g) => ({ rows: R.map(({ v, round, a, f, x, w, k, ix, e, g }) => ({ v, round, a, f, x, w, k, ix, e, g })), ixs: Object.values(I), gate: g });
+const secOf   = (r) => r.round > 2 ? "r" + r.round : M.rows[r.v].sec;
+const rowsOf  = (edits) => mark(edits.rows.map((r) => ({ ...fresh(M.rows[r.v]), ...r, sec: secOf(r) })));
+
+// extra: not the first run of its layer in this order
+function mark(R) {
+  const seen = new Set();
+  for (const r of R) { r.extra = seen.has(r.v); seen.add(r.v); }
+  return R;
+}
+
+function setModel(e) {
+  M = e;
+  monitorPort = e.monitor;
+  $("b-mon").style.display = monitorPort ? "" : "none";
+  M.n    = Math.max(...M.rows.map((r) => r.l)) + 1;
+  M.loop = M.rows.some((r) => r.round > 0);
+  M.moe  = M.rows.some((r) => !r.dense);
+  M.ix   = M.rows.some((r) => r.idx >= 0);
+  document.title = "Playground: " + M.name;
+  rows = mark(base()); ixs = baseIx(); gate = 0; undo = []; sel = { p: "", s: new Set() };
+  try { restore(sessionStorage.getItem("playground-now-" + M.name)); } catch (x) { /* nothing to go on with */ }
+  setLanes();
+  presets();
+  model();
+}
+
+const isOff = (r) => !r.a && !r.f;
+const ixEd  = (q) => q.k !== M.k || q.how !== "best" || q.all || (q.l === M.blkix && q.blk !== M.blk);
+const aEd   = (r) => r.a !== 1 || r.k > 0 || r.ix !== r.idx;
+const fEd   = (r) => r.f !== 1 || (!r.dense && (r.x !== M.exp || r.w !== "best"));
+const eEd   = (r) => r.engram && (r.e !== 1 || r.g > 0);
+const changed = (r) => aEd(r) || fEd(r) || r.extra || eEd(r);
+const where   = (r) => "layer " + r.l + (r.round ? ", round " + r.round : "") + (r.extra && r.round < 3 ? " (copy)" : "");
+const cap     = (s) => s[0].toUpperCase() + s.slice(1);
+const picked  = () => asc(sel.s).map((i) => rows[i]).filter((r) => r && (sel.p !== "e" || r.engram));
+const pickIx  = () => [...new Set(picked().map((r) => r.ix))].filter((l) => l >= 0).map((l) => ixs[l]);
+const nRounds = (R) => Math.max(...R.map((r) => r.round));
+
+const state = () => JSON.stringify({ rows, ixs, gate });
+function restore(json) {
+  const o = JSON.parse(json);
+  if (!o.rows.length || o.rows.some((r) => !M.rows[r.v])) throw new Error("of another model");
+  rows = o.rows; ixs = o.ixs; gate = o.gate;
+}
+function keep() {
+  undo.push(state());
+}
+function edit(fn) {
+  keep();
+  heat = null;
+  fn();
+  mark(rows);
+  model();
+}
+
+// the edits in words, one per line of the list
+function changes(R, I, g) {
+  const engram = (r) => !r.engram ? "" : !r.e ? "no Engram" : [r.e !== 1 ? "Engram ×" + r.e : "", r.g ? "Engram gate open" : ""].filter(Boolean).join(", ");
+  const what = (r) => isOff(r) ? ["off", engram(r)].filter(Boolean).join(", ") : [
+    r.extra ? "repeated" : "",
+    M.full ? (!r.a ? "no attention" : r.a !== 1 ? "attention ×" + r.a : "") : r.a !== 1 ? "×" + r.a : "",
+    M.full ? (!r.f ? "no experts" : r.f !== 1 ? "experts ×" + r.f : "") : "",
+    !r.dense && r.x !== M.exp ? r.x + (r.x > 1 ? " experts" : " expert") : "",
+    !r.dense && r.w !== "best" ? (r.w === "rnd" ? "random experts" : "without best expert") : "",
+    r.ix !== r.idx ? "indexer " + r.ix : "",
+    r.k ? r.k + " rows" : "",
+    engram(r)].filter(Boolean).join(", ");
+  const out = [];
+  for (let i = 0; i < R.length;) {
+    const w = what(R[i]);
+    let j = i;
+    while (j + 1 < R.length && what(R[j + 1]) === w && R[j + 1].sec === R[i].sec) j++;
+    if (w) out.push((i === j ? "L" + R[i].l : `L${R[i].l}–${R[j].l}`) + (R[i].round ? " r" + R[i].round : "") + " " + w);
+    i = j + 1;
+  }
+  const byText = {};
+  for (const q of Object.values(I).filter(ixEd)) {
+    const t = [q.how === "rnd" ? "random rows" : q.how === "new" ? "newest rows" : "", q.k !== M.k ? (q.k ? q.k + " rows" : "all rows") : "",
+      q.all ? "searches all rows" : q.l === M.blkix && q.blk !== M.blk ? q.blk + " blocks" : ""].filter(Boolean).join(", ");
+    (byText[t] ||= []).push(q.l);
+  }
+  for (const [t, l] of Object.entries(byText)) out.push((l.length > 1 ? (l.length === Object.keys(I).length ? "all" : l.length) + " indexers " : "indexer " + l[0] + " ") + t);
+  if (g) out.push("gate open");
+  const plain = R.filter((r) => !r.extra);
+  if (plain.some((r, i) => i && r.v < plain[i - 1].v)) out.unshift("new order");
+  if (M.loop && nRounds(R) !== 2) return [nRounds(R) + (nRounds(R) > 1 ? " rounds" : " round"), ...out.filter((t) => !/^L[\d–]+ r[3-9] repeated$/.test(t))];
+  return out;
+}
+const summary = (list) => list.length ? list[0] + (list.length > 1 ? " +" + (list.length - 1) : "") : "original";
+
+//
+// the model page
+//
+
+// a row of the picture: numbers, indexers, attention, the residual stream, experts, Engram
+const X0 = 122, XR = 92, IT = 26, IH = 20, BH = 32, GAP = 44;
+let AT = 54, ST = 108, FT = 130, RH = 164;
+function setLanes() {
+  AT = M.ix ? 54 : 30;
+  ST = AT + 54;
+  FT = ST + 22;
+  RH = M.full || M.moe ? FT + 34 : ST + 20;
+}
+let place = [], lines = []; // where the parts are, the rows of the picture
+
+function layout(W) {
+  const secs = [];
+  rows.forEach((r, i) => {
+    const s = secs[secs.length - 1];
+    if (s && s.key === r.sec) s.i.push(i); else secs.push({ key: r.sec, i: [i] });
+  });
+  lines = [];
+  for (const q of secs) { // long ones are wrapped
+    const most = Math.max(14, Math.floor((W - X0 - XR) / 34)), n = Math.ceil(q.i.length / most), per = Math.ceil(q.i.length / n);
+    for (let k = 0; k < n; k++) lines.push({ key: q.key, first: !k, i: q.i.slice(k * per, (k + 1) * per) });
+  }
+}
+
+// what fits into a bar
+function ixLabel(q, own, round, w) {
+  const long = (q.how === "rnd" ? "random " : q.how === "new" ? "newest " : "") + (q.k || "all");
+  const all = own ? [`${q.l}: ${long} rows`, `${q.l}: ${long}`, long, String(q.l)] : [...(round > 1 ? [`${q.l}, from round 1`] : []), String(q.l)];
+  return all.find((t) => t.length * 6.7 + 8 <= w) || "";
+}
+
+function model() {
+  if (!M) return;
+  sessionStorage.setItem("playground-now-" + M.name, state());
+  const W = Math.max(1000, $("net").clientWidth), loops = [];
+  layout(W);
+  const isLoop = (q) => /^r\d/.test(q.key);
+  let y = 14, s = "";
+  lines.forEach((q) => {
+    if (isLoop(q) && !loops.length) y += 40;
+    if (isLoop(q)) loops.push(q);
+    q.y  = y;
+    q.cw = Math.min(70, (W - X0 - XR) / q.i.length);
+    q.xe = X0 + q.cw * q.i.length;
+    y += RH + GAP + (q.i.some((i) => rows[i].engram) ? 22 : 0);
+  });
+  const H = y + 14;
+  place = [];
+
+  if (loops.length) {
+    const a = loops[0].y - 40, b = loops[loops.length - 1].y + RH + 24, n = nRounds(rows);
+    s += `<rect x="8" y="${a}" width="${W - 16}" height="${b - a}" rx="8" fill="${C["bg-alt"]}" stroke="${C["rule-hi"]}"/><text class="hi" x="20" y="${a + 26}">Loop</text>` +
+      `<foreignObject x="${X0 + 4}" y="${a + 6}" width="520" height="32"><div xmlns="http://www.w3.org/1999/xhtml" style="display:flex">` +
+      `<span class="step" data-tip="The layers in this frame run again, starting from the result of the round before."><button data-loop="-1"${n < 2 ? " disabled" : ""}>−</button><span>${n} round${n > 1 ? "s" : ""}</span><button data-loop="1"${n > 3 ? " disabled" : ""}>+</button></span>` +
+      `<span class="seg" style="margin-left:18px" data-tip="After each round a learned gate decides how much of its result is kept. Open: all of it."><button data-gate="0" class="${gate ? "" : "on"}">Gate as trained</button><button data-gate="1" class="${gate ? "on" : ""}">Gate open</button></span></div></foreignObject>`;
+  }
+
+  const off = M.streams > 1 ? [-4.5, -1.5, 1.5, 4.5] : [0], sw = M.streams > 1 ? 1.3 : 3;
+  const streamTip = "Residual stream: the state of the current token on its way through the model. Each part reads it and adds its result." +
+    (M.streams > 1 ? ` This model has ${M.streams} of them side by side.` : "");
+  lines.forEach((q, n) => {
+    const S = q.y + ST, nx = lines[n + 1];
+    const path = (o) => { // wrapped like text
+      let d = `M${X0 - 12} ${S + o}H${nx ? q.xe + 10 : q.xe + 14}`;
+      if (nx) {
+        const m = nx.y - GAP / 2 + (nx === loops[0] ? -26 : 0) - 2 + o, T = nx.y + ST + o, L = X0 - 12;
+        d += `q12 0 12 12V${m - 12}q0 12 -12 12H${L - 2}q-12 0 -12 12V${T - 12}q0 12 12 12h2`;
+      }
+      return d;
+    };
+    for (const o of off) s += `<path d="${path(o)}" fill="none" stroke="${C.stream}" stroke-width="${sw}" opacity=".85"/>`;
+    s += `<path d="${path(0)}" fill="none" stroke="transparent" stroke-width="16" pointer-events="stroke" data-tip="${streamTip}"/>`;
+
+    const t = isLoop(q) ? "Round " + q.key.slice(1) : q.key.length > 1 ? q.key : "";
+    if (t && q.first) s += `<text class="hi" x="20" y="${q.y + 15}">${t}</text>`;
+    const lane = (p, y, t) => `<text class="lane" data-lane="${p}" data-n="${n}" x="20" y="${q.y + y}">${t}</text>`;
+    if (M.ix) s += lane("i", IT + 14, "Indexers");
+    s += M.full ? lane("a", AT + 20, "Attention") : lane("w", AT + 20, "Strength");
+    if (M.moe) s += lane("f", FT + 14, "Experts") + `<text class="d" x="20" y="${q.y + FT + 28}">per token</text>`;
+    else if (M.full) s += lane("f", FT + 20, "FFN");
+    if (q.i.some((i) => rows[i].engram)) s += lane("e", RH + 14, "Engram");
+
+    for (let c = 0; c < q.i.length;) { // one bar per indexer, over the layers that read the rows it picks
+      const l = rows[q.i[c]].ix;
+      let e = c;
+      while (e < q.i.length && rows[q.i[e]].ix === l) e++;
+      if (l >= 0) {
+        const here = q.i.slice(c, e), I = ixs[l], x = X0 + c * q.cw + 4, w = (e - c) * q.cw - 8;
+        const own = here.some((i) => rows[i].l === l && rows[i].round < 2 && !rows[i].extra);
+        const cls = "bx" + (own ? "" : " ref") + (ixEd(I) || here.some((i) => rows[i].ix !== rows[i].idx) ? " ed" : "") + (sel.p === "i" && picked().some((r) => r.ix === l) ? " sel" : "");
+        s += `<rect class="${cls}" data-i="${q.i[c]}" data-p="i" x="${x}" y="${q.y + IT}" width="${w}" height="${IH}" rx="4"/>` +
+          `<text class="n${own ? "" : " d"}" x="${x + w / 2}" y="${q.y + IT + 14}" text-anchor="middle">${ixLabel(I, own, rows[q.i[c]].round, w)}</text>`;
+        for (let j = c; j < e; j++) s += `<path d="M${X0 + (j + .5) * q.cw} ${q.y + IT + IH}V${q.y + AT}" stroke="${C["rule-hi"]}" stroke-width="1.2"/>`;
+      }
+      c = e;
+    }
+
+    const end = (x, w, t, tip) => `<rect x="${x}" y="${S - 13}" width="${w}" height="26" rx="4" fill="${C.bg}" stroke="${C.stream}" data-tip="${tip}"/><text x="${x + w / 2}" y="${S + 4}" text-anchor="middle">${t}</text>`;
+    if (!n)  s += end(20, 82, "Embedding", "Turns the current token into the numbers that the layers work on.") + `<path d="M102 ${S}h8" stroke="${C.stream}" stroke-width="3"/>`;
+    if (!nx) s += end(q.xe + 14, 62, "Output", "Turns the final state into a probability for every token. The Output page also does this after every layer.");
+
+    q.i.forEach((i, c) => {
+      const r = rows[i], x = X0 + c * q.cw, w = q.cw - 8, h = q.cw / 2;
+      const on   = (p) => sel.p === p && sel.s.has(i) ? " sel" : "";
+      const wire = (v, xa, xb, yb) => {
+        const col = v === 1 ? C.stream : C.edit;
+        return v ? `<path d="M${xa} ${S}V${yb}M${xb} ${yb}V${S}" stroke="${col}" stroke-width="${clamp(1.2 * v, .5, 3)}"/><circle cx="${xb}" cy="${S}" r="3.4" fill="${C.bg}" stroke="${col}" stroke-width="1.3"/>` : "";
+      };
+      s += M.full ? wire(r.a, x + 7, x + h - 3, q.y + AT + BH) + wire(r.f, x + h + 4, x + q.cw - 7, q.y + FT) : wire(r.a, x + 7, x + q.cw - 7, q.y + AT + BH);
+
+      const hot = heat && heat[i] > 0 ? `<rect x="${x + 4}" y="${q.y + 2}" width="${w}" height="19" rx="3" fill="${C.stream}" opacity="${(.85 * Math.sqrt(heat[i])).toFixed(3)}" pointer-events="none"/>` : "";
+      s += `<rect class="num${on("l")}" data-i="${i}" data-p="l" x="${x}" y="${q.y + 1}" width="${q.cw}" height="21" rx="3"/>${hot}` +
+        `<text class="n" x="${x + h}" y="${q.y + 16}" text-anchor="middle" style="${r.extra ? "fill:" + C.edit : isOff(r) ? "fill:" + C.muted : ""}">${r.l}</text>`;
+
+      const box = (p, y, cls, t, st = "") => `<rect class="bx${cls}${on(p)}" data-i="${i}" data-p="${p}" x="${x + 4}" y="${q.y + y}" width="${w}" height="${BH}" rx="4"/><text class="n" x="${x + h}" y="${q.y + y + 20}" text-anchor="middle" style="${st}">${t}</text>`;
+      if (M.full) {
+        const at = !r.a ? "" : r.a !== 1 ? "×" + r.a : r.k ? r.k : q.cw < 48 ? "" : r.lin ? "linear" : r.win ? "window" : "";
+        s += box("a", AT, (r.a ? "" : " off") + (aEd(r) ? " ed" : ""), at, r.a === 1 && !r.k ? "fill:" + C.dim : "");
+      } else {
+        s += box("w", AT, (r.a ? "" : " off") + (r.a !== 1 ? " ed" : ""), r.a && r.a !== 1 ? "×" + r.a : "");
+      }
+      if (M.full || !r.dense) {
+        const ft = M.full && !r.f ? "" : M.full && r.f !== 1 ? "×" + r.f : r.dense ? (q.cw > 44 ? "dense" : "–") : r.w === "skip" ? `2–${r.x + 1}` : r.w === "rnd" ? r.x + "?" : r.x;
+        s += box("f", FT, (M.full && !r.f ? " off" : "") + ((M.full ? fEd(r) : r.x !== M.exp || r.w !== "best") ? " ed" : ""), ft, r.dense ? "fill:" + C.dim : "font-size:13px");
+        if (!M.full) s += `<path d="M${x + h} ${S + 3}V${q.y + FT}" stroke="${C["rule-hi"]}" stroke-width="1.2"/>`;
+      }
+      if (r.engram) s += `<rect class="bx${r.e ? "" : " off"}${eEd(r) ? " ed" : ""}${on("e")}" data-i="${i}" data-p="e" x="${x + 4}" y="${q.y + RH + 1}" width="${w}" height="18" rx="4"/><text class="n" x="${x + h}" y="${q.y + RH + 14}" text-anchor="middle">${!r.e ? "" : r.e !== 1 ? "×" + r.e : r.g ? "open" : ""}</text>`;
+      place[i] = { x, y: q.y, w: q.cw, line: n };
+    });
+  });
+  $("svg").innerHTML = `<svg width="${W}" height="${H}">${s}</svg>`;
+  $("m-name").textContent = M.name;
+  $("b-undo").disabled = !undo.length;
+  $("b-all").disabled  = !changes(rows, ixs, gate).length;
+  $("heat").classList.toggle("on", !!heat);
+  card();
+}
+
+// ---- the card of the selected parts
+
+const seg = (o, v, d, tips = {}) => `<span class="seg">${Object.entries(o).map(([k, t]) => `<button data-do="${d}" data-v="${k}" class="${k === v ? "on" : ""}"${tips[k] ? ` data-tip="${tips[k]}"` : ""}>${t}</button>`).join("")}</span>`;
+const span = (l) => {
+  l = asc(new Set(l));
+  return l.length === 1 ? "layer " + l[0] : l[l.length - 1] - l[0] === l.length - 1 ? `layers ${l[0]} to ${l[l.length - 1]}` : "layers " + (l.length > 6 ? l.slice(0, 5).join(", ") + " …" : l.join(", "));
+};
+const same = (l, k) => l.length && l.every((r) => r[k] === l[0][k]) ? l[0][k] : null;
+
+function card() {
+  const c = $("card"), p = picked(), P = sel.p;
+  if (!p.length || drag) { c.style.display = "none"; return; }
+  const ix = asc(sel.s), one = p.length === 1, moe = p.filter((r) => !r.dense), rounds = new Set(p.map((r) => r.round));
+  const line = (name, html, tip) => `<div class="r"><span data-tip="${tip}">${name}</span>${html}</div>`;
+  let title = { a: p.every((r) => r.lin) ? "Linear attention" : "Attention", f: moe.length ? "Experts" : "Dense FFN", w: "Strength", e: "Engram" }[P];
+  let sub = one ? where(p[0]) : span(p.map((r) => r.l)) + (rounds.size === 1 && p[0].round ? ", round " + p[0].round : rounds.size > 1 ? ", all rounds" : "");
+  let h = "";
+  if (P === "l") { title = cap(sub); sub = ""; }
+
+  if (P === "w" || P === "e" || (M.full && (P === "a" || P === "f"))) {
+    const v = same(p, P === "w" ? "a" : P);
+    h += line("Strength", `<input type="range" min="0" max="2" step="0.05" value="${v ?? 1}" data-do="str"><span class="v">${v ?? "–"}</span>`, "Scales what this part adds to the stream. 0 skips it, 1 is as trained, 2 adds it twice.");
+  }
+  if (P === "a" && p.every((r) => r.ix >= 0)) {
+    const v = same(p, "ix"), top = Math.min(...p.map((r) => r.round > 1 ? M.n : r.l));
+    const o = Object.keys(ixs).map(Number).filter((l) => l <= top && (M.blkix < 0 || (l >= M.blkix) === (p[0].l >= M.blkix)));
+    h += line("Rows from", `<select data-do="ix">${v === null ? "<option selected>mixed</option>" : ""}${o.map((l) => `<option value="${l}"${l === v ? " selected" : ""}>indexer ${l}</option>`).join("")}</select>`, "The indexer that picks what this attention reads.");
+    h += line("Rows used", `<input type="number" data-do="k" min="0" placeholder="all" value="${same(p, "k") || ""}">`, "Reads only this many of the picked rows, the best ones first.");
+  }
+  if (P === "e") h += line("Gate", seg({ 0: "As trained", 1: "Open" }, String(same(p, "g")), "g", { 0: "Adds what it found only as far as it fits the current state.", 1: "Always adds all of it." }), "A learned factor that multiplies what the Engram adds.");
+  if (P === "a" && one && p[0].win) h += `<div class="r"><span>Rows</span>the newest tokens</div>`;
+  if (P === "a" && one && p[0].kv >= 0 && p[0].kv !== p[0].l) h += `<div class="r"><span>KV from</span>layer ${p[0].kv}</div>`;
+  if (P === "f" && moe.length) {
+    h += line("Per token", `<span class="step"><button data-do="x-">−</button><input type="number" data-do="x" value="${same(moe, "x") ?? ""}"><button data-do="x+">+</button></span><span class="dim">of ${M.nexp}</span>`, `How many experts work on each token. Trained with ${M.exp}, at most ${Math.min(32, M.nexp)} here.`);
+    h += line("Which", seg(WHICH, same(moe, "w"), "w", { best: "The ones the router scores highest, as trained.", rnd: "Any of them, new ones for every token.", skip: "Leaves out the top one and takes the next." }), "Which experts are taken.");
+  }
+  if (P === "i") {
+    const q = pickIx();
+    if (!q.length) { c.style.display = "none"; return; }
+    const users = rows.filter((r) => q.some((z) => z.l === r.ix));
+    title = q.length === 1 ? "Indexer " + q[0].l : q.length + " indexers";
+    sub = q.length === 1 && users.length ? "used by " + span(users.map((r) => r.l)) + (users.some((r) => r.round > 1) ? " in every round" : "") : "";
+    h += line("Picks", seg(HOW, same(q, "how"), "how", { best: "The rows with the highest score, as trained.", rnd: "Any rows, new ones for every token.", new: "The most recent rows." }), "How the rows are picked.");
+    h += line("Rows", `<span class="step"><button data-do="q-">−</button><input type="number" data-do="q" placeholder="all" value="${same(q, "k") || ""}"><button data-do="q+">+</button></span><button data-do="qa" style="padding:5px 9px">All</button>`, `How many rows are picked. Trained with ${M.k}.`);
+    if (q.length === 1 && q[0].l === M.blkix) h += line("Blocks", `<input type="number" data-do="blk" value="${q[0].blk}">`, "The later decoder indexers only search inside the blocks that this one picks.");
+    else if (M.blkix >= 0 && q.every((z) => z.l > M.blkix)) h += line("Searches", seg({ 0: "Blocks of " + M.blkix, 1: "All rows" }, String(+q[0].all), "all"), `As trained it only searches the blocks that indexer ${M.blkix} picked.`);
+  }
+  if (P === "l") {
+    h += `<div class="btns"><button data-do="exit" data-tip="Skips everything after this layer.">Exit here</button>` +
+      (M.full ? `<button data-do="rep" data-tip="Runs the selected layers once more, right after themselves.">Repeat</button><span class="step"><button data-do="mv-" aria-label="Move left" data-tip="Runs earlier">←</button><button data-do="mv+" aria-label="Move right" data-tip="Runs later">→</button></span>` : "") +
+      (p.every((r) => r.extra) ? `<button data-do="del">Remove</button>` : "") + `</div>`;
+  }
+  if ("afl".includes(P) && p.every((r) => r.round) && rounds.size < nRounds(rows)) h += `<div class="btns"><button data-do="rounds">Select in every round</button></div>`;
+
+  const hasSwitch = P !== "i" && (M.full || P !== "f"), on = P === "l" ? !p.every(isOff) : p.some((r) => r[P === "w" ? "a" : P]);
+  c.innerHTML = `<div class="r" style="min-height:38px"><h2>${title}${sub ? `<small>${sub}</small>` : ""}</h2>${hasSwitch ? `<button class="sw${on ? " on" : ""}" data-do="sw" aria-label="On or off" data-tip="Off: skipped, the stream passes by unchanged."></button>` : ""}</div>` + h;
+  c.style.display = "block";
+  const a = place[ix[0]], b = place[ix[ix.length - 1]], net = $("net");
+  const T = { i: [IT, IH], a: [AT, BH], w: [AT, BH], f: [FT, BH], l: [0, 20], e: [RH, 18] }[P];
+  const top = b.y + T[0] + T[1] + 9, mid = a.line === b.line ? (a.x + b.x + b.w) / 2 : b.x + b.w / 2;
+  c.style.left = clamp(mid - 150, 8, Math.max(8, net.scrollLeft + net.clientWidth - 308)) + "px";
+  c.style.top  = Math.max(net.scrollTop + 6, top + c.offsetHeight > net.scrollTop + net.clientHeight - 6 ? b.y + T[0] - c.offsetHeight - 9 : top) + "px";
+}
+
+// a control of the card
+function act(d, el) {
+  const p = picked(), ix = asc(sel.s), n = Math.round(+el.value), v = el.dataset.v, P = sel.p, most = Math.min(32, M.nexp);
+  const each   = (fn) => edit(() => p.forEach(fn));
+  const eachIx = (fn) => edit(() => pickIx().forEach(fn));
+  switch (d) {
+    case "sw": {
+      const o = el.classList.contains("on") ? 0 : 1;
+      each((r) => { if (P === "l" || P === "w") r.a = r.f = o; else r[P] = o; });
+    } break;
+    case "x-": case "x+": each((r) => { if (!r.dense) r.x = clamp(r.x + (d === "x+" ? 1 : -1), 1, most); }); break;
+    case "x":   if (n) each((r) => { if (!r.dense) r.x = clamp(n, 1, most); }); break;
+    case "w":   each((r) => { if (!r.dense) r.w = v; }); break;
+    case "g":   each((r) => r.g = +v); break;
+    case "k":   each((r) => r.k = Math.max(0, n)); break;
+    case "ix":  each((r) => r.ix = n); break;
+    case "how": eachIx((q) => q.how = v); break;
+    case "q":   eachIx((q) => q.k = Math.max(0, n)); break;
+    case "qa":  eachIx((q) => q.k = 0); break;
+    case "q-":  eachIx((q) => q.k = q.k ? Math.max(1, q.k >> 1) : 65536); break;
+    case "q+":  eachIx((q) => q.k = q.k ? Math.min(131072, q.k * 2) : 0); break;
+    case "blk": if (n > 0) eachIx((q) => q.blk = n); break;
+    case "all": eachIx((q) => q.all = v === "1"); break;
+    case "rounds": {
+      const l = new Set(p.map((r) => r.l));
+      sel.s = new Set(rows.map((r, i) => r.round && l.has(r.l) ? i : -1).filter((i) => i >= 0));
+      model();
+    } break;
+    case "exit": edit(() => rows.forEach((r, i) => { if (i > ix[ix.length - 1]) r.a = r.f = 0; })); break;
+    case "rep":
+      if (rows.length + p.length > 2 * M.rows.length) return toast("At most twice as many layers as the model has");
+      edit(() => {
+        const e = ix[ix.length - 1] + 1;
+        rows.splice(e, 0, ...p.map((r) => ({ ...r })));
+        sel.s = new Set(ix.map((_, j) => e + j));
+      });
+      break;
+    case "del": edit(() => { rows = rows.filter((_, i) => !sel.s.has(i)); sel.s = new Set(); }); break;
+    case "mv-": case "mv+": {
+      const m = d === "mv+" ? 1 : -1, o = m > 0 ? [...ix].reverse() : ix;
+      if (o.some((i) => !rows[i + m] || rows[i + m].sec !== rows[i].sec)) return;
+      edit(() => {
+        o.forEach((i) => [rows[i], rows[i + m]] = [rows[i + m], rows[i]]);
+        sel.s = new Set(ix.map((i) => i + m));
+      });
+    } break;
+  }
+}
+
+// one more round, or one less
+function grow(d) {
+  const n = nRounds(rows);
+  sel.s = new Set();
+  if (d < 0) { rows = rows.filter((r) => r.round !== n); return; }
+  if (rows.length + M.rows.filter((r) => r.round === 2).length > 2 * M.rows.length) return toast("At most twice as many layers as the model has");
+  const at = rows.findLastIndex((r) => r.round === n) + 1;
+  rows.splice(at, 0, ...M.rows.filter((r) => r.round === 2).map((r) => ({ ...fresh(r), round: n + 1, sec: "r" + (n + 1) })));
+}
+
+// ---- presets: name with # for each number, defaults, what it does, in words
+
+const inR  = (a, b) => (r) => r.l >= a && r.l <= b;
+const off  = (r) => { r.a = r.f = 0; };
+const moeAll = (f) => rows.forEach((r) => { if (!r.dense) f(r); });
+function shuffle(a) {
+  a = [...a];
+  for (let i = a.length - 1; i > 0; i--) { const j = Math.floor(Math.random() * (i + 1)); [a[i], a[j]] = [a[j], a[i]]; }
+  return a;
+}
+function inPlace(a, b, fn) { // the layers a to b of each section in another order
+  for (const s of new Set(rows.map((r) => r.sec))) {
+    const i = rows.map((r, j) => r.sec === s && inR(a, b)(r) ? j : -1).filter((j) => j >= 0), v = fn(i.map((j) => rows[j]));
+    i.forEach((j, q) => rows[j] = v[q]);
+  }
+}
+function repeat(a, b) {
+  const out = [];
+  rows.forEach((r, i) => {
+    out.push(r);
+    const x = rows[i + 1];
+    if (inR(a, b)(r) && !(x && x.sec === r.sec && inR(a, b)(x))) out.push(...rows.filter((q) => q.sec === r.sec && !q.extra && inR(a, b)(q)).map((q) => ({ ...q })));
+  });
+  if (out.length > 2 * M.rows.length) return toast("At most twice as many layers as the model has");
+  rows = out;
+}
+
+function PRE() {
+  const n = M.n, g = M.loop, d = M.blkix >= 0, lin = M.rows.some((r) => r.lin), all = Object.values(ixs);
+  const loopEnd = g ? Math.max(...M.rows.filter((r) => r.round).map((r) => r.l)) : 0;
+  const m = g ? [30, 40].map((l) => Math.min(l, loopEnd)) : [Math.round(n * .25), Math.round(n * .35)];
+  const list = [["Layers", [
+    ["Exit after # , then the last #", [g ? loopEnd : Math.round(n * .67), 0], (a, y) => rows.forEach((r) => { if (r.l > a && r.l < n - y) off(r); }), "Skips the layers after the first number. The second number brings back that many at the end, which often matters for readable text."],
+    ["Skip # to #", m, (a, b) => rows.filter(inR(a, b)).forEach(off), "Leaves out a block of layers."],
+    ["Skip 1 of every #", [4], (k) => rows.forEach((r) => { if (r.l % k === k - 1) off(r); }), "Leaves out single layers, evenly spread over the model."],
+    ["Skip # at random", [Math.max(1, Math.round(n / 10))], (k) => shuffle(rows).slice(0, k).forEach(off), "Other layers each time you click."],
+    ["Every layer at strength #", [.9], (k) => rows.forEach((r) => r.a = r.f = clamp(k, 0, 10)), "Scales what every layer adds to the stream."],
+    ...(M.full ? [
+      ["Repeat # to #", m, repeat, "Runs this block of layers twice in a row."],
+      ["Reverse # to #", m, (a, b) => inPlace(a, b, (l) => l.reverse()), "Runs these layers in the opposite order."],
+      ["Shuffle # to #", m, (a, b) => inPlace(a, b, shuffle), "Runs these layers in a random order, another one each time you click."],
+      ["No attention from # on", [Math.round(n * .75)], (k) => rows.forEach((r) => { if (r.l >= k) r.a = 0; }), "From this layer on, the model cannot look at earlier tokens any more. It has to finish with what it has collected."]] : [])]]];
+  if (M.moe) list.push(["Experts", [
+    ["# in every layer", [M.exp], (k) => moeAll((r) => r.x = clamp(Math.round(k), 1, Math.min(32, M.nexp))), `How many experts work on each token. Trained with ${M.exp} of ${M.nexp}.`],
+    ["Only the best one", [], () => moeAll((r) => { r.x = 1; r.w = "best"; }), "One expert per token and layer, the one the router likes most."],
+    ["Skip the best one", [], () => moeAll((r) => r.w = "skip"), "Takes the runners-up instead. Shows how much depends on the first choice."],
+    ["Random ones", [], () => moeAll((r) => r.w = "rnd"), "Ignores the router, every token gets random experts."]]]);
+  if (M.ix) list.push(["Indexers", [
+    ["All rows", [], () => all.forEach((q) => { q.k = 0; q.how = "best"; }), "The attention reads everything instead of a selection. Slower with a long prompt."],
+    ["# rows", [128], (k) => all.forEach((q) => q.k = Math.max(1, Math.round(k))), `Every indexer picks only this many rows. Trained with ${M.k}.`],
+    ["Random rows", [], () => all.forEach((q) => q.how = "rnd"), "The attention reads random parts of the text instead of the relevant ones."],
+    ["Newest rows", [], () => all.forEach((q) => q.how = "new"), "The attention only sees the most recent part of the text, like a short context."],
+    [d ? "The decoder only uses #" : "Everyone after it uses #", [d ? M.blkix : g ? Math.min(...M.rows.filter((r) => r.round && r.idx === r.l).map((r) => r.l)) : all[Math.min(1, all.length - 1)].l], (k) => {
+      if (!ixs[k]) return toast("There is no indexer in layer " + k);
+      rows.forEach((r) => { if (r.ix >= 0 && (r.l > k || r.round > 1) && (!d || k >= M.blkix)) r.ix = k; });
+    }, "All later layers read the rows that this one indexer picked, instead of getting new ones."]]]);
+  if (g) list.push(["Loop", [
+    ["# rounds", [3], (k) => { for (let i = nRounds(rows); i < clamp(k, 1, 4); i++) grow(1); for (let i = nRounds(rows); i > clamp(k, 1, 4); i--) grow(-1); }, "How often the looped layers run. Trained with 2."],
+    ["Gate open", [], () => gate = 1, "Each round passes on its whole result, not the part that a learned gate lets through."],
+    ["Round 2 without attention", [], () => rows.forEach((r) => { if (r.round === 2) r.a = 0; }), "The second round only thinks, it cannot look at the text again."],
+    ["Round 2 without experts", [], () => rows.forEach((r) => { if (r.round === 2) r.f = 0; }), "The second round only looks at the text again."]]]);
+  if (lin) list.push(["Attention kinds", [
+    ["No linear attention", [], () => rows.forEach((r) => { if (r.lin) r.a = 0; }), "Switches off the layers that keep a running summary of the text."],
+    ["No sparse attention", [], () => rows.forEach((r) => { if (!r.lin) r.a = 0; }), "Switches off the layers that look up single earlier tokens. Only the running summary is left."]]]);
+  if (d) list.push(["Engram and decoder", [
+    ...(M.rows.some((r) => r.engram) ? [
+      ["No Engram", [], () => rows.forEach((r) => { if (r.engram) r.e = 0; }), "Switches off the lookup table for known word sequences."],
+      ["Engram at strength #", [2], (k) => rows.forEach((r) => { if (r.engram) r.e = clamp(k, 0, 10); }), "Scales what the lookup table adds."],
+      ["Engram gate open", [], () => rows.forEach((r) => { if (r.engram) r.g = 1; }), "Always adds everything the lookup finds, also where it does not fit the text."]] : []),
+    ["Skip the whole decoder", [], () => rows.forEach((r) => { if (r.l >= M.blkix) off(r); }), "Goes from the encoder straight to the output."]]]);
+  return list;
+}
+
+const mineKey = () => "playground-" + M.name;
+const mine    = () => { try { return JSON.parse(localStorage.getItem(mineKey()) || "[]"); } catch (e) { return []; } };
+const store   = (l) => localStorage.setItem(mineKey(), JSON.stringify(l));
+function presets() {
+  const row = (t, d, tip, k) => `<div class="pre" data-k="${k}" data-tip="${esc(tip)}">` +
+    t.split("#").map((x, i) => (i ? `<input type="number" step="any" value="${d[i - 1]}">` : "") + (x.trim() ? `<span>${esc(x.trim())}</span>` : "")).join("") + `</div>`;
+  $("presets").innerHTML =
+    `<h3>Find out</h3><div class="pre" data-k="heat" data-tip="Skips each layer once and measures how much the first tokens of the answer change. Brighter numbers matter more. Takes about as long as an answer of ${int(5 * M.rows.length)} tokens.">Which layers matter</div>` +
+    PRE().map(([t, l], a) => `<h3>${t}</h3>` + l.map((q, b) => row(q[0], q[1], q[3], a + "," + b)).join("")).join("") +
+    `<h3>Yours</h3>` + mine().map((q, i) => `<div class="pre" data-k="m,${i}"><span>${esc(q.n)}</span><button class="x" data-del="${i}" aria-label="Delete">✕</button></div>`).join("") +
+    `<div class="pre" style="cursor:default"><input type="text" id="p-name" placeholder="Name"><button id="p-save">Save current</button></div>`;
+}
+
+// how much the layers matter, measured over the first tokens of the answer that is shown
+function measure() {
+  sel.s = new Set();
+  const r = runs[cur];
+  post("measure", { edits: editsOf(rows, ixs, gate), tokens: r ? r.toks.slice(0, 4).map((t) => t.t) : [] });
+}
+
+// ---- what the mouse is over
+
+function partTip(r, p, i) {
+  const now = (t) => t ? "\nNow: " + t : "";
+  switch (p) {
+    case "l": return cap(where(r)) + (heat && heat[i] >= 0 ? `. Without it the next tokens change by ${pc(heat[i])}.` : ". Click to skip, repeat or move it, drag to select several.");
+    case "w": return `Everything that ${where(r)} adds to the stream.`;
+    case "e": return "Engram: looks up the last few tokens in a large table of known word sequences. A gate decides how much of the result is added." +
+      now([!r.e ? "off" : r.e !== 1 ? "strength " + r.e : "", r.g ? "gate open" : ""].filter(Boolean).join(", "));
+    case "f": return r.dense ? "Dense FFN: one network that works on every token." :
+      `Experts: ${r.x} of ${M.nexp} small networks work on this token. A router chooses them.` + now([r.f !== 1 ? "strength " + r.f : "", r.w !== "best" ? WHICH[r.w].toLowerCase() : ""].filter(Boolean).join(", "));
+    case "i": {
+      const q = ixs[r.ix], how = q.how === "best" ? "the best" : q.how === "rnd" ? "random" : "the newest";
+      return `Indexer ${q.l}: searches the earlier text and picks ${q.k ? `${how} ${q.k} rows` : "all rows"}. The attention of the layers below this bar reads only these.`;
+    }
+    case "a": return r.lin ? "Linear attention: reads a running summary of the earlier text, not single tokens." :
+      r.win ? "Attention over the newest tokens only." :
+      (r.ix >= 0 ? `Attention: collects information from the earlier text. It reads the rows that indexer ${r.ix} picked` + (r.kv >= 0 && r.kv !== r.l ? `, their content comes from layer ${r.kv}.` : ".") : "Attention: collects information from the earlier text.") +
+      now([r.a !== 1 ? "strength " + r.a : "", r.k ? r.k + " rows used" : ""].filter(Boolean).join(", "));
+  }
+}
+const LANE = {
+  i: "Indexers search the earlier text and pick what the attention below them reads. Not every layer has its own.\nClick to select all in this row.",
+  a: "Attention collects information from the earlier text.\nClick to select all in this row.",
+  f: "The experts work on what the token has collected so far. This is where most of the model's knowledge is.\nClick to select all in this row.",
+  e: "Engrams look up the last few tokens in a large table of known word sequences.\nClick to select all in this row.",
+  w: "How strongly each layer acts on the stream.\nClick to select all in this row.",
+};
+let tipTimer = 0, tipFor = null;
+function hideTip() {
+  clearTimeout(tipTimer);
+  tipFor = null;
+  $("tip").style.display = "none";
+}
+function showTip(text, x, y, mono) {
+  const t = $("tip");
+  t.className = mono ? "mono" : "";
+  t.textContent = text;
+  t.style.display = "block";
+  t.style.left = clamp(x + 14, 4, innerWidth - t.offsetWidth - 6) + "px";
+  t.style.top  = (y + 18 + t.offsetHeight > innerHeight - 4 ? y - t.offsetHeight - 10 : y + 18) + "px";
+}
+document.addEventListener("mousemove", (e) => {
+  if (e.target === cv) return;
+  const el = e.target.closest ? e.target.closest("[data-tip], [data-lane], #net [data-p]") : null;
+  if (el === tipFor) return;
+  hideTip();
+  tipFor = el;
+  if (!el || drag) return;
+  const x = e.clientX, y = e.clientY;
+  tipTimer = setTimeout(() => {
+    if (!el.isConnected) return;
+    const text = el.dataset.tip || LANE[el.dataset.lane] || (rows[el.dataset.i] && partTip(rows[el.dataset.i], el.dataset.p, +el.dataset.i));
+    if (text) showTip(text, x, y);
+  }, 450);
+});
+document.addEventListener("mousedown", hideTip);
+
+//
+// the output page
+//
+
+let runs = [], cur = -1, tok = 0, cell = null; // cell: the token and the pass that were clicked
+const cv = $("gc"), g = cv.getContext("2d"), gs = $("gs"), AX = 96, HH = 34, CW = 82;
+let rh = 6;
+
+// a frozen answer: the next ones follow its tokens, so that the same token can be compared under other settings
+let frozen = null, change = true; // change: the layers show what moved since
+function freeze(r) {
+  frozen = r;
+  change = true;
+  $("begin").style.display = r ? "none" : "";
+  $("s-n").disabled = !!r;
+  runButton();
+  inspected = "";
+  draw();
+}
+// the frozen answer as far as this one has the same tokens, n: how many, row: its pass for every pass of this one
+function other(run) {
+  if (!frozen || !run || run === frozen) return null;
+  let q = run.other;
+  if (!q || q.F !== frozen) {
+    const keys = (R) => { const n = {}; return R.map((r) => { const k = r.l + "/" + r.round; n[k] = (n[k] || 0) + 1; return k + "/" + n[k]; }); };
+    const at = Object.fromEntries(keys(frozen.rows).map((k, i) => [k, i]));
+    q = run.other = { F: frozen, n: 0, row: keys(run.rows).map((k) => at[k] ?? -1) };
+  }
+  while (q.n < Math.min(run.toks.length, frozen.toks.length) && run.toks[q.n].t === frozen.toks[q.n].t) q.n++;
+  return q.n ? q : null;
+}
+const chosen = (T) => { for (let i = 0; i < T.c.length; i += 2) if (T.c[i] === T.t) return T.c[i + 1] * P5; return 0; }; // its probability
+const tint = (d) => `color-mix(in srgb, ${d > 0 ? C.gpu : C.edit} ${Math.round(Math.abs(d) < .01 ? 0 : 15 + 60 * Math.min(1, Math.abs(d)))}%, transparent)`;
+
+const P5   = 1e-5; // probabilities arrive in these units
+const text = (id) => TXT[id] ?? "?";
+const pairs = (a) => { const out = []; for (let i = 0; i + 1 < a.length; i += 2) out.push({ id: a[i], p: a[i + 1] * P5 }); return out; };
+const short = (s) => { s = show(s); return s.length > 9 ? s.slice(0, 8) + "…" : s; };
+
+// everything that arrives in one frame is drawn once
+let drawing = false;
+function draw() {
+  if (drawing) return;
+  drawing = true;
+  requestAnimationFrame(() => {
+    drawing = false;
+    if (mode === "prefill") {
+      const p = progress;
+      screen(`<span>Processing the prompt${p ? `, ${int(p.n)} of ${int(p.total)} tokens` : ""}</span><div class="bar"><i style="width:${p ? 100 * p.n / p.total : 0}%"></i></div>`, [["Stop playground", stop]]);
+    }
+    if ($("p-output").classList.contains("on")) output();
+  });
+}
+
+let drawn = { run: null, n: 0, tabs: "", fz: "", F: null }; // the text on the page
+function output() {
+  const run = runs[cur];
+  const tabs = runs.map((r, i) => `<button class="${i === cur ? "on" : ""}${r === frozen ? " fz" : ""}" data-i="${i}" data-tip="${esc(tabTip(r))}">${r.id}&ensp;${esc(r.label)}</button>`).join("");
+  if (tabs !== drawn.tabs) {
+    $("runs").innerHTML = drawn.tabs = tabs;
+    const on = $("runs").querySelector(".on");
+    if (on) on.scrollIntoView({ block: "nearest", inline: "nearest" });
+  }
+  const o = other(run);
+  const fz = !run ? "" : (o ? `<span class="seg"><button data-v="1" class="${change ? "on" : ""}" data-tip="What moved since the frozen answer: green where the token became more likely, orange where it became less likely. Text: another token is the most likely one now.">Change</button>` +
+    `<button data-v="0" class="${change ? "" : "on"}" data-tip="The most likely token after every layer in this answer.">Layers</button></span>` : "") +
+    (frozen ? `<button data-f="0" data-tip="Lets go of it. New runs write answers of their own again.">Unfreeze ${frozen.id}&ensp;${esc(frozen.label)}</button>` :
+      `<button data-f="1"${run.why && run.toks.length ? "" : " disabled"} data-tip="The next runs follow exactly the tokens of this answer, with the settings of then. The probabilities of both are compared for every token and layer.">Freeze answer</button>`);
+  if (fz !== drawn.fz) $("fz").innerHTML = drawn.fz = fz;
+  if (!run) { $("ans").innerHTML = $("insp").innerHTML = ""; drawn.run = null; grid(); return; }
+  tok = clamp(tok, 0, Math.max(0, run.toks.length - 1));
+
+  const box = $("txt"), atEnd = box.scrollTop + box.clientHeight > box.scrollHeight - 30, right = gs.scrollLeft + gs.clientWidth > gs.scrollWidth - CW;
+  if (drawn.run !== run || drawn.F !== frozen) { $("ans").innerHTML = ""; drawn.run = run; drawn.F = frozen; drawn.n = 0; }
+  $("ans").querySelectorAll("i").forEach((i) => i.remove());
+  $("ans").insertAdjacentHTML("beforeend", run.toks.slice(drawn.n).map((T, k) => {
+    const i = drawn.n + k;
+    return `<span data-i="${i}"${o && i < o.n ? ` style="background:${tint(chosen(T) - chosen(frozen.toks[i]))}"` : T.f ? ' class="f"' : ""}>${esc(T.s)}</span>`;
+  }).join(""));
+  drawn.n = run.toks.length;
+  const old = $("ans").querySelector(".sel"), now = $("ans").children[tok];
+  if (old !== now) { if (old) old.classList.remove("sel"); if (now && now.tagName === "SPAN") now.classList.add("sel"); }
+  const end = run.why === "error" ? `<i class="err">${esc(run.error)}</i>` : run.why === "cancel" ? "<i>  cancelled</i>" : run.why === "length" ? `<i>  stopped after ${run.toks.length} tokens</i>` :
+    !run.why && !run.toks.length ? `<i>${progress ? `Processing the prompt with the edits, ${int(progress.n)} of ${int(progress.total)} tokens` : "Starting"}</i>` : "";
+  if (end && !(o && run.why === "length")) $("ans").insertAdjacentHTML("beforeend", end);
+  if (o && run.why && run.why !== "error") {
+    const mean = (r) => r.toks.slice(0, o.n).reduce((s, T) => s + chosen(T), 0) / o.n;
+    const n = run.toks.slice(0, o.n).filter((T, i) => T.c[0] !== frozen.toks[i].c[0]).length;
+    $("ans").insertAdjacentHTML("beforeend", `<i>  another best token at ${n} of ${o.n}, average probability ${pc(mean(frozen))} → ${pc(mean(run))}</i>`);
+  }
+  if (!run.why && atEnd) box.scrollTop = box.scrollHeight;
+
+  $("gsp").style.cssText = `width:${AX + run.toks.length * CW}px;height:1px;margin-top:-1px`;
+  if (!run.why && right) gs.scrollLeft = gs.scrollWidth;
+  inspector();
+  grid();
+}
+function tabTip(r) {
+  const l = changes(r.rows, Object.fromEntries(r.edits.ixs.map((q) => [q.l, q])), r.edits.gate);
+  return (l.length ? l.slice(0, 14).join("\n") + (l.length > 14 ? "\n…" : "") + (r.prompt ? "\nalso for the prompt" : "") : "The original model") + "\nSeed " + r.seed;
+}
+
+// the most likely token (down) after every layer (right: over the answer)
+function grid() {
+  const W = gs.clientWidth, H = gs.clientHeight, d = devicePixelRatio || 1, run = runs[cur];
+  if (!W || !H) return;
+  cv.width = W * d; cv.height = H * d; cv.style.width = W + "px"; cv.style.height = H + "px";
+  g.setTransform(d, 0, 0, d, 0, 0);
+  g.fillStyle = C.bg;
+  g.fillRect(0, 0, W, H);
+  if (!run) return;
+  const n = run.rows.length, sx = gs.scrollLeft, Y = (r) => HH + r * rh, t0 = Math.floor(sx / CW), t1 = Math.min(run.toks.length, Math.ceil((sx + W - AX) / CW));
+  rh = (H - HH - 14) / n;
+  g.textBaseline = "middle";
+  const o = change ? other(run) : null;
+  for (let t = t0; t < t1; t++) {
+    const x = AX + t * CW - sx, T = run.toks[t], L = T.l || [];
+    if (t === tok) { g.fillStyle = C.elev; g.fillRect(x, 0, CW, H); }
+    if (o && t < o.n && T.k && frozen.toks[t].k) {
+      const O = frozen.toks[t], was = (r) => o.row[r] < 0 ? -1 : O.l[o.row[r]][0];
+      for (let r = 0; r < L.length; r++) {
+        const d = o.row[r] < 0 ? 0 : (T.k[0][r + 1] - O.k[0][o.row[r] + 1]) * P5;
+        g.globalAlpha = Math.abs(d) < .001 ? .1 : .15 + .7 * Math.sqrt(Math.min(1, Math.abs(d)));
+        g.fillStyle = Math.abs(d) < .001 ? C.stream : d > 0 ? C.gpu : C.edit;
+        g.fillRect(x + 3, Y(r), CW - 6, Math.max(1, rh - (rh > 5 ? 1 : 0)));
+      }
+      g.globalAlpha = 1;
+      for (let r = 0; r < L.length;) { // the new best token where it is another one
+        let e = r;
+        while (e < L.length && L[e][0] === L[r][0] && (was(e) === L[e][0]) === (was(r) === L[r][0])) e++;
+        if (L[r][0] !== was(r) && (e - r) * rh > 13) { g.font = `12px ${C.mono}`; g.fillStyle = C["fg-hi"]; g.fillText(short(text(L[r][0])), x + 9, Y(r) + (e - r) * rh / 2); }
+        r = e;
+      }
+      continue;
+    }
+    for (let r = 0; r < L.length;) { // passes in a row with the same best token are one block
+      const id = L[r][0], got = id === T.t;
+      let e = r, p = 0;
+      while (e < L.length && L[e][0] === id) p += L[e++][1] * P5;
+      p /= e - r;
+      const y = Y(r), h = (e - r) * rh;
+      g.globalAlpha = got ? .3 + .5 * p : .12 + .5 * p;
+      g.fillStyle = got ? C.gpu : C.stream;
+      g.fillRect(x + 3, y, CW - 6, Math.max(1, h - 1));
+      g.globalAlpha = 1;
+      if (h > 13 && id !== undefined) { g.font = `12px ${C.mono}`; g.fillStyle = got ? C["fg-hi"] : C.fg; g.fillText(short(text(id)), x + 9, y + h / 2); }
+      r = e;
+    }
+  }
+  g.fillStyle = C.bg;
+  g.fillRect(0, 0, W, HH - 6);
+  g.font = `13px ${C.mono}`;
+  for (let t = t0; t < t1; t++) {
+    const x = AX + t * CW - sx;
+    if (t === tok) { g.fillStyle = C.elev; g.fillRect(x, 0, CW, HH - 6); }
+    g.fillStyle = o && t < o.n ? (run.toks[t].c[0] !== frozen.toks[t].c[0] ? C.edit : C.fg) : t === tok ? C["fg-hi"] : run.toks[t].f ? C.stream : C.fg;
+    g.fillText(short(text(run.toks[t].t)), x + 9, HH / 2);
+  }
+  // the axis: layer numbers, sections, what was edited
+  g.fillStyle = C.bg;
+  g.fillRect(0, 0, AX, H);
+  let ly = -99;
+  run.rows.forEach((r, i) => {
+    const y = Y(i);
+    if (!i || run.rows[i - 1].sec !== r.sec) {
+      let e = i;
+      while (e < n && run.rows[e].sec === r.sec) e++;
+      if (i) { g.fillStyle = C["rule-hi"]; g.fillRect(8, y - .5, AX - 12, 1); }
+      g.font = `12px ${C.sans}`;
+      g.fillStyle = C.dim;
+      g.save();
+      g.translate(16, (y + Y(e)) / 2);
+      g.rotate(-Math.PI / 2);
+      g.textAlign = "center";
+      g.fillText(r.round ? "Round " + r.round : r.sec.length > 1 ? r.sec : "", 0, 0);
+      g.restore();
+      g.textAlign = "left";
+    }
+    if (changed(r)) { g.fillStyle = C.edit; g.fillRect(AX - 7, y, 3, Math.max(1, rh - .5)); }
+    if ((r.l % 5 === 0 || (cell && cell.r === i)) && y - ly >= 12) {
+      ly = y;
+      g.font = `11px ${C.mono}`;
+      g.fillStyle = C.dim;
+      g.textAlign = "right";
+      g.fillText(r.l, AX - 14, y + rh / 2);
+      g.textAlign = "left";
+    }
+  });
+  if (cell && cell.t < run.toks.length) {
+    const x = AX + cell.t * CW - sx;
+    if (x > AX - 4) { g.strokeStyle = C["fg-hi"]; g.strokeRect(x + 2.5, Y(cell.r), CW - 5, Math.max(3, rh)); }
+  }
+}
+
+// which of the candidates the sampling could take, as the server does it
+function possible(c) {
+  const T = num("s-temp", 1), P = num("s-topp", 1), m = num("s-minp", 0), K = num("s-topk", 0);
+  if (T <= 0 || K === 1) return c.map((_, i) => i === 0);
+  let sum = 0;
+  return c.map((q, i) => {
+    const ok = q.p >= m * c[0].p && (K <= 0 || i < K) && sum < P;
+    sum += q.p;
+    return ok;
+  });
+}
+
+let inspected = "";
+function inspector() {
+  const run = runs[cur], T = run.toks[tok];
+  if (!T) { $("insp").innerHTML = inspected = ""; return; }
+  const cand = pairs(T.c), ok = possible(cand), n = run.rows.length;
+  const bar = (q, cls = "", more = "") => `<div class="alt${cls}"><span>${esc(show(text(q.id)))}</span><span class="b"><i style="width:${Math.max(1, q.p * 100)}%"></i></span><span class="p">${pc(q.p)}</span>${more}</div>`;
+  const o = other(run), O = o && tok < o.n ? frozen.toks[tok] : null;
+  // both answers: the tokens that are likely in one of them
+  const both = (a, b, n) => {
+    const A = pairs(a), B = pairs(b), find = (l, id) => { const q = l.find((q) => q.id === id); return q ? q.p : -1; };
+    return [...new Set([...A, ...B].map((q) => q.id))].map((id) => ({ id, p: find(A, id), o: find(B, id) })).sort((x, y) => Math.max(y.p, y.o) - Math.max(x.p, x.o)).slice(0, n)
+      .map((q) => `<div class="alt two${q.id === T.t ? " got" : ""}"><span>${esc(show(text(q.id)))}</span><span class="b"><i class="o" style="width:${Math.max(1, q.o * 100)}%"></i><i style="width:${Math.max(1, q.p * 100)}%"></i></span>` +
+        `<span class="p">${q.o < 0 ? "–" : pc(q.o)} → ${q.p < 0 ? "–" : pc(q.p)}</span></div>`).join("");
+  };
+  let h = `<h2>${esc(show(text(T.t)))}</h2>` + (O ? `<h3>Frozen → now</h3>` + both(T.c, O.c, 12) : "") + (O ? [] : cand).map((q, i) => bar(q, (q.id === T.t ? " got" : "") + (ok[i] || q.id === T.t ? "" : " cut"), q.id !== T.t ? `<button data-c="${q.id}">Continue with this</button>` : "")).join("");
+  if (T.off) h += `<div class="dim" style="margin-top:8px">The last layer does not give this answer here, the layer view may be wrong</div>`;
+  if (T.k) h += `<h3>Over the layers</h3><canvas id="ch"></canvas>`;
+  if (cell && cell.t === tok && T.l) {
+    const r = run.rows[cell.r];
+    h += `<h3>After ${where(r)}</h3>` + (isOff(r) ? `<div class="dim">Off in this answer</div>` : "") + (O && O.l && o.row[cell.r] >= 0 ? both(T.l[cell.r], O.l[o.row[cell.r]], 6) : isOff(r) ? "" : pairs(T.l[cell.r]).slice(0, 6).map((q) => bar(q, q.id === T.t ? " got" : "")).join(""));
+    if (T.x && T.x[cell.r].length) h += `<h3>Experts used</h3><div class="x">${T.x[cell.r].map((x) => O && O.x && o.row[cell.r] >= 0 && !O.x[o.row[cell.r]].includes(x) ? `<span style="color:${C.edit}" data-tip="Not used in the frozen answer">${x}</span>` : x).join("&ensp;")}</div>`;
+  }
+  if (h === inspected) return;
+  inspected = $("insp").innerHTML = h;
+  if (!T.k) return;
+
+  // the chosen token and the two best others, or the token in both answers
+  const c = $("ch"), D = devicePixelRatio || 1, W = c.clientWidth, H = 110, k = c.getContext("2d");
+  c.width = W * D; c.height = H * D;
+  k.scale(D, D);
+  k.strokeStyle = C.rule;
+  k.strokeRect(.5, .5, W - 1, H - 1);
+  if (cell && cell.t === tok) {
+    k.strokeStyle = C.muted;
+    k.beginPath(); k.moveTo((cell.r + .5) / n * W, 0); k.lineTo((cell.r + .5) / n * W, H); k.stroke();
+  }
+  const then = O && O.k ? o.row.map((r) => r < 0 ? -1 : O.k[0][r + 1]) : null;
+  (then ? [T.k[0], [0, ...then]] : T.k).map((q, j) => [q, j]).reverse().forEach(([q, j]) => {
+    k.strokeStyle = k.fillStyle = [C.gpu, C.stream, C.muted][j];
+    k.lineWidth = j ? 1.2 : 2;
+    k.beginPath();
+    let first = true;
+    for (let i = 0; i < n; i++) if (q[i + 1] >= 0) { k[first ? "moveTo" : "lineTo"]((i + .5) / n * W, H - 5 - q[i + 1] * P5 * (H - 12)); first = false; }
+    k.stroke();
+    k.font = `12px ${C.mono}`;
+    k.fillText(then ? ["now", "frozen"][j] : show(text(q[0])), 8, 17 + j * 15);
+  });
+}
+
+function go(p) {
+  document.querySelectorAll(".tab").forEach((t) => t.classList.toggle("on", t.dataset.p === p));
+  $("p-model").classList.toggle("on", p === "model");
+  $("p-output").classList.toggle("on", p === "output");
+  if (p === "model") model(); else { inspected = ""; begin(); output(); }
+}
+
+// o: edits, label, prompt of another run, tokens to begin with
+async function run(o = {}) {
+  if (frozen && !o.tokens) o = { ...o, tokens: frozen.toks.map((T) => T.t), n: 0 };
+  const start = o.tokens ? "" : $("begin").value, list = changes(rows, ixs, gate);
+  const data = {
+    edits: o.edits || editsOf(rows, ixs, gate), prompt: o.prompt ?? $("scope").checked,
+    temp: num("s-temp", 1), top_p: num("s-topp", 1), min_p: num("s-minp", 0), top_k: num("s-topk", 0), n: o.n ?? num("s-n", 400),
+    start, tokens: o.tokens || [], label: o.label || summary(list) + (start ? `, “${show(start).slice(0, 20)}”` : ""),
+  };
+  if ($("s-seed").value !== "") data.seed = Math.abs(Math.round(+$("s-seed").value));
+  go("output");
+  await post("run", data);
+}
+
+//
+// input
+//
+
+let drag = null;
+const net = $("net");
+net.addEventListener("mousedown", (e) => {
+  const t = e.target, i = t.dataset.i;
+  if (t.closest("#card") || t.closest("foreignObject")) return;
+  if (t.dataset.lane) {
+    sel = { p: t.dataset.lane, s: new Set(lines[+t.dataset.n].i.filter((i) => M.full || t.dataset.lane !== "f" || !rows[i].dense)) };
+    return model();
+  }
+  if (i === undefined) { sel.s = new Set(); return model(); }
+  if (e.shiftKey && sel.p === t.dataset.p && sel.s.size) {
+    const a = Math.min(...sel.s), b = +i;
+    for (let j = Math.min(a, b); j <= Math.max(a, b); j++) sel.s.add(j);
+    return model();
+  }
+  drag = { p: t.dataset.p, from: +i, to: +i };
+  sel = { p: drag.p, s: new Set([+i]) };
+  model();
+});
+net.addEventListener("mousemove", (e) => {
+  const i = e.target.dataset.i;
+  if (!drag || i === undefined || +i === drag.to) return;
+  drag.to = +i;
+  sel.s = new Set();
+  for (let j = Math.min(drag.from, +i); j <= Math.max(drag.from, +i); j++) sel.s.add(j);
+  model();
+});
+window.addEventListener("mouseup", () => { if (drag) { drag = null; card(); } });
+net.addEventListener("click", (e) => {
+  const l = e.target.closest("[data-loop]"), q = e.target.closest("[data-gate]");
+  if (l) edit(() => grow(+l.dataset.loop));
+  if (q && +q.dataset.gate !== gate) edit(() => gate = +q.dataset.gate);
+});
+$("card").addEventListener("click", (e) => { const b = e.target.closest("button[data-do]"); if (b) act(b.dataset.do, b); });
+$("card").addEventListener("change", (e) => { if (e.target.type === "range") model(); else act(e.target.dataset.do, e.target); });
+$("card").addEventListener("input", (e) => {
+  if (e.target.type !== "range") return;
+  const v = +e.target.value;
+  if (!e.target.dataset.kept) { keep(); heat = null; e.target.dataset.kept = 1; }
+  picked().forEach((r) => { if (sel.p === "w") r.a = r.f = v; else r[sel.p] = v; });
+  e.target.nextElementSibling.textContent = v;
+});
+
+$("hdr").onclick  = (e) => { if (e.target.dataset.p) go(e.target.dataset.p); };
+$("b-mon").onclick  = () => window.open(`http://${location.hostname}:${monitorPort}/`, "_blank");
+$("b-run").onclick  = () => mode === "running" || mode === "measuring" ? post("cancel") : run();
+$("b-new").onclick  = () => post("record");
+$("b-stop").onclick = stop;
+$("b-undo").onclick = () => { restore(undo.pop()); heat = null; sel.s = new Set(); model(); };
+$("b-all").onclick  = () => { sel.s = new Set(); edit(() => { rows = base(); ixs = baseIx(); gate = 0; }); };
+$("b-pre").onclick  = () => { $("presets").classList.toggle("on"); sel.s = new Set(); model(); };
+$("b-heat").onclick = () => { heat = null; model(); };
+$("presets").onclick = (e) => {
+  const t = e.target;
+  if (t.dataset.del) { const l = mine(); l.splice(+t.dataset.del, 1); store(l); return presets(); }
+  if (t.id === "p-save") {
+    const n = $("p-name").value.trim();
+    if (n) { store([...mine(), { n, s: state() }]); presets(); }
+    return;
+  }
+  const q = t.closest(".pre");
+  if (!q || !q.dataset.k || t.tagName === "INPUT") return;
+  sel.s = new Set();
+  if (q.dataset.k === "heat") return measure();
+  const [a, b] = q.dataset.k.split(",");
+  if (a === "m") return edit(() => { try { restore(mine()[+b].s); } catch (x) { toast("This preset does not fit the model any more"); } });
+  const v = [...q.querySelectorAll("input")].map((x) => +x.value);
+  edit(() => PRE()[a][1][b][2](...v));
+};
+
+$("runs").onclick = (e) => {
+  const b = e.target.closest("button");
+  if (!b) return;
+  const same = runs[cur] && runs[cur].rows.length === runs[+b.dataset.i].rows.length;
+  cur = +b.dataset.i;
+  if (!same) cell = null;
+  output();
+};
+$("fz").onclick = (e) => {
+  const d = e.target.dataset;
+  if (d.f) freeze(+d.f ? runs[cur] : null);
+  if (d.v) { change = !!+d.v; output(); }
+};
+$("ans").onclick = (e) => {
+  if (e.target.dataset.i === undefined) return;
+  tok = +e.target.dataset.i;
+  cell = null;
+  const x = tok * CW, v = gs.clientWidth - AX;
+  if (x < gs.scrollLeft || x + CW > gs.scrollLeft + v) gs.scrollLeft = x - v / 2;
+  output();
+};
+$("insp").onclick = (e) => {
+  const r = runs[cur], id = e.target.dataset.c;
+  if (id !== undefined) run({ edits: r.edits, prompt: r.prompt, tokens: [...r.toks.slice(0, tok).map((t) => t.t), +id], label: r.label.split(", “")[0] + `, “${show(text(+id))}”` });
+};
+function begin() { const b = $("begin"); b.style.height = "auto"; b.style.height = Math.min(160, b.scrollHeight) + "px"; }
+$("begin").addEventListener("input", begin);
+
+const hit = (e) => {
+  const b = cv.getBoundingClientRect(), t = Math.floor((e.clientX - b.left - AX + gs.scrollLeft) / CW), r = Math.floor((e.clientY - b.top - HH) / rh), q = runs[cur];
+  return q && e.clientX - b.left > AX && t < q.toks.length ? { t, r: r >= 0 && r < q.rows.length ? r : -1 } : null;
+};
+cv.onclick = (e) => { const h = hit(e); if (h) { tok = h.t; cell = h.r >= 0 ? h : null; output(); } };
+cv.onmousemove = (e) => {
+  const h = hit(e), T = h && h.r >= 0 && runs[cur].toks[h.t];
+  if (!T || !T.l) return hideTip();
+  tipFor = cv;
+  const o = other(runs[cur]), O = o && h.t < o.n && T.k && frozen.toks[h.t].k && o.row[h.r] >= 0 ? frozen.toks[h.t] : null;
+  showTip(cap(where(runs[cur].rows[h.r])) + "\n" + (O ? `${show(text(T.t)).padEnd(12)}${pc(O.k[0][o.row[h.r] + 1] * P5).padStart(6)} → ${pc(T.k[0][h.r + 1] * P5)}\n\nMost likely\n${show(text(O.l[o.row[h.r]][0]))} → ${show(text(T.l[h.r][0]))}` :
+    pairs(T.l[h.r]).slice(0, 4).map((q) => show(text(q.id)).padEnd(12) + pc(q.p).padStart(6)).join("\n")), e.clientX, e.clientY, true);
+};
+cv.onmouseleave = hideTip;
+gs.addEventListener("scroll", grid);
+window.addEventListener("resize", () => { if ($("p-model").classList.contains("on")) model(); else { inspected = ""; output(); } });
+for (const id of ["s-temp", "s-topp", "s-minp", "s-topk"]) $(id).oninput = () => { if (runs[cur] && $("p-output").classList.contains("on")) inspector(); };
+window.addEventListener("keydown", (e) => {
+  if (/INPUT|TEXTAREA|SELECT/.test(e.target.tagName)) return;
+  if (e.key === "Escape") { sel.s = new Set(); if ($("p-model").classList.contains("on")) model(); }
+  if (/^Arrow(Left|Right)$/.test(e.key) && $("p-output").classList.contains("on") && runs[cur]) {
+    tok += e.key === "ArrowRight" ? 1 : -1;
+    tok = clamp(tok, 0, Math.max(0, runs[cur].toks.length - 1));
+    if (cell) cell.t = tok;
+    const x = tok * CW, v = gs.clientWidth - AX;
+    if (x < gs.scrollLeft) gs.scrollLeft = x; else if (x + CW > gs.scrollLeft + v) gs.scrollLeft = x + CW - v;
+    output();
+  }
+});
+poll();
+</script>
+</body>
+</html>

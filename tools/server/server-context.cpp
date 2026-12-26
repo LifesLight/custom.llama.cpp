@@ -18,6 +18,9 @@
 #include "server-schema.h"
 #include "server-slot-sched.h"
 #include "server-stream.h"
+#ifdef LLAMA_PLAYGROUND
+#include "server-playground.h"
+#endif
 
 #include "build-info.h"
 #include "common.h"
@@ -2960,7 +2963,13 @@ private:
                 ckpt_writer_stop();
                 disk_cache = std::make_unique<server_disk_cache>(params_base.cache_disk_path, params_base.cache_disk_bytes);
                 ckpt_writer_start();
+#ifdef LLAMA_PLAYGROUND
+                common_params params_key = params_base;
+                params_key.speculative = server_playground::get().speculative;
+                disk_model_key = server_cache_model_key(params_key, ctx_tgt);
+#else
                 disk_model_key = server_cache_model_key(params_base, ctx_tgt);
+#endif
                 disk_cache->prepare(server_cache_adapter_key(disk_model_key, params_base.lora_adapters), mctx != nullptr);
                 SRV_INF("disk cache pool: '%s', limit %.3f GiB\n", params_base.cache_disk_path.c_str(), disk_cache->limit() / (1024.0 * 1024.0 * 1024.0));
             } catch (const std::exception & error) {
@@ -3080,6 +3089,15 @@ private:
                 return filled;
             }, REGROW_IDLE_MS);
         }
+
+#ifdef LLAMA_PLAYGROUND
+        const auto wake = [this]() {
+            server_task task(SERVER_TASK_TYPE_NEXT_RESPONSE);
+            task.id = queue_tasks.get_new_id();
+            queue_tasks.post(std::move(task));
+        };
+        server_playground::get().attach({ ctx_tgt, &terminating, wake, [this]() { slots[0].prompt_clear(); } });
+#endif
 
         metrics.init();
 
@@ -3902,6 +3920,9 @@ private:
 
     void send_error(const int id_task, const std::string & error, const enum error_type type = ERROR_TYPE_SERVER, const int32_t n_prompt_tokens = 0, const int32_t n_ctx = 0) {
         SRV_ERR("task id = %d, error: %s\n", id_task, error.c_str());
+#ifdef LLAMA_PLAYGROUND
+        server_playground::get().failed(id_task, error);
+#endif
 
         if (type == ERROR_TYPE_EXCEED_CONTEXT_SIZE) {
             GGML_ASSERT(n_ctx > 0 && n_prompt_tokens > 0);
@@ -5432,6 +5453,13 @@ private:
             return false;
         }
 
+#ifdef LLAMA_PLAYGROUND
+        if (const char * error = server_playground::get().take(task)) {
+            send_error(task, error, ERROR_TYPE_UNAVAILABLE);
+            return true;
+        }
+#endif
+
         if ((gpu_suspended || !gpu_suspend_tasks.empty()) &&
                 (task.type == SERVER_TASK_TYPE_SLOT_SAVE || task.type == SERVER_TASK_TYPE_SLOT_RESTORE ||
                  task.type == SERVER_TASK_TYPE_SLOT_ERASE || task.type == SERVER_TASK_TYPE_SET_LORA)) {
@@ -6010,6 +6038,16 @@ private:
 
     void update_slots() {
         ckpt_drain(false);
+#ifdef LLAMA_PLAYGROUND
+        if (server_playground::get().locked()) {
+            if (server_playground::get().step()) {
+                server_task task(SERVER_TASK_TYPE_NEXT_RESPONSE);
+                task.id = queue_tasks.get_new_id();
+                queue_tasks.post(std::move(task));
+            }
+            return;
+        }
+#endif
         suspend_gpu_if_idle();
         if (gpu_suspended) {
             return;
@@ -6177,6 +6215,9 @@ private:
 
     // the prompts are done: the pass times they added are saved
     void prefill_timing_save() {
+#ifdef LLAMA_PLAYGROUND
+        return;
+#endif
         if (prefill_timing_path.empty() || !prefill_timing.dirty) {
             return;
         }
@@ -8687,6 +8728,9 @@ private:
             // optionally send prompt processing progress
             if (slot.state == SLOT_STATE_PROCESSING_PROMPT || slot.state == SLOT_STATE_DONE_PROMPT) {
                 send_progress(slot);
+#ifdef LLAMA_PLAYGROUND
+                server_playground::get().progress(slot.prompt.n_tokens(), slot.task->n_tokens());
+#endif
             }
 
             if (!is_inside_view(slot.i_batch)) {
@@ -8718,6 +8762,14 @@ private:
                 }
 
                 GGML_ASSERT(slot.task->need_sampling());
+
+#ifdef LLAMA_PLAYGROUND
+                server_playground::get().lock(slot.prompt.tokens);
+                send_error(slot, "The prompt was recorded in the playground", ERROR_TYPE_UNAVAILABLE);
+                slot.release();
+                slot.i_batch = -1;
+                return;
+#endif
 
                 // prompt evaluated for next-token prediction
                 slot.state = SLOT_STATE_GENERATING;

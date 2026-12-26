@@ -689,6 +689,11 @@ struct common_params {
     int32_t port                = 9931;          // server listens on this network port
     int32_t monitor_port        = 0;             // live monitor page and event stream on this port, 0 = off
     std::string monitor_host    = "127.0.0.1";    // address of the monitor
+    int32_t playground_port     = 0;             // page of the playground on this port, 0 = off
+    std::string playground_host = "127.0.0.1";    // address of the playground
+#ifdef LLAMA_PLAYGROUND
+    uint32_t playground_n_rs_seq = 0;             // it has no drafts, but its states have the format of a server with them
+#endif
     bool    reuse_port          = false;         // allow multiple sockets to bind to the same port
     int32_t timeout_read        = 3600;          // http read timeout in seconds
     int32_t timeout_write       = timeout_read;  // http write timeout in seconds

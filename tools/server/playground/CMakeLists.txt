@@ -1,0 +1,40 @@
+# llama-server-playground: the server with the playground (--playground-port), which llama-server starts in its place. all of its
+# sources are compiled again with LLAMA_PLAYGROUND, so that llama-server and its libraries contain none of it. ggml is shared
+
+set(TARGET llama-server-playground)
+add_executable(${TARGET} EXCLUDE_FROM_ALL ../main.cpp)
+
+foreach (LIB llama llama-common mtmd server-context llama-server-impl)
+    get_target_property(LIB_DIR     ${LIB} SOURCE_DIR)
+    get_target_property(LIB_SOURCES ${LIB} SOURCES)
+    get_target_property(LIB_UNITY   ${LIB} UNITY_BUILD)
+    set(SOURCES)
+    foreach (SOURCE ${LIB_SOURCES})
+        if (NOT IS_ABSOLUTE ${SOURCE})
+            set(SOURCE ${LIB_DIR}/${SOURCE})
+        endif()
+        list(APPEND SOURCES ${SOURCE})
+        if (NOT SOURCE MATCHES "/models/")
+            set_source_files_properties(${SOURCE} PROPERTIES SKIP_UNITY_BUILD_INCLUSION ON)
+        endif()
+    endforeach()
+    add_library(playground-${LIB} OBJECT EXCLUDE_FROM_ALL ${SOURCES})
+    set_target_properties(playground-${LIB} PROPERTIES UNITY_BUILD ${LIB_UNITY} UNITY_BUILD_BATCH_SIZE 16)
+    target_compile_features   (playground-${LIB} PRIVATE cxx_std_17)
+    target_include_directories(playground-${LIB} PRIVATE $<TARGET_PROPERTY:${LIB},INCLUDE_DIRECTORIES>)
+    target_compile_definitions(playground-${LIB} PRIVATE $<TARGET_PROPERTY:${LIB},COMPILE_DEFINITIONS> LLAMA_PLAYGROUND)
+    target_compile_options    (playground-${LIB} PRIVATE $<TARGET_PROPERTY:${LIB},COMPILE_OPTIONS>)
+    target_link_libraries(${TARGET} PRIVATE playground-${LIB})
+endforeach()
+
+target_sources(playground-llama PRIVATE ${PROJECT_SOURCE_DIR}/src/llama-playground.cpp)
+target_sources(playground-llama-server-impl PRIVATE ../server-playground.cpp ../server-playground.h)
+target_include_directories(playground-server-context    PRIVATE ${PROJECT_SOURCE_DIR}/src)
+target_include_directories(playground-llama-server-impl PRIVATE ${PROJECT_SOURCE_DIR}/src)
+add_dependencies(playground-llama-server-impl llama-ui-assets)
+
+target_include_directories(${TARGET} PRIVATE $<TARGET_PROPERTY:llama-server-impl,INCLUDE_DIRECTORIES>)
+target_compile_definitions(${TARGET} PRIVATE LLAMA_PLAYGROUND)
+target_compile_features   (${TARGET} PRIVATE cxx_std_17)
+target_link_libraries(${TARGET} PRIVATE ggml llama-common-base llama-ui cpp-httplib vendor::hash vendor::miniaudio vendor::wuffs
+    vendor::sheredom ${CMAKE_THREAD_LIBS_INIT})

@@ -56,7 +56,15 @@ public:
             throw std::runtime_error("cannot lock disk cache");
         }
 #else
+#ifdef LLAMA_PLAYGROUND
+        // the playground only reads the pool. an entry without a lock file is in use by nobody
+        fd = open(path.c_str(), O_RDONLY | O_CLOEXEC | O_NOFOLLOW);
+        if (fd < 0 && errno == ENOENT) {
+            fd = open("/dev/null", O_RDONLY | O_CLOEXEC);
+        }
+#else
         fd = open(path.c_str(), O_CREAT | O_RDWR | O_CLOEXEC | O_NOFOLLOW, 0600);
+#endif
         if (fd < 0) {
             throw std::system_error(errno, std::generic_category(), "open disk cache lock");
         }
@@ -223,6 +231,10 @@ uint64_t cache_entry_size(const fs::path & path) {
 }
 
 void cache_touch(const fs::path & entry) {
+#ifdef LLAMA_PLAYGROUND
+    (void) entry;
+    return;
+#endif
     fs::last_write_time(entry / "meta.json", fs::file_time_type::clock::now());
 }
 
@@ -230,6 +242,10 @@ constexpr const char * CACHE_CKPT_FILE = "ckpt.bin";
 
 // the checkpoint entries a snapshot resumes from stay in use with it
 void cache_touch_checkpoints(const server_prompt & prompt) {
+#ifdef LLAMA_PLAYGROUND
+    (void) prompt;
+    return;
+#endif
     for (const auto & checkpoint : prompt.checkpoints) {
         if (!checkpoint->file.empty()) {
             std::error_code ec;
@@ -433,6 +449,10 @@ bool server_cache_should_save(size_t n_input_cached, size_t n_reusable, size_t m
 }
 
 server_disk_cache::server_disk_cache(const std::string & path, uint64_t requested_limit) : path(path), limit_bytes(0) {
+#ifdef LLAMA_PLAYGROUND
+    limit_bytes = requested_limit ? requested_limit : CACHE_LIMIT_DEFAULT;
+    return;
+#endif
     fs::create_directories(fs::u8path(path));
     const fs::path root = fs::u8path(path);
     cache_lock lock(root / ".lock");
@@ -456,6 +476,9 @@ server_disk_cache::server_disk_cache(const std::string & path, uint64_t requeste
 }
 
 bool server_disk_cache::make_room(uint64_t needed, const std::string & keep) {
+#ifdef LLAMA_PLAYGROUND
+    return false;
+#endif
     if (needed > limit_bytes) {
         return false;
     }
@@ -508,6 +531,9 @@ bool server_disk_cache::make_room(uint64_t needed, const std::string & keep) {
 
 bool server_disk_cache::save(const std::string & cache_key, const server_prompt & prompt, llama_pos pos_min, int32_t n_swa, uint64_t reserve_bytes,
                              const std::function<bool(const std::string &)> & write_state, uint32_t swa_rollback_win) {
+#ifdef LLAMA_PLAYGROUND
+    return false;
+#endif
     if (cache_key.empty() || prompt.tokens.empty()) {
         return false;
     }
@@ -730,11 +756,13 @@ bool server_disk_cache::load(const std::string & cache_key, const server_tokens 
                     continue;
                 }
                 if (!cache_state_header_ok(entry / "state.bin")) {
+#ifndef LLAMA_PLAYGROUND
                     SRV_WRN("removing disk cache entry '%s': invalid state header\n", entry.filename().u8string().c_str());
                     cache_lock invalid(entry / ".lock", false);
                     if (invalid) {
                         fs::remove_all(entry);
                     }
+#endif
                     entries.erase(std::find(entries.begin(), entries.end(), c.e));
                     continue;
                 }
@@ -765,6 +793,9 @@ bool server_disk_cache::load(const std::string & cache_key, const server_tokens 
 
 std::string server_disk_cache::save_checkpoint(const std::string & cache_key, const std::vector<char> & prefix, uint64_t bytes,
                                                const std::function<bool(const std::string &)> & write) {
+#ifdef LLAMA_PLAYGROUND
+    return "";
+#endif
     const fs::path root = fs::u8path(path);
     fs::path entry;
     std::unique_ptr<cache_lock> entry_lock;

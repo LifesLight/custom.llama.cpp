@@ -52,6 +52,14 @@ file(READ ${MONITOR_HTML} MONITOR_HEX HEX)
 string(REGEX REPLACE "([0-9a-f][0-9a-f])" "0x\\1," MONITOR_HEX "${MONITOR_HEX}")
 file(WRITE ${MONITOR_HPP} "static const unsigned char monitor_page[] = {${MONITOR_HEX}};\n")
 
+# the page of the playground (playground.html)
+set(PLAYGROUND_HTML ${CMAKE_CURRENT_SOURCE_DIR}/playground.html)
+set(PLAYGROUND_HPP  ${CMAKE_CURRENT_BINARY_DIR}/playground-page.hpp)
+set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS ${PLAYGROUND_HTML})
+file(READ ${PLAYGROUND_HTML} PLAYGROUND_HEX HEX)
+string(REGEX REPLACE "([0-9a-f][0-9a-f])" "0x\\1," PLAYGROUND_HEX "${PLAYGROUND_HEX}")
+file(WRITE ${PLAYGROUND_HPP} "static const unsigned char playground_page[] = {${PLAYGROUND_HEX}};\n")
+
 # llama-server-impl: server logic, reusable by app
 
 set(TARGET llama-server-impl)
@@ -68,6 +76,8 @@ add_library(${TARGET}
     server-models-sched.h
     server-monitor.cpp
     server-monitor.h
+    server-playground-switch.cpp
+    server-playground-switch.h
     server-service.cpp
     server-service.h
 )

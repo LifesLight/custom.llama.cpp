@@ -1,0 +1,64 @@
+#pragma once
+
+#ifndef LLAMA_PLAYGROUND
+#error "only for llama-server-playground"
+#endif
+
+#include "common.h"
+#include "server-common.h"
+#include "server-task.h"
+
+#include <atomic>
+#include <functional>
+#include <memory>
+
+// The playground: the first prompt that arrives is processed as always and stays in its slot. Its sender gets an error, as does
+// everybody else from then on. The page (--playground-port) generates answers from it with edits of the model (llama-playground.h),
+// as often as wanted, until its stop button ends the process.
+//
+// Nothing here writes a file: the disk cache and the learned state files are only read.
+struct server_playground {
+    static server_playground & get();
+
+    // main() of llama-server-playground: runs the server in a child process that cannot change files. when it ends, for
+    // whatever reason, llama-server is started again if it had started this process
+    static int run(int argc, char ** argv);
+
+    // before the model is loaded: one slot, no drafts, no state files
+    void patch(common_params & params);
+    // the drafts as they were, they are part of the key of the disk cache
+    common_params_speculative speculative;
+
+    bool start(const common_params & params);
+    void stop();
+
+    //
+    // for the server context, in its main thread
+    //
+
+    struct host {
+        llama_context *           ctx         = nullptr;
+        const std::atomic<bool> * terminating = nullptr;
+        std::function<void()>     wake;  // update_slots() runs soon, from any thread
+        std::function<void()>     clear; // forgets the prompt of the slot
+    };
+    void attach(host h);
+
+    // a task of the queue: nullptr, or why it is declined. the prompt to record gives its last token to the playground
+    const char * take(server_task & task);
+    void progress(int n, int n_total);
+    // a request gets an error: if it is the one to record, the next one is recorded
+    void failed(int id_task, const std::string & error);
+    // the prompt is in the KV of sequence 0
+    void lock(const server_tokens & tokens);
+    bool locked() const;
+    // the work of the page in place of the slots, true if there is more
+    bool step();
+
+private:
+    server_playground();
+    ~server_playground();
+
+    struct impl;
+    std::unique_ptr<impl> pimpl;
+};
