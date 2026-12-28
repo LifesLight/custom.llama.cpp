@@ -200,6 +200,20 @@ void ggml_cuda_mul_mat_q(
         fusion_device.x_scale = fusion->x_scale ? fusion->x_scale->data : nullptr;
     }
 
+    mmq_residual_args residual;
+    if (const ggml_tensor * r = ids && dst->op == GGML_OP_MUL_MAT_ID ? dst->src[5] : nullptr) {
+        GGML_ASSERT(ggml_cuda_mmq_residual_supported(src0->type) && ggml_is_contiguous(src0) && !gate);
+        residual.data   = (const uint8_t *) r->data;
+        residual.plane  = r->nb[1];
+        residual.stride = r->nb[2];
+        residual.bits   = ggml_get_op_params_i32(dst, 4);
+        residual.factor = ggml_get_op_params_i32(dst, 5);
+        residual.scale  = 1.0f/residual.factor;
+        for (int i = 0; i < 4; ++i) {
+            residual.steps |= (uint32_t) ggml_get_op_params_i32(dst, 6 + i) << (8*i);
+        }
+    }
+
     GGML_TENSOR_BINARY_OP_LOCALS;
 
     cudaStream_t stream = ctx.stream();
@@ -317,7 +331,7 @@ void ggml_cuda_mul_mat_q(
             ne00, ne01, ne1, s01, ne11, s1,
             ne02, ne12, s02, s12, s2,
             ne03, ne13, s03, s13, s3,
-            ntj, J_best, fusion_device};
+            ntj, J_best, fusion_device, residual};
         ggml_cuda_mul_mat_q_switch_type(ctx, args, stream, prec_src1);
         return;
     }
@@ -398,7 +412,7 @@ void ggml_cuda_mul_mat_q(
         ne00, ne01, ne_get_rows, s01, ne_get_rows, s1,
         ne02,    1, s02, s12, s2,
         ne03, ne13, s03, s13, s3,
-        ntj, J_best, fusion_device};
+        ntj, J_best, fusion_device, residual};
 
     ggml_cuda_mul_mat_q_switch_type(ctx, args, stream, prec_src1);
 }

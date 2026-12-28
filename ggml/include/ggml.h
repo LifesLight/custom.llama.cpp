@@ -1380,6 +1380,17 @@ extern "C" {
             struct ggml_tensor  * b,
             struct ggml_tensor  * ids);
 
+    // adds a residual to the experts of a ggml_mul_mat_id (CUDA only, some IQ types): a finer offset for every weight, in units of the
+    // int8 values that the kernel unpacks the experts to, times factor
+    // residual: I8, [n_per_row*n_rows/8, planes, n_as], bit i%8 of byte i/8 is weight i. the first plane is the sign (1: minus), the next
+    // ones the index in steps from its highest bit on. n_bits: the planes to use, steps: 2^(n_bits - 1) values up to 127
+    GGML_API void ggml_mul_mat_id_set_residual(
+            struct ggml_tensor  * a,
+            struct ggml_tensor  * residual,
+            int                   n_bits,
+            int                   factor,
+            const int32_t       * steps);
+
     // indirect matrix multiplication with optional quantization scales
     // scale_as: F32, [1], [n_as] or [n_out, n_as], selected by ids
     // scale_b:  F32, [1] or [n_as], selected by ids

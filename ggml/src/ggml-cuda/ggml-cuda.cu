@@ -4275,6 +4275,10 @@ static bool ggml_backend_cuda_device_supports_op(ggml_backend_dev_t dev, const g
                     return false;
                 }
                 const int cc_dev = ggml_cuda_info().devices[dev_ctx->device].cc;
+                if (op->op == GGML_OP_MUL_MAT_ID && op->src[5] && !(ggml_cuda_mmq_residual_supported(a->type) &&
+                        GGML_CUDA_CC_IS_NVIDIA(cc_dev) && cc_dev >= GGML_CUDA_CC_TURING && a->ne[1] % 128 == 0 && ggml_is_contiguous(a))) {
+                    return false;
+                }
                 // the BF16 result paths are not tested on NVIDIA GPUs below compute capability 8.0
                 if (op->type == GGML_TYPE_BF16 && GGML_CUDA_CC_IS_NVIDIA(cc_dev) && cc_dev < GGML_CUDA_CC_AMPERE) {
                     return false;

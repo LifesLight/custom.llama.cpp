@@ -3561,6 +3561,28 @@ struct ggml_tensor * ggml_mul_mat_id(
     return ggml_mul_mat_id_ext(ctx, as, b, ids, NULL, NULL);
 }
 
+void ggml_mul_mat_id_set_residual(
+        struct ggml_tensor  * a,
+        struct ggml_tensor  * residual,
+        int                   n_bits,
+        int                   factor,
+        const int32_t       * steps) {
+    GGML_ASSERT(a->op == GGML_OP_MUL_MAT_ID);
+    const struct ggml_tensor * as = a->src[0];
+    GGML_ASSERT(residual->type == GGML_TYPE_I8 && ggml_is_contiguous(residual) && residual->ne[3] == 1);
+    GGML_ASSERT(residual->ne[0]*8 == as->ne[0]*as->ne[1] && residual->ne[2] == as->ne[2]);
+    GGML_ASSERT(n_bits >= 1 && n_bits <= 3 && n_bits <= residual->ne[1] && factor > 0);
+    // (0 to 3: precisions and hint)
+    ggml_set_op_params_i32(a, 4, n_bits);
+    ggml_set_op_params_i32(a, 5, factor);
+    for (int i = 0; i < 4; ++i) {
+        const int32_t step = i < 1 << (n_bits - 1) ? steps[i] : 0;
+        GGML_ASSERT(step >= 0 && step <= 127);
+        ggml_set_op_params_i32(a, 6 + i, step);
+    }
+    a->src[5] = residual;
+}
+
 struct ggml_tensor * ggml_mul_mat_id_ext(
         struct ggml_context * ctx,
         struct ggml_tensor  * as,

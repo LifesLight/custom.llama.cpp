@@ -144,6 +144,12 @@ public:
     // the cache of the experts of w, nullptr if w is not cached
     ggml_tensor * get_bank(const ggml_tensor * w) const;
 
+    // adds the residual of the experts w to their matmul on the GPU (LLAMA_MOE_STREAM_PREFILL), for a batch of at least
+    // LLAMA_MOE_STREAM_PREFILL_MIN tokens
+    void add_residual(ggml_tensor * mm, const ggml_tensor * w) const;
+    // the least tokens of such a batch, 0 without a residual file
+    int64_t prefill_rows() const;
+
     // the backend the expert matmuls of w are computed on when they are not computed from the cache, nullptr if not streamed
     // (small batches would otherwise be computed on the CPU from the memory map)
     ggml_backend_t offload_backend(const ggml_tensor * w) const;

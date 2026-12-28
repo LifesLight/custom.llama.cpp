@@ -114,6 +114,9 @@ struct server_prefill_costs {
     // which takes an unknown part of it; the next solve starts from what is left
     int32_t tier_rows  = 0;
     int32_t cpu_rows   = 0;
+    // passes of at least so many rows add a residual to the experts (llama_prefill_experts_min), 0: none does. with that many rows
+    // waiting no pass is to be smaller (server_prefill_cost::n_plain)
+    int32_t residual_rows = 0;
     bool    ready[SERVER_PREFILL_PASS_KINDS] = {}; // the fit of the kind is ready (else it is priced as STREAM)
     // a chunk of the second part costs dec_factor times a pass of its kind and rows (it runs fewer layers than the first;
     // server_prefill_timing::dec_factor)
@@ -155,6 +158,10 @@ struct server_prefill_timing {
     std::vector<std::array<int64_t, 2>> decoders;
     std::vector<int64_t> gaps_us;
 
+    // STREAM passes of at least so many rows also stream a residual of the experts (llama_prefill_experts_min): a curve of their own
+    // from there on. 0: none. not saved
+    int32_t residual_rows = 0;
+
     bool dirty = false; // a sample was added since the last save
 
     void add_pass(server_prefill_pass_kind kind, int64_t rows, int64_t us, int64_t tier_mib);
@@ -185,11 +192,12 @@ struct server_prefill_timing {
     bool save(const std::string & path);
 };
 
-// the cost of a plan: the passes that cannot run, the estimated time, then (when nothing is priced or at an equal estimate) the
+// the cost of a plan: the passes that cannot run, those that miss the residual of the experts, the estimated time, then (when nothing is priced or at an equal estimate) the
 // passes, the STREAM ones among them, those that would be faster with the tier, the reservations and the rows. all passes first: a
 // full DEC pass takes about as long as a STREAM pass of many times its rows, so several of them never stand in for one STREAM pass
 struct server_prefill_cost {
     int64_t n_unfit           = 0; // the passes that cannot run (server_prefill_step::fits)
+    int64_t n_plain           = 0; // smaller than server_prefill_costs::residual_rows although enough rows wait
     int64_t est_us            = 0;
     int64_t n_passes[SERVER_PREFILL_PASS_KINDS] = {}; // the ubatches by kind, the chunks of the second part included
     int64_t n_no_tier         = 0; // DEC passes that run without the tier although there is one
@@ -202,7 +210,7 @@ struct server_prefill_cost {
     }
 
     auto key() const {
-        return std::make_tuple(n_unfit, est_us, total_passes(), n_passes[SERVER_PREFILL_PASS_STREAM], n_no_tier, n_reservations,
+        return std::make_tuple(n_unfit, n_plain, est_us, total_passes(), n_passes[SERVER_PREFILL_PASS_STREAM], n_no_tier, n_reservations,
                 total_real_tokens + total_padded_rows);
     }
 
@@ -212,6 +220,7 @@ struct server_prefill_cost {
 
     server_prefill_cost & operator+=(const server_prefill_cost & other) {
         n_unfit += other.n_unfit;
+        n_plain += other.n_plain;
         est_us  += other.est_us;
         for (int k = 0; k < SERVER_PREFILL_PASS_KINDS; ++k) {
             n_passes[k] += other.n_passes[k];

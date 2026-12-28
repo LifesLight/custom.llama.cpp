@@ -5,6 +5,8 @@
 #include "llama-model.h"
 #include "llama-monitor.h"
 
+#include "hash/hash.h"
+
 #include <algorithm>
 #include <array>
 #include <atomic>
@@ -100,6 +102,12 @@ struct llama_moe_stream::impl {
         // the bank of its role in the pool of the layer (shared by all the layers of the pool)
         ggml_tensor * bank      = nullptr;
         uint8_t *     bank_data = nullptr;
+
+        size_t file_stride;  // from an expert to the next one in the file
+
+        // a residual for large prompt batches (LLAMA_MOE_STREAM_PREFILL), not in the tensors of its layer: it has no RAM
+        // cache and no GPU tier, all its selected experts are read from the file
+        bool prefill = false;
     };
 
     struct layer {
@@ -314,6 +322,23 @@ struct llama_moe_stream::impl {
 
     // batches of up to that many tokens are computed on the CPU (LLAMA_MOE_STREAM_CPU_MAX)
     int64_t cpu_max = 32;
+
+    // batches of at least that many tokens add the residuals of the file LLAMA_MOE_STREAM_PREFILL to their experts
+    // (LLAMA_MOE_STREAM_PREFILL_MIN, 0: never)
+    struct residual {
+        ggml_tensor * t = nullptr;
+        int     bits    = 0;
+        int     factor  = 1;
+        int32_t steps[4] = {};
+    };
+    int64_t               prefill_min      = 0;
+    std::string           prefill_path;
+    size_t                prefill_slot     = 0; // the staging buffer its largest tensor needs
+    ggml_context *        prefill_ctx      = nullptr;
+    ggml_backend_buffer_t prefill_buf      = nullptr;
+    void *                prefill_map      = nullptr;
+    size_t                prefill_map_size = 0;
+    std::map<const ggml_tensor *, residual> prefill_of; // by the tensor of the model
     // with the GPU expert tier, at least that many (still within the cache constraints)
     int64_t hot_cpu_max = 0;
 
@@ -613,6 +638,10 @@ struct llama_moe_stream::impl {
         // the settings first: a bad value throws before any file, memory or thread is taken
         n_slots_env       = (int) llama_env_uint("LLAMA_MOE_STREAM_SLOTS", 3, 2, 256);
         cpu_max           = (int64_t) llama_env_uint("LLAMA_MOE_STREAM_CPU_MAX", cpu_max, 0, INT32_MAX);
+        prefill_min       = (int64_t) llama_env_uint("LLAMA_MOE_STREAM_PREFILL_MIN", prefill_min, 0, INT32_MAX);
+        if (const char * path = getenv("LLAMA_MOE_STREAM_PREFILL")) {
+            prefill_path = path;
+        }
         halflife          = llama_env_double("LLAMA_MOE_STREAM_HALFLIFE", halflife, 1.0, 1e12);
         prompt_weight     = llama_env_double("LLAMA_MOE_STREAM_PROMPT_WEIGHT", prompt_weight, 0.0, 1e12);
         overlap_mode      = llama_env_uint("LLAMA_MOE_STREAM_OVERLAP", overlap_mode, 0, 1) != 0;
@@ -653,6 +682,9 @@ struct llama_moe_stream::impl {
 
         if (!collect(model)) {
             return;
+        }
+        if (prefill_min > 0 && !prefill_path.empty()) {
+            load_prefill();
         }
 
         if (pool_min >= 0.0 && (!model.hdmd.rot.empty() || !model.hdmd.inv.empty())) {
@@ -811,6 +843,15 @@ struct llama_moe_stream::impl {
             ggml_backend_buffer_free(host_buf);
         }
         free(host_mem);
+        if (prefill_buf) {
+            ggml_backend_buffer_free(prefill_buf);
+        }
+        if (prefill_ctx) {
+            ggml_free(prefill_ctx);
+        }
+        if (prefill_map) {
+            munmap(prefill_map, prefill_map_size);
+        }
         for (auto & f : files) {
             if (f.fd_direct >= 0) {
                 close(f.fd_direct);
@@ -908,6 +949,7 @@ struct llama_moe_stream::impl {
             ti.file        = fi;
             ti.file_offs   = offs;
             ti.nbytes      = ggml_nbytes(t);
+            ti.file_stride = t->nb[2];
             ti.expert_size = t->nb[2];
             ti.n_expert    = t->ne[2];
 
@@ -981,6 +1023,130 @@ struct llama_moe_stream::impl {
         }
 
         return true;
+    }
+
+    // the residual of the experts for large prompt batches: finer offsets on top of the experts of the model, which stay where they are
+    // (cache, GPU tier, file). the tensors are only mapped to give the graph a tensor in host memory, the staging buffers read them like the
+    // others. the first planes of an expert are a coarser residual, only the planes in use are read
+    void load_prefill() {
+        const char * path = prefill_path.c_str();
+        ggml_context * ctx_file = nullptr;
+        gguf_init_params ip = { /*.no_alloc =*/ true, /*.ctx =*/ &ctx_file };
+        gguf_context_ptr gguf { gguf_init_from_file(path, ip) };
+        ggml_context_ptr ctx_meta { ctx_file };
+        const int fi = gguf ? open_file(prefill_path) : -1;
+        if (fi < 0 || gguf_find_key(gguf.get(), "prefill_residual.version") < 0) {
+            throw std::runtime_error(format("moe_stream: %s is not a residual file", path));
+        }
+        if (const uint32_t v = gguf_get_val_u32(gguf.get(), gguf_find_key(gguf.get(), "prefill_residual.version")); v != 2) {
+            throw std::runtime_error(format("moe_stream: %s is a residual file of version %u, not 2", path, v));
+        }
+        void * p = mmap(nullptr, files[fi].size, PROT_READ, MAP_SHARED | MAP_NORESERVE, files[fi].fd_buffered, 0);
+        if (p == MAP_FAILED) {
+            throw std::runtime_error(format("moe_stream: failed to map %s", path));
+        }
+        prefill_map      = p;
+        prefill_map_size = files[fi].size;
+        prefill_buf      = ggml_backend_cpu_buffer_from_ptr(p, prefill_map_size);
+        ggml_backend_buffer_set_usage(prefill_buf, GGML_BACKEND_BUFFER_USAGE_WEIGHTS);
+        prefill_ctx      = ggml_init({ ggml_tensor_overhead()*(gguf_get_n_tensors(gguf.get()) + 1), nullptr, true });
+
+        // LLAMA_MOE_STREAM_PREFILL_BITS="iq3_s=1,iq4_xs=0": at most so many bits per weight for the experts of these types. all bits of the
+        // file for the others
+        std::map<std::string, int> most;
+        if (const char * env = getenv("LLAMA_MOE_STREAM_PREFILL_BITS")) {
+            std::stringstream ss(env);
+            for (std::string item; std::getline(ss, item, ','); ) {
+                const size_t eq = item.find('=');
+                if (eq == std::string::npos || eq == 0 || item.size() != eq + 2 || item[eq + 1] < '0' || item[eq + 1] > '3') {
+                    throw std::runtime_error(format("LLAMA_MOE_STREAM_PREFILL_BITS: bad value '%s'", item.c_str()));
+                }
+                most[item.substr(0, eq)] = item[eq + 1] - '0';
+            }
+        }
+
+        // a residual only fits the quant it was made for: the hashes of the first 64 KiB of its tensors
+        const int64_t k_sha = gguf_find_key(gguf.get(), "prefill_residual.base_sha256");
+        if (k_sha < 0 || gguf_get_arr_type(gguf.get(), k_sha) != GGUF_TYPE_STRING || (int64_t) gguf_get_arr_n(gguf.get(), k_sha) != gguf_get_n_tensors(gguf.get())) {
+            throw std::runtime_error(format("moe_stream: %s has no hashes of its base", path));
+        }
+        // the steps of each tensor: 1 for its first bit alone, 2 for two bits, 4 for three
+        const auto bytes_of = [&](const char * key, int64_t n) {
+            const int64_t k = gguf_find_key(gguf.get(), key);
+            if (k < 0 || gguf_get_arr_type(gguf.get(), k) != GGUF_TYPE_UINT8 || (int64_t) gguf_get_arr_n(gguf.get(), k) != n*gguf_get_n_tensors(gguf.get())) {
+                throw std::runtime_error(format("moe_stream: %s has no %s", path, key));
+            }
+            return (const uint8_t *) gguf_get_arr_data(gguf.get(), k);
+        };
+        const uint8_t * factors = bytes_of("prefill_residual.factor", 1);
+        const uint8_t * steps   = bytes_of("prefill_residual.steps",  7);
+        std::vector<uint8_t> first(64*1024);
+
+        size_t bytes = 0;
+        for (ggml_tensor * t = ggml_get_first_tensor(ctx_file); t; t = ggml_get_next_tensor(ctx_file, t)) {
+            std::string name = t->name;
+            const size_t dot = name.rfind(".residual");
+            const auto it = dot == std::string::npos ? name_idx.end() : name_idx.find(name.substr(0, dot) + ".weight");
+            if (it == name_idx.end() || t->type != GGML_TYPE_I8 || t->ne[2] != tensors[it->second].n_expert ||
+                    t->ne[0]*8 != tensors[it->second].t->ne[0]*tensors[it->second].t->ne[1]) {
+                throw std::runtime_error(format("moe_stream: %s: %s does not fit the experts of the model", path, t->name));
+            }
+            const tensor base = tensors[it->second];
+            const int64_t id = gguf_find_tensor(gguf.get(), t->name);
+            const size_t  n_first = std::min(first.size(), base.nbytes);
+            if (pread_full(files[base.file].fd_buffered, first.data(), n_first, base.file_offs) != (ssize_t) n_first ||
+                    hash_sha256_hex(first.data(), n_first) != gguf_get_arr_str(gguf.get(), k_sha, id)) {
+                throw std::runtime_error(format("moe_stream: %s was made for another quant of the model (%s)", path, base.t->name));
+            }
+            switch (base.t->type) { // what the kernels can add a residual to
+                case GGML_TYPE_IQ2_XXS: case GGML_TYPE_IQ2_S: case GGML_TYPE_IQ3_XXS: case GGML_TYPE_IQ3_S: case GGML_TYPE_IQ4_XS: break;
+                default: throw std::runtime_error(format("moe_stream: %s: experts of type %s cannot have a residual", path, ggml_type_name(base.t->type)));
+            }
+            const auto it_most = most.find(ggml_type_name(base.t->type));
+            const int  n_bits  = (int) std::min<int64_t>(t->ne[1], it_most == most.end() ? 3 : it_most->second);
+            if (n_bits == 0) {
+                continue;
+            }
+            const size_t offs = gguf_get_data_offset(gguf.get()) + gguf_get_tensor_offset(gguf.get(), id);
+            if (t->ne[1] > 3 || offs + ggml_nbytes(t) > prefill_map_size) {
+                throw std::runtime_error(format("moe_stream: %s: bad size of %s", path, t->name));
+            }
+
+            residual r;
+            r.t      = ggml_new_tensor_3d(prefill_ctx, GGML_TYPE_I8, t->ne[0], n_bits, t->ne[2]);
+            r.bits   = n_bits;
+            r.factor = factors[id];
+            std::copy_n(steps + 7*id + (1 << (n_bits - 1)) - 1, 1 << (n_bits - 1), r.steps);
+            ggml_set_name(r.t, t->name);
+            r.t->buffer = prefill_buf;
+            r.t->data   = (uint8_t *) p + offs;
+
+            tensor ti;
+            ti.t           = r.t;
+            ti.layer       = base.layer;
+            ti.index       = -1;
+            ti.role        = -1;
+            ti.file        = fi;
+            ti.file_offs   = offs;
+            ti.file_stride = t->nb[2];
+            ti.nbytes      = ggml_nbytes(r.t);
+            ti.expert_size = r.t->nb[2];
+            ti.n_expert    = t->ne[2];
+            ti.prefill     = true;
+            bytes += ti.nbytes;
+            prefill_slot = std::max(prefill_slot, max_slot_bytes(ti, 0));
+            prefill_of[base.t] = r;
+            tensor_idx[r.t]     = (int) tensors.size();
+            name_idx[r.t->name] = (int) tensors.size();
+            tensors.push_back(ti);
+        }
+        for (const auto & m : most) {
+            if (std::none_of(tensors.begin(), tensors.end(), [&](const tensor & x) { return !x.prefill && m.first == ggml_type_name(x.t->type); })) {
+                LLAMA_LOG_WARN("moe_stream: prefill: LLAMA_MOE_STREAM_PREFILL_BITS: the model has no experts of type %s\n", m.first.c_str());
+            }
+        }
+        LLAMA_LOG_INFO("moe_stream: prefill: batches of %" PRId64 " tokens and more add a residual to %zu expert tensors (%.2f GiB, %s)\n",
+                prefill_min, prefill_of.size(), bytes/GiB, path);
     }
 
     // group the layers in pools: without a shared pool, one per layer, otherwise by experts layout (the type and
@@ -1183,7 +1349,7 @@ struct llama_moe_stream::impl {
                 res = std::max(res, max_slot_bytes(tensors[idx], n_cached));
             }
         }
-        return slots.size()*res;
+        return slots.size()*std::max(res, prefill_slot);
     }
 
     // every layer caches the same fraction of its experts
@@ -1191,8 +1357,9 @@ struct llama_moe_stream::impl {
     void plan(size_t resident, size_t reserve, int n_threads) {
         size_t total = 0;
         for (const auto & ti : tensors) {
-            total += ti.nbytes;
+            total += ti.prefill ? 0 : ti.nbytes;
         }
+        slot_size = prefill_slot;
 
         double frac;
         if (resident == SIZE_MAX) {
@@ -2681,13 +2848,14 @@ struct llama_moe_stream::impl {
 
     // the order in which the experts of a layer that are not cached are read: most used first, or with a forecast
     // of this batch, the most predicted first, then the others most used first
-    void ranked(const visit & v, std::vector<int32_t> & out) const {
+    // prefill: of a residual, all its experts
+    void ranked(const visit & v, std::vector<int32_t> & out, bool prefill) const {
         const auto & l = layers[v.li];
         out.clear();
         // the experts that the batches copy from the GPU tier are not read ahead
         ggml_backend_dev_t hot_dev = hot_source ? ggml_backend_get_device(target_backend) : nullptr;
         for (int64_t e = 0; e < l.n_expert; ++e) {
-            if (l.slot_of[e] < 0 && !(hot_dev && hot_source->holds(l.il, e, hot_dev))) {
+            if (prefill || (l.slot_of[e] < 0 && !(hot_dev && hot_source->holds(l.il, e, hot_dev)))) {
                 out.push_back((int32_t) e);
             }
         }
@@ -3582,7 +3750,7 @@ struct llama_moe_stream::impl {
     void respec(int s) {
         auto & sl = slots[s];
         const auto & l = layers[tensors[sl.tensor].layer];
-        ranked(visits[sl.visit], rank);
+        ranked(visits[sl.visit], rank, tensors[sl.tensor].prefill);
         std::vector<int32_t> pos(l.n_expert, (int32_t) rank.size());
         for (size_t r = 0; r < rank.size(); ++r) {
             pos[rank[r]] = (int32_t) r;
@@ -4510,18 +4678,19 @@ struct llama_moe_stream::impl {
         const auto & ti = tensors[sl.tensor];
         const size_t es = ti.expert_size;
 
-        const size_t beg = align_down(ti.file_offs + e*es,       STREAM_ALIGN);
-        const size_t end = align_up  (ti.file_offs + (e + 1)*es, STREAM_ALIGN);
+        const size_t offs = ti.file_offs + e*ti.file_stride;
+        const size_t beg = align_down(offs,      STREAM_ALIGN);
+        const size_t end = align_up  (offs + es, STREAM_ALIGN);
 
         uint8_t * dst;
         if (sl.state[e] == EXP_NONE) {
             GGML_ASSERT(sl.fill + (end - beg) <= slot_size);
-            sl.off[e] = sl.fill + (ti.file_offs + e*es - beg);
+            sl.off[e] = sl.fill + (offs - beg);
             dst = sl.data + sl.fill;
             sl.fill += end - beg;
         } else {
             // cancelled: read again at the same place, its reads in flight write the same data
-            dst = sl.data + sl.off[e] - (ti.file_offs + e*es - beg);
+            dst = sl.data + sl.off[e] - (offs - beg);
         }
         sl.state[e] = EXP_PLACED;
 
@@ -4549,7 +4718,7 @@ struct llama_moe_stream::impl {
     void speculate(int s, bool all = false) {
         auto & sl = slots[s];
 
-        ranked(visits[sl.visit], rank);
+        ranked(visits[sl.visit], rank, tensors[sl.tensor].prefill);
 
         std::vector<job> head;
         std::lock_guard<std::mutex> lk(mtx);
@@ -4570,6 +4739,7 @@ struct llama_moe_stream::impl {
     void fill(int s, const std::vector<int32_t> & counts) {
         auto & sl = slots[s];
         const auto & l = layers[tensors[sl.tensor].layer];
+        const bool prefill = tensors[sl.tensor].prefill;
 
         std::vector<job> head;
         std::lock_guard<std::mutex> lk(mtx);
@@ -4598,7 +4768,7 @@ struct llama_moe_stream::impl {
             ++it;
         }
         for (int64_t e = 0; e < l.n_expert; ++e) {
-            if (counts[e] > 0 && l.slot_of[e] < 0 && sl.state[e] != EXP_PLACED) {
+            if (counts[e] > 0 && (prefill || l.slot_of[e] < 0) && sl.state[e] != EXP_PLACED) {
                 place_locked(s, e, -1, head);
             }
         }
@@ -4703,6 +4873,7 @@ struct llama_moe_stream::impl {
         const copy_info ci = it != copies.end() ? it->second : copy_info { ti.layer, -1 };
         const use       u  = { t, ci.vi };
         auto          & v  = visits[ci.vi];
+        const auto cached = [&](int64_t e) { return !ti.prefill && l.slot_of[e] >= 0; };
 
         // the router selected the experts of this visit: record their usage, once
         if (counts && v.counts_gen != graph_gen) {
@@ -4755,7 +4926,7 @@ struct llama_moe_stream::impl {
         // the experts the GPU tier holds on the device of the batch are copied from its banks: not read, not uploaded
         std::vector<std::pair<ggml_tensor *, size_t>> hot_src;
         std::vector<int32_t> rd_counts;
-        if (hot_source) {
+        if (hot_source && !ti.prefill) {
             ggml_backend_dev_t dev = ggml_backend_get_device(backend);
             hot_src.assign(ti.n_expert, { nullptr, 0 });
             bool any = false;
@@ -4779,7 +4950,7 @@ struct llama_moe_stream::impl {
         auto is_hot = [&](int64_t e) { return !hot_src.empty() && hot_src[e].first != nullptr; };
 
         int s = -1;
-        if (l.streamed()) {
+        if (l.streamed() || ti.prefill) {
             if (t_first < 0.0) {
                 t_first = t_now();
                 bytes_read_start = bytes_read;
@@ -4790,7 +4961,7 @@ struct llama_moe_stream::impl {
                 const int s0 = find_slot(u);
                 std::lock_guard<std::mutex> lk(mtx);
                 for (int64_t e = 0; e < l.n_expert; ++e) {
-                    if ((*rd)[e] > 0 && l.slot_of[e] < 0) {
+                    if ((*rd)[e] > 0 && !cached(e)) {
                         pf_need++;
                         if (mon_graph) {
                             (s0 < 0 || slots[s0].state[e] != EXP_PLACED ? mon_demand : mon_used) += es;
@@ -4812,7 +4983,7 @@ struct llama_moe_stream::impl {
                 // this tensor and the other tensors of the visit that already have a buffer
                 for (size_t o = 0; o < slots.size(); ++o) {
                     if (slots[o].tensor >= 0 && slots[o].visit == u.vi) {
-                        fill((int) o, *rd);
+                        fill((int) o, tensors[slots[o].tensor].prefill ? *counts : *rd);
                     }
                 }
             } else {
@@ -4823,7 +4994,7 @@ struct llama_moe_stream::impl {
             const double t0 = t_now();
             bool ok = true;
             for (int64_t e = 0; e < l.n_expert; ++e) {
-                if (l.slot_of[e] >= 0 || (counts && (*counts)[e] == 0) || is_hot(e)) {
+                if (cached(e) || (counts && (*counts)[e] == 0) || is_hot(e)) {
                     continue;
                 }
                 ok = wait(slots[s].wg[e]) && ok;
@@ -4861,7 +5032,7 @@ struct llama_moe_stream::impl {
                     size -= n;
                     continue;
                 }
-                const bool    res = l.slot_of[e] >= 0;
+                const bool    res = cached(e);
 
                 // extend over the next cached experts that are in consecutive slots
                 int64_t e2  = e;
@@ -4970,35 +5141,41 @@ struct llama_moe_stream::impl {
             if (node->op != GGML_OP_MUL_MAT_ID || !node->src[0] || ggml_nelements(node) == 0) {
                 continue; // no tokens (e.g. the last layer of a ubatch without outputs): its experts are not copied
             }
-            // the scheduler replaces the weights of the offloaded nodes with their copies on the device, named
-            // "s<split>#<backend>#<weight>" (a copy per split, without pipeline parallelism) or "<backend>#<weight>#<copy>",
-            // the weights of the nodes computed on the CPU stay the same
-            const char * name = node->src[0]->name;
-            const char * beg  = strchr(name, '#');
-            const char * end  = beg ? strrchr(name, '#') : nullptr;
-            if (!beg || end <= beg) {
-                continue;
-            }
-            auto it = name_idx.find(end + 1);
-            if (it == name_idx.end()) {
-                it = name_idx.find(std::string(beg + 1, end));
-            }
-            if (it == name_idx.end()) {
-                continue;
-            }
-            ggml_backend_t backend = ggml_backend_sched_get_tensor_backend(sched, node);
-            if (!backend || ggml_backend_dev_type(ggml_backend_get_device(backend)) == GGML_BACKEND_DEVICE_TYPE_CPU) {
-                continue;
-            }
-            if (copies.count(node->src[0])) {
-                continue;
-            }
-            const int    t = it->second;
-            const auto & l = layers[tensors[t].layer];
-            const use    u = { t, l.visits[std::min(n_seen[t]++, l.visits.size() - 1)] };
-            copies[node->src[0]] = { u.vi, l.streamed() ? (int) order.size() : -1 };
-            if (l.streamed()) {
-                order.push_back(u);
+            for (ggml_tensor * src : { node->src[0], node->src[5] }) { // the experts and their residual
+                if (!src) {
+                    continue;
+                }
+                // the scheduler replaces the weights of the offloaded nodes with their copies on the device, named
+                // "s<split>#<backend>#<weight>" (a copy per split, without pipeline parallelism) or "<backend>#<weight>#<copy>",
+                // the weights of the nodes computed on the CPU stay the same
+                const char * name = src->name;
+                const char * beg  = strchr(name, '#');
+                const char * end  = beg ? strrchr(name, '#') : nullptr;
+                if (!beg || end <= beg) {
+                    continue;
+                }
+                auto it = name_idx.find(end + 1);
+                if (it == name_idx.end()) {
+                    it = name_idx.find(std::string(beg + 1, end));
+                }
+                if (it == name_idx.end()) {
+                    continue;
+                }
+                ggml_backend_t backend = ggml_backend_sched_get_tensor_backend(sched, node);
+                if (!backend || ggml_backend_dev_type(ggml_backend_get_device(backend)) == GGML_BACKEND_DEVICE_TYPE_CPU) {
+                    continue;
+                }
+                if (copies.count(src)) {
+                    continue;
+                }
+                const int    t = it->second;
+                const auto & l = layers[tensors[t].layer];
+                const use    u = { t, l.visits[std::min(n_seen[t]++, l.visits.size() - 1)] };
+                const bool   read = l.streamed() || tensors[t].prefill;
+                copies[src] = { u.vi, read ? (int) order.size() : -1 };
+                if (read) {
+                    order.push_back(u);
+                }
             }
         }
 
@@ -5943,6 +6120,21 @@ ggml_tensor * llama_moe_stream::build_wait(ggml_context * ctx, ggml_tensor * slo
 
 bool llama_moe_stream::is_streamed(const ggml_tensor * src) const {
     return pimpl->is_active && pimpl->tensor_idx.count(src) > 0;
+}
+
+void llama_moe_stream::add_residual(ggml_tensor * mm, const ggml_tensor * w) const {
+    if (!pimpl->is_active || mm->src[2]->ne[1] < pimpl->prefill_min) {
+        return;
+    }
+    const auto it = pimpl->prefill_of.find(w);
+    if (it != pimpl->prefill_of.end()) {
+        const auto & r = it->second;
+        ggml_mul_mat_id_set_residual(mm, r.t, r.bits, r.factor, r.steps);
+    }
+}
+
+int64_t llama_moe_stream::prefill_rows() const {
+    return pimpl->is_active && !pimpl->prefill_of.empty() ? pimpl->prefill_min : 0;
 }
 
 ggml_tensor * llama_moe_stream::get_bank(const ggml_tensor * w) const {

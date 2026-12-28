@@ -1274,6 +1274,27 @@ static void test_fit() {
             }
         }
         CHECK_COND(tm.passes[SERVER_PREFILL_PASS_STREAM].size() == 3*8);
+        {
+            // from 3584 rows on the passes stream other experts: a curve on each side, a step between them
+            server_prefill_timing ts;
+            ts.residual_rows = 3584;
+            const auto us = [](int64_t r) { return 5000000 + 2000*r + (r >= 3584 ? 15000000 : 0); };
+            for (int64_t r : { 600, 800, 1200, 1600, 2400, 3200 }) {
+                ts.add_pass(SERVER_PREFILL_PASS_STREAM, r, us(r), 0);
+            }
+            CHECK_COND(std::llabs(ts.fit(SERVER_PREFILL_PASS_STREAM, 0).cost.at(8192) - (5000000 + 2000*8192)) <= 2);
+            for (int64_t r : { 3600, 5000, 7000, 8000 }) {
+                ts.add_pass(SERVER_PREFILL_PASS_STREAM, r, us(r), 0);
+            }
+            const auto fs = ts.fit(SERVER_PREFILL_PASS_STREAM, 0);
+            CHECK_COND(fs.ready);
+            for (int64_t r : { 600, 1000, 3583, 3584, 5000, 8192 }) {
+                CHECK_COND(std::llabs(fs.cost.at(r) - us(r)) <= 4);
+            }
+            for (int64_t r : { 1, 600, 3583, 3584, 8192 }) {
+                CHECK_COND(fs.cost.fixed_us + (int64_t) (fs.cost.row_us * (double) r) <= fs.cost.at(r) + 4); // the bound
+            }
+        }
         const auto f = tm.fit(SERVER_PREFILL_PASS_STREAM, 0);
         CHECK_COND(f.ready);
         for (int64_t r : { 1, 600, 1000, 3200, 8192 }) {
@@ -1496,6 +1517,67 @@ static void test_priced_optimal() {
         n_split += plan_passes(plan).size() > (size_t) (n + 511)/512;
     }
     std::printf("  [PASS] 30 random curves and gaps: every plan costs the cheapest split (%d split more than the fewest passes)\n", n_split);
+}
+
+// passes from so many rows on add a residual to the experts (server_prefill_costs::residual_rows): if that many rows wait, every pass
+// gets them if it can, and the plan is the fastest of those that do (a DP over the rows done: the fewest passes without it, then the time)
+static void test_residual() {
+    std::printf("Running residual tests (no small pass of a long prompt)...\n");
+    const auto solve = [](std::vector<server_prefill_slot_desc> slots, int32_t most, int32_t limit, int32_t cpu_rows, const server_prefill_fit & f, const server_prefill_pass_cost & dec) {
+        auto oracle = oracle_of([=](int32_t k, int32_t /*cells_end*/, const std::vector<int32_t> & /*others*/) -> caps { return { std::max(k, most/k*k), most }; });
+        server_prefill_plan_input in;
+        in.n_batch_max = most;
+        in.slots       = std::move(slots);
+        in.costs       = priced(f.cost, dec, dec, 0, cpu_rows);
+        in.costs.residual_rows = limit;
+        auto plan = server_prefill_plan_solve(in, oracle);
+        verify_plan_invariants(in, plan, oracle);
+        return plan;
+    };
+    std::mt19937 rng(20261229);
+    int n_cut = 0;
+    for (int c = 0; c < 200; ++c) {
+        const int32_t limit = c % 4 == 0 ? 1024 : 300 + (int32_t) (rng() % 1200);
+        const int32_t most  = c % 5 == 0 ? limit + (int32_t) (rng() % limit) : 2*limit + (int32_t) (rng() % 6000);
+        const int32_t cpu   = c % 3 == 0 ? 0 : 128;
+        const int32_t n     = 100 + (int32_t) (rng() % (c % 2 ? 3*limit : 3*most));
+        const double  a     = 1e6*(double) (5 + rng() % 40);
+        const double  b     = 1e3*(double) (2 + rng() % 20);
+        const double  step  = 1e6*(double) (rng() % 40);
+        server_prefill_timing t;
+        t.residual_rows = limit;
+        for (double x = 100; x < 9000; x *= 1.4) {
+            t.add_pass(SERVER_PREFILL_PASS_STREAM, (int64_t) x, (int64_t) (a + b*x + (x >= limit ? step : 0)), 0);
+        }
+        const auto f = t.fit(SERVER_PREFILL_PASS_STREAM, 0);
+        const server_prefill_pass_cost dec = { 1000000, 1e3*(double) (100 + rng() % 200) };
+        const auto plan = solve({ make_slot(0, n) }, most, limit, cpu, f, dec);
+        using cost = std::pair<int64_t, int64_t>;
+        std::vector<cost> dp(n + 1, { INT32_MAX, 0 });
+        dp[0] = { 0, 0 };
+        for (int32_t i = 1; i <= n; ++i) {
+            for (int32_t r = 1; r <= std::min(i, most); ++r) {
+                dp[i] = std::min(dp[i], cost{ dp[i - r].first + (n >= limit && r < limit), dp[i - r].second + (r <= cpu ? dec.at(r) : f.cost.at(r)) });
+            }
+        }
+        CHECK_COND(plan.cost.n_plain == dp[n].first);
+        CHECK_COND(plan.cost.est_us <= dp[n].second + dp[n].second/100);
+        CHECK_COND(most < 2*limit || n < limit || plan.cost.n_plain == 0);
+        n_cut += n >= limit && plan_passes(plan).size() > 1;
+    }
+    // a picture stays whole: the first pass takes all of it
+    {
+        server_prefill_timing t;
+        for (int64_t r : { 300, 1000, 3000, 8000 }) {
+            t.add_pass(SERVER_PREFILL_PASS_STREAM, r, 40000000 + 12000*r, 0);
+        }
+        auto s = make_slot(0, 9000);
+        s.has_media   = true;
+        s.media_spans = { { 600, 1500, true } };
+        const auto plan = solve({ s }, 8192, 1024, 128, t.fit(SERVER_PREFILL_PASS_STREAM, 0), { 1000000, 200000.0 });
+        CHECK_COND(plan.cost.n_plain == 0 && plan.steps.size() == 2 && plan.steps[0].n_tokens_per[0] >= 2100);
+    }
+    std::printf("  [PASS] 200 random prompts, limits and curves (%d in several passes)\n", n_cut);
 }
 
 // the tier is trusted only until the first pass of the prompts in the prompt workspace (notes/planner-v2.md), the owner's logs
@@ -2107,6 +2189,7 @@ static void test_server_loop_fuzz() {
         server_prefill_costs costs;
         costs.cpu_rows  = rnd(0, 1) ? (rnd(0, 1) ? 640 : 384) : 0;
         costs.tier_rows = rnd(0, 1) ? (rnd(0, 1) ? 56 : 384) : 0;
+        costs.residual_rows = !ds && c % 3 == 0 ? 1024 : 0;
         if (rnd(0, 4) != 0) {
             costs.priced = true;
             costs.price[SERVER_PREFILL_PASS_STREAM] = { rnd(2000, 17000) * 1000LL, rnd(500, 5000) * 1.0 };
@@ -2133,6 +2216,7 @@ static void test_server_loop_fuzz() {
         int64_t passes_run    = 0;
         std::vector<server_prefill_step> rest; // of the plan, with the slots of the server
         int64_t rest_us = -1;                  // the most it takes, -1: not every prompt fits
+        int64_t rest_plain = 0;                // its passes without the residual of the experts, although enough rows wait
         for (; step_i < max_steps; ++step_i) {
             std::vector<int> active;
             for (int i = 0; i < K; ++i) {
@@ -2223,7 +2307,9 @@ static void test_server_loop_fuzz() {
             n_steps++;
             // nothing comes from outside here: the prompts go on as planned, or faster. (a plan does not know how many cells the workspace
             // in place covers: the next pass can make a reservation more)
-            if (rest_us >= 0) {
+            // (or slower, but with the residual in more passes)
+            CHECK_COND(rest_us < 0 || plan.cost.n_plain <= rest_plain);
+            if (rest_us >= 0 && plan.cost.n_plain == rest_plain) {
                 CHECK_COND(plan.cost.est_us <= rest_us + costs.reserve_us);
                 CHECK_COND(plan.kept || !costs.priced || plan.cost.est_us < rest_us + costs.reserve_us);
                 n_changed += !plan.kept;
@@ -2239,6 +2325,7 @@ static void test_server_loop_fuzz() {
             }
             // (with the reservation of this step, if it makes one. a plan that leaves fewer prompts out may take longer)
             rest_us = plan.cost.n_unfit > 0 ? -1 : plan.cost.est_us - st.est_us - st.dec_us;
+            rest_plain = plan.cost.n_plain - (plan.cost.n_plain > 0 && st.type == SERVER_PREFILL_STEP_BATCH && st.rows < costs.residual_rows);
             if (st.type == SERVER_PREFILL_STEP_DEDUP_COPY) {
                 for (int32_t dst : st.slot_idxs) {
                     sl[active[dst]].cached   = st.copy_tokens;
@@ -2442,6 +2529,7 @@ int main() {
     test_glm5_planner_features();
     test_fit();
     test_priced_optimal();
+    test_residual();
     test_search_ends();
     test_tier_rule();
     test_kv_layout();

@@ -341,6 +341,17 @@ static __host__ int ggml_cuda_mmq_get_nbytes_shared_x(const ggml_cuda_mmq_config
     return (txs.qs + txs.dm + txs.sc) * 4;
 }
 
+// the residual of the experts, see ggml_mul_mat_id_set_residual
+struct mmq_residual_args {
+    const uint8_t * data = nullptr;
+    int64_t  plane  = 0;    // bytes of a plane of an expert
+    int64_t  stride = 0;    // bytes of an expert
+    int      bits   = 0;    // the planes used
+    int      factor = 1;
+    uint32_t steps  = 0;    // a byte each
+    float    scale  = 1.0f; // 1/factor
+};
+
 struct mmq_args {
     const char * x; ggml_type type_x; const int * y; const int32_t * ids_dst;
     const ggml_cuda_mm_id_tile_spec * tile_spec; void * dst; ggml_type type_dst; const float * y_scale;
@@ -350,6 +361,7 @@ struct mmq_args {
     int64_t ntj;
     int J_best; // Tile width in ne11(dense)/ne12(MoE) direction to use for optimal performance.
     ggml_cuda_mm_fusion_args_device fusion = {}; // gate != nullptr selects the fused gate/up/GLU path
+    mmq_residual_args residual = {};             // data != nullptr: a residual is added to the experts
 };
 
 static size_t mmq_get_nbytes_shared(const ggml_cuda_mmq_config & config, const int cc) {

@@ -16,6 +16,11 @@ struct ggml_cuda_mm_fusion_args_host {
     ggml_tensor * shared_dst = nullptr;
 };
 
+// MMQ can add a residual (ggml_mul_mat_id_set_residual) to these types: those whose tiles are int8 values with only a scale, one block of 256 weights per iteration
+static constexpr __host__ __device__ bool ggml_cuda_mmq_residual_supported(const ggml_type type) {
+    return type == GGML_TYPE_IQ2_XXS || type == GGML_TYPE_IQ2_S || type == GGML_TYPE_IQ3_XXS || type == GGML_TYPE_IQ3_S || type == GGML_TYPE_IQ4_XS;
+}
+
 struct ggml_cuda_mm_fusion_args_device {
     const void * x_bias = nullptr;
     const void * gate = nullptr;

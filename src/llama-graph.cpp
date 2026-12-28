@@ -2306,6 +2306,9 @@ ggml_tensor * llm_graph_context::build_lora_mm_id(
         res = build_mm_id_experts(w, as, cur_mm, slots, cached, nullptr, il);
     } else {
         res = build_mm_id_experts(w, w, cur_mm, ids, false, nullptr, il);
+        if (moe_stream && !moe_cache) {
+            moe_stream->add_residual(res, w);
+        }
     }
 
     for (const auto & lora : *loras) {

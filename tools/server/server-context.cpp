@@ -6251,6 +6251,10 @@ private:
     }
 
     void prefill_timing_init() {
+        {
+            std::lock_guard<std::mutex> lock(prefill_timing_mutex);
+            prefill_timing.residual_rows = (int32_t) llama_prefill_experts_min(ctx_tgt);
+        }
         const std::string & st = params_base.prefill_timing_state;
         if (st == "none" || (st.empty() && params_base.model.path.empty())) {
             return;
@@ -6376,6 +6380,7 @@ private:
             { "gap_us",     prefill_timing.gap_us() },
             { "tier_mib",   prefill_tier_mib },
             { "tier_max",   prefill_timing.tier_max_mib() },
+            { "residual_rows", prefill_timing.residual_rows },
             { "tier_saves", prefill_timing.tier_saves() },
             { "runs",       runs },
         }.dump();

@@ -1315,6 +1315,9 @@ extern "C" {
     // its RAM cache (no GPU tier yet, or a media batch), instead of streaming them to the GPU; 0 if there is none
     LLAMA_API uint32_t llama_cpu_batch_max(const struct llama_context * ctx);
 
+    // The least rows of a prompt batch that adds the residuals of LLAMA_MOE_STREAM_PREFILL to its experts; 0 without such a file
+    LLAMA_API uint32_t llama_prefill_experts_min(const struct llama_context * ctx);
+
     // Token logits obtained from the last call to llama_decode()
     // The logits for which llama_batch.logits[i] != 0 are stored contiguously
     // in the order they have appeared in the batch.

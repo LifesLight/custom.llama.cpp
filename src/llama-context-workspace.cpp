@@ -1220,6 +1220,10 @@ uint32_t llama_context::cpu_batch_max() const {
     return (uint32_t) std::min<int64_t>(moe_stream->cpu_batch_max(0), cparams.n_batch);
 }
 
+uint32_t llama_context::prefill_experts_min() const {
+    return moe_stream && !moe_cache ? (uint32_t) moe_stream->prefill_rows() : 0;
+}
+
 uint32_t llama_context::small_tokens(uint32_t n_seqs) const {
     const uint32_t ns = std::max(1u, n_seqs);
     return std::max(sched_decode_workspace*ns, (sched_small_tokens + ns - 1)/ns*ns);

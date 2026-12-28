@@ -3201,6 +3201,15 @@ function drawPlanFit(c, d, k) {
     g.fillStyle = css("--rule-hi"); g.fillRect(Math.round(X(r)), P.y1, 1, 3);
     g.fillStyle = css("--dim"); g.fillText(r, X(r), P.y1 + 6);
   }
+  // from here on the passes add a residual to the experts (LLAMA_MOE_STREAM_PREFILL)
+  const split = dec ? 0 : d.residual_rows;
+  if (split > lo && split < hi) {
+    const x = Math.round(X(split));
+    g.strokeStyle = css("--dim"); g.setLineDash([3, 3]); g.beginPath(); g.moveTo(x + 0.5, P.y0); g.lineTo(x + 0.5, P.y1); g.stroke(); g.setLineDash([]);
+    g.fillStyle = css("--dim"); g.textBaseline = "top";
+    g.textAlign = "right"; g.fillText("standard", x - 5, P.y0);
+    g.textAlign = "left"; g.fillText("residual", x + 6, P.y0);
+  }
   // the samples first, the curves over them
   c._fit = { d, k, curves, P, lo, hi, dots: [] };
   for (const s of k.samples) {

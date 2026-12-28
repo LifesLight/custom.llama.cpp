@@ -5827,11 +5827,13 @@ bool llama_context::sched_copy_experts(ggml_backend_t backend, const ggml_tensor
     // as the Hadamard rotation of the input of the experts
     const int n_split_nodes = ggml_graph_n_nodes(graph);
     const ggml_tensor * node = n_split_nodes > 0 ? ggml_graph_node(graph, 0) : nullptr;
-    if (stream && node && (node->op != GGML_OP_MUL_MAT_ID || node->src[0] != dst)) {
+    // dst: the experts of the matmul, or their residual (ggml_mul_mat_id_set_residual)
+    const auto uses = [&](const ggml_tensor * n) { return n->op == GGML_OP_MUL_MAT_ID && (n->src[0] == dst || n->src[5] == dst); };
+    if (stream && node && !uses(node)) {
         node = nullptr;
         for (int i = 1; i < n_split_nodes; i++) {
             const ggml_tensor * n = ggml_graph_node(graph, i);
-            if (n->op != GGML_OP_MUL_MAT_ID || n->src[0] != dst) {
+            if (!uses(n)) {
                 continue;
             }
             const ggml_tensor * ids  = n->src[2];
@@ -5845,7 +5847,7 @@ bool llama_context::sched_copy_experts(ggml_backend_t backend, const ggml_tensor
             break;
         }
     }
-    if (!node || node->op != GGML_OP_MUL_MAT_ID || node->src[0] != dst) {
+    if (!node || !uses(node)) {
         if (stream) {
             stream->copy(backend, src, dst, nullptr);
             return true;
@@ -7747,6 +7749,10 @@ uint32_t llama_short_batch_max(const llama_context * ctx) {
 
 uint32_t llama_cpu_batch_max(const llama_context * ctx) {
     return ctx ? ctx->cpu_batch_max() : 0;
+}
+
+uint32_t llama_prefill_experts_min(const llama_context * ctx) {
+    return ctx ? ctx->prefill_experts_min() : 0;
 }
 
 float * llama_get_logits(llama_context * ctx) {

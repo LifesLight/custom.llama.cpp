@@ -479,6 +479,9 @@ static bool ggml_backend_cpu_device_supports_op(ggml_backend_dev_t dev, const st
                    src1->type == ggml_get_type_traits_cpu(src0->type)->vec_dot_type ||
                    (src1->type == GGML_TYPE_F16 && ggml_get_type_traits_cpu(src0->type)->vec_dot_type == GGML_TYPE_F32);
         case GGML_OP_MUL_MAT_ID:
+            if (op->src[5]) {
+                return false; // ggml_mul_mat_id_set_residual
+            }
             if (op->type != GGML_TYPE_F32 && op->type != GGML_TYPE_BF16) {
                 return false;
             }

@@ -561,6 +561,10 @@ bool ggml_cuda_mul_mat_id_needs_sync(const ggml_tensor * dst, const int cc) {
         return true;
     }
 
+    if (dst->src[5]) {
+        return false;
+    }
+
     if (dst->ne[2] <= MMVQ_MAX_BATCH_SIZE) {
         if (ggml_is_quantized(src0->type)) {
             if (dst->ne[2] <= get_mmvq_mmid_max_batch(src0->type, cc)) {
@@ -608,6 +612,13 @@ static bool ggml_cuda_mul_mat_id(ggml_backend_cuda_context & ctx, ggml_tensor * 
     if (scale_fold) {
         fusion.x_scale   = ggml_get_src_scale(dst, 0);
         fusion.prec_src1 = ggml_prec_get_src(dst, 1);
+    }
+
+    if (dst->src[5]) {
+        // only MMQ adds a residual (ggml_mul_mat_id_set_residual)
+        GGML_ASSERT(!scale_fold);
+        ggml_cuda_mul_mat_q(ctx, src0, src1, ids, dst, nullptr);
+        return false;
     }
 
     // [TAG_MUL_MAT_ID_CUDA_GRAPHS]

@@ -120,6 +120,7 @@ struct cached_oracle {
             const bool tier = !p.prompt_ws && !ws_used;
             c.n_passes[kind] += 1;
             c.n_no_tier      += kind == SERVER_PREFILL_PASS_DEC && !tier && costs.tier_rows > 0;
+            c.n_plain        += rows < costs.residual_rows;
             c.est_us += costs.gap_us;
             p.us  += costs.pass_us(kind, rows, tier);
             p.kind = std::min(p.kind, kind); // (of several: STREAM if one is)
@@ -765,6 +766,16 @@ static server_prefill_plan solve_solo(const phase & ph, const phase_state & init
                 if (sp.start > pos && sp.start - pos <= rows) {
                     add(sp.start - pos);
                 }
+            }
+            if (costs.residual_rows > 0) {
+                // the least that adds the residual of the experts, with all of a picture that starts before it
+                int32_t least = std::min(rows, costs.residual_rows);
+                for (const auto & sp : vw.media_spans) {
+                    if (sp.start < pos + least && sp.start + sp.len > pos + least && sp.start + sp.len - pos <= rows) {
+                        least = sp.start + sp.len - pos;
+                    }
+                }
+                add(least);
             }
         }
         std::sort(cands.begin(), cands.end());
@@ -1946,7 +1957,7 @@ static server_prefill_plan solve_rest(const server_prefill_plan_input & input, c
 
 // another plan is worth it: at least 1 % faster (the prices move a little with every pass), or fewer passes when nothing is priced
 static bool clearly_cheaper(const server_prefill_cost & a, const server_prefill_cost & b) {
-    if (a.n_unfit == b.n_unfit && a.est_us > 0 && b.est_us > 0) {
+    if (a.n_unfit == b.n_unfit && a.n_plain == b.n_plain && a.est_us > 0 && b.est_us > 0) {
         return a.est_us < b.est_us - b.est_us/100;
     }
     return a < b;
@@ -1973,8 +1984,13 @@ server_prefill_plan server_prefill_plan_solve(
     oracle.costs       = input.costs;
     oracle.n_batch_max = n_batch_max;
     oracle.base.resize(input.slots.size());
+    int64_t n_wait = 0;
     for (const auto & s : input.slots) {
         oracle.base.at(s.slot_idx).n_cells = s.cached_tokens;
+        n_wait += s.work_len();
+    }
+    if (n_wait < oracle.costs.residual_rows) {
+        oracle.costs.residual_rows = 0; // too few for it
     }
 
     server_prefill_plan plan = solve_input(input, oracle);
@@ -2091,6 +2107,8 @@ int64_t server_prefill_pass_cost::at(int64_t rows) const {
 // power of 2 from half the fewest rows to twice the most: the Theil-Sen line of the samples within x3 of its rows (x9
 // when those do not make a ready line) at its rows; no knot where neither does. The knots are made monotone (adjacent
 // ones that fall are averaged: a larger pass never costs less)
+static void curve_from_knots(server_prefill_fit & f, std::vector<std::array<int64_t, 2>> knots);
+
 server_prefill_fit server_prefill_curve_samples(const std::vector<server_prefill_sample> & samples) {
     server_prefill_fit f = server_prefill_fit_samples(samples);
     if (samples.empty()) {
@@ -2122,9 +2140,14 @@ server_prefill_fit server_prefill_curve_samples(const std::vector<server_prefill
             }
         }
     }
-    if (knots.size() < 2) {
-        return f;
+    if (knots.size() >= 2) {
+        curve_from_knots(f, std::move(knots));
     }
+    return f;
+}
+
+// the curve of f through the knots
+static void curve_from_knots(server_prefill_fit & f, std::vector<std::array<int64_t, 2>> knots) {
     // pool adjacent violators: blocks of knots that share the mean of their times
     std::vector<std::array<int64_t, 3>> blocks; // sum of us, knots, first knot
     for (size_t i = 0; i < knots.size(); ++i) {
@@ -2158,6 +2181,40 @@ server_prefill_fit server_prefill_curve_samples(const std::vector<server_prefill
         f.cost.fixed_us = 0;
         f.cost.row_us   = std::max(0.0, std::min(slope, at1));
     }
+}
+
+// a curve below split and another one from split on, each from its own samples. one curve while a side is not ready
+static server_prefill_fit curve_samples_split(const std::vector<server_prefill_sample> & samples, int64_t split) {
+    server_prefill_fit f = server_prefill_curve_samples(samples);
+    std::vector<server_prefill_sample> side[2];
+    for (const auto & s : samples) {
+        side[s.rows >= split].push_back(s);
+    }
+    const server_prefill_fit lo = server_prefill_curve_samples(side[0]);
+    const server_prefill_fit hi = server_prefill_curve_samples(side[1]);
+    if (split < 3 || !lo.ready || !hi.ready) {
+        return f;
+    }
+    std::vector<std::array<int64_t, 2>> knots;
+    for (const auto & k : lo.cost.knots) {
+        if (k[0] < split - 1) {
+            knots.push_back(k);
+        }
+    }
+    if (knots.empty()) {
+        knots.push_back({ 1, lo.cost.at(1) });
+    }
+    knots.push_back({ split - 1, lo.cost.at(split - 1) });
+    knots.push_back({ split,     hi.cost.at(split) });
+    for (const auto & k : hi.cost.knots) {
+        if (k[0] > split) {
+            knots.push_back(k);
+        }
+    }
+    if (knots.back()[0] == split) {
+        knots.push_back({ 2*split, hi.cost.at(2*split) });
+    }
+    curve_from_knots(f, std::move(knots));
     return f;
 }
 
@@ -2283,7 +2340,7 @@ double server_prefill_timing::tier_saves() const {
 
 server_prefill_fit server_prefill_timing::fit(server_prefill_pass_kind kind, int64_t tier_mib) const {
     if (kind != SERVER_PREFILL_PASS_DEC) {
-        return server_prefill_curve_samples(passes[kind]);
+        return residual_rows > 0 ? curve_samples_split(passes[kind], residual_rows) : server_prefill_curve_samples(passes[kind]);
     }
     const double saves = tier_saves();
     std::vector<server_prefill_sample> bare = passes[kind];
@@ -2311,6 +2368,7 @@ server_prefill_costs server_prefill_timing::costs(int32_t tier_rows, int32_t cpu
     server_prefill_costs c;
     c.tier_rows = tier_rows;
     c.cpu_rows  = cpu_rows;
+    c.residual_rows = residual_rows;
     const server_prefill_fit stream = fit(SERVER_PREFILL_PASS_STREAM, tier_mib);
     if (!stream.ready) {
         return c;
