@@ -2484,6 +2484,10 @@ static void test_timing_file() {
         CHECK_COND(a2.save(path));
         server_prefill_timing r2;
         CHECK_COND(r2.load(path) && same(r2, a2));
+        // the least rows of a residual come from the model, not from the file
+        server_prefill_timing r3;
+        r3.residual_rows = 1024;
+        CHECK_COND(r3.load(path) && same(r3, a2) && r3.residual_rows == 1024 && r3.costs(0, 0, 0).residual_rows == 1024);
     }
 
     // 3. a damaged file restores nothing (the samples stay as they were), and the next save replaces it

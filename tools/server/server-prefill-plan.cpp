@@ -2507,6 +2507,7 @@ bool server_prefill_timing::load(const std::string & path) {
     for (const auto & v : gap) {
         t.gaps_us.push_back(v[0]);
     }
+    t.residual_rows = residual_rows; // not in the file
     *this = std::move(t);
     return true;
 }
