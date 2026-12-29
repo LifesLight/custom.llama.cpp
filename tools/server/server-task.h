@@ -331,6 +331,7 @@ struct server_task {
         params.chat_format = session.format();
         params.antiprompt.insert(params.antiprompt.end(), session.additional_stops().begin(), session.additional_stops().end());
         params.message_spans = tokens.find_message_spans(session.message_delimiters());
+        params.message_spans.has_system = session.has_system;
     }
 
     void add_child(int id_parent, int id_child) {

@@ -181,7 +181,7 @@ uint32_t llama_context::pass_ends(const prompt_pass & p, uint64_t n_rows, uint64
 }
 
 bool llama_context::pass_small(const prompt_pass & p, uint32_t n_rows) const {
-    if (sched_decode_workspace == 0 || cparams.training) {
+    if (sched_decode_workspace == 0 || cparams.training || (moe_stream && moe_stream->prefill_forced())) {
         return false;
     }
     for (const auto & s : p.seqs) {
@@ -405,7 +405,8 @@ std::vector<int64_t> llama_context::ws_budget(const std::vector<uint32_t> & caps
         res[i] -= it != kv.end() ? (int64_t) it->second : 0;
         res[i] += with_tier ? mem.tier[i] : 0;
         if (ahead_query > 0 && ggml_backend_get_device(backend_ptrs[i]) == moe_stream->ahead_dev()) {
-            res[i] -= (int64_t) moe_stream->ahead_size(ahead_query, cparams.n_batch);
+            // (a pass planned right up to the limit would miss it for a few MiB)
+            res[i] -= (int64_t) moe_stream->ahead_size(ahead_query, cparams.n_batch) + 128*1024*1024;
         }
     }
     // the graphs of the followers attend to the same cells: what their workspaces grow by
@@ -494,6 +495,37 @@ bool llama_context::pass_graphs_fit(const prompt_pass & p, uint32_t n_rows, uint
         if (res >= 0) {
             return res > 0;
         }
+        if (ahead_query > 0) {
+            // what is left for the uploads ahead only decides how fast a pass is: between two sizes that were measured the graphs grow with
+            // the rows, near enough for it
+            const pass_graph_bytes * lo = nullptr;
+            const pass_graph_bytes * hi = nullptr;
+            const auto dist = [&](const pass_graph_bytes * m) { return std::llabs((int64_t) m->n_rows - (int64_t) rows); };
+            for (const auto & m : known) {
+                lo = !lo || dist(&m) < dist(lo) ? &m : lo;
+            }
+            for (const auto & m : known) {
+                if (4*std::llabs((int64_t) m.n_rows - (int64_t) lo->n_rows) >= lo->n_rows && (!hi || dist(&m) < dist(hi))) {
+                    hi = &m;
+                }
+            }
+            if (hi) {
+                const auto bytes = [&](const pass_graph_bytes & m, size_t i) {
+                    size_t most = 0;
+                    for (const ws_graph_bytes * b : m.graphs) {
+                        most = std::max(most, b->bufs[i] + (b->scratch[i] > pool[i] ? b->scratch[i] - pool[i] : 0));
+                    }
+                    return (double) most;
+                };
+                const double at = ((double) rows - (double) lo->n_rows)/((double) hi->n_rows - (double) lo->n_rows);
+                for (size_t i = 0; i < budget.size(); ++i) {
+                    if (bytes(*lo, i) + at*(bytes(*hi, i) - bytes(*lo, i)) > (double) budget[i]) {
+                        return false;
+                    }
+                }
+                return true;
+            }
+        }
         pass_graph_bytes m = { rows, cells, {} };
         for (const auto & g : p.tail || parts.split ? std::vector<ws_graph> { pass_graph(p.tail ? LLAMA_GRAPH_PART_TAIL : LLAMA_GRAPH_PART_PASS, p.n_seqs, rows) } :
                 whole_graphs(p.n_seqs, rows, false)) {
@@ -572,7 +604,7 @@ uint32_t llama_context::pass_rows(const prompt_pass & p, uint32_t n_max, uint32_
     if (!ubatch_auto) {
         return n_max;
     }
-    uint32_t & near = rows_near[{ p.n_seqs, p.tail }];
+    uint32_t & near = rows_near[{ p.n_seqs, 2*ahead_query + p.tail }];
     const uint32_t res = most_rows(n_max, (uint32_t) pad_to(WS_ROWS, p.n_seqs), p.n_seqs, near, [&](uint32_t n) { return pass_fits(p, n, n_batch); });
     if (res < n_max) {
         near = res;
@@ -621,6 +653,10 @@ uint32_t llama_context::ws_rows_all(const prompt_ws & ws) {
         return true;
     });
     return std::max({ ws.n_seqs, n, std::min(n_max, (uint32_t) pad_to(rs_rows_min(ws.n_seqs), ws.n_seqs)) });
+}
+
+bool llama_context::ws_uploads_ahead(uint32_t n_rows) const {
+    return moe_stream && moe_stream->ahead_size(1, 0) > 0 && n_rows > cpu_batch_max();
 }
 
 llama_context::prompt_ws llama_context::pass_workspace(const prompt_pass & p, uint32_t n_rows, uint32_t n_ws) {
@@ -674,7 +710,9 @@ llama_context::prompt_ws llama_context::pass_workspace(const prompt_pass & p, ui
         return true;
     };
     covers(n_run, true);
-    if (left > n_run && !covers(left, false)) {
+    if (n_ws > 0 && ws_uploads_ahead(n_rows)) {
+        // the cells of this pass alone, for the same reason
+    } else if (left > n_run && !covers(left, false)) {
         const uint32_t step = WS_CELLS*(uint32_t) p.seqs.size();
         uint32_t lo = 0;
         uint32_t hi = (left - n_run)/step;
@@ -949,9 +987,8 @@ void llama_context::workspace_large(const prompt_pass & p, uint32_t n_rows, uint
         sched_workspace_recreate = sched_workspace_recreate || switching;
         sched_need_reserve = true;
     };
-    // (with uploads ahead a pass that streams the experts does not keep a much larger workspace: the memory is worth more to them)
-    const bool tight = n_ws > 0 && ubatch_auto && moe_stream && moe_stream->ahead_size(1, 0) > 0 && (int64_t) n_rows > (int64_t) cpu_batch_max() &&
-        ws_cur.n_rows > n_ws + n_ws/8;
+    // with uploads ahead a pass that streams the experts gets a workspace of its own size: the memory is worth more to them
+    const bool tight = n_ws > 0 && ubatch_auto && ws_uploads_ahead(n_rows) && ws_cur.n_rows > std::max(n_rows, n_ws);
     if (sched_need_reserve || tight || !(ubatch_auto ? pass_covered(p, n_rows) : !switching || p.n_seqs <= ws_cur.n_seqs)) {
         plan();
     }
@@ -1243,6 +1280,20 @@ uint32_t llama_context::cpu_batch_max() const {
         return 0;
     }
     return (uint32_t) std::min<int64_t>(moe_stream->cpu_batch_max(0), cparams.n_batch);
+}
+
+void llama_context::set_prefill_experts(bool on) {
+    if (!moe_stream || moe_stream->prefill_forced() == (on && prefill_experts_min() > 0)) {
+        return;
+    }
+    // (a graph of as many tokens may be there that computes the experts elsewhere)
+    synchronize();
+    moe_stream->set_prefill_forced(on);
+    for (auto & res : gf_res_prev) {
+        if (res) {
+            res->reset();
+        }
+    }
 }
 
 uint32_t llama_context::prefill_experts_min() const {

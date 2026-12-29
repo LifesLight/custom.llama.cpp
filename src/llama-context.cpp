@@ -4255,6 +4255,11 @@ static bool needs_raw_logits(const llama_ubatch & ubatch, const std::map<llama_s
 }
 
 int llama_context::decode(const llama_batch_ext & batch_inp, bool startup_probe) {
+    struct prefill_experts_off {
+        llama_context & ctx;
+        ~prefill_experts_off() { ctx.set_prefill_experts(false); }
+    } experts_off { *this };
+
     if (!memory) {
         LLAMA_LOG_DEBUG("%s: cannot decode batches with this context (calling encode() instead)\n", __func__);
         return encode(batch_inp);
@@ -7772,6 +7777,12 @@ uint32_t llama_cpu_batch_max(const llama_context * ctx) {
 
 uint32_t llama_prefill_experts_min(const llama_context * ctx) {
     return ctx ? ctx->prefill_experts_min() : 0;
+}
+
+void llama_set_prefill_experts(llama_context * ctx, bool on) {
+    if (ctx) {
+        ctx->set_prefill_experts(on);
+    }
 }
 
 float * llama_get_logits(llama_context * ctx) {

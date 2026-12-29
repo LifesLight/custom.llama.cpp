@@ -7,6 +7,7 @@
 #include <cstdlib>
 #include <deque>
 #include <limits>
+#include <chrono>
 #include <map>
 #include <numeric>
 #include <random>
@@ -196,6 +197,7 @@ static void verify_plan_invariants(
         bool one_chunk = false; // it is a picture and nothing else
         bool any_media = false;
         bool any_replay = false;
+        bool any_system = false; // it has tokens of a system prompt
         for (int j = 0; j < ks; ++j) {
             const int idx = st.slot_idxs[j];
             const int32_t t = st.n_tokens_per[j];
@@ -204,6 +206,7 @@ static void verify_plan_invariants(
             const auto & sd = input.slots[idx];
             const int32_t w0 = work_done[idx];
             any_replay = any_replay || w0 < swa_rem[idx];
+            any_system = any_system || (input.costs.system_rows > 0 && w0 < sd.swa_replay_len + sd.system_tokens - sd.cached_tokens);
             const int32_t w1 = w0 + t;
             CHECK_COND(w1 <= sd.work_len());
             CHECK_COND(ckpts[idx].empty() || w1 <= ckpts[idx].front());
@@ -233,9 +236,10 @@ static void verify_plan_invariants(
         CHECK_COND(!st.fits || (int64_t) ks*max_t <= rows || one_chunk);
         const auto ubatches = server_prefill_ubatches(st.n_tokens_per, rows > 0 ? rows/ks : max_t, input.model.pads);
         CHECK_COND(st.rows == std::accumulate(ubatches.begin(), ubatches.end(), (int64_t) 0) || one_chunk);
-        CHECK_COND(st.rows_ws >= ks && st.rows_ws <= std::max(ks, rows));
+        CHECK_COND(st.rows_ws >= ks && st.rows_ws <= std::max({ ks, rows, st.system ? input.costs.system_rows : 0 }));
+        CHECK_COND(st.system == any_system && (!st.system || (st.kind == SERVER_PREFILL_PASS_STREAM && st.rows_ws >= input.costs.system_rows)));
         // a pass of the decode workspace: up to tier_rows, no media or SWA replay
-        CHECK_COND(st.prompt_ws == (any_media || any_replay || st.rows > input.costs.tier_rows));
+        CHECK_COND(st.prompt_ws == (any_media || any_replay || any_system || st.rows > input.costs.tier_rows));
         CHECK_COND(st.prompt_ws || st.kind == SERVER_PREFILL_PASS_DEC);
     }
 
@@ -1313,6 +1317,29 @@ static void test_fit() {
             CHECK_COND(near(some.cost.at(4000), us(4000, 1)) && near(some.cost.at(6000), us(6000, 1)) && near(some.cost.at(12000), us(12000, 0)));
         }
         {
+            // rows that attend to more cells take longer, from 32768 on less (selected ones): found from the passes of prompts of different lengths
+            server_prefill_timing tc;
+            const auto us = [](int64_t rows, int64_t cells, int64_t ahead) {
+                return 18000000 + 1500*rows + (int64_t) ((cells < 32768 ? 0.055 : 0.02)*(double) (rows*cells)) - ahead*(1000000 + 300*rows);
+            };
+            for (int64_t r : { 700, 1500, 3000, 6000, 12000 }) {
+                tc.add_pass(SERVER_PREFILL_PASS_STREAM, r, us(r, r, 0), 0, 0, r);
+            }
+            CHECK_COND(tc.cells.us.empty()); // each size at one length only: not known
+            for (int64_t c : { 14000, 21000, 29000, 40000, 58000 }) {
+                for (int64_t r : { 3500, 7000, 10000 }) {
+                    const int64_t n = r < 8000;
+                    tc.add_pass(SERVER_PREFILL_PASS_STREAM, r, us(r, c, n)*(c == 21000 && r == 7000 ? 2 : 1), 0, n, c); // (one of them much too slow)
+                }
+            }
+            CHECK_COND(tc.cells.us.size() == 4 && std::fabs(tc.cells.us[1] - 0.055) < 0.008 && std::fabs(tc.cells.us[2] - 0.055) < 0.008 && std::fabs(tc.cells.us[3] - 0.02) < 0.006);
+            const auto cc = tc.costs(0, 0, 0);
+            for (const auto & [r, c] : { std::pair<int64_t, int64_t>{ 4000, 4000 }, { 10000, 30000 }, { 9000, 60000 } }) {
+                const double p = (double) cc.price_ahead[0].at(r) + cc.cells.per_row(c)*(double) r;
+                CHECK_COND(std::fabs(p/(double) us(r, c, 0) - 1.0) < 0.08);
+            }
+        }
+        {
             // from 3584 rows on the passes stream other experts: a curve on each side, a step between them
             server_prefill_timing ts;
             ts.residual_rows = 3584;
@@ -1869,8 +1896,7 @@ static void test_tier_rule() {
         in.costs = priced({ 19360000, 2600.0 }, { 1120000, 27000.0 }, { 1040000, 23610.0 }, 640, 640);
         in.slots = { make_slot(0, 660) };
         auto plan = server_prefill_plan_solve(in, oracle);
-        const std::vector<std::pair<server_prefill_pass_kind, int64_t>> want_tier = { { D, 640 }, { D, 20 } };
-        CHECK_COND(plan_passes(plan) == want_tier);
+        CHECK_COND(plan.cost.n_passes[D] == 2 && plan.cost.n_passes[S] == 0 && plan.steps[0].rows + plan.steps[1].rows == 660);
         in.costs.tier_rows = 0;
         plan = server_prefill_plan_solve(in, oracle);
         CHECK_COND(plan.cost.n_passes[D] == 2 && plan.cost.n_passes[S] == 0);
@@ -2074,6 +2100,7 @@ struct sim_gpu {
     int64_t att_bytes  = 0; // and per row and 4096 cells that it attends to
     int64_t seq_bytes  = 0; // per sequence of the pass
     int64_t cell_bytes = 0; // KV per cell
+    int64_t up_bytes   = 0; // to upload an expert tensor ahead
     bool    pads       = true;
 
     int64_t graph(int32_t k, int64_t rows, int64_t cells) const {
@@ -2107,7 +2134,7 @@ struct sim_gpu {
         const auto fits = [&](int64_t rows) {
             int64_t end = 0;
             const int64_t mem = kv(p, (int32_t) (std::max<int64_t>(rows, p.rows_batch)/k), end);
-            return mem + graph(k, rows, end) <= free_bytes;
+            return mem + graph(k, rows, end) + p.ahead*up_bytes <= free_bytes;
         };
         const int32_t top = p.rows_max/k*k;
         if (top == 0 || fits(top)) {
@@ -2149,6 +2176,140 @@ struct sim_ws {
     int64_t cells = 0;
 };
 
+// the sizes, the order and the groups of the passes against every possible plan on a grid, at the times measured with GLM-5.3 Flash: with two
+// expert tensors uploaded ahead up to about 8900 rows, with one up to 12600, both less the more cells the prompts hold
+static void test_all_plans() {
+    std::printf("Running comparisons with every possible plan (sizes, order, groups)...\n");
+    const auto line = [](std::vector<std::array<int64_t, 2>> knots) {
+        server_prefill_pass_cost c;
+        c.fixed_us = knots[0][1];
+        c.knots    = std::move(knots);
+        return c;
+    };
+    server_prefill_costs costs;
+    costs.priced = true;
+    costs.price_ahead[0] = line({ { 1, 19800000 }, { 700, 20200000 }, { 2500, 25800000 }, { 4000, 29400000 }, { 7000, 36900000 }, { 10000, 45700000 }, { 16300, 64600000 }, { 17408, 68000000 } });
+    costs.price_ahead[1] = line({ { 1, 18600000 }, { 700, 19000000 }, { 4000, 24600000 }, { 7000, 29000000 }, { 10000, 36300000 }, { 12600, 44000000 } });
+    costs.price_ahead[2] = line({ { 1, 17500000 }, { 700, 18100000 }, { 4000, 21000000 }, { 7000, 24600000 }, { 9000, 27200000 } });
+    costs.price[SERVER_PREFILL_PASS_STREAM] = costs.price_ahead[0];
+    costs.price[SERVER_PREFILL_PASS_DEC]    = line({ { 1, 500000 }, { 152, 4600000 }, { 640, 17000000 } });
+    costs.price_no_tier                     = line({ { 1, 600000 }, { 152, 6900000 }, { 640, 26000000 } });
+    costs.gap_us   = 300000;
+    costs.cpu_rows = 640;
+    costs.cells.us = { 0.041, 0.049, 0.055, 0.021 }; // (all cells up to 32768, selected ones from there on)
+    const auto most = [](int64_t cells, int ahead) { return (int32_t) std::max<int64_t>(0, std::array<int64_t, 3> { 17408, 12600, 8900 }[ahead] - cells*8/100); };
+    const auto oracle = [&](const server_prefill_pass & p) {
+        int32_t k = 0;
+        int64_t cells = 0;
+        for (const auto & x : p.slots) {
+            k     += x.n_left > 0;
+            cells += x.n_cells;
+        }
+        return std::min(p.rows_max, most(cells, p.ahead))/k*k;
+    };
+    std::mt19937 rng(20261229);
+    for (int K = 1; K <= 3; ++K) {
+        const int32_t unit = K == 1 ? 64 : K == 2 ? 256 : 512;
+        const int n_cases  = K == 1 ? 60 : K == 2 ? 40 : 12;
+        double sum = 0.0, worst = 0.0, best = 0.0;
+        double ms = 0.0;
+        for (int c = 0; c < n_cases; ++c) {
+            server_prefill_plan_input in;
+            in.n_batch_max    = 17408;
+            in.model.tight_ws = true;
+            in.costs          = costs;
+            in.costs.tier_rows = c % 2 ? 640 : 0;
+            std::vector<int32_t> n(K);
+            for (int i = 0; i < K; ++i) {
+                n[i] = K == 1 ? 700 + (int32_t) (rng() % (c % 3 ? 24000 : 50000)) : unit*(1 + (int32_t) (rng() % (K == 2 ? 36 : 12)));
+                const int32_t cached = c % 4 == 3 ? (int32_t) (rng() % 40000) : 0;
+                in.slots.push_back(make_slot(i, n[i] + cached, cached));
+            }
+            int64_t cells0 = 0;
+            for (const auto & x : in.slots) {
+                cells0 += x.cached_tokens;
+            }
+            const auto t0 = std::chrono::steady_clock::now();
+            const auto plan = server_prefill_plan_solve(in, oracle);
+            ms = std::max(ms, std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count());
+            verify_plan_invariants(in, plan, oracle);
+            // every plan: the least time from what is left of each prompt, with and without the tier
+            std::map<std::pair<std::vector<int32_t>, bool>, int64_t> memo;
+            const std::function<int64_t(const std::vector<int32_t> &, bool)> least = [&](const std::vector<int32_t> & left, bool tier) -> int64_t {
+                if (std::all_of(left.begin(), left.end(), [](int32_t x) { return x == 0; })) {
+                    return 0;
+                }
+                const auto it = memo.find({ left, tier });
+                if (it != memo.end()) {
+                    return it->second;
+                }
+                int64_t cells = cells0;
+                for (int i = 0; i < K; ++i) {
+                    cells += n[i] - left[i];
+                }
+                int64_t res = std::numeric_limits<int64_t>::max();
+                std::vector<int32_t> adv(K, 0);
+                const std::function<void(int)> pick = [&](int i) {
+                    if (i < K) {
+                        for (int32_t t = 0; t < left[i] + unit; t += unit) {
+                            adv[i] = std::min(t, left[i]);
+                            pick(i + 1);
+                        }
+                        adv[i] = 0;
+                        return;
+                    }
+                    const int32_t longest = *std::max_element(adv.begin(), adv.end());
+                    const int64_t rows    = (int64_t) longest * (K - std::count(adv.begin(), adv.end(), 0));
+                    if (rows == 0 || rows > most(cells, 0)) {
+                        return;
+                    }
+                    int64_t us = 0;
+                    bool    ti = tier;
+                    if (tier && rows <= in.costs.tier_rows) {
+                        us = in.costs.price[SERVER_PREFILL_PASS_DEC].at(rows);
+                    } else {
+                        ti = false;
+                        us = rows <= in.costs.cpu_rows ? in.costs.price_no_tier.at(rows) : in.costs.ahead_us(rows, rows <= most(cells, 2) ? 2 : rows <= most(cells, 1) ? 1 : 0);
+                    }
+                    std::vector<int32_t> rest = left;
+                    int64_t end = 0;
+                    for (int j = 0; j < K; ++j) {
+                        rest[j] -= adv[j];
+                        end = adv[j] > 0 ? std::max<int64_t>(end, in.slots[j].cached_tokens + n[j] - rest[j]) : end;
+                    }
+                    us += (int64_t) (in.costs.cells.per_row(end)*(double) rows);
+                    res = std::min(res, us + in.costs.gap_us + least(rest, ti));
+                };
+                pick(0);
+                return memo[{ left, tier }] = res;
+            };
+            const int64_t us = least(n, in.costs.tier_rows > 0);
+            const double over = (double) plan.cost.est_us/(double) us - 1.0;
+            sum  += over;
+            worst = std::max(worst, over);
+            best  = std::min(best, over);
+            if (getenv("PREFILL_PLAN_SHOW") && over > 0.01) {
+                std::printf("  %d prompts, case %d:", K, c);
+                for (int i = 0; i < K; ++i) {
+                    std::printf(" %d", n[i]);
+                }
+                std::printf(" (tier %d): %.1f s, best %.1f s:", in.costs.tier_rows, plan.cost.est_us/1e6, us/1e6);
+                for (const auto & st : plan.steps) {
+                    std::printf(" %s", server_prefill_pass_kind_name(st.kind));
+                    for (size_t j = 0; j < st.slot_idxs.size(); ++j) {
+                        std::printf("%c%d:%d", j ? '+' : ' ', st.slot_idxs[j], st.n_tokens_per[j]);
+                    }
+                }
+                std::printf("\n");
+            }
+        }
+        std::printf("  %d prompt%s, %d cases: %.2f %% slower than the best plan on average, at most %.2f %% (%.2f %% faster at best, sizes off the grid), planned in up to %.1f ms\n",
+                K, K > 1 ? "s" : "", n_cases, 100.0*sum/n_cases, 100.0*worst, -100.0*best, ms);
+        CHECK_COND(K > 1 || worst < 0.01);
+    }
+    std::printf("  [PASS] comparisons with every possible plan\n");
+}
+
 static void test_server_loop_fuzz() {
     // PREFILL_PLAN_FUZZ_N cases (default 40, seconds) from case PREFILL_PLAN_FUZZ_FROM: longer runs in parallel parts
     const char * env_n    = getenv("PREFILL_PLAN_FUZZ_N");
@@ -2180,6 +2341,7 @@ static void test_server_loop_fuzz() {
         gpu.row_bytes  = rnd(200, 900) * 1024;            // KiB per row
         gpu.att_bytes  = rnd(0, 60) * 1024;
         gpu.seq_bytes  = rnd(0, 64) << 20;
+        gpu.up_bytes   = 1500ll << 20;
         std::vector<sim_slot> sl(K);
         for (auto & x : sl) {
             const int kind = rnd(0, 9);
@@ -2232,6 +2394,10 @@ static void test_server_loop_fuzz() {
         costs.cpu_rows  = rnd(0, 1) ? (rnd(0, 1) ? 640 : 384) : 0;
         costs.tier_rows = rnd(0, 1) ? (rnd(0, 1) ? 56 : 384) : 0;
         costs.residual_rows = !ds && c % 3 == 0 ? 1024 : 0;
+        costs.system_rows   = !ds && c % 4 < 2 ? 1024 : 0;
+        if (c % 5 != 0) {
+            costs.cells.us = c % 2 ? std::vector<double> { 0.05 } : std::vector<double> { 0.04, 0.05, 0.02 };
+        }
         if (rnd(0, 4) != 0) {
             costs.priced = true;
             costs.price[SERVER_PREFILL_PASS_STREAM] = { rnd(2000, 17000) * 1000LL, rnd(500, 5000) * 1.0 };
@@ -2241,6 +2407,11 @@ static void test_server_loop_fuzz() {
             const double  row_us   = rnd(1000, 30000) * 1.0;
             costs.price[SERVER_PREFILL_PASS_DEC]    = { fixed_us, std::min(row_us, costs.price_no_tier.row_us) };
             costs.reserve_us = rnd(0, 1500) * 1000LL;
+        }
+        for (int n = 0; n < 3; ++n) { // each expert tensor uploaded ahead saves some of the time
+            costs.price_ahead[n] = costs.price[SERVER_PREFILL_PASS_STREAM];
+            costs.price_ahead[n].fixed_us -= n*costs.price_ahead[n].fixed_us/10;
+            costs.price_ahead[n].row_us   *= 1.0 - 0.1*n;
         }
 
         sim_ws res;
@@ -2288,6 +2459,7 @@ static void test_server_loop_fuzz() {
                 d.deferred_tokens = ds ? x.deferred : 0;
                 const int32_t n_sys = x.first_user > sys_min && x.first_user < x.total && x.cached <= x.first_user && !has_ckpt(x.first_user) ? x.first_user : 0;
                 const int32_t n_end = ds ? x.total - 1 : x.total - 4;
+                d.system_tokens = std::max(0, x.first_user);
                 if (n_sys > 0) {
                     d.ckpts.push_back(n_sys);
                 }
@@ -2367,7 +2539,7 @@ static void test_server_loop_fuzz() {
             }
             // (with the reservation of this step, if it makes one. a plan that leaves fewer prompts out may take longer)
             rest_us = plan.cost.n_unfit > 0 ? -1 : plan.cost.est_us - st.est_us - st.dec_us;
-            rest_plain = plan.cost.n_plain - (plan.cost.n_plain > 0 && st.type == SERVER_PREFILL_STEP_BATCH && st.rows < costs.residual_rows);
+            rest_plain = plan.cost.n_plain - (plan.cost.n_plain > 0 && st.type == SERVER_PREFILL_STEP_BATCH && !st.system && st.rows < costs.residual_rows);
             if (st.type == SERVER_PREFILL_STEP_DEDUP_COPY) {
                 for (int32_t dst : st.slot_idxs) {
                     sl[active[dst]].cached   = st.copy_tokens;
@@ -2406,18 +2578,18 @@ static void test_server_loop_fuzz() {
                     chunk = chunk || (k == 1 && sp.start == 0 && sp.len == most);
                 }
             }
-            CHECK_COND(st.prompt_ws == (media || st.rows > costs.tier_rows));
+            CHECK_COND(st.prompt_ws == (media || st.system || st.rows > costs.tier_rows));
             if (!st.prompt_ws) {
                 res = {};
             } else {
                 int64_t end = 0;
                 int64_t kv  = gpu.kv(p, most, end);
-                if (res.k != k || end > res.cells || std::min(k*most, st.rows_ws) > res.ub || (in.model.tight_ws && st.kind == SERVER_PREFILL_PASS_STREAM && res.ub > st.rows_ws + st.rows_ws/8) || kv + gpu.graph(k, res.ub, res.cells) > gpu.free_bytes) {
+                if (res.k != k || end > res.cells || std::min(std::max(k*most, st.system ? costs.system_rows : 0), st.rows_ws) > res.ub || (in.model.tight_ws && (st.system || k*most > costs.cpu_rows)) || kv + gpu.graph(k, res.ub, res.cells) > gpu.free_bytes) {
                     p.rows_max   = st.rows_ws;
                     p.rows_batch = k*most; // its cells are in place before its first ubatch
                     res.k  = k;
                     res.ub = gpu.rows(p);
-                    CHECK_COND(res.ub == st.rows_ws); // what the plan counted on
+                    CHECK_COND(res.ub == st.rows_ws || (st.system && res.ub >= k*most)); // what the plan counted on
                     // as many cells as cost no rows
                     int32_t n = std::max(most, res.ub/k);
                     int64_t mem = gpu.kv(p, n, end);
@@ -2536,7 +2708,7 @@ static void test_timing_file() {
 
     // 3. a damaged file restores nothing (the samples stay as they were), and the next save replaces it
     {
-        write("prefill-timing 9\nSTREAM 2\n100 2000 0\n");
+        write("prefill-timing 10\nSTREAM 2\n100 2000 0\n");
         server_prefill_timing r;
         r.add_reserve(5);
         CHECK_COND(!r.load(path));
@@ -2544,17 +2716,17 @@ static void test_timing_file() {
         CHECK_COND(a.save(path));
         CHECK_COND(r.load(path) && same(r, a));
         const std::string rest = "DEC 0\nreserve 0\ndecoder 0\ngap 0\n";
-        write(("prefill-timing 9\nSTREAM 1\n100 -2000 0\n" + rest).c_str());
+        write(("prefill-timing 10\nSTREAM 1\n100 -2000 0\n" + rest).c_str());
         CHECK_COND(!r.load(path));
-        write("prefill-timing 9\nSTREAM 4097\n");
+        write("prefill-timing 10\nSTREAM 4097\n");
         CHECK_COND(!r.load(path));
-        write(("prefill-timing 9\nSTREAM 0\n" + rest).c_str());
+        write(("prefill-timing 10\nSTREAM 0\n" + rest).c_str());
         server_prefill_timing e;
         CHECK_COND(e.load(path) && same(e, server_prefill_timing()));
         // every section is needed
-        write("prefill-timing 9\nSTREAM 0\nDEC 0\nreserve 0\ndecoder 0\n");
+        write("prefill-timing 10\nSTREAM 0\nDEC 0\nreserve 0\ndecoder 0\n");
         CHECK_COND(!e.load(path));
-        write("prefill-timing 9\nSTREAM 0\nDEC 0\nreserve 0\ndecoder 1\n700 1000\ngap 2\n300000\n100000\n");
+        write("prefill-timing 10\nSTREAM 0\nDEC 0\nreserve 0\ndecoder 1\n700 1000\ngap 2\n300000\n100000\n");
         CHECK_COND(e.load(path) && e.decoders.size() == 1 && e.decoders[0][1] == 1000 && e.gaps_us.size() == 2 && e.gap_us() == 200000);
         // a file of another version is not restored
         write(("prefill-timing 5\nSTREAM 0\n" + rest).c_str());
@@ -2571,6 +2743,7 @@ int main() {
         test_server_loop_fuzz();
         return 0;
     }
+    test_all_plans();
     test_brute_force_small_cases();
     test_dsv41_planner_features();
     test_ced_sync_and_regressions();

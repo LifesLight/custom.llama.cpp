@@ -152,6 +152,9 @@ public:
     void add_residual(ggml_tensor * mm, const ggml_tensor * w) const;
     // the least tokens of such a batch, 0 without a residual file
     int64_t prefill_rows() const;
+    // every batch streams the experts and adds it, however few tokens it has
+    void set_prefill_forced(bool on);
+    bool prefill_forced() const;
 
     // the backend the expert matmuls of w are computed on when they are not computed from the cache, nullptr if not streamed
     // (small batches would otherwise be computed on the CPU from the memory map)

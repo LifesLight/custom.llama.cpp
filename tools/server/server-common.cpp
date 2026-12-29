@@ -1627,6 +1627,10 @@ json oaicompat_chat_params_parse(
     if (!messages.is_array()) {
         throw std::invalid_argument("Expected 'messages' to be an array");
     }
+    const bool has_system = has_tools || std::any_of(messages.begin(), messages.end(), [](const json & m) {
+        const std::string role = m.is_object() ? json_value(m, "role", std::string()) : "";
+        return (role == "system" || role == "developer") && m.contains("content") && !m.at("content").empty() && m.at("content") != "";
+    });
 
     // kv_append: the messages follow a reply that is already in the slot. Only the turns come from the template:
     // the messages are rendered after a stand-in turn whose reply is a marker, the prompt is what follows the
@@ -1779,6 +1783,7 @@ json oaicompat_chat_params_parse(
     out_session = common_chat_session(opt.tmpls.get(), vocab, inputs, session_params);
 
     llama_params["prompt"] = out_session.prompt().str();
+    out_session.has_system = has_system;
 
     if (!kv_mark.empty()) {
         if (!out_files.empty()) {

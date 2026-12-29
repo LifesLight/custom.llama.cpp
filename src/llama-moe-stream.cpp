@@ -332,6 +332,7 @@ struct llama_moe_stream::impl {
         int     factor   = 1;
     };
     int64_t               prefill_min      = 0;
+    bool                  prefill_forced   = false; // set_prefill_forced
     std::string           prefill_path;
     size_t                prefill_slot     = 0; // the staging buffer its largest tensor needs
     ggml_context *        prefill_ctx      = nullptr;
@@ -4419,7 +4420,7 @@ struct llama_moe_stream::impl {
     }
 
     bool cpu_path(int il, int64_t n) const {
-        if (il < 0 || il >= (int) layer_of_il.size() || layer_of_il[il] < 0) {
+        if (il < 0 || il >= (int) layer_of_il.size() || layer_of_il[il] < 0 || prefill_forced) {
             return false;
         }
         const auto & l = layers[layer_of_il[il]];
@@ -6500,7 +6501,7 @@ bool llama_moe_stream::is_streamed(const ggml_tensor * src) const {
 }
 
 bool llama_moe_stream::has_residual(const ggml_tensor * w, int64_t n_tokens) const {
-    return pimpl->is_active && n_tokens >= pimpl->prefill_min && pimpl->prefill_of.count(w) > 0;
+    return pimpl->is_active && (n_tokens >= pimpl->prefill_min || pimpl->prefill_forced) && pimpl->prefill_of.count(w) > 0;
 }
 
 void llama_moe_stream::add_residual(ggml_tensor * mm, const ggml_tensor * w) const {
@@ -6508,6 +6509,14 @@ void llama_moe_stream::add_residual(ggml_tensor * mm, const ggml_tensor * w) con
         const auto & r = pimpl->prefill_of.at(w);
         ggml_mul_mat_id_set_residual(mm, r.t, r.bits_max, r.bits, r.factor);
     }
+}
+
+void llama_moe_stream::set_prefill_forced(bool on) {
+    pimpl->prefill_forced = on && prefill_rows() > 0;
+}
+
+bool llama_moe_stream::prefill_forced() const {
+    return pimpl->prefill_forced;
 }
 
 int64_t llama_moe_stream::prefill_rows() const {
@@ -6561,7 +6570,7 @@ void llama_moe_stream::begin_graph(ggml_backend_sched_t sched, ggml_cgraph * gf,
 
 size_t llama_moe_stream::ahead_size(int n, int64_t n_tokens) const {
 #ifdef __linux__
-    return pimpl->ahead_size(n, pimpl->prefill_min > 0 && n_tokens >= pimpl->prefill_min);
+    return pimpl->ahead_size(n, pimpl->prefill_min > 0 && (n_tokens >= pimpl->prefill_min || pimpl->prefill_forced));
 #else
     GGML_UNUSED(n);
     GGML_UNUSED(n_tokens);

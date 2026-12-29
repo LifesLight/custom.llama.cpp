@@ -177,6 +177,7 @@ struct common_chat_msg_span {
 
 struct common_chat_msg_spans {
     std::vector<common_chat_msg_span> spans;
+    bool has_system = false; // the request has a system prompt or tools (else only text of the template is before its first user message)
 
     void add(common_chat_role role, size_t pos, size_t len) {
         spans.push_back({ role, pos, len });
@@ -468,6 +469,8 @@ class common_chat_session {
     const std::vector<std::string> & additional_stops()   const { return stops; }
 
     const common_chat_msg_delimiters & message_delimiters() const { return delimiters; }
+
+    bool has_system = false; // common_chat_msg_spans::has_system
 
     void apply_sampling(common_params_sampling & sampling) const;
 

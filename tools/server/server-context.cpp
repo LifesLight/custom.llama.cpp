@@ -1855,6 +1855,7 @@ private:
         int64_t reserve_us = 0;
         int64_t plan_dec_us = 0; // the CED decoder of plan_us
         std::vector<std::array<int32_t, 2>> slots; // slot id, tokens in the pass
+        int64_t cells      = 0;     // of its longest prompt after it
         int64_t gap_us     = -1;    // the time since the pass before it in the run, less what the plan prices on its own
     } prefill_pass;
     // the gap of the next pass: when the last pass of the run ended (-1: none, or something not planned ran since), the
@@ -3506,7 +3507,7 @@ private:
             if (slot.is_processing() || slot.prompt.n_tokens() == 0 || slot.id == id_slot_keep) {
                 continue;
             }
-            if (prompt && slot.prompt.tokens.get_common_prefix(*prompt) < (size_t) std::max(1, params_base.cache_disk_min_reuse)) {
+            if (prompt && slot.prompt.tokens.get_common_prefix(*prompt) < min_reuse(slot.prompt.n_system)) {
                 continue;
             }
             const int64_t t_start = ggml_time_us();
@@ -3517,7 +3518,7 @@ private:
                 }
             }
             // the state goes to RAM, the writer thread saves it: the prompt waiting for the memory does not wait for the disk
-            const bool saved = disk_cache && slot.n_tokens_input_cached() >= (size_t) std::max(1, params_base.cache_disk_min_reuse) &&
+            const bool saved = disk_cache && slot.n_tokens_input_cached() >= min_reuse(slot.prompt.n_system) &&
                 snap_queue(slot);
             SLT_INF(slot, "idle slot flushed (%zu tokens, %s) in %.1f ms\n", slot.prompt.tokens.size(),
                     saved ? "copied to RAM for the disk cache" : "not saved", (ggml_time_us() - t_start)/1000.0);
@@ -3636,14 +3637,8 @@ private:
 
         slot.prompt.lora = slot.lora;
 
-        slot.prompt.n_system = -1;
+        slot.prompt.n_system      = system_tokens(task.params.message_spans);
         slot.prompt.last_user_pos = task.params.message_spans.last_user_message_pos();
-        for (const auto & span : task.params.message_spans.spans) {
-            if (span.role == COMMON_CHAT_ROLE_USER) {
-                slot.prompt.n_system = (int32_t) span.pos;
-                break;
-            }
-        }
 
         if (!task.tokens.validate(ctx_tgt)) {
             send_error(task, "Prompt contains invalid tokens", ERROR_TYPE_INVALID_REQUEST);
@@ -4472,7 +4467,7 @@ private:
     // then be cleared. false: nothing queued
     bool snap_queue(const server_slot & slot) {
         if (!ckpt_thread.joinable() || !disk_cache || slot.disk_cache_key.empty() ||
-                slot.prompt.tokens.size() < (size_t) params_base.cache_disk_min_reuse) {
+                slot.prompt.tokens.size() < min_reuse(slot.prompt.n_system)) {
             return false;
         }
         auto job = std::make_shared<snap_job>();
@@ -4732,11 +4727,17 @@ private:
     }
 
     // a model whose state is complete after every batch (recurrent): a checkpoint between batches costs only its copy
-    // the end of the system prompt gets a checkpoint of its own (a batch cut: a pass over the streamed experts) when the
-    // disk cache can resume a later chat from it, the same for every model: from --cache-disk-min-reuse tokens (at least
-    // 17). a shorter system prompt runs again with the user message, almost for free. checkpointed: first_user_pos > this
-    int32_t sys_ckpt_after() const {
-        return std::max<int32_t>(16, params_base.cache_disk_min_reuse - 1);
+    // the tokens of the system prompt, 0: none. its end always gets a checkpoint of its own (a batch cut: a pass over the streamed experts), the
+    // same for every model. a request without one has some text of the chat template there: only when that is worth it (--cache-disk-min-reuse)
+    int32_t system_tokens(const common_chat_msg_spans & spans) const {
+        const int32_t n = spans.first_user_message_pos();
+        return n > 0 && (spans.has_system || n >= std::max(17, params_base.cache_disk_min_reuse)) ? n : 0;
+    }
+
+    // the least tokens worth saving or resuming a state for: --cache-disk-min-reuse, or a whole system prompt
+    size_t min_reuse(int32_t n_system) const {
+        const int32_t n = std::max(1, params_base.cache_disk_min_reuse);
+        return (size_t) (n_system > 0 ? std::min(n, n_system) : n);
     }
 
     bool rs_free_checkpoints() const {
@@ -4788,7 +4789,7 @@ private:
             const int64_t last = slot.prompt.checkpoints.empty() ? 0 : slot.prompt.checkpoints.back()->n_tokens;
             const bool    want = n == n_tail || n == msgs.first_user_message_pos() || n == msgs.last_user_message_pos() ||
                                  n > last + params_base.checkpoint_min_step;
-            if (!want || n <= last || n <= (n == n_tail ? 16 : sys_ckpt_after()) || n > slot.prompt.n_tokens() ||
+            if (!want || n <= last || n <= (n == system_tokens(msgs) ? 0 : 16) || n > slot.prompt.n_tokens() ||
                     n >= slot.task->n_tokens() || tokens[n] == LLAMA_TOKEN_NULL) {
                 continue;
             }
@@ -4939,7 +4940,7 @@ private:
             slot.kv_handle = {}; // the state already moved on, the handle is gone
             return false;
         }
-        if (!disk_cache || slot.prompt.tokens.size() < (size_t) std::max(1, params_base.cache_disk_min_reuse) ||
+        if (!disk_cache || slot.prompt.tokens.size() < min_reuse(slot.prompt.n_system) ||
                 !save_disk_slot(slot)) {
             return false;
         }
@@ -5340,7 +5341,7 @@ private:
 
     bool save_disk_slot(const server_slot & slot) {
         if (!disk_cache || !ctx_tgt || slot.disk_cache_key.empty() ||
-                slot.prompt.tokens.size() < (size_t) params_base.cache_disk_min_reuse) {
+                slot.prompt.tokens.size() < min_reuse(slot.prompt.n_system)) {
             return false;
         }
         try {
@@ -5393,7 +5394,7 @@ private:
         llama_memory_t  mem     = llama_get_memory(ctx_tgt);
         const uint32_t  swa_win = llama_dsv4_swa_rollback_window(ctx_tgt);
         server_slot *   best    = nullptr;
-        size_t          n_best  = std::max(n_live, (size_t) std::max(1, params_base.cache_disk_min_reuse) - 1);
+        size_t          n_best  = std::max(n_live, min_reuse(system_tokens(task.params.message_spans)) - 1);
         size_t          n_mem_best = 0;
         for (auto & src : slots) {
             if (src.id == slot.id || src.prompt.n_tokens() == 0 || src.disk_cache_key != slot.disk_cache_key ||
@@ -5489,7 +5490,7 @@ private:
         flush_idle_slots(&task.tokens, slot.id);
         snap_wait();
         disk_cache->load(key, task.tokens, slot.n_ctx, mctx != nullptr, n_swa_reuse,
-            params_base.cache_disk_min_reuse, n_live_eff, [&](const std::string & filepath, const server_prompt & meta) {
+            min_reuse(system_tokens(task.params.message_spans)), n_live_eff, [&](const std::string & filepath, const server_prompt & meta) {
                 restore_slot_file(slot, filepath);
                 // the checkpoints of the snapshot are entries of the disk cache, the newest n_ctx_checkpoints
                 for (const auto & ckpt : meta.checkpoints) {
@@ -6313,10 +6314,11 @@ private:
             for (const auto & kt : f.cost.knots) {
                 knots.push_back(json::array({ kt[0], kt[1] }));
             }
-            json samples = json::array(); // rows, us, the tier (MiB), expert tensors uploaded ahead
+            json samples = json::array(); // rows, us without the part for the length of the prompts (as the curves), the tier (MiB), expert tensors uploaded ahead, that length, us
             bool any_ahead = false;
-            for (const auto & sm : prefill_timing.passes[k]) {
-                samples.push_back(json::array({ sm.rows, sm.us, sm.tier_mib, sm.ahead }));
+            for (const auto & pass : prefill_timing.passes[k]) {
+                const auto sm = prefill_timing.without_cells(pass);
+                samples.push_back(json::array({ sm.rows, sm.us, sm.tier_mib, sm.ahead, sm.cells, pass.us }));
                 any_ahead = any_ahead || sm.ahead > 0;
             }
             // STREAM with uploads ahead: a curve for each number of tensors that has passes (n, line, knots, ready)
@@ -6413,6 +6415,7 @@ private:
             { "dec_n",      prefill_timing.decoders.size() },
             { "gaps",       prefill_timing.gaps_us },
             { "gap_us",     prefill_timing.gap_us() },
+            { "cells_us",   prefill_timing.cells.us },
             { "tier_mib",   prefill_tier_mib },
             { "tier_max",   prefill_timing.tier_max_mib() },
             { "residual_rows", prefill_timing.residual_rows },
@@ -6445,7 +6448,7 @@ private:
                 const int32_t ahead = p.kind == SERVER_PREFILL_PASS_STREAM ? llama_prefill_ahead(ctx_tgt) : 0;
                 {
                     std::lock_guard<std::mutex> lock(prefill_timing_mutex);
-                    prefill_timing.add_pass(p.kind, p.rows, us - res_us, p.used_mib, ahead);
+                    prefill_timing.add_pass(p.kind, p.rows, us - res_us, p.used_mib, ahead, p.cells);
                     prefill_tier_mib = p.tier_mib;
                 }
                 SRV_INF("prompt pass of %lld rows (%s%s%s, tier %lld MiB) took %.3f s (+ %.3f s reserving, %s before it): %s\n", (long long) p.rows,
@@ -6813,9 +6816,9 @@ private:
 
                 if (const uint32_t swa_win = llama_dsv4_swa_rollback_window(ctx_tgt); swa_win > 0) {
                     int32_t n_target = has_new_tokens ? n_past : (n_past > 0 ? n_past - 1 : 0);
-                    const int32_t first_user_pos = slot.task->params.message_spans.first_user_message_pos();
+                    const int32_t first_user_pos = system_tokens(slot.task->params.message_spans);
                     if (params_base.n_ctx_checkpoints > 0 && slot.task->type == SERVER_TASK_TYPE_COMPLETION &&
-                            first_user_pos > sys_ckpt_after() && n_target > first_user_pos &&
+                            first_user_pos > 0 && n_target > first_user_pos &&
                             (int64_t) n_target - first_user_pos <= (int64_t) swa_win &&
                             std::none_of(slot.prompt.checkpoints.begin(), slot.prompt.checkpoints.end(),
                                 [&](const auto & ckpt) { return ckpt->n_tokens == first_user_pos; })) {
@@ -7084,7 +7087,6 @@ private:
 
         const server_prefill_model model = prefill_model();
         const int32_t n_batch_max = llama_n_batch(ctx_tgt);
-        const int32_t sys_min = sys_ckpt_after();
         const bool rs_ckpt = params_base.n_ctx_checkpoints > 0 && rs_free_checkpoints();
 
         bool flushed   = false; // the idle slots gave their memory back
@@ -7130,7 +7132,7 @@ private:
                 const int32_t rp_beg = slot.swa_replay_idx;
                 const int32_t rp_end = slot.swa_replay_end;
                 const int32_t rp_len = slot.n_swa_replay_rem();
-                const int32_t first_user_pos = slot.task->params.message_spans.first_user_message_pos();
+                const int32_t n_system = system_tokens(slot.task->params.message_spans);
                 const bool ckpt_on = model.two_parts ? params_base.n_ctx_checkpoints > 0 : rs_ckpt && slot.task->params.cache_prompt;
                 const bool mix_mtmd = mtmd_mixed_causal && input_tokens.has_mtmd && !slot.need_embd();
 
@@ -7148,7 +7150,7 @@ private:
                     };
                     // at the end of the system prompt, as the prompt passes it: past it (the oldest checkpoint is dropped first at
                     // --ctx-checkpoints) it cannot be made again
-                    const int32_t n_sys = first_user_pos > sys_min && first_user_pos < n_total && cached <= first_user_pos && !made(first_user_pos) ? first_user_pos : 0;
+                    const int32_t n_sys = n_system > 0 && n_system < n_total && cached <= n_system && !made(n_system) ? n_system : 0;
                     if (n_sys > 0) {
                         d.ckpts.push_back(n_sys);
                     }
@@ -7161,6 +7163,7 @@ private:
                         d.ckpts.push_back(n_end);
                     }
                 }
+                d.system_tokens   = std::min(n_system, d.total_tokens);
                 d.can_split       = slot.can_split();
                 d.has_media       = input_tokens.has_mtmd;
 
@@ -7265,7 +7268,8 @@ private:
                     seqs.push_back({ active[i]->id, (uint32_t) q.n_cells, (uint32_t) q.n_replay, (uint32_t) q.n_left });
                 }
                 const llama_prompt_pass pass = { seqs.data(), K, p.media, p.tail };
-                const int32_t rows = (int32_t) llama_ubatch_query(ctx_tgt, &pass, (uint32_t) p.rows_max, (uint32_t) p.rows_batch);
+                const int32_t rows = (int32_t) (p.ahead > 0 ? llama_ubatch_query_ahead(ctx_tgt, &pass, (uint32_t) p.rows_max, p.ahead) :
+                    llama_ubatch_query(ctx_tgt, &pass, (uint32_t) p.rows_max, (uint32_t) p.rows_batch));
                 n_query++;
                 t_query += ggml_time_us() - t0;
                 return rows;
@@ -7580,7 +7584,10 @@ private:
             const uint32_t n_res = llama_n_reserves(ctx_tgt);
             const int64_t  t_res = ggml_time_us();
             const llama_prompt_pass pass = { pass_seqs.data(), (int32_t) pass_seqs.size(), step_media, /*tail=*/false };
-            const uint32_t n_ubatch = llama_ubatch_prepare(ctx_tgt, &pass, (uint32_t) bslots.size()*max_per, (uint32_t) step.rows_ws);
+            // (a small pass of a system prompt runs in the workspace of a larger one)
+            llama_set_prefill_experts(ctx_tgt, step.system);
+            const uint32_t n_ubatch = llama_ubatch_prepare(ctx_tgt, &pass, (uint32_t) std::max((int32_t) bslots.size()*max_per, step.system ? step.rows_ws : 0),
+                    (uint32_t) step.rows_ws);
             if (n_ubatch > 0 && llama_n_reserves(ctx_tgt) != n_res) {
                 reserve_us = ggml_time_us() - t_res;
                 if (!prefill_ram_cold) {
@@ -7607,6 +7614,7 @@ private:
 
             std::vector<int32_t> n_built; // the tokens of each prompt in the pass as built
             std::vector<std::array<int32_t, 2>> pass_slots; // for the monitor
+            int64_t pass_cells = 0;
             for (size_t j = 0; j < bslots.size(); ++j) {
                 server_slot & slot = *bslots[j];
                 const auto & input_tokens = slot.task->tokens;
@@ -7681,6 +7689,7 @@ private:
                     pass_ced = pass_ced || model.two_parts;
                 }
                 n_built.push_back(batch.size() - prev_sz);
+                pass_cells = std::max<int64_t>(pass_cells, slot.prompt.n_tokens());
                 pass_slots.push_back({ slot.id, batch.size() - prev_sz });
             }
             // the pass is timed from here to the end of its decode (update_slots), without the reservations inside it: a
@@ -7689,16 +7698,18 @@ private:
             const auto    ubatches   = server_prefill_ubatches(n_built, std::max(1, per_slot_cap), model.pads);
             const int64_t pass_rows  = std::accumulate(ubatches.begin(), ubatches.end(), (int64_t) 0);
             const bool    no_tier    = pass_media || step_replay;
-            const server_prefill_pass_kind pass_kind = server_prefill_pass_kind_of(pass_rows, no_tier, pass_tier_rows, pass_cpu_rows);
+            const server_prefill_pass_kind pass_kind = step.system ? SERVER_PREFILL_PASS_STREAM : server_prefill_pass_kind_of(pass_rows, no_tier, pass_tier_rows, pass_cpu_rows);
             // the prompt workspace computes without the tier
-            const int64_t used_mib   = no_tier || pass_rows > pass_tier_rows ? 0 : pass_tier_mib;
+            const int64_t used_mib   = no_tier || step.system || pass_rows > pass_tier_rows ? 0 : pass_tier_mib;
+            // (a small pass of a system prompt streams the residual, as the other passes of so few rows do not: not a sample)
+            const bool    small_sys  = step.system && pass_rows < (int64_t) llama_prefill_experts_min(ctx_tgt);
             const int64_t t_pass = ggml_time_us();
             // the gap: since the last pass of the run, less the reservation of the prompt workspace for this one (R) and
             // the checkpoint flushes in between (priced as decoders)
             const int64_t gap_us = prefill_gap_t0 >= 0 ? t_pass - prefill_gap_t0 - reserve_us - prefill_gap_priced_us : -1;
-            prefill_pass = { t_pass, pass_rows, pass_kind, pass_tier_mib, used_mib, reserve_us_all(), pass_media, pass_ced, ubatches.size() == 1,
+            prefill_pass = { t_pass, pass_rows, pass_kind, pass_tier_mib, used_mib, reserve_us_all(), pass_media, pass_ced, ubatches.size() == 1 && !small_sys,
                              step.kind, step.rows, step.est_us + step.dec_us, pass_tier_rows, pass_cpu_rows, reserve_us,
-                             step.dec_us, std::move(pass_slots), gap_us };
+                             step.dec_us, std::move(pass_slots), pass_cells, gap_us };
             return true;
         }
         // every solve ran a copy or a checkpoint step and none a pass: one of them makes no progress
@@ -8276,15 +8287,15 @@ private:
 
                     const auto & spans = slot.task->params.message_spans;
                     const auto last_user_pos = spans.last_user_message_pos();
-                    const auto first_user_pos = spans.first_user_message_pos();
-                    const bool dsv4_sys_ckpt  = dsv4_swa && do_checkpoint && first_user_pos > sys_ckpt_after();
+                    const int32_t first_user_pos = system_tokens(spans) > 0 ? system_tokens(spans) : -1; // the end of the system prompt
+                    const bool dsv4_sys_ckpt  = dsv4_swa && do_checkpoint && first_user_pos > 0;
                     const int32_t n_tail_start   = ckpt_tail(input_tokens);
 
                     // recurrent models checkpoint at the start of the prompt batches, where it is free, and break a batch
                     // for it only at the end of the system prompt (as DS4.1), once: the next chat resumes there
                     const bool rs_ckpt = !dsv4_swa && do_checkpoint && rs_free_checkpoints();
                     int32_t rs_sys_break = -1;
-                    if (rs_ckpt && first_user_pos > sys_ckpt_after() && std::none_of(slot.prompt.checkpoints.begin(), slot.prompt.checkpoints.end(),
+                    if (rs_ckpt && first_user_pos > 0 && std::none_of(slot.prompt.checkpoints.begin(), slot.prompt.checkpoints.end(),
                             [&](const auto & ckpt) { return ckpt->n_tokens == first_user_pos; })) {
                         rs_sys_break = first_user_pos;
                     }

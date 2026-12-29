@@ -87,6 +87,8 @@ struct llama_context {
     uint32_t cpu_batch_max() const;
     // the least rows of a prompt batch that adds a residual to its experts, 0 without a residual file
     uint32_t prefill_experts_min() const;
+    // the next batch adds the residuals of the experts whatever its rows (llama_set_prefill_experts)
+    void set_prefill_experts(bool on);
     // memory->seq_stream_swap() and seq_cp(), the GPU tier makes room for what they may map, see llama_seq_stream_swap
     void seq_stream_swap(llama_seq_id seq_id_a, llama_seq_id seq_id_b);
     void seq_cp(llama_seq_id seq_id_src, llama_seq_id seq_id_dst, llama_pos p0, llama_pos p1);
@@ -414,12 +416,14 @@ private:
     bool pass_small(const prompt_pass & p, uint32_t n_rows) const;
     // whether the device memory takes a ubatch of n_rows rows, with the cells for a batch of n_batch rows
     bool pass_fits(const prompt_pass & p, uint32_t n_rows, uint32_t n_batch);
+    // a pass of so many rows streams the experts, with uploads ahead if there is memory left beside its workspace
+    bool ws_uploads_ahead(uint32_t n_rows) const;
     // whether the graphs of such a ubatch fit in the budget when they attend to n_cells cells. n_cells_max: the pass or the ones
     // after it get there
     bool pass_graphs_fit(const prompt_pass & p, uint32_t n_rows, uint32_t n_cells, uint32_t n_cells_max, const std::vector<int64_t> & budget);
     // the most rows that it takes: n_max, else a multiple of 256, else (below 256) one of the sequences. 0: none
     uint32_t pass_rows(const prompt_pass & p, uint32_t n_max, uint32_t n_batch = 0);
-    std::map<std::pair<uint32_t, bool>, uint32_t> rows_near; // (sequences, tail): the last of its results below n_max
+    std::map<std::pair<uint32_t, int>, uint32_t> rows_near; // (sequences, tail): the last of its results below n_max
     // the fewest rows that a ubatch of the pass must have (a picture, a rollback tail)
     uint32_t pass_rows_min(const prompt_pass & p, uint32_t n_rows) const;
 

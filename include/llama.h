@@ -1323,6 +1323,10 @@ extern "C" {
     // The least rows of a prompt batch that adds the residuals of LLAMA_MOE_STREAM_PREFILL to its experts; 0 without such a file
     LLAMA_API uint32_t llama_prefill_experts_min(const struct llama_context * ctx);
 
+    // The next batch adds them however few rows it has (a system prompt: every later token attends to it). llama_ubatch_prepare for it with
+    // at least llama_prefill_experts_min rows. Off again after that llama_decode
+    LLAMA_API void llama_set_prefill_experts(struct llama_context * ctx, bool on);
+
     // Token logits obtained from the last call to llama_decode()
     // The logits for which llama_batch.logits[i] != 0 are stored contiguously
     // in the order they have appeared in the batch.
