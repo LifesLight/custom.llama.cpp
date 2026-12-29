@@ -6072,6 +6072,28 @@ private:
     size_t size_written = 0;
 };
 
+// where the tensor data is
+class llama_io_write_runs : public llama_io_write_i {
+public:
+    void write(const void * /* src */, size_t size) override {
+        size_written += size;
+    }
+
+    void write_tensor(ggml_tensor * tensor, size_t /* offset */, size_t size) override {
+        runs.push_back({ size_written, size, tensor->nb[1] });
+        size_written += size;
+    }
+
+    size_t n_bytes() override {
+        return size_written;
+    }
+
+    std::vector<llama_state_run> runs;
+
+private:
+    size_t size_written = 0;
+};
+
 class llama_io_write_host : public llama_io_write_i {
 public:
     llama_io_write_host(
@@ -6629,6 +6651,14 @@ size_t llama_context::state_seq_get_size(llama_seq_id seq_id, llama_state_seq_fl
         LLAMA_LOG_ERROR("%s: error getting state size: %s\n", __func__, err.what());
         return 0;
     }
+}
+
+std::vector<llama_state_run> llama_context::state_seq_get_runs(llama_seq_id seq_id, llama_state_seq_flags flags) {
+    llama_io_write_runs io;
+    io.write(&io_magic, sizeof(io_magic));
+    io.write(&seq_id, sizeof(seq_id));
+    state_seq_write_data(io, seq_id, flags);
+    return std::move(io.runs);
 }
 
 size_t llama_context::state_seq_get_data(llama_seq_id seq_id, uint8_t * dst, size_t size, llama_state_seq_flags flags) {
@@ -8252,6 +8282,10 @@ size_t llama_state_seq_set_data(llama_context * ctx, const uint8_t * src, size_t
 
 size_t llama_state_seq_get_size_ext(llama_context * ctx, llama_seq_id seq_id, llama_state_seq_flags flags) {
     return ctx->state_seq_get_size(seq_id, flags);
+}
+
+std::vector<llama_state_run> llama_state_seq_get_runs(llama_context * ctx, llama_seq_id seq_id, llama_state_seq_flags flags) {
+    return ctx->state_seq_get_runs(seq_id, flags);
 }
 
 size_t llama_state_seq_get_data_ext(llama_context * ctx, uint8_t * dst, size_t size, llama_seq_id seq_id, llama_state_seq_flags flags) {

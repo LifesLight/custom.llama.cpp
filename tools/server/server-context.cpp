@@ -1460,6 +1460,7 @@ private:
         std::vector<char>    packed;   // the tokens of the state
         std::unique_ptr<uint8_t[]> state; // llama_state_seq_get_data(): io header + the state of the slot file
         size_t               state_size = 0;
+        std::vector<llama_state_run> runs; // the tensor data in it
         std::vector<uint8_t> data_dft;
         std::vector<uint8_t> data_spec;
         int64_t              t_queued = 0;
@@ -4416,14 +4417,7 @@ private:
                     ckpt_cv.notify_all();
                     continue;
                 }
-                const auto & cur = *job.ckpt;
-                const std::string file = disk_cache->save_checkpoint(job.key, job.prefix, cur.size(), [&](const std::string & path) {
-                    std::ofstream ofs(path, std::ios::binary | std::ios::trunc);
-                    size_t n = 0;
-                    ckpt_write_file(ofs, cur, n);
-                    ofs.close();
-                    return (bool) ofs;
-                });
+                const std::string file = ckpt_save(job.key, job.prefix, *job.ckpt);
                 {
                     std::lock_guard<std::mutex> lock(ckpt_mtx);
                     ckpt_done.emplace_back(std::move(job.ckpt), file);
@@ -4509,6 +4503,7 @@ private:
             if (llama_state_seq_get_data_ext(ctx_tgt, job->state.get(), job->state_size, slot.id, LLAMA_STATE_SEQ_FLAGS_NONE) != job->state_size) {
                 return false;
             }
+            job->runs = llama_state_seq_get_runs(ctx_tgt, slot.id, LLAMA_STATE_SEQ_FLAGS_NONE);
             if (ctx_dft != nullptr) {
                 job->data_dft.resize(llama_state_seq_get_size_ext(ctx_dft, slot.id, LLAMA_STATE_SEQ_FLAGS_NONE));
                 llama_state_seq_get_data_ext(ctx_dft, job->data_dft.data(), job->data_dft.size(), slot.id, LLAMA_STATE_SEQ_FLAGS_NONE);
@@ -4542,13 +4537,7 @@ private:
                 try {
                     server_tokens prefix = job.prompt.tokens.clone();
                     prefix.keep_first(ckpt->n_tokens);
-                    file = disk_cache->save_checkpoint(job.key, prefix.serialize(), ckpt->size(), [&](const std::string & path) {
-                        std::ofstream ofs(path, std::ios::binary | std::ios::trunc);
-                        size_t n = 0;
-                        ckpt_write_file(ofs, *ckpt, n);
-                        ofs.close();
-                        return (bool) ofs;
-                    });
+                    file = ckpt_save(job.key, prefix.serialize(), *ckpt);
                 } catch (const std::exception & error) {
                     SRV_WRN("context checkpoint not saved to the disk cache: %s\n", error.what());
                 }
@@ -4566,32 +4555,31 @@ private:
         }
         job.prompt.checkpoints = std::move(ckpts);
 
-        // llama_state_seq_get_data() = io magic + seq id + the state that llama_state_seq_save_file() writes after the tokens
-        const uint64_t reserve = job.state_size + job.packed.size() + job.data_dft.size() + job.data_spec.size() + (1ull << 20);
+        // as llama_state_seq_save_file() writes it: llama_state_seq_get_data() = io magic + seq id + the state behind the tokens
         const int64_t t_start = ggml_time_us();
-        const bool ok = disk_cache->save(job.key, job.prompt, job.pos_min, n_swa_reuse, reserve, [&](const std::string & path) {
-            std::ofstream ofs(path, std::ios::binary | std::ios::trunc);
-            size_t n = 0;
-            const uint32_t magic    = LLAMA_STATE_SEQ_MAGIC;
-            const uint32_t version  = LLAMA_STATE_SEQ_VERSION;
-            const uint32_t n_tokens = (uint32_t) (job.packed.size() / sizeof(llama_token));
-            ckpt_write(ofs, &magic,    sizeof(magic),    n);
-            ckpt_write(ofs, &version,  sizeof(version),  n);
-            ckpt_write(ofs, &n_tokens, sizeof(n_tokens), n);
-            ckpt_write(ofs, job.packed.data(), job.packed.size(), n);
-            ckpt_write(ofs, job.state.get() + 8, job.state_size - 8, n);
-            // the draft state, as save_slot_draft() appends it
-            if (!job.data_dft.empty() || !job.data_spec.empty()) {
-                const uint32_t dmagic   = SLOT_DRAFT_MAGIC;
-                const uint32_t dversion = SLOT_DRAFT_VERSION;
-                ckpt_write(ofs, &dmagic,   sizeof(dmagic),   n);
-                ckpt_write(ofs, &dversion, sizeof(dversion), n);
-                ckpt_write_buf(ofs, job.data_dft,  n);
-                ckpt_write_buf(ofs, job.data_spec, n);
+        const uint32_t n_tokens = (uint32_t) (job.packed.size() / sizeof(llama_token));
+        server_cache_blob blob;
+        blob.add_value<uint32_t>(LLAMA_STATE_SEQ_MAGIC);
+        blob.add_value<uint32_t>(LLAMA_STATE_SEQ_VERSION);
+        blob.add_value(n_tokens);
+        blob.add(job.packed.data(), job.packed.size());
+        for (const auto & run : job.runs) {
+            blob.runs.push_back({ blob.size + run.offset - 8, run.size, run.row });
+        }
+        blob.add(job.state.get() + 8, job.state_size - 8);
+        // the draft state, as save_slot_draft() appends it
+        if (!job.data_dft.empty() || !job.data_spec.empty()) {
+            blob.add_value<uint32_t>(SLOT_DRAFT_MAGIC);
+            blob.add_value<uint32_t>(SLOT_DRAFT_VERSION);
+            for (const auto * data : { &job.data_dft, &job.data_spec }) {
+                blob.add_value<uint64_t>(data->size());
+                blob.add(data->data(), data->size());
             }
-            ofs.close();
-            return (bool) ofs;
-        }, job.swa_win);
+        }
+        const auto     split   = disk_cache->save_parts(blob);
+        const uint64_t reserve = (split.parts.empty() ? blob.size : split.size_file) + (1ull << 20);
+        const bool ok = disk_cache->save(job.key, job.prompt, job.pos_min, n_swa_reuse, reserve,
+            [&](const std::string & path) { return server_disk_cache::write_file(path, blob, split); }, job.swa_win);
         SRV_INF("state of slot %d (%zu tokens) %s the disk cache in %.1f ms (%.1f ms after its copy)\n", job.id_slot, job.prompt.tokens.size(),
                 ok ? "written to" : "NOT written to", (ggml_time_us() - t_start)/1000.0, (ggml_time_us() - job.t_queued)/1000.0);
     }
@@ -4657,7 +4645,14 @@ private:
         if (!ckpt.data_tgt.empty()) {
             return &ckpt;
         }
-        std::ifstream ifs(ckpt.file, std::ios::binary | std::ios::ate);
+        std::unique_ptr<server_cache_file> file;
+        try {
+            file = std::make_unique<server_cache_file>(ckpt.file);
+        } catch (const std::exception & error) {
+            SLT_WRN(slot, "%s\n", error.what());
+            return nullptr;
+        }
+        std::ifstream ifs(file->path(), std::ios::binary | std::ios::ate);
         const size_t n_avail = ifs ? (size_t) ifs.tellg() : 0;
         size_t n_read = 0;
         if (ckpt.file.empty() || !ifs || !ifs.seekg(0) || !ckpt_read_file(ifs, tmp, n_avail, n_read) ||
@@ -4747,6 +4742,9 @@ private:
 
         const int64_t t_ckpt_us = llama_monitor_now_us();
         cur.update_tgt(ctx_tgt, slot.id, LLAMA_STATE_SEQ_FLAGS_PARTIAL_ONLY);
+        for (const auto & run : llama_state_seq_get_runs(ctx_tgt, slot.id, LLAMA_STATE_SEQ_FLAGS_PARTIAL_ONLY)) {
+            cur.runs_tgt.push_back({ run.offset, run.size, run.row });
+        }
         if (!common_speculative_flush_ced(spec.get(), slot.id)) {
             SLT_ERR(slot, "%s", "failed to flush CED speculative state before checkpoint\n");
             throw std::runtime_error("failed to flush CED speculative state before checkpoint");
@@ -5115,7 +5113,8 @@ private:
         common_prompt_checkpoint tmp;
         const common_prompt_checkpoint * cur = &ckpt;
         if (ckpt.data_tgt.empty() && !ckpt.file.empty()) {
-            std::ifstream ifs(ckpt.file, std::ios::binary | std::ios::ate);
+            const server_cache_file file(ckpt.file);
+            std::ifstream ifs(file.path(), std::ios::binary | std::ios::ate);
             const size_t n_avail = ifs ? (size_t) ifs.tellg() : 0;
             size_t n_read = 0;
             if (!ifs || !ifs.seekg(0) || !ckpt_read_file(ifs, tmp, n_avail, n_read)) {
@@ -5142,14 +5141,27 @@ private:
     }
 
     // the file of a checkpoint on the disk cache: an appendix of one checkpoint
-    static void ckpt_write_file(std::ofstream & ofs, const common_prompt_checkpoint & cur, size_t & n_written) {
-        const uint32_t magic   = SLOT_CKPT_MAGIC;
-        const uint32_t version = SLOT_CKPT_VERSION;
-        const uint32_t count   = 1;
-        ckpt_write(ofs, &magic,   sizeof(magic),   n_written);
-        ckpt_write(ofs, &version, sizeof(version), n_written);
-        ckpt_write(ofs, &count,   sizeof(count),   n_written);
-        ckpt_write_one(ofs, cur, n_written);
+    std::string ckpt_save(const std::string & key, const std::vector<char> & prefix, const common_prompt_checkpoint & cur) const {
+        server_cache_blob blob;
+        blob.add_value<uint32_t>(SLOT_CKPT_MAGIC);
+        blob.add_value<uint32_t>(SLOT_CKPT_VERSION);
+        blob.add_value<uint32_t>(1);
+        blob.add_value(cur.n_tokens);
+        blob.add_value(cur.pos_min);
+        blob.add_value(cur.pos_max);
+        const auto add = [&](const auto & data) {
+            blob.add_value<uint64_t>(data.size());
+            blob.add(data.data(), data.size());
+        };
+        for (const auto & [offset, size, row] : cur.runs_tgt) {
+            blob.runs.push_back({ blob.size + sizeof(uint64_t) + offset, size, row });
+        }
+        add(cur.data_tgt);
+        add(cur.data_dft);
+        add(cur.data_spec);
+        const auto split = disk_cache->save_parts(blob);
+        return disk_cache->save_checkpoint(key, prefix, split.parts.empty() ? blob.size : split.size_file,
+            [&](const std::string & path) { return server_disk_cache::write_file(path, blob, split); });
     }
 
     static bool ckpt_read_file(std::ifstream & ifs, common_prompt_checkpoint & cur, size_t n_avail, size_t & n_read) {
@@ -5439,8 +5451,9 @@ private:
         }
         SRV_INF("%s", "flushing disk cache before unloading the context\n");
         for (const auto & slot : slots) {
-            save_disk_slot(slot);
+            save_slot(slot);
         }
+        ckpt_drain(true);
     }
 
     // a chat comes back as text. where the model wrote it in other tokens than the tokenizer makes of it, the prompt takes the ones of the

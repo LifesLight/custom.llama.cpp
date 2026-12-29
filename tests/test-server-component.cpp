@@ -1954,6 +1954,99 @@ static void test_disk_cache(testing & t) {
         t.assert_equal("in place of its older state", (size_t) 2, cache_test_count(dir.path));
     });
 
+    t.test("rows of a chat are written once", [](testing & t) {
+        // a state: a header, the rows of two tensors, those of another with fewer rows, a large single row, an end
+        const auto state = [](size_t n_rows, int seed) {
+            std::string res = "header" + std::to_string(n_rows);
+            std::vector<server_cache_blob::run> runs;
+            const auto add = [&](size_t n, size_t row, int id) {
+                runs.push_back({ res.size(), n*row, row });
+                for (size_t i = 0; i < n*row; ++i) {
+                    res += (char) ((i/row*31 + i%row*7 + id*13 + (i/row >= 900 ? seed : 0)) % 251);
+                }
+                res += "type";
+            };
+            add(n_rows, 10, 1);
+            add(3,      10, 2);
+            add(n_rows,  6, 3);
+            add(1,    5000, seed);
+            return std::make_pair(res + "end", runs);
+        };
+        cache_test_directory dir;
+        server_disk_cache cache(dir.path.u8string(), 1 << 20);
+        cache.part_size = 4096; // 256 rows
+        const auto save = [&](size_t n_rows, int seed, llama_tokens tokens) {
+            const auto [data, runs] = state(n_rows, seed);
+            server_cache_blob blob;
+            blob.add(data.data(), 100); // (in pieces, as the server has it)
+            blob.add(data.data() + 100, data.size() - 100);
+            blob.runs = runs;
+            const auto split = cache.save_parts(blob);
+            server_prompt prompt;
+            prompt.tokens = server_tokens(tokens, false);
+            t.assert_true("save", cache.save("model-a", prompt, 0, 0, split.size_file, [&](const std::string & path) {
+                return server_disk_cache::write_file(path, blob, split);
+            }));
+            return split;
+        };
+        const auto read = [&](size_t n_rows, int seed, llama_tokens tokens) {
+            tokens.push_back(99);
+            std::string got;
+            const bool ok = cache.load("model-a", server_tokens(tokens, false), 64, false, 0, 1, 0, [&](const std::string & path, const server_prompt &) {
+                std::ifstream file(path, std::ios::binary);
+                got.assign(std::istreambuf_iterator<char>(file), {});
+            });
+            return ok && got == state(n_rows, seed).first;
+        };
+        const auto a = save(1000, 1, { 1, 2, 3 });
+        t.assert_equal("3 parts of 256 rows, one of the single row", (size_t) 4, a.parts.size());
+        t.assert_true("the file has the rest", a.size_file < 6000);
+        t.assert_true("read", read(1000, 1, { 1, 2, 3 }));
+        const size_t n_a = cache_test_count(dir.path);
+        const auto b = save(1300, 2, { 1, 2, 3, 4, 5 }); // the chat went on: rows from 900 on are others
+        t.assert_true("the parts before are the same", std::equal(a.parts.begin() + 1, a.parts.end(), b.parts.begin() + 1));
+        t.assert_equal("parts", (size_t) 6, b.parts.size());
+        t.assert_equal("new: 2 parts and a single row", n_a + 3, cache_test_count(dir.path)); // (its older state is gone)
+        t.assert_true("read the longer one", read(1300, 2, { 1, 2, 3, 4, 5 }));
+        t.assert_true("read after a restart", [&]() {
+            server_disk_cache again(dir.path.u8string());
+            size_t n = 0;
+            again.load("model-a", server_tokens(llama_tokens{ 1, 2, 3, 4, 5, 6 }, false), 64, false, 0, 1, 0, [&](const std::string & path, const server_prompt &) {
+                n = std::filesystem::file_size(std::filesystem::u8path(path));
+            });
+            return n == state(1300, 2).first.size();
+        }());
+        std::filesystem::remove_all(dir.path / b.parts[2]);
+        t.assert_true("without one of its parts it is not used", !read(1300, 2, { 1, 2, 3, 4, 5 }));
+        t.assert_true("and written again", save(1300, 2, { 1, 2, 3, 4, 5 }).parts == b.parts && read(1300, 2, { 1, 2, 3, 4, 5 }));
+    });
+
+    t.test("the LRU takes a chat before its parts", [](testing & t) {
+        cache_test_directory dir;
+        server_disk_cache cache(dir.path.u8string(), 60000);
+        cache.part_size = 4096;
+        for (int i = 0; i < 12; ++i) {
+            std::string data;
+            for (int k = 0; k < 16000; ++k) {
+                data += (char) ((k*7 + k/16*i + i) % 251);
+            }
+            server_cache_blob blob;
+            blob.add(data.data(), data.size());
+            blob.runs = { { 0, data.size(), 16 } };
+            const auto split = cache.save_parts(blob);
+            cache.save("model-a", cache_test_prompt({ i, 2, 3 }), 0, 0, split.size_file, [&](const std::string & path) { return server_disk_cache::write_file(path, blob, split); });
+            // whatever is still there can be read
+            for (int j = 0; j <= i; ++j) {
+                bool read = false;
+                const bool ok = cache.load("model-a", server_tokens(llama_tokens{ j, 2, 3, 9 }, false), 64, false, 0, 1, 0, [&](const std::string & path, const server_prompt &) {
+                    read = std::filesystem::file_size(std::filesystem::u8path(path)) == 16000;
+                });
+                t.assert_true("read", ok == read);
+                t.assert_true("the last one is there", ok || j < i);
+            }
+        }
+    });
+
     t.test("global LRU and pinned reader", [](testing & t) {
         cache_test_directory dir;
         server_disk_cache first(dir.path.u8string(), 6000);

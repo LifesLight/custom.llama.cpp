@@ -3,12 +3,14 @@
 #include "server-slot-sched.h"
 
 #include <cstdint>
+#include <deque>
 #include <functional>
 #include <memory>
 #include <mutex>
 #include <string>
 #include <unordered_map>
 #include <unordered_set>
+#include <utility>
 #include <vector>
 
 // Same rollback rules as prompt processing (server_prompt::get_reuse), without changing the context.
@@ -21,6 +23,61 @@ size_t server_cache_saved_reuse(const server_prompt & prompt, const server_token
 bool server_cache_should_save(size_t n_input_cached, size_t n_reusable, size_t min_loss);
 std::string server_cache_model_key(const common_params & params, llama_context * ctx);
 std::string server_cache_adapter_key(const std::string & model_key, const std::vector<common_adapter_lora_info> & adapters);
+
+// what goes into a file: pieces of memory, and where the rows of tensors are in it
+struct server_cache_blob {
+    struct run {
+        size_t offset;
+        size_t size;
+        size_t row;
+    };
+    std::vector<std::pair<const char *, size_t>> pieces;
+    std::vector<run> runs;
+    size_t size = 0;
+
+    void add(const void * data, size_t n) { // (stays where it is)
+        pieces.emplace_back((const char *) data, n);
+        size += n;
+    }
+
+    template <typename T>
+    void add_value(const T & value) {
+        values.emplace_back((const char *) &value, sizeof(value));
+        add(values.back().data(), sizeof(value));
+    }
+
+    void copy(char * dst, size_t offset, size_t n) const;
+
+private:
+    std::deque<std::string> values;
+};
+
+// a blob without the rows that are parts of their own in the pool (server_disk_cache::save_parts)
+struct server_cache_split {
+    struct seg {
+        uint64_t offset;
+        uint64_t size;
+        int64_t  part; // -1: in the file
+    };
+    std::vector<std::string> parts;
+    std::vector<seg>         segs;
+    uint64_t                 size_file = 0;
+};
+
+// a file of the pool as it was before the parts were taken out, put together in RAM. throws if it cannot be read
+class server_cache_file {
+public:
+    explicit server_cache_file(const std::string & path);
+    ~server_cache_file();
+    server_cache_file(const server_cache_file &) = delete;
+    server_cache_file & operator=(const server_cache_file &) = delete;
+
+    const std::string & path() const { return path_whole; }
+
+private:
+    std::string path_whole;
+    int         fd = -1;
+};
 
 // save() and save_checkpoint() may run on another thread than the rest
 class server_disk_cache {
@@ -43,6 +100,12 @@ public:
     // could not be written.
     std::string save_checkpoint(const std::string & cache_key, const std::vector<char> & prefix, uint64_t bytes,
               const std::function<bool(const std::string &)> & write);
+
+    // A chat that goes on has the same rows as before, and new ones. Every so many rows of a blob are a part: an entry named by its content,
+    // so a part that is there is not written again, whichever file it is of. The files that list a part keep it in use (LRU)
+    server_cache_split save_parts(const server_cache_blob & blob);
+    size_t part_size = 64ull << 20; // at most, of more than one row
+    static bool write_file(const std::string & path, const server_cache_blob & blob, const server_cache_split & split);
 
     // reads the snapshots of a cache key into the index now, not on the first request
     void prepare(const std::string & cache_key, bool has_mtmd) { index_of(cache_key, has_mtmd); }
@@ -79,6 +142,10 @@ private:
     // the entries as they are now, read from the pool the first time (not under the pool lock)
     index_entries index_of(const std::string & cache_key, bool has_mtmd);
     void index_drop(const std::string & cache_key, const std::string & name);
+
+    // an entry that is a single file: its path, also if it is there already. empty: it could not be written
+    std::string save_entry(const std::string & name, const char * file_name, const std::string & meta, uint64_t bytes,
+              const std::function<bool(const std::string &)> & write);
 
     // Called under the pool lock. Busy readers/writers cannot be evicted.
     bool make_room(uint64_t needed, const std::string & keep = "");

@@ -1,12 +1,15 @@
 #include "server-cache.h"
 
 #include "hash/hash.h"
+#include "hash/xxhash/xxhash.h"
 
 #include <algorithm>
 #include <cerrno>
+#include <cstring>
 #include <filesystem>
 #include <fstream>
 #include <limits>
+#include <map>
 #include <memory>
 #include <stdexcept>
 #include <system_error>
@@ -22,6 +25,9 @@
 #include <fcntl.h>
 #include <sys/file.h>
 #include <unistd.h>
+#endif
+#if defined(__linux__)
+#include <sys/mman.h>
 #endif
 
 namespace fs = std::filesystem;
@@ -205,6 +211,53 @@ void cache_write_json(const fs::path & path, const json & data) {
     cache_sync_file(path);
 }
 
+constexpr const char * CACHE_CKPT_FILE = "ckpt.bin";
+constexpr const char * CACHE_PART_FILE = "part.bin";
+
+// a file whose large rows are parts: this header, the names of the parts, the segments (server_cache_split::seg), the rest of the bytes
+constexpr uint32_t CACHE_SPLIT_MAGIC   = 0x50564b4c; // LKVP
+constexpr uint32_t CACHE_SPLIT_VERSION = 1;
+
+struct cache_split_header {
+    uint32_t magic;
+    uint32_t version;
+    uint64_t size; // of the file as a whole
+    uint32_t n_parts;
+    uint32_t n_segs;
+};
+
+// the names of its parts, empty: it has none
+std::vector<std::string> cache_parts_of(const fs::path & path, cache_split_header * out = nullptr) {
+    std::ifstream file(path, std::ios::binary);
+    cache_split_header header = {};
+    if (!file.read((char *) &header, sizeof(header)) || header.magic != CACHE_SPLIT_MAGIC || header.version != CACHE_SPLIT_VERSION ||
+            header.n_parts*64ull > fs::file_size(path)) {
+        return {};
+    }
+    std::vector<std::string> res(header.n_parts, std::string(64, '\0'));
+    for (auto & name : res) {
+        if (!file.read(name.data(), 64) || !cache_entry_name(name)) {
+            return {};
+        }
+    }
+    if (out) {
+        *out = header;
+    }
+    return res;
+}
+
+// it is there, and all of its parts are
+bool cache_file_ok(const fs::path & path) {
+    if (!cache_regular(path)) {
+        return false;
+    }
+    const auto parts = cache_parts_of(path);
+    return std::all_of(parts.begin(), parts.end(), [&](const auto & name) {
+        const auto part = path.parent_path().parent_path() / name;
+        return cache_regular(part / "meta.json") && cache_regular(part / CACHE_PART_FILE);
+    });
+}
+
 // The native loader reports every failure the same way. A bad header is permanent corruption,
 // so it is checked here; any later restore failure keeps the snapshot.
 bool cache_state_header_ok(const fs::path & path) {
@@ -213,7 +266,7 @@ bool cache_state_header_ok(const fs::path & path) {
     if (!file.read(reinterpret_cast<char *>(header), sizeof(header))) {
         return false;
     }
-    return header[0] == LLAMA_STATE_SEQ_MAGIC && header[1] == LLAMA_STATE_SEQ_VERSION;
+    return (header[0] == LLAMA_STATE_SEQ_MAGIC && header[1] == LLAMA_STATE_SEQ_VERSION) || (header[0] == CACHE_SPLIT_MAGIC && header[1] == CACHE_SPLIT_VERSION);
 }
 
 uint64_t cache_entry_size(const fs::path & path) {
@@ -236,9 +289,14 @@ void cache_touch(const fs::path & entry) {
     return;
 #endif
     fs::last_write_time(entry / "meta.json", fs::file_time_type::clock::now());
+    // its parts later than itself: the LRU takes it first
+    for (const char * name : { "state.bin", CACHE_CKPT_FILE }) {
+        for (const auto & part : cache_parts_of(entry / name)) {
+            std::error_code ec;
+            fs::last_write_time(entry.parent_path() / part / "meta.json", fs::file_time_type::clock::now(), ec);
+        }
+    }
 }
-
-constexpr const char * CACHE_CKPT_FILE = "ckpt.bin";
 
 // the checkpoint entries a snapshot resumes from stay in use with it
 void cache_touch_checkpoints(const server_prompt & prompt) {
@@ -248,8 +306,10 @@ void cache_touch_checkpoints(const server_prompt & prompt) {
 #endif
     for (const auto & checkpoint : prompt.checkpoints) {
         if (!checkpoint->file.empty()) {
-            std::error_code ec;
-            fs::last_write_time(fs::u8path(checkpoint->file).parent_path() / "meta.json", fs::file_time_type::clock::now(), ec);
+            const auto entry = fs::u8path(checkpoint->file).parent_path();
+            if (cache_regular(entry / "meta.json")) {
+                cache_touch(entry);
+            }
         }
     }
 }
@@ -562,7 +622,7 @@ bool server_disk_cache::save(const std::string & cache_key, const server_prompt 
                 if (cache_regular(entry / "meta.json")) {
                     try {
                         const auto meta = cache_read_json(entry / "meta.json");
-                        if (cache_regular(entry / "state.bin") && fs::file_size(entry / "state.bin") == meta.at("state_bytes").get<uint64_t>()) {
+                        if (cache_file_ok(entry / "state.bin") && fs::file_size(entry / "state.bin") == meta.at("state_bytes").get<uint64_t>()) {
                             cache_read_prompt(entry, meta, prompt.tokens.has_mtmd);
                             cache_touch(entry);
                             cache_touch_checkpoints(prompt);
@@ -618,6 +678,7 @@ bool server_disk_cache::save(const std::string & cache_key, const server_prompt 
             // No partially written state is visible to readers.
             fs::remove(entry / "reservation.json");
             fs::rename(entry / "meta.json.tmp", entry / "meta.json");
+            cache_touch(entry); // (its parts: later than itself)
             // Publish durably before any superseded snapshot is removed below.
             cache_sync_dir(entry);
             // A continuation replaces older snapshots only when it can still resume them.
@@ -775,9 +836,9 @@ bool server_disk_cache::load(const std::string & cache_key, const server_tokens 
                     index_drop(cache_key, c.e->name);
                     continue;
                 }
-                if (!cache_state_header_ok(entry / "state.bin")) {
+                if (!cache_state_header_ok(entry / "state.bin") || !cache_file_ok(entry / "state.bin")) {
 #ifndef LLAMA_PLAYGROUND
-                    SRV_WRN("removing disk cache entry '%s': invalid state header\n", entry.filename().u8string().c_str());
+                    SRV_WRN("removing disk cache entry '%s': invalid state header, or a part is gone\n", entry.filename().u8string().c_str());
                     cache_lock invalid(entry / ".lock", false);
                     if (invalid) {
                         fs::remove_all(entry);
@@ -789,7 +850,7 @@ bool server_disk_cache::load(const std::string & cache_key, const server_tokens 
                 // a checkpoint entry the LRU removed: the snapshot resumes from its other checkpoints, rank it again
                 auto & ckpts = c.e->prompt.checkpoints;
                 const size_t n_ckpts = ckpts.size();
-                ckpts.remove_if([](const auto & ckpt) { return !cache_regular(fs::u8path(ckpt->file)); });
+                ckpts.remove_if([](const auto & ckpt) { return !cache_file_ok(fs::u8path(ckpt->file)); });
                 if (ckpts.size() != n_ckpts) {
                     rerank = true;
                     break;
@@ -801,7 +862,7 @@ bool server_disk_cache::load(const std::string & cache_key, const server_tokens 
                 cache_touch(entry);
                 cache_touch_checkpoints(c.e->prompt);
             }
-            read_state((entry / "state.bin").u8string(), c.e->prompt);
+            read_state(server_cache_file((entry / "state.bin").u8string()).path(), c.e->prompt);
             SRV_INF("disk cache restored a prefix of %zu tokens (%zu saved net of replay)\n", c.reuse, c.eff);
             return true;
         }
@@ -813,6 +874,13 @@ bool server_disk_cache::load(const std::string & cache_key, const server_tokens 
 
 std::string server_disk_cache::save_checkpoint(const std::string & cache_key, const std::vector<char> & prefix, uint64_t bytes,
                                                const std::function<bool(const std::string &)> & write) {
+    const auto identity = cache_key + ":ckpt:" + hash_sha256_hex(prefix.data(), prefix.size());
+    return save_entry(hash_sha256_hex(identity.data(), identity.size()), CACHE_CKPT_FILE,
+        json {{"version", CACHE_VERSION}, {"cache_key", cache_key}, {"checkpoint", true}}.dump(), bytes, write);
+}
+
+std::string server_disk_cache::save_entry(const std::string & name, const char * file_name, const std::string & meta, uint64_t bytes,
+                                          const std::function<bool(const std::string &)> & write) {
 #ifdef LLAMA_PLAYGROUND
     return "";
 #endif
@@ -820,18 +888,17 @@ std::string server_disk_cache::save_checkpoint(const std::string & cache_key, co
     fs::path entry;
     std::unique_ptr<cache_lock> entry_lock;
     try {
-        const auto identity = cache_key + ":ckpt:" + hash_sha256_hex(prefix.data(), prefix.size());
-        entry = root / hash_sha256_hex(identity.data(), identity.size());
-        const fs::path file = entry / CACHE_CKPT_FILE;
+        entry = root / name;
+        const fs::path file = entry / file_name;
         bytes += 4096;
         {
             cache_lock lock(root / ".lock");
             if (fs::exists(entry)) {
-                if (cache_regular(entry / "meta.json") && cache_regular(file)) {
+                if (cache_regular(entry / "meta.json") && cache_file_ok(file)) {
                     cache_touch(entry);
                     return file.u8string();
                 }
-                // being written (this checkpoint of another slot), or abandoned
+                // being written (the same one of another slot), or abandoned
                 cache_lock abandoned(entry / ".lock", false);
                 if (!abandoned) {
                     return "";
@@ -839,7 +906,7 @@ std::string server_disk_cache::save_checkpoint(const std::string & cache_key, co
                 fs::remove_all(entry);
             }
             if (!make_room(bytes)) {
-                SRV_WRN("%s", "disk cache pool has no room for a context checkpoint, skipping\n");
+                SRV_WRN("%s", "disk cache pool has no room for a checkpoint or a part, skipping\n");
                 return "";
             }
             fs::create_directory(entry);
@@ -847,21 +914,22 @@ std::string server_disk_cache::save_checkpoint(const std::string & cache_key, co
             cache_write_json(entry / "reservation.json", {{"bytes", bytes}});
         }
         if (!write(file.u8string())) {
-            throw std::runtime_error("cannot write the context checkpoint");
+            throw std::runtime_error("cannot write the file");
         }
         cache_sync_file(file);
-        cache_write_json(entry / "meta.json.tmp", {{"version", CACHE_VERSION}, {"cache_key", cache_key}, {"checkpoint", true}});
+        cache_write_json(entry / "meta.json.tmp", json::parse(meta));
         cache_sync_dir(entry);
         cache_sync_dir(root);
         {
             cache_lock lock(root / ".lock");
             fs::remove(entry / "reservation.json");
             fs::rename(entry / "meta.json.tmp", entry / "meta.json");
+            cache_touch(entry);
             cache_sync_dir(entry);
         }
         return file.u8string();
     } catch (const std::exception & error) {
-        SRV_WRN("disk cache checkpoint save failed: %s\n", error.what());
+        SRV_WRN("disk cache entry save failed: %s\n", error.what());
         if (entry_lock) {
             try {
                 cache_lock lock(root / ".lock");
@@ -872,4 +940,170 @@ std::string server_disk_cache::save_checkpoint(const std::string & cache_key, co
         }
         return "";
     }
+}
+
+//
+// parts
+//
+
+void server_cache_blob::copy(char * dst, size_t offset, size_t n) const {
+    for (const auto & [data, len] : pieces) {
+        if (n == 0) {
+            return;
+        }
+        if (offset >= len) {
+            offset -= len;
+            continue;
+        }
+        const size_t cur = std::min(n, len - offset);
+        memcpy(dst, data + offset, cur);
+        dst   += cur;
+        n     -= cur;
+        offset = 0;
+    }
+    GGML_ASSERT(n == 0);
+}
+
+server_cache_split server_disk_cache::save_parts(const server_cache_blob & blob) {
+    server_cache_split res;
+#if defined(__linux__) && !defined(LLAMA_PLAYGROUND)
+    // the tensors with as many rows are cut at the same ones. where: only by the size of a row, so that they do not move as a chat grows
+    std::map<size_t, std::vector<server_cache_blob::run>> groups;
+    for (auto run : blob.runs) {
+        if (run.size > 0) {
+            run.row = run.row == 0 || run.size % run.row != 0 ? run.size : run.row;
+            groups[run.size/run.row].push_back(run);
+        }
+    }
+    std::vector<char> buf;
+    for (const auto & [n_rows, runs] : groups) {
+        size_t row = 0;
+        for (const auto & run : runs) {
+            row += run.row;
+        }
+        size_t n = 1;
+        while (2*n*row <= part_size) {
+            n *= 2;
+        }
+        if (n*row < part_size/4) {
+            continue;
+        }
+        for (size_t i = 0; (i + 1)*n <= n_rows; ++i) {
+            buf.resize(n*row);
+            size_t at = 0;
+            for (const auto & run : runs) {
+                blob.copy(buf.data() + at, run.offset + i*n*run.row, n*run.row);
+                at += n*run.row;
+            }
+            const auto hash = XXH3_128bits(buf.data(), buf.size());
+            const uint64_t id[3] = { hash.low64, hash.high64, buf.size() };
+            const auto name = hash_sha256_hex(id, sizeof(id));
+            if (save_entry(name, CACHE_PART_FILE, json {{"version", CACHE_VERSION}, {"part", true}}.dump(), buf.size(), [&](const std::string & path) {
+                    std::ofstream file(path, std::ios::binary | std::ios::trunc);
+                    file.write(buf.data(), buf.size());
+                    file.close();
+                    return (bool) file;
+                }).empty()) {
+                return {};
+            }
+            for (const auto & run : runs) {
+                res.segs.push_back({ run.offset + i*n*run.row, n*run.row, (int64_t) res.parts.size() });
+            }
+            res.parts.push_back(name);
+        }
+    }
+    if (res.parts.empty()) {
+        return res;
+    }
+    // the rest stays in the file
+    std::sort(res.segs.begin(), res.segs.end(), [](const auto & a, const auto & b) { return a.offset < b.offset; });
+    uint64_t at = 0;
+    const size_t n_segs = res.segs.size();
+    for (size_t i = 0; i <= n_segs; ++i) {
+        const uint64_t next = i < n_segs ? res.segs[i].offset : blob.size;
+        if (next > at) {
+            res.segs.push_back({ at, next - at, -1 });
+            res.size_file += next - at;
+        }
+        at = i < n_segs ? next + res.segs[i].size : next;
+    }
+    std::sort(res.segs.begin(), res.segs.end(), [](const auto & a, const auto & b) { return a.offset < b.offset; });
+    res.size_file += res.segs.size()*sizeof(res.segs[0]) + res.parts.size()*64 + 64;
+#else
+    (void) blob;
+#endif
+    return res;
+}
+
+bool server_disk_cache::write_file(const std::string & path, const server_cache_blob & blob, const server_cache_split & split) {
+    std::ofstream file(path, std::ios::binary | std::ios::trunc);
+    if (split.parts.empty()) {
+        for (const auto & [data, n] : blob.pieces) {
+            file.write(data, n);
+        }
+    } else {
+        const cache_split_header header = { CACHE_SPLIT_MAGIC, CACHE_SPLIT_VERSION, blob.size, (uint32_t) split.parts.size(), (uint32_t) split.segs.size() };
+        file.write((const char *) &header, sizeof(header));
+        for (const auto & name : split.parts) {
+            file.write(name.data(), 64);
+        }
+        file.write((const char *) split.segs.data(), split.segs.size()*sizeof(split.segs[0]));
+        std::vector<char> buf;
+        for (const auto & seg : split.segs) {
+            if (seg.part < 0) {
+                buf.resize(seg.size);
+                blob.copy(buf.data(), seg.offset, seg.size);
+                file.write(buf.data(), seg.size);
+            }
+        }
+    }
+    file.close();
+    return (bool) file;
+}
+
+server_cache_file::server_cache_file(const std::string & path) : path_whole(path) {
+#if defined(__linux__)
+    cache_split_header header;
+    const auto parts = cache_parts_of(fs::u8path(path), &header);
+    if (parts.empty()) {
+        return;
+    }
+    std::ifstream file(fs::u8path(path), std::ios::binary);
+    file.seekg(sizeof(header) + parts.size()*64);
+    std::vector<server_cache_split::seg> segs(header.n_segs);
+    if (!file.read((char *) segs.data(), segs.size()*sizeof(segs[0]))) {
+        throw std::runtime_error("cannot read the parts of a disk cache file");
+    }
+    fd = memfd_create("llama-kv", MFD_CLOEXEC);
+    void * map = fd >= 0 && ftruncate(fd, header.size) == 0 ? mmap(nullptr, header.size, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0) : MAP_FAILED;
+    bool ok = map != MAP_FAILED;
+    std::vector<std::ifstream> from;
+    for (const auto & name : parts) {
+        from.emplace_back(fs::u8path(path).parent_path().parent_path() / name / CACHE_PART_FILE, std::ios::binary);
+    }
+    // (part after part, each of them is in order)
+    std::stable_sort(segs.begin(), segs.end(), [](const auto & a, const auto & b) { return a.part < b.part; });
+    for (const auto & seg : segs) {
+        auto & src = seg.part < 0 ? file : from.at(seg.part);
+        ok = ok && seg.offset <= header.size && seg.size <= header.size - seg.offset && src.read((char *) map + seg.offset, seg.size);
+    }
+    if (map != MAP_FAILED) {
+        munmap(map, header.size);
+    }
+    if (!ok) {
+        if (fd >= 0) {
+            close(fd);
+        }
+        throw std::runtime_error("cannot read a part of a disk cache file");
+    }
+    path_whole = "/proc/self/fd/" + std::to_string(fd);
+#endif
+}
+
+server_cache_file::~server_cache_file() {
+#if defined(__linux__)
+    if (fd >= 0) {
+        close(fd);
+    }
+#endif
 }

@@ -1434,6 +1434,7 @@ struct common_prompt_checkpoint {
     llama_pos pos_max;
 
     common_state_data data_tgt;
+    std::vector<std::array<size_t, 3>> runs_tgt; // (optional) the tensor data in it: offset, size, bytes of a row (llama_state_seq_get_runs)
     common_state_data data_dft;
 
     // (optional) speculative-decoding implementation state stashed with the checkpoint
