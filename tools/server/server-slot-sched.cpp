@@ -64,7 +64,8 @@ server_prompt_reuse server_prompt::get_reuse(int32_t n_prefix, bool has_new_toke
 
     const auto & cur = **it;
 
-    res.pos_next = std::min(res.pos_next, std::max(cur.pos_min + 1, cur.pos_max));
+    // right behind its last position, a state with a window has all that the next token attends to
+    res.pos_next = std::min(res.pos_next, cur.pos_max + 1);
     res.n_past   = std::min(tokens.size_up_to_pos(res.pos_next), (size_t) cur.n_tokens);
     res.ckpt     = *it;
 

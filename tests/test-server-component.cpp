@@ -887,8 +887,12 @@ static void test_server_prompt_reuse(testing & t) {
         // the token at 104 needs the positions 97 to 103, the live state starts too late for a cut at 104
         res = prompt.get_reuse(104, true, 8, pos_min);
         t.assert_true("cut at 104, checkpoint", res.ckpt != nullptr);
-        t.assert_equal("cut at 104, n_past", 99, res.n_past);
-        t.assert_equal("cut at 104, pos_next", 99, res.pos_next);
+        t.assert_equal("cut at 104, n_past", 100, res.n_past);
+        t.assert_equal("cut at 104, pos_next", 100, res.pos_next);
+
+        res = prompt.get_reuse(100, true, 8, pos_min);
+        t.assert_true("cut at its end, checkpoint", res.ckpt != nullptr);
+        t.assert_equal("cut at its end, n_past", 100, res.n_past);
 
         res = prompt.get_reuse(95, true, 8, pos_min);
         t.assert_true("cut at 95, no checkpoint", res.ckpt == nullptr);
