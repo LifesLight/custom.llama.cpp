@@ -204,8 +204,14 @@ public:
     // n_tokens: the rows that are not padding; pad (n_rows flags, NULL if none, n_seqs sequences of equal rows): the
     // padding rows (llama_ubatch::pad) need their experts, but count in no statistics
     // n_seqs_unq: the different sequences of the batch
+    // room: the memory of ahead_dev() that the batch leaves free
     void begin_graph(ggml_backend_sched_t sched, ggml_cgraph * gf, int64_t n_tokens, bool expect_more,
-            const int8_t * pad = nullptr, int64_t n_rows = 0, int64_t n_seqs = 1, int64_t n_seqs_unq = 1);
+            const int8_t * pad = nullptr, int64_t n_rows = 0, int64_t n_seqs = 1, int64_t n_seqs_unq = 1, size_t room = 0);
+    // LLAMA_MOE_STREAM_GPU_AHEAD: the memory of ahead_dev() that a batch of n_tokens on the GPU needs beside its workspace to
+    // upload the first n (1 or 2) expert tensors of the next layer while it computes, 0 if off. it takes 2 if they fit, else 1
+    size_t             ahead_size(int n, int64_t n_tokens) const;
+    int                ahead_used() const; // how many the last batch on the GPU took
+    ggml_backend_dev_t ahead_dev() const;
     void end_graph(bool success = true);
 
     // ggml_backend_sched copy callback for the experts of src

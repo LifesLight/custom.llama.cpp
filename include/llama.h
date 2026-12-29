@@ -641,6 +641,11 @@ extern "C" {
     // too. 0: not one row of each sequence. nothing is reserved. n_rows_batch: the rows of the batch if it runs in several
     // ubatches (their cells are all in place before the first one), 0: in one
     LLAMA_API uint32_t llama_ubatch_query  (struct llama_context * ctx, const struct llama_prompt_pass * pass, uint32_t n_rows_max, uint32_t n_rows_batch);
+    // LLAMA_MOE_STREAM_GPU_AHEAD: the most rows that also leave the memory to upload n (1 or 2) expert tensors of the next layer
+    // while a layer is computed, up to n_rows_max. 0: none, or it is off
+    LLAMA_API uint32_t llama_ubatch_query_ahead(struct llama_context * ctx, const struct llama_prompt_pass * pass, uint32_t n_rows_max, int32_t n);
+    // how many the last prompt batch on the GPU uploaded so (0, 1, 2)
+    LLAMA_API int32_t  llama_prefill_ahead     (const struct llama_context * ctx);
     // before the queries of a plan: they count on the device memory that is free now
     LLAMA_API void llama_ubatch_query_start(struct llama_context * ctx);
     // makes room for the next batch, n_rows rows of the pass, before it is built. n_rows_ws: the rows to reserve for, for the

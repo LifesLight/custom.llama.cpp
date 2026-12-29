@@ -404,6 +404,9 @@ std::vector<int64_t> llama_context::ws_budget(const std::vector<uint32_t> & caps
         const auto it = kv.find(ggml_backend_dev_buffer_type(ggml_backend_get_device(backend_ptrs[i])));
         res[i] -= it != kv.end() ? (int64_t) it->second : 0;
         res[i] += with_tier ? mem.tier[i] : 0;
+        if (ahead_query > 0 && ggml_backend_get_device(backend_ptrs[i]) == moe_stream->ahead_dev()) {
+            res[i] -= (int64_t) moe_stream->ahead_size(ahead_query, cparams.n_batch);
+        }
     }
     // the graphs of the followers attend to the same cells: what their workspaces grow by
     std::vector<int64_t> need;
@@ -1145,6 +1148,18 @@ uint32_t llama_context::ubatch_query(const llama_prompt_pass & pass, uint32_t n_
     return p.seqs.empty() ? 0 : pass_rows(p, n_rows_max, n_rows_batch);
 }
 
+uint32_t llama_context::ubatch_query_ahead(const llama_prompt_pass & pass, uint32_t n_rows_max, int n) {
+    if (!moe_stream || moe_stream->ahead_size(n, 0) == 0) {
+        return 0;
+    }
+    struct reset {
+        int & v;
+        ~reset() { v = 0; }
+    } scope { ahead_query };
+    ahead_query = n;
+    return ubatch_query(pass, n_rows_max, 0);
+}
+
 uint32_t llama_context::ubatch_prepare(const llama_prompt_pass & pass, uint32_t n_rows, uint32_t n_rows_ws) {
     if (!ubatch_auto || !memory || cparams.training) {
         return cparams.n_ubatch;
@@ -1467,6 +1482,30 @@ void llama_context::moe_hot_fit(const std::vector<ws_graph> & graphs, uint32_t n
         moe_hot_give_up("it cannot give back the memory of the workspace");
         return;
     }
+    // the uploads ahead of the stream save more of a prompt pass than the experts of the tier in their place: it makes room for
+    // them if it can, the pass runs without them otherwise
+    uint32_t n_rows = 0;
+    for (const auto & g : graphs) {
+        n_rows = std::max(n_rows, g.n_rows);
+    }
+    for (size_t i = 0; hc == this && moe_stream && !sched_workspace_small && i < need.size(); ++i) {
+        ggml_backend_dev_t dev = ggml_backend_get_device(backend_ptrs[i]);
+        if (budget[i] == INT64_MAX || dev != moe_stream->ahead_dev()) {
+            continue;
+        }
+        const int64_t left = std::max<int64_t>(budget[i] - need[i], 0);
+        for (int n = 2; n > 0; --n) {
+            const int64_t size = (int64_t) moe_stream->ahead_size(n, n_rows);
+            if (size == 0 || size <= left) {
+                break;
+            }
+            const int64_t over = size - left + 16*1024*1024;
+            if (over <= (int64_t) hc->moe_hot->shrinkable(dev)) {
+                log += format(" %s %.0f MiB (uploads ahead)", ggml_backend_name(backend_ptrs[i]), hc->moe_hot->shrink(dev, (size_t) over)/1048576.0);
+                break;
+            }
+        }
+    }
     if (!log.empty()) {
         // the graphs of the target are stale when a complete layer gave up experts: reserved again at its next decode.
         // Only then: a reservation of the target lets the tier take the memory back (moe_hot_regrow), which this
@@ -1478,6 +1517,24 @@ void llama_context::moe_hot_fit(const std::vector<ws_graph> & graphs, uint32_t n
         hc->sched_need_reserve = hc->sched_need_reserve || (hc != this && changed);
         LLAMA_LOG_INFO("moe_hot: the %s workspace takes%s of the tier\n", hc != this ? log_name() : sched_workspace_small ? "decode" : "prompt", log.c_str());
     }
+}
+
+size_t llama_context::ahead_room() const {
+    if (!moe_stream || sched_workspace_small || moe_stream->ahead_size(1, 0) == 0) {
+        return 0;
+    }
+    // the scratch memory that the graphs still take when they run: what the backend holds already is not free
+    size_t scratch = 0;
+    for (auto * backend : backend_ptrs) {
+        if (ggml_backend_get_device(backend) == moe_stream->ahead_dev()) {
+            const size_t held = cuda_pool_held(backend);
+            scratch = ahead_scratch > held ? ahead_scratch - held : 0;
+        }
+    }
+    const auto   res  = ubatch_dev_reserve.find(moe_stream->ahead_dev());
+    const size_t free = device_free(moe_stream->ahead_dev());
+    const size_t keep = ubatch_margin + (res != ubatch_dev_reserve.end() ? res->second : 0) + scratch;
+    return free > keep ? free - keep : 0;
 }
 
 void llama_context::moe_hot_regrow() {

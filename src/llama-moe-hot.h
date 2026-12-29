@@ -99,6 +99,8 @@ public:
     size_t shrunk_bytes(ggml_backend_dev_t dev) const;
     // the bank and the offset of expert e of the expert tensor w of layer il, if the device holds it (between drains)
     bool source(const ggml_tensor * w, int il, int64_t e, ggml_backend_dev_t dev, ggml_tensor ** bank, size_t * offs) const;
+    // what shrink() can give back at least: the banks keep some memory for their maps and paddings
+    size_t shrinkable(ggml_backend_dev_t dev) const;
     // the device holds expert e of layer il, source() finds it (between drains)
     bool holds(int il, int64_t e, ggml_backend_dev_t dev) const;
 

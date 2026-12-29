@@ -492,6 +492,37 @@ struct llama_moe_stream::impl {
     size_t read_chunk = 0; // the size of one read request
     int  n_slots_env     = 3; // staging buffers (LLAMA_MOE_STREAM_SLOTS)
     bool pin_env         = false; // LLAMA_MOE_STREAM_PIN
+
+    // LLAMA_MOE_STREAM_GPU_AHEAD=1: while the GPU computes a layer of a prompt, the first two expert tensors of the next one, or
+    // one, are uploaded into a buffer beside the workspace and copied to their place on the device when their matmul is due.
+    // a batch that does not leave the memory for it runs without (ahead_open). guarded by mtx, except for what only the thread of the graph changes while no part is open
+    static constexpr int    AHEAD_COPIERS = 3;
+    static constexpr size_t AHEAD_CHUNK   = 1024*1024;
+    struct ahead_part {
+        use    u;
+        size_t offs = 0;    // in the buffer
+        int    slot = -1;   // its staging buffer
+        int    busy = 0;    // uploads in progress
+        bool   open = true; // its matmul is not due yet
+        std::vector<uint8_t> done; // [n_expert]
+    };
+    struct ahead_item {
+        int     part;
+        int32_t e;
+    };
+    bool                        ahead_on   = false;
+    int                         ahead_used = 0;     // the tensors the buffer had room for in the last batch on the GPU
+    bool                        ahead_hold = false; // the graph uploads what it needs now: nothing beside it
+    ggml_context *              ahead_ctx = nullptr;
+    ggml_backend_buffer_t       ahead_buf = nullptr;
+    ggml_tensor *               ahead_t   = nullptr;
+    ggml_backend_sched_t        ahead_sched = nullptr;
+    ggml_backend_event_t        ahead_ev  = nullptr; // the last copies out of the buffer
+    uint64_t                    ahead_gen = 0;
+    std::vector<ahead_part>     ahead_parts;
+    std::deque<ahead_item>      ahead_todo;
+    std::vector<ggml_backend_t> ahead_copies;
+    std::vector<std::thread>    ahead_threads;
     bool pf_norm         = true;
     // LLAMA_MOE_STREAM_PREFETCH_ADAPTER=FILE: trained routers for the prediction (tools/moe-router)
     std::string pf_adapter_path;
@@ -563,6 +594,7 @@ struct llama_moe_stream::impl {
     size_t bytes_up_slot    = 0;
     size_t bytes_up_res     = 0;
     size_t bytes_up_hot     = 0; // copied from the banks of the GPU tier
+    size_t bytes_up_ahead   = 0; // uploaded while the GPU computed the layer before
     double t_first   = -1.0;
     double t_stalled = 0.0;
     int    n_misses  = 0;
@@ -603,7 +635,7 @@ struct llama_moe_stream::impl {
         int64_t gpu_graphs = 0, gpu_tokens = 0, gpu_misses = 0, gpu_wasted = 0, gpu_noids = 0;
         int64_t gpu_pf_need = 0, gpu_pf_done = 0, gpu_pf_queue = 0;
         int64_t gpu_fc_sel = 0, gpu_fc_pred = 0, gpu_fc_tp = 0;
-        size_t  gpu_read = 0, gpu_up_slot = 0, gpu_up_res = 0, gpu_up_hot = 0, gpu_vain = 0;
+        size_t  gpu_read = 0, gpu_up_slot = 0, gpu_up_res = 0, gpu_up_hot = 0, gpu_up_ahead = 0, gpu_vain = 0;
         double  gpu_time = 0.0, gpu_stalled = 0.0;
     };
     totals tot;  // since the start
@@ -638,6 +670,7 @@ struct llama_moe_stream::impl {
         // the settings first: a bad value throws before any file, memory or thread is taken
         n_slots_env       = (int) llama_env_uint("LLAMA_MOE_STREAM_SLOTS", 3, 2, 256);
         cpu_max           = (int64_t) llama_env_uint("LLAMA_MOE_STREAM_CPU_MAX", cpu_max, 0, INT32_MAX);
+        ahead_on          = llama_env_uint("LLAMA_MOE_STREAM_GPU_AHEAD", 0, 0, 1) != 0;
         prefill_min       = (int64_t) llama_env_uint("LLAMA_MOE_STREAM_PREFILL_MIN", prefill_min, 0, INT32_MAX);
         if (const char * path = getenv("LLAMA_MOE_STREAM_PREFILL")) {
             prefill_path = path;
@@ -798,8 +831,19 @@ struct llama_moe_stream::impl {
             stop = true;
         }
         cv_jobs.notify_all();
+        cv_done.notify_all();
         for (auto & w : workers) {
             w.join();
+        }
+        for (auto & t : ahead_threads) {
+            t.join();
+        }
+        ahead_free();
+        for (auto * b : ahead_copies) {
+            ggml_backend_free(b);
+        }
+        if (ahead_ev) {
+            ggml_backend_event_free(ahead_ev);
         }
         thp_stop = true;
         if (thp_thread.joinable()) {
@@ -4647,6 +4691,12 @@ struct llama_moe_stream::impl {
             sl.uploading = false;
         }
         std::unique_lock<std::mutex> lk(mtx);
+        for (auto & p : ahead_parts) {
+            if (p.slot == s) {
+                p.slot = -1;
+                cv_done.wait(lk, [&] { return p.busy == 0; });
+            }
+        }
         cancel_locked(s, [](int) { return true; });
         cv_done.wait(lk, [&] {
             for (const auto & wg : sl.wg) {
@@ -4882,6 +4932,246 @@ struct llama_moe_stream::impl {
         return sl.wg[e].pending == 0 && !sl.wg[e].error;
     }
 
+    //
+    // uploads ahead (LLAMA_MOE_STREAM_GPU_AHEAD)
+    //
+
+    // the size of the buffer for one expert tensor of a layer (gate or up) or for two (both), res: with their residuals.
+    // 0: off. (without the forecast nothing is known of the next layer in time)
+    size_t ahead_size(int n, bool res) const {
+        if (!ahead_on || !fc_on) {
+            return 0;
+        }
+        size_t most = 0;
+        std::vector<std::array<size_t, 2>> sum(layers.size(), { 0, 0 });
+        for (const auto & ti : tensors) {
+            const std::string name = ti.t->name;
+            if (name.find("ffn_down") == std::string::npos && (res || !ti.prefill)) {
+                sum[ti.layer][name.find("ffn_up") != std::string::npos] += ti.expert_size*ti.n_expert;
+            }
+        }
+        for (const auto & s : sum) {
+            most = std::max(most, n == 2 ? s[0] + s[1] : std::max(s[0], s[1]));
+        }
+        return most;
+    }
+
+    void ahead_open(size_t room) {
+        const bool res = std::any_of(order.begin(), order.end(), [&](const use & u) { return tensors[u.t].prefill; });
+        size_t size = 0;
+        int    n    = 2;
+        for (; n > 0; --n) {
+            size = ahead_size(n, res);
+            if (size > 0 && size <= room) {
+                break;
+            }
+        }
+        if (n == 0) {
+            return;
+        }
+        if (ahead_threads.empty()) {
+            ahead_ev = ggml_backend_event_new(target_dev);
+            for (int i = 0; ahead_ev && i < AHEAD_COPIERS; ++i) {
+                ggml_backend_t b = ggml_backend_dev_init(target_dev, nullptr);
+                if (!b) {
+                    break;
+                }
+                ahead_copies.push_back(b);
+                ahead_threads.emplace_back([this, b] { ahead_thread(b); });
+            }
+            if (ahead_threads.empty()) {
+                ahead_on = false;
+                return;
+            }
+        }
+        ahead_ctx = ggml_init({ ggml_tensor_overhead(), nullptr, true });
+        ahead_t   = ggml_new_tensor_1d(ahead_ctx, GGML_TYPE_I8, (int64_t) size);
+        ahead_buf = ggml_backend_alloc_ctx_tensors_from_buft(ahead_ctx, ggml_backend_dev_buffer_type(target_dev));
+        if (!ahead_buf) {
+            ahead_free();
+            return;
+        }
+        ahead_used = n;
+    }
+
+    // after the graph is computed
+    void ahead_free() {
+        {
+            std::unique_lock<std::mutex> lk(mtx);
+            ahead_todo.clear();
+            cv_done.wait(lk, [&] { return std::all_of(ahead_parts.begin(), ahead_parts.end(), [](const ahead_part & p) { return p.busy == 0; }); });
+            ahead_parts.clear();
+            ahead_hold = false;
+        }
+        if (ahead_buf) {
+            ggml_backend_buffer_free(ahead_buf);
+        }
+        if (ahead_ctx) {
+            ggml_free(ahead_ctx);
+        }
+        ahead_buf = nullptr;
+        ahead_ctx = nullptr;
+        ahead_t   = nullptr;
+    }
+
+    // the host memory of an expert, nullptr while it is not read yet. call with mtx locked
+    const uint8_t * ahead_src(const ahead_item & it) const {
+        const auto & p  = ahead_parts[it.part];
+        const auto & ti = tensors[p.u.t];
+        const auto & l  = layers[ti.layer];
+        if (!ti.prefill && l.slot_of[it.e] >= 0) {
+            return ti.bank_data + l.slot_of[it.e]*ti.expert_size;
+        }
+        if (p.slot < 0) {
+            return nullptr;
+        }
+        const auto & sl = slots[p.slot];
+        const bool ready = sl.state[it.e] == EXP_PLACED && sl.wg[it.e].pending == 0 && !sl.wg[it.e].error;
+        return ready ? sl.data + sl.off[it.e] : nullptr;
+    }
+
+    void ahead_thread(ggml_backend_t copy) {
+        // through pinned memory: a copy from pageable memory is made inside the driver, which blocks the thread of the graph
+        ggml_backend_buffer_t staging = ggml_backend_buft_alloc_buffer(ggml_backend_dev_host_buffer_type(target_dev), 2*AHEAD_CHUNK);
+        ggml_backend_event_t  ev[2]   = { ggml_backend_event_new(target_dev), ggml_backend_event_new(target_dev) };
+        GGML_ASSERT(staging && ev[0] && ev[1]);
+        uint8_t * host = (uint8_t *) ggml_backend_buffer_get_base(staging);
+        uint64_t  gen  = 0;
+
+        std::unique_lock<std::mutex> lk(mtx);
+        for (;;) {
+            size_t          i   = 0;
+            const uint8_t * src = nullptr;
+            cv_done.wait(lk, [&] {
+                for (i = 0; !stop && !ahead_hold && i < ahead_todo.size(); ++i) {
+                    if ((src = ahead_src(ahead_todo[i])) != nullptr) {
+                        return true;
+                    }
+                }
+                return stop;
+            });
+            if (stop) {
+                break;
+            }
+            const ahead_item it = ahead_todo[i];
+            ahead_todo.erase(ahead_todo.begin() + i);
+            auto & p = ahead_parts[it.part];
+            p.busy++;
+            const size_t es   = tensors[p.u.t].expert_size;
+            const size_t offs = p.offs + it.e*es;
+            const bool   next = gen != ahead_gen;
+            gen = ahead_gen;
+            lk.unlock();
+
+            if (next) {
+                ggml_backend_event_wait(copy, ahead_ev); // the copies of the experts that were in the buffer before
+            }
+            int h = 0;
+            for (size_t o = 0; o < es; o += AHEAD_CHUNK, h ^= 1) {
+                const size_t n = std::min(AHEAD_CHUNK, es - o);
+                if (o >= 2*AHEAD_CHUNK) {
+                    ggml_backend_event_synchronize(ev[h]);
+                }
+                memcpy(host + h*AHEAD_CHUNK, src + o, n);
+                ggml_backend_tensor_set_async(copy, ahead_t, host + h*AHEAD_CHUNK, offs + o, n);
+                ggml_backend_event_record(ev[h], copy);
+            }
+            ggml_backend_synchronize(copy);
+
+            lk.lock();
+            p.done[it.e] = 1;
+            p.busy--;
+            cv_done.notify_all();
+        }
+        lk.unlock();
+        ggml_backend_event_free(ev[0]);
+        ggml_backend_event_free(ev[1]);
+        ggml_backend_buffer_free(staging);
+    }
+
+    // the matmul of u is due: what is in the buffer of it, the rest is uploaded as usual
+    const ahead_part * ahead_take(const use & u) {
+        if (!ahead_t) {
+            return nullptr;
+        }
+        std::unique_lock<std::mutex> lk(mtx);
+        for (size_t i = 0; i < ahead_parts.size(); ++i) {
+            auto & p = ahead_parts[i];
+            if (!p.open || !(p.u == u)) {
+                continue;
+            }
+            p.open = false;
+            ahead_todo.erase(std::remove_if(ahead_todo.begin(), ahead_todo.end(), [&](const ahead_item & it) { return it.part == (int) i; }), ahead_todo.end());
+            cv_done.wait(lk, [&] { return p.busy == 0; });
+            return &p;
+        }
+        return nullptr;
+    }
+
+    // after the copies for the tensor at position pos of the order: the buffer is free once all its parts were taken, the
+    // next layer goes into it, as many of its tensors as fit. the rest of this layer is needed at once
+    void ahead_aim(ggml_backend_t backend, int pos) {
+        if (!ahead_t) {
+            return;
+        }
+        std::unique_lock<std::mutex> lk(mtx);
+        if (pos < 0) { // a layer that is not streamed: all of its experts are cached
+            ahead_hold = false;
+            cv_done.notify_all();
+            return;
+        }
+        // after the last upload for this layer the GPU is busy until the next one is due
+        ahead_hold = pos + 1 < (int) order.size() && order[pos + 1].vi == order[pos].vi;
+        cv_done.notify_all();
+        bool open = false;
+        for (auto & p : ahead_parts) {
+            if (p.open) {
+                p.slot = find_slot(p.u);
+                open   = true;
+            }
+        }
+        if (open) {
+            return;
+        }
+        size_t q = pos;
+        while (q < order.size() && order[q].vi == order[pos].vi) {
+            q++;
+        }
+        if (q == order.size()) {
+            return;
+        }
+        const int    vi = order[q].vi;
+        const auto & v  = visits[vi];
+        if (v.fc_gen != graph_gen || (int64_t) v.fc_counts.size() != layers[tensors[order[q].t].layer].n_expert) {
+            return; // not predicted
+        }
+        ahead_parts.clear();
+        ahead_todo.clear();
+        size_t used = 0;
+        for (; q < order.size() && order[q].vi == vi; ++q) {
+            const auto & ti   = tensors[order[q].t];
+            const size_t size = ti.expert_size*ti.n_expert;
+            if (used + size > (size_t) ggml_nbytes(ahead_t)) {
+                break;
+            }
+            ahead_part p;
+            p.u    = order[q];
+            p.offs = used;
+            p.slot = find_slot(p.u);
+            p.done.assign(ti.n_expert, 0);
+            for (int32_t e = 0; e < (int32_t) ti.n_expert; ++e) {
+                if (v.fc_counts[e] > 0 && (ti.prefill || !hot_source || !hot_source->holds(layers[ti.layer].il, e, target_dev))) {
+                    ahead_todo.push_back({ (int) ahead_parts.size(), e });
+                }
+            }
+            used += size;
+            ahead_parts.push_back(std::move(p));
+        }
+        ahead_gen++;
+        ggml_backend_event_record(ahead_ev, backend);
+        cv_done.notify_all();
+    }
+
     void copy(ggml_backend_t backend, const ggml_tensor * src, ggml_tensor * dst, const std::vector<int32_t> * counts) {
         const int    t  = tensor_idx.at(src);
         const auto & ti = tensors[t];
@@ -4968,6 +5258,11 @@ struct llama_moe_stream::impl {
         const std::vector<int32_t> * rd = rd_counts.empty() ? counts : &rd_counts;
         auto is_hot = [&](int64_t e) { return !hot_src.empty() && hot_src[e].first != nullptr; };
 
+        if (ahead_t) {
+            std::lock_guard<std::mutex> lk(mtx);
+            ahead_hold = true;
+        }
+
         int s = -1;
         if (l.streamed() || ti.prefill) {
             if (t_first < 0.0) {
@@ -5026,11 +5321,37 @@ struct llama_moe_stream::impl {
             }
         }
 
+        const ahead_part * ah = ahead_take(u);
+
         // copy [off, off + size) of the tensor, from the cache or from the staging buffer, whole experts
         // except for the padding after the last one, which is zeros if the expert is not available
         auto put = [&](size_t off, size_t size, bool padding) {
             while (size > 0) {
                 const int64_t e   = off / es;
+                if (ah && ah->done[e]) {
+                    size_t end = (e + 1)*es;
+                    while (end < off + size && ah->done[end/es]) {
+                        end += es;
+                    }
+                    const size_t n = std::min(size, end - off);
+                    ggml_tensor src_v = *ahead_t;
+                    ggml_tensor dst_v = *dst;
+                    for (ggml_tensor * v : { &src_v, &dst_v }) {
+                        v->type = GGML_TYPE_I8;
+                        v->ne[0] = (int64_t) n; v->ne[1] = v->ne[2] = v->ne[3] = 1;
+                        v->nb[0] = 1; v->nb[1] = v->nb[2] = v->nb[3] = n;
+                        v->view_src = nullptr;
+                        v->view_offs = 0;
+                    }
+                    src_v.data   = (char *) ahead_t->data + ah->offs + off;
+                    dst_v.data   = (char *) dst->data + off;
+                    dst_v.buffer = dst->view_src ? dst->view_src->buffer : dst->buffer;
+                    ggml_backend_tensor_copy_async(backend, backend, &src_v, &dst_v);
+                    bytes_up_ahead += n;
+                    off  += n;
+                    size -= n;
+                    continue;
+                }
                 if (is_hot(e)) {
                     // the bank slot of the expert on the same device: a copy on the stream of the batch
                     const size_t n = std::min(size, (e + 1)*es - off);
@@ -5113,13 +5434,14 @@ struct llama_moe_stream::impl {
             sl.uploading = true;
             sl.consumed  = true;
         }
+        ahead_aim(backend, ci.pos);
     }
 
     //
     // graph
     //
 
-    void begin_graph(ggml_backend_sched_t sched, ggml_cgraph * gf, int64_t n_tok, bool more) {
+    void begin_graph(ggml_backend_sched_t sched, ggml_cgraph * gf, int64_t n_tok, bool more, size_t room) {
         graphs_running.fetch_add(1);
         mon_graph = mon && mon->on(LLAMA_MONITOR_TOPIC_TIMELINE);
         if (mon_graph) {
@@ -5226,6 +5548,11 @@ struct llama_moe_stream::impl {
             log_gpu();
         }
         last_streamed = !order.empty();
+        if (last_streamed) {
+            ahead_sched = sched;
+            ahead_used  = 0;
+            ahead_open(room);
+        }
 
         n_tokens      = n_tok;
         expect_more   = more;
@@ -5248,6 +5575,7 @@ struct llama_moe_stream::impl {
         bytes_up_slot = 0;
         bytes_up_res  = 0;
         bytes_up_hot  = 0;
+        bytes_up_ahead = 0;
     }
 
     // drop the queued reads into the staging buffers
@@ -5485,6 +5813,10 @@ struct llama_moe_stream::impl {
     }
 
     void end_graph(bool success) {
+        if (ahead_t) {
+            ggml_backend_sched_synchronize(ahead_sched); // the copies out of the buffer are done
+            ahead_free();
+        }
         graph_end_us = ggml_time_us();
         graphs_running.fetch_sub(1);
         // a failed or aborted graph: its reads are finished, so that the next graph starts from a clean state
@@ -5646,6 +5978,7 @@ struct llama_moe_stream::impl {
             a->gpu_up_slot  += bytes_up_slot;
             a->gpu_up_res   += bytes_up_res;
             a->gpu_up_hot   += bytes_up_hot;
+            a->gpu_up_ahead += bytes_up_ahead;
             a->gpu_pf_need  += pf_need;
             a->gpu_pf_done  += pf_done;
             a->gpu_pf_queue += pf_queue;
@@ -5678,6 +6011,10 @@ struct llama_moe_stream::impl {
                 agg.gpu_misses + agg.gpu_wasted > 0 ? (", " + std::to_string(agg.gpu_misses) + " misses, " + std::to_string(agg.gpu_wasted) + " wasted").c_str() : "",
                 agg.gpu_up_hot > 0 ? format(", %.2f of %.2f GiB of experts copied from the GPU tier", agg.gpu_up_hot/GiB,
                     (agg.gpu_up_slot + agg.gpu_up_res + agg.gpu_up_hot)/GiB).c_str() : "");
+        if (agg.gpu_up_ahead > 0) {
+            LLAMA_LOG_INFO("moe_stream: prompt: %.2f of %.2f GiB of experts uploaded while the layer before was computed\n", agg.gpu_up_ahead/GiB,
+                    (agg.gpu_up_slot + agg.gpu_up_res + agg.gpu_up_hot + agg.gpu_up_ahead)/GiB);
+        }
         if (agg.gpu_noids > 0) {
             LLAMA_LOG_WARN("moe_stream: prompt: %" PRId64 " expert tensors were read without the selection of the router (all their experts that are not cached)\n",
                     agg.gpu_noids);
@@ -6184,11 +6521,11 @@ ggml_tensor * llama_moe_stream::build_slots(ggml_context * ctx, ggml_tensor * se
 }
 
 void llama_moe_stream::begin_graph(ggml_backend_sched_t sched, ggml_cgraph * gf, int64_t n_tokens, bool expect_more,
-        const int8_t * pad, int64_t n_rows, int64_t n_seqs, int64_t n_seqs_unq) {
+        const int8_t * pad, int64_t n_rows, int64_t n_seqs, int64_t n_seqs_unq, size_t room) {
 #ifdef __linux__
     pimpl->set_pad(pad, n_rows, n_seqs);
     pimpl->n_seqs_unq = std::max<int64_t>(1, n_seqs_unq);
-    pimpl->begin_graph(sched, gf, n_tokens, expect_more);
+    pimpl->begin_graph(sched, gf, n_tokens, expect_more, room);
 #else
     GGML_UNUSED(sched);
     GGML_UNUSED(gf);
@@ -6198,7 +6535,30 @@ void llama_moe_stream::begin_graph(ggml_backend_sched_t sched, ggml_cgraph * gf,
     GGML_UNUSED(n_rows);
     GGML_UNUSED(n_seqs);
     GGML_UNUSED(n_seqs_unq);
+    GGML_UNUSED(room);
 #endif
+}
+
+size_t llama_moe_stream::ahead_size(int n, int64_t n_tokens) const {
+#ifdef __linux__
+    return pimpl->ahead_size(n, pimpl->prefill_min > 0 && n_tokens >= pimpl->prefill_min);
+#else
+    GGML_UNUSED(n);
+    GGML_UNUSED(n_tokens);
+    return 0;
+#endif
+}
+
+int llama_moe_stream::ahead_used() const {
+#ifdef __linux__
+    return pimpl->ahead_used;
+#else
+    return 0;
+#endif
+}
+
+ggml_backend_dev_t llama_moe_stream::ahead_dev() const {
+    return pimpl->target_dev;
 }
 
 void llama_moe_stream::end_graph(bool success) {

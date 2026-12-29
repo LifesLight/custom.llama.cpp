@@ -1589,6 +1589,21 @@ size_t llama_moe_hot::shrink(ggml_backend_dev_t dev, size_t bytes) {
     return pimpl->shrink(dev, bytes);
 }
 
+size_t llama_moe_hot::shrinkable(ggml_backend_dev_t dev) const {
+    size_t live = 0;
+    size_t kept = 0;
+    for (const auto & d : pimpl->devices) {
+        if (d.dev != dev || !d.sparse) {
+            continue;
+        }
+        for (const auto & [key, g] : d.groups) {
+            live += (size_t) g.n_live*impl::slot_bytes(g);
+            kept += g.banks.size()*2*2*1024*1024; // the partly used chunks at both ends of a bank
+        }
+    }
+    return live > kept ? live - kept : 0;
+}
+
 size_t llama_moe_hot::regrow(ggml_backend_dev_t dev, size_t bytes) {
     return pimpl->regrow(dev, bytes);
 }

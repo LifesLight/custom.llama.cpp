@@ -1308,6 +1308,17 @@ void llama_context::sched_reserve() {
     if (hot_ctx() && memory && (switching || !(moe_hot && moe_hot_graph))) {
         moe_hot_fit(ws_graphs(ws, small), n_seqs, ws.n_cells, planned && !ws.caps.empty() ? ws.caps : caps);
     }
+    if (!small && memory && moe_stream && moe_stream->ahead_size(1, 0) > 0) {
+        ahead_scratch = 0;
+        for (const auto & g : ws_graphs(ws, small)) {
+            const ws_graph_bytes & b = graph_bytes(g, n_seqs, ws.n_cells);
+            for (size_t i = 0; i < b.scratch.size(); ++i) {
+                if (ggml_backend_get_device(backend_ptrs[i]) == moe_stream->ahead_dev()) {
+                    ahead_scratch = std::max(ahead_scratch, b.scratch[i]);
+                }
+            }
+        }
+    }
 
     if (!kv_want.empty()) {
         const std::vector<uint32_t> want = std::move(kv_want);
@@ -3812,7 +3823,7 @@ llm_graph_result * llama_context::process_ubatch(const llama_ubatch & ubatch, ll
     // a full ubatch is likely followed by another one, the stream prefetches its first layer
     if (moe_stream) {
         moe_stream->begin_graph(sched.get(), res->get_gf(), ubatch.n_real(), ubatch.n_tokens >= cparams.n_ubatch,
-                ubatch.pad, ubatch.n_tokens, ubatch.n_seqs, ubatch.n_seqs_unq);
+                ubatch.pad, ubatch.n_tokens, ubatch.n_seqs, ubatch.n_seqs_unq, ahead_room());
     }
 
     const auto status = graph_compute(res->get_gf(), ubatch.n_tokens > 1);
@@ -7493,6 +7504,14 @@ uint32_t llama_ubatch_reserved(const llama_context * ctx, uint32_t * n_seqs) {
 
 uint32_t llama_ubatch_query(llama_context * ctx, const llama_prompt_pass * pass, uint32_t n_rows_max, uint32_t n_rows_batch) {
     return ctx->ubatch_query(*pass, n_rows_max, n_rows_batch);
+}
+
+uint32_t llama_ubatch_query_ahead(llama_context * ctx, const llama_prompt_pass * pass, uint32_t n_rows_max, int32_t n) {
+    return ctx->ubatch_query_ahead(*pass, n_rows_max, n);
+}
+
+int32_t llama_prefill_ahead(const llama_context * ctx) {
+    return ctx ? ctx->prefill_ahead() : 0;
 }
 
 void llama_ubatch_query_start(llama_context * ctx) {

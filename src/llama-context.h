@@ -567,6 +567,10 @@ private:
     // the kept tier gives back what these graphs take beyond the memory that is free when each sequence maps the cells of caps.
     // released if it cannot
     void moe_hot_fit(const std::vector<ws_graph> & graphs, uint32_t n_seqs, uint32_t n_cells, const std::vector<uint32_t> & caps);
+    // the memory that the prompt workspace leaves for the uploads ahead of the MoE stream (llama_moe_stream::ahead_size)
+    size_t ahead_room() const;
+    size_t ahead_scratch = 0; // the scratch memory that the graphs of the workspace take on its device
+    int    ahead_query   = 0; // the memory of so many expert tensors counts as taken (ubatch_query_ahead)
     // releases it, false if there is none that is kept
     bool moe_hot_give_up(const char * why);
     // the shrunk GPU tier takes back the free memory of its devices (above its headroom)
@@ -783,6 +787,8 @@ public:
     uint32_t n_ubatch_max() const { return ubatch_auto ? ubatch_max : cparams.n_ubatch; }
     uint32_t ubatch_query(const llama_prompt_pass & pass, uint32_t n_rows_max, uint32_t n_rows_batch);
     void     ubatch_query_start() { dev_mem.reset(); }
+    uint32_t ubatch_query_ahead(const llama_prompt_pass & pass, uint32_t n_rows_max, int n);
+    int32_t  prefill_ahead() const { return moe_stream ? moe_stream->ahead_used() : 0; }
     uint32_t ubatch_prepare(const llama_prompt_pass & pass, uint32_t n_rows, uint32_t n_rows_ws);
     uint32_t ubatch_reserved(uint32_t * n_seqs) const;
     int32_t  ubatch_measure(uint32_t n_cells, uint32_t n_ubatch, ggml_backend_dev_t * devs, size_t * sizes, int32_t n_max);
