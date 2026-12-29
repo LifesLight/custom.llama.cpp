@@ -5,6 +5,7 @@
 #include <cstdint>
 #include <functional>
 #include <memory>
+#include <mutex>
 #include <string>
 #include <unordered_map>
 #include <unordered_set>
@@ -15,10 +16,13 @@
 // swa_rollback_win: exact SWA replay window (> 0 allows rollback across full shared prefix without checkpoints)
 size_t server_cache_reusable(const server_prompt & prompt, const server_tokens & input, llama_pos pos_min, int32_t n_swa, uint32_t swa_rollback_win = 0);
 size_t server_cache_effective_reuse(const server_prompt & prompt, const server_tokens & input, llama_pos pos_min, int32_t n_swa, uint32_t swa_rollback_win = 0);
+// the same of a snapshot, pos_min: when it was saved
+size_t server_cache_saved_reuse(const server_prompt & prompt, const server_tokens & input, llama_pos pos_min, int32_t n_swa, uint32_t swa_rollback_win = 0);
 bool server_cache_should_save(size_t n_input_cached, size_t n_reusable, size_t min_loss);
 std::string server_cache_model_key(const common_params & params, llama_context * ctx);
 std::string server_cache_adapter_key(const std::string & model_key, const std::vector<common_adapter_lora_info> & adapters);
 
+// save() and save_checkpoint() may run on another thread than the rest
 class server_disk_cache {
 public:
     // A zero limit adopts the pool's limit, or creates a 64 GiB pool.
@@ -36,7 +40,7 @@ public:
     // A context checkpoint is an entry of its own, named by its key and the tokens before it, so an equal checkpoint
     // (the same system prompt in another chat) is written once. The slot snapshots list the checkpoint entries they
     // resume from instead of holding their data, and keep them in use (LRU). Returns the checkpoint file, empty if it
-    // could not be written. Safe to call from another thread than save() and load().
+    // could not be written.
     std::string save_checkpoint(const std::string & cache_key, const std::vector<char> & prefix, uint64_t bytes,
               const std::function<bool(const std::string &)> & write);
 
@@ -49,6 +53,9 @@ public:
             fn(e->prompt);
         }
     }
+
+    // the most tokens that load() would save, 0: no entry helps
+    size_t best_reuse(const std::string & cache_key, const server_tokens & input, size_t n_ctx, bool has_mtmd, int32_t n_swa, uint32_t swa_rollback_win = 0);
 
     uint64_t limit() const { return limit_bytes; }
 
@@ -65,9 +72,13 @@ private:
         llama_pos     pos_min     = -1;
         uint64_t      state_bytes = 0;
     };
-    std::unordered_map<std::string, std::vector<std::shared_ptr<index_entry>>> index;
+    using index_entries = std::vector<std::shared_ptr<index_entry>>;
+    std::mutex index_mtx;
+    std::unordered_map<std::string, index_entries> index; // guarded by index_mtx
 
-    std::vector<std::shared_ptr<index_entry>> & index_of(const std::string & cache_key, bool has_mtmd);
+    // the entries as they are now, read from the pool the first time (not under the pool lock)
+    index_entries index_of(const std::string & cache_key, bool has_mtmd);
+    void index_drop(const std::string & cache_key, const std::string & name);
 
     // Called under the pool lock. Busy readers/writers cannot be evicted.
     bool make_room(uint64_t needed, const std::string & keep = "");

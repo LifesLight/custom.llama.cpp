@@ -1912,6 +1912,29 @@ static void test_disk_cache(testing & t) {
         t.assert_true("conflicting pool limit rejected", rejected);
     });
 
+    t.test("lookups while another thread saves", [](testing & t) {
+        cache_test_directory dir;
+        server_disk_cache cache(dir.path.u8string(), 1 << 20);
+        cache.prepare("model-a", false);
+        std::atomic<bool> done { false };
+        std::thread writer([&]() {
+            for (int i = 0; i < 60; ++i) {
+                cache.save("model-a", cache_test_prompt({ 1, 2, 3, 100 + i % 20, i }), 0, 0, 2300, cache_test_write);
+            }
+            done = true;
+        });
+        size_t n_seen = 0, n_load = 0;
+        const server_tokens input(llama_tokens{ 1, 2, 3, 100, 0, 7 }, false);
+        while (!done) {
+            cache.each_prompt("model-a", false, [&](const server_prompt & prompt) { n_seen += prompt.tokens.size(); });
+            n_load += cache.best_reuse("model-a", input, 64, false, 0) > 0 &&
+                cache.load("model-a", input, 64, false, 0, 1, 0, [](const std::string &, const server_prompt &) {});
+        }
+        writer.join();
+        t.assert_true("seen", n_seen > 0 && n_load > 0);
+        t.assert_equal("all are there", (size_t) 5, cache.best_reuse("model-a", input, 64, false, 0));
+    });
+
     t.test("a system prompt alone stays beside its chat", [](testing & t) {
         cache_test_directory dir;
         server_disk_cache cache(dir.path.u8string(), 65536);

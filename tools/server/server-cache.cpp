@@ -443,6 +443,10 @@ size_t server_cache_effective_reuse(const server_prompt & prompt, const server_t
     return reuse > ckpt + swa_rollback_win ? reuse - swa_rollback_win : ckpt;
 }
 
+size_t server_cache_saved_reuse(const server_prompt & prompt, const server_tokens & input, llama_pos pos_min, int32_t n_swa, uint32_t swa_rollback_win) {
+    return server_cache_effective_reuse(prompt, input, cache_restored_pos_min(prompt, pos_min, n_swa), n_swa, swa_rollback_win);
+}
+
 bool server_cache_should_save(size_t n_input_cached, size_t n_reusable, size_t min_loss) {
     const size_t lost = n_input_cached - std::min(n_input_cached, n_reusable);
     return lost > 0 && lost >= min_loss;
@@ -618,27 +622,23 @@ bool server_disk_cache::save(const std::string & cache_key, const server_prompt 
             cache_sync_dir(entry);
             // A continuation replaces older snapshots only when it can still resume them.
             // (the checkpoint entries they listed stay, the new snapshot or the LRU decides on them)
-            auto & entries = index_of(cache_key, prompt.tokens.has_mtmd);
-            for (auto it = entries.begin(); it != entries.end(); ) {
-                const auto & older = **it;
+            for (const auto & e : index_of(cache_key, prompt.tokens.has_mtmd)) {
+                const auto & older = *e;
                 const fs::path dir = root / older.name;
                 if (!fs::exists(dir)) {
-                    it = entries.erase(it); // removed by the LRU
+                    index_drop(cache_key, older.name); // removed by the LRU
                     continue;
                 }
                 // (nor the one of the system prompt alone: other chats start there without loading all of this one)
                 if (dir == entry || older.prompt.tokens.size() >= prompt.tokens.size() || (int64_t) older.prompt.tokens.size() == prompt.n_system ||
                         prompt.tokens.get_common_prefix(older.prompt.tokens) != older.prompt.tokens.size() ||
                         server_cache_reusable(prompt, older.prompt.tokens, cache_restored_pos_min(prompt, pos_min, n_swa), n_swa, swa_rollback_win) + 1 < older.prompt.tokens.size()) {
-                    ++it;
                     continue;
                 }
                 cache_lock older_lock(dir / ".lock", false);
                 if (older_lock) {
                     fs::remove_all(dir);
-                    it = entries.erase(it);
-                } else {
-                    ++it;
+                    index_drop(cache_key, older.name);
                 }
             }
             if (!make_room(0, entry.filename().string())) {
@@ -647,11 +647,8 @@ bool server_disk_cache::save(const std::string & cache_key, const server_prompt 
             }
         }
         {
-            auto & entries = index_of(cache_key, prompt.tokens.has_mtmd);
-            const auto name = entry.filename().string();
-            entries.erase(std::remove_if(entries.begin(), entries.end(), [&](const auto & e) { return e->name == name; }), entries.end());
             auto e = std::make_shared<index_entry>();
-            e->name        = name;
+            e->name        = entry.filename().string();
             // the checkpoints as the snapshot lists them: their files (not the RAM of a checkpoint still being written)
             e->prompt.tokens = prompt.tokens.clone();
             for (const auto & checkpoint : prompt.checkpoints) {
@@ -666,7 +663,9 @@ bool server_disk_cache::save(const std::string & cache_key, const server_prompt 
             }
             e->pos_min     = pos_min;
             e->state_bytes = fs::file_size(entry / "state.bin");
-            entries.push_back(std::move(e));
+            index_drop(cache_key, e->name);
+            std::lock_guard<std::mutex> lock(index_mtx);
+            index[cache_key].push_back(std::move(e));
         }
         SRV_INF("disk cache saved %zu tokens (%.3f MiB)\n", prompt.tokens.size(), cache_entry_size(entry) / (1024.0 * 1024.0));
         return true;
@@ -684,12 +683,21 @@ bool server_disk_cache::save(const std::string & cache_key, const server_prompt 
     }
 }
 
-std::vector<std::shared_ptr<server_disk_cache::index_entry>> & server_disk_cache::index_of(const std::string & cache_key, bool has_mtmd) {
-    auto it = index.find(cache_key);
-    if (it != index.end()) {
-        return it->second;
-    }
+void server_disk_cache::index_drop(const std::string & cache_key, const std::string & name) {
+    std::lock_guard<std::mutex> lock(index_mtx);
     auto & entries = index[cache_key];
+    entries.erase(std::remove_if(entries.begin(), entries.end(), [&](const auto & e) { return e->name == name; }), entries.end());
+}
+
+server_disk_cache::index_entries server_disk_cache::index_of(const std::string & cache_key, bool has_mtmd) {
+    {
+        std::lock_guard<std::mutex> lock(index_mtx);
+        const auto it = index.find(cache_key);
+        if (it != index.end()) {
+            return it->second;
+        }
+    }
+    index_entries entries;
     const fs::path root = fs::u8path(path);
     cache_lock lock(root / ".lock");
     for (const auto & item : fs::directory_iterator(root)) {
@@ -713,7 +721,18 @@ std::vector<std::shared_ptr<server_disk_cache::index_entry>> & server_disk_cache
             SRV_WRN("ignoring disk cache entry '%s': %s\n", entry.filename().u8string().c_str(), error.what());
         }
     }
-    return entries;
+    std::lock_guard<std::mutex> index_lock(index_mtx);
+    return index.emplace(cache_key, std::move(entries)).first->second;
+}
+
+size_t server_disk_cache::best_reuse(const std::string & cache_key, const server_tokens & input, size_t n_ctx, bool has_mtmd, int32_t n_swa, uint32_t swa_rollback_win) {
+    size_t res = 0;
+    for (const auto & e : index_of(cache_key, has_mtmd)) {
+        if (e->prompt.tokens.size() <= n_ctx) {
+            res = std::max(res, server_cache_saved_reuse(e->prompt, input, e->pos_min, n_swa, swa_rollback_win));
+        }
+    }
+    return res;
 }
 
 bool server_disk_cache::load(const std::string & cache_key, const server_tokens & input, size_t n_ctx, bool has_mtmd,
@@ -721,8 +740,8 @@ bool server_disk_cache::load(const std::string & cache_key, const server_tokens 
                              const std::function<void(const std::string &, const server_prompt &)> & read_state, uint32_t swa_rollback_win) {
     const fs::path root = fs::u8path(path);
     const size_t n_live_eff = n_reusable;
-    auto & entries = index_of(cache_key, has_mtmd);
     while (true) {
+        const auto entries = index_of(cache_key, has_mtmd);
         // the snapshots that save more than the live slot, best first (ties: the longer reuse, then the smaller one)
         struct candidate {
             std::shared_ptr<index_entry> e;
@@ -753,7 +772,7 @@ bool server_disk_cache::load(const std::string & cache_key, const server_tokens 
                 // removed by another pool instance (LRU), or broken on the disk
                 if (!cache_regular(entry / "meta.json") || !cache_regular(entry / "state.bin") ||
                         fs::file_size(entry / "state.bin") != c.e->state_bytes) {
-                    entries.erase(std::find(entries.begin(), entries.end(), c.e));
+                    index_drop(cache_key, c.e->name);
                     continue;
                 }
                 if (!cache_state_header_ok(entry / "state.bin")) {
@@ -764,7 +783,7 @@ bool server_disk_cache::load(const std::string & cache_key, const server_tokens 
                         fs::remove_all(entry);
                     }
 #endif
-                    entries.erase(std::find(entries.begin(), entries.end(), c.e));
+                    index_drop(cache_key, c.e->name);
                     continue;
                 }
                 // a checkpoint entry the LRU removed: the snapshot resumes from its other checkpoints, rank it again
