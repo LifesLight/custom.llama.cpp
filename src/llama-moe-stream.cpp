@@ -4808,13 +4808,27 @@ struct llama_moe_stream::impl {
         return best;
     }
 
+    // the selected experts of a layer whose weights the batch needs from the RAM cache or the files: not the ones that it
+    // copies from the GPU tier. a residual is not in the tier
+    std::vector<int32_t> without_tier(const layer & l, std::vector<int32_t> counts) const {
+        ggml_backend_dev_t dev = hot_source ? ggml_backend_get_device(target_backend) : nullptr;
+        for (int64_t e = 0; dev && e < l.n_expert; ++e) {
+            if (counts[e] > 0 && hot_source->holds(l.il, e, dev)) {
+                counts[e] = 0;
+            }
+        }
+        return counts;
+    }
+
     // give a staging buffer to the tensor of u and start its reads
     void assign(int s, const use & u) {
         release(s);
         reset(s, u);
         const auto & v = visits[u.vi];
         if (v.counts_gen == graph_gen) {
-            fill(s, v.counts); // the router of this layer already selected the experts
+            // the router of this layer already selected the experts
+            const auto & ti = tensors[u.t];
+            fill(s, ti.prefill ? v.counts : without_tier(layers[ti.layer], v.counts));
         } else {
             speculate(s);
         }
@@ -4986,9 +5000,10 @@ struct llama_moe_stream::impl {
 
             if (rd) {
                 // this tensor and the other tensors of the visit that already have a buffer
+                const std::vector<int32_t> weights = without_tier(l, *counts);
                 for (size_t o = 0; o < slots.size(); ++o) {
                     if (slots[o].tensor >= 0 && slots[o].visit == u.vi) {
-                        fill((int) o, tensors[slots[o].tensor].prefill ? *counts : *rd);
+                        fill((int) o, tensors[slots[o].tensor].prefill ? *counts : weights);
                     }
                 }
             } else {

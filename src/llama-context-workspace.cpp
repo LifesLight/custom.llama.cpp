@@ -877,6 +877,13 @@ void llama_context::kv_trim() {
             idle    = true;
         }
     }
+    // a copy that failed halfway can leave a recurrent cell of a sequence without KV cells
+    const llama_memory_caps  want = kv_split(caps);
+    const llama_memory_bytes keep = llama_memory_caps_bytes(want);
+    for (const auto & [buft, bytes] : llama_memory_mapped_bytes(want)) {
+        const auto it = keep.find(buft);
+        idle = idle || bytes > (it != keep.end() ? it->second : 0);
+    }
     if (!idle) {
         return;
     }

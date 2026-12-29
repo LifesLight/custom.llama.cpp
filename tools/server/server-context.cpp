@@ -3335,6 +3335,15 @@ private:
         return slot_sched.select_donor(infos, task, slot.id, n_have);
     }
 
+    // the state of src could not be copied into dst: its request ends with an error, what was mapped for it is free again
+    void fail_copy(server_slot & dst, const server_slot & src, const char * what) {
+        SLT_ERR(dst, "cannot copy the state of slot %d: %s\n", src.id, what);
+        send_error(dst, std::string("Cannot copy the start of the prompt: ") + what, ERROR_TYPE_SERVER);
+        dst.prompt_clear();
+        llama_kv_trim(ctx_tgt);
+        dst.release();
+    }
+
     // start the slots that wait for a donor, with the start of the prompt copied from it if possible
     // call only when no token is pending in the batch: the copy takes the cells that exist now
     void start_waiting_slots() {
@@ -3371,7 +3380,14 @@ private:
                 SLT_INF(slot, "copying the first %d tokens of the prompt from slot %d (n_have = %d, n_wait = %d)\n", n_donor, donor.id, n_have, slot.n_tokens_donor);
                 SLT_DBG(slot, "%s", "__TEST_TAG_SHARE_PROMPT__\n");
 
-                donor.copy_prefix_to(slot, n_donor, share_prompt_exact);
+                try {
+                    donor.copy_prefix_to(slot, n_donor, share_prompt_exact);
+                } catch (const std::exception & error) {
+                    slot.id_slot_donor = -1;
+                    slot.id_task_donor = -1;
+                    fail_copy(slot, donor, error.what());
+                    continue;
+                }
             } else {
                 SLT_WRN(slot, "nothing to copy from slot %d (n_donor = %d, n_have = %d, n_wait = %d)\n", donor.id, n_donor, n_have, slot.n_tokens_donor);
             }
@@ -6882,6 +6898,7 @@ private:
                         SLT_ERR(slot, "failed to restore the context checkpoint at %" PRId64 " tokens\n", cur.n_tokens);
                         send_error(slot, "Cannot restore a context checkpoint of the chat", ERROR_TYPE_SERVER);
                         slot.prompt_clear();
+                        llama_kv_trim(ctx_tgt);
                         slot.release();
                         return false;
                     } else {
@@ -6986,6 +7003,7 @@ private:
                 SLT_ERR(slot, "SWA rollback prepare failed (rc = %d)\n", rc);
                 send_error(slot, "Cannot roll the state of the chat back", ERROR_TYPE_SERVER);
                 slot.prompt_clear();
+                llama_kv_trim(ctx_tgt);
                 slot.release();
             }
         }
@@ -7316,10 +7334,7 @@ private:
                     try {
                         src.copy_prompt_to(dst);
                     } catch (const std::exception & error) {
-                        SLT_ERR(dst, "cannot copy the state of slot %d: %s\n", src.id, error.what());
-                        send_error(dst, std::string("Cannot copy the start of the prompt: ") + error.what(), ERROR_TYPE_SERVER);
-                        dst.prompt_clear();
-                        dst.release();
+                        fail_copy(dst, src, error.what());
                         continue;
                     }
                     if (dst.task && dst.task->tokens.has_mtmd && !dst.media_embds.empty()) {
@@ -8753,7 +8768,13 @@ private:
                     // children with their own prompt are started at the end of the shared prefix
                     GGML_ASSERT(slot.task->n_tokens_shared == 0);
 
-                    slot.copy_state_to(*child);
+                    try {
+                        slot.copy_state_to(*child);
+                    } catch (const std::exception & error) {
+                        // without memory for it only this answer ends, not every chat
+                        fail_copy(*child, slot, error.what());
+                        continue;
+                    }
                     child->state = SLOT_STATE_DONE_PROMPT;
                 }
             }
