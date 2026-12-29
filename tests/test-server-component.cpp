@@ -824,6 +824,77 @@ static void test_json_helpers(testing & t) {
 // server_prompt
 //
 
+static void test_own_tokens(testing & t) {
+    // token 1000 + i: the text TEXT[i], others: special ones without a text
+    static const std::vector<std::string> TEXT = { "/", "Ess", "/E", "ss", "lingen", " Stuttgart", "a", "aa", "\xc3", "\xb6", "\xc3\xb6", "" };
+    const auto text_of = [](llama_token id) { return id >= 1000 && id < 1000 + (int) TEXT.size() ? TEXT[id - 1000] : std::string(); };
+    using split = server_tokens::split;
+    const auto look = [&](const llama_tokens & prompt, const llama_tokens & own, size_t n_same, size_t n_splits, const llama_tokens & res) {
+        server_tokens a(prompt, false);
+        const server_tokens b(own, false);
+        std::vector<split> splits;
+        const size_t n = a.get_common_text(b, text_of, splits);
+        common_chat_msg_spans spans;
+        a.take_splits(b, splits, spans);
+        return n == n_same && splits.size() == n_splits && a.get_tokens() == res;
+    };
+
+    t.test("the same text in other tokens", [&](testing & t) {
+        t.assert_true("GLM-5.4, 2026-12-29", look({ 1, 1005, 1002, 1003, 1004, 2, 7 }, { 1, 1005, 1000, 1001, 1004, 2, 8 }, 6, 1, { 1, 1005, 1000, 1001, 1004, 2, 7 }));
+        t.assert_true("more tokens", look({ 1, 1006, 1006, 2, 1007, 9 }, { 1, 1007, 2, 1006, 1006, 9, 9 }, 6, 2, { 1, 1007, 2, 1006, 1006, 9 }));
+        t.assert_true("parts of a character", look({ 1010, 5 }, { 1008, 1009, 5 }, 2, 1, { 1008, 1009, 5 }));
+        t.assert_true("the state ends inside of a token", look({ 1, 1002, 1003 }, { 1, 1000 }, 1, 0, { 1, 1002, 1003 }));
+        t.assert_true("the prompt ends inside of a token", look({ 1, 1000 }, { 1, 1002, 1003 }, 1, 0, { 1, 1000 }));
+    });
+
+    t.test("another text", [&](testing & t) {
+        t.assert_true("an edited answer", look({ 1, 1002, 1003, 1006 }, { 1, 1000, 1001, 1004 }, 3, 1, { 1, 1000, 1001, 1006 }));
+        t.assert_true("differs later", look({ 1, 1002, 1004 }, { 1, 1000, 1001 }, 1, 0, { 1, 1002, 1004 }));
+        t.assert_true("special tokens", look({ 1, 2, 1000 }, { 1, 3, 1000 }, 1, 0, { 1, 2, 1000 }));
+        t.assert_true("a special token against text", look({ 1, 2 }, { 1, 1000 }, 1, 0, { 1, 2 }));
+        t.assert_true("no text", look({ 1, 1011, 1000 }, { 1, 1000 }, 1, 0, { 1, 1011, 1000 }));
+        t.assert_true("empty", look({}, { 1 }, 0, 0, {}) && look({ 1 }, {}, 0, 0, { 1 }));
+    });
+
+    t.test("the messages move along", [&](testing & t) {
+        server_tokens a(llama_tokens{ 1, 1006, 1006, 2, 1007, 3, 1000 }, false);
+        const server_tokens b(llama_tokens{ 1, 1007, 2, 1006, 1006, 3 }, false);
+        common_chat_msg_spans spans;
+        spans.add(COMMON_CHAT_ROLE_USER,      0, 3);
+        spans.add(COMMON_CHAT_ROLE_ASSISTANT, 3, 2);
+        spans.add(COMMON_CHAT_ROLE_USER,      5, 2);
+        std::vector<split> splits;
+        a.get_common_text(b, text_of, splits);
+        a.take_splits(b, splits, spans);
+        std::vector<std::array<size_t, 2>> res;
+        for (const auto & s : spans.spans) {
+            res.push_back({ (size_t) s.pos, (size_t) s.len });
+        }
+        t.assert_true("places", res == std::vector<std::array<size_t, 2>>({ {0, 2}, {2, 3}, {5, 2} }));
+    });
+
+    // 500 saved chats of 100000 tokens, each with the same system prompt of 2000: most differ early, 20 only at the end
+    {
+        std::vector<server_tokens> saved;
+        for (int i = 0; i < 500; ++i) {
+            llama_tokens x(100000);
+            for (size_t k = 0; k < x.size(); ++k) {
+                x[k] = 1000 + (llama_token) ((k < 2000 || i % 25 == 0 ? k : k + i + 1) % 11);
+            }
+            saved.emplace_back(x, false);
+        }
+        const auto t0 = std::chrono::steady_clock::now();
+        std::vector<split> splits;
+        size_t n = 0;
+        for (const auto & x : saved) {
+            n += saved[0].get_common_text(x, text_of, splits);
+        }
+        printf("  500 saved chats of 100000 tokens looked through in %.1f ms\n",
+                std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count());
+        t.assert_true("all were looked at", n >= 20*100000 + 480*2000);
+    }
+}
+
 static void test_server_prompt_reuse(testing & t) {
     // 110 text tokens, the position of a token is its index
     auto make_prompt = [](std::vector<std::array<llama_pos, 2>> checkpoints) {
@@ -2317,6 +2388,7 @@ int main(int argc, char ** argv) {
     t.test("sse",                             test_sse);
     t.test("json_helpers",                    test_json_helpers);
     t.test("lora_helpers",                    test_lora_helpers);
+    t.test("own_tokens",                      test_own_tokens);
     t.test("server_prompt_reuse",             test_server_prompt_reuse);
     t.test("server_slot_sched_swa",           test_server_slot_sched_swa);
     t.test("server_pipe",                     test_server_pipe);

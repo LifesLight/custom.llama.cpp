@@ -928,6 +928,88 @@ server_tokens::prompt_hash server_tokens::get_hash() const {
     return hash_sha256(buf.data(), buf.size());
 }
 
+size_t server_tokens::get_common_text(const server_tokens & own, const std::function<std::string(llama_token)> & text_of, std::vector<split> & splits) const {
+    splits.clear();
+    size_t i = 0;
+    size_t j = 0;
+    while (i < tokens.size() && j < own.tokens.size()) {
+        if (tokens[i] == LLAMA_TOKEN_NULL && own.tokens[j] == LLAMA_TOKEN_NULL) {
+            const auto * a = find_chunk(i).get();
+            const auto * b = own.find_chunk(j).get();
+            const size_t n = mtmd_input_chunk_get_n_tokens(a);
+            if (n == 0 || n != mtmd_input_chunk_get_n_tokens(b) || std::string_view(mtmd_input_chunk_get_id(a)) != mtmd_input_chunk_get_id(b)) {
+                break;
+            }
+            i += n;
+            j += n;
+            continue;
+        }
+        if (tokens[i] == own.tokens[j]) {
+            i++;
+            j++;
+            continue;
+        }
+        // up to the next place where both have a token end
+        size_t i1 = i;
+        size_t j1 = j;
+        std::string a;
+        std::string b;
+        bool same = true;
+        do {
+            const bool here = a.size() <= b.size();
+            const auto & from = here ? tokens : own.tokens;
+            size_t     & at   = here ? i1 : j1;
+            const std::string text = at < from.size() && from[at] != LLAMA_TOKEN_NULL ? text_of(from[at]) : "";
+            (here ? a : b) += text;
+            at++;
+            same = !text.empty() && a.compare(0, std::min(a.size(), b.size()), b, 0, std::min(a.size(), b.size())) == 0;
+        } while (same && a.size() != b.size());
+        if (!same) {
+            break;
+        }
+        splits.push_back({ i, i1 - i, j, j1 - j });
+        i = i1;
+        j = j1;
+    }
+    return i;
+}
+
+void server_tokens::take_splits(const server_tokens & own, const std::vector<split> & splits, common_chat_msg_spans & spans) {
+    const auto moved = [&](size_t pos) { // (a place inside of a split: its end)
+        size_t res = pos;
+        for (const auto & s : splits) {
+            if (s.pos < pos) {
+                res = res + s.n_own - std::min(s.n, pos - s.pos);
+            }
+        }
+        return res;
+    };
+    for (auto & span : spans.spans) {
+        const size_t end = moved(span.pos + span.len);
+        span.pos = moved(span.pos);
+        span.len = end - span.pos;
+    }
+
+    server_tokens res;
+    res.has_mtmd = has_mtmd;
+    size_t i = 0;
+    const auto copy_to = [&](size_t end) {
+        for (; i < end; ++i) {
+            if (const auto it = map_idx_to_media.find(i); it != map_idx_to_media.end()) {
+                res.map_idx_to_media[res.tokens.size()] = std::move(it->second);
+            }
+            res.tokens.push_back(tokens[i]);
+        }
+    };
+    for (const auto & s : splits) {
+        copy_to(s.pos);
+        res.tokens.insert(res.tokens.end(), own.tokens.begin() + s.pos_own, own.tokens.begin() + s.pos_own + s.n_own);
+        i = s.pos + s.n;
+    }
+    copy_to(tokens.size());
+    *this = std::move(res);
+}
+
 common_chat_msg_spans server_tokens::find_message_spans(const common_chat_msg_delimiters & delims) const {
     std::map<size_t, size_t> skips;
     for (const auto & it : map_idx_to_media) {

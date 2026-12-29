@@ -5402,6 +5402,42 @@ private:
         }
     }
 
+    // a chat comes back as text. where the model wrote it in other tokens than the tokenizer makes of it, the prompt takes the ones of the
+    // state that has the most of its text (of a slot or on the disk cache), or all after the first such place would be computed again
+    void take_own_tokens(server_task & task) {
+        if (task.type != SERVER_TASK_TYPE_COMPLETION || !task.params.cache_prompt || task.params.message_spans.spans.empty() || task.is_parent()) {
+            return;
+        }
+        const auto text_of = [&](llama_token id) {
+            const bool text = (llama_vocab_get_attr(vocab, id) & (LLAMA_TOKEN_ATTR_NORMAL | LLAMA_TOKEN_ATTR_BYTE)) != 0;
+            return text ? common_token_to_piece(vocab, id, /*special=*/ false) : std::string();
+        };
+        const server_tokens *             own    = nullptr;
+        size_t                            n_most = 0;
+        std::vector<server_tokens::split> most;
+        std::vector<server_tokens::split> splits;
+        const auto look = [&](const server_prompt & prompt) {
+            const size_t n = task.tokens.get_common_text(prompt.tokens, text_of, splits);
+            if (n > n_most || (n == n_most && splits.size() < most.size())) {
+                own    = &prompt.tokens;
+                n_most = n;
+                most   = splits;
+            }
+        };
+        for (const auto & slot : slots) {
+            look(slot.prompt);
+        }
+        if (disk_cache) {
+            disk_cache->each_prompt(server_cache_adapter_key(disk_model_key, get_task_lora(task)), mctx != nullptr, look);
+        }
+        if (!most.empty()) {
+            const size_t pos = most.front().pos;
+            task.tokens.take_splits(*own, most, task.params.message_spans);
+            SRV_INF("the text of the prompt has other tokens in the cache at %zu places, the first at %zu: took them, %zu tokens are the same (task %d)\n",
+                    most.size(), pos, task.tokens.get_common_prefix(*own), task.id);
+        }
+    }
+
     // the slot starts from a copy of another slot, idle or busy, that holds more of the prompt: the chat of a kv_append
     // and its next turn (sent at about the same time, in any order), a system prompt. The prompt restores (or trims) the
     // copy as a state of its own; of a busy slot only to a checkpoint or a cut before its end, which is what the slot
@@ -5623,6 +5659,8 @@ private:
                             break;
                         }
                     }
+
+                    take_own_tokens(task);
 
                     const auto plan = slot_sched.select(get_slot_infos(), task, get_task_lora(task), prompt_cache.get());
 

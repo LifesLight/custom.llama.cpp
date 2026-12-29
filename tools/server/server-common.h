@@ -271,6 +271,22 @@ public:
 
     size_t get_common_prefix(const server_tokens & b) const;
 
+    // the same text in other tokens: n tokens from pos on here, n_own from pos_own on in the other prompt
+    struct split {
+        size_t pos;
+        size_t n;
+        size_t pos_own;
+        size_t n_own;
+    };
+
+    // how many tokens from the start have the same text as own, and where that has other tokens for it. a model splits the text that it
+    // writes in any way, the tokenizer in one: a chat that comes back as text has other tokens than its state. text_of: the bytes of a
+    // token, empty for one that is no text (the special ones must be the same)
+    size_t get_common_text(const server_tokens & own, const std::function<std::string(llama_token)> & text_of, std::vector<split> & splits) const;
+
+    // takes the tokens of own at these places. spans: moved along
+    void take_splits(const server_tokens & own, const std::vector<split> & splits, common_chat_msg_spans & spans);
+
     // hash of the text tokens and the media ids
     prompt_hash get_hash() const;
 

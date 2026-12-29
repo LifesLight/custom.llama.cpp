@@ -43,6 +43,13 @@ public:
     // reads the snapshots of a cache key into the index now, not on the first request
     void prepare(const std::string & cache_key, bool has_mtmd) { index_of(cache_key, has_mtmd); }
 
+    // the prompts of the snapshots
+    void each_prompt(const std::string & cache_key, bool has_mtmd, const std::function<void(const server_prompt &)> & fn) {
+        for (const auto & e : index_of(cache_key, has_mtmd)) {
+            fn(e->prompt);
+        }
+    }
+
     uint64_t limit() const { return limit_bytes; }
 
 private:
