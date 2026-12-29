@@ -949,7 +949,10 @@ void llama_context::workspace_large(const prompt_pass & p, uint32_t n_rows, uint
         sched_workspace_recreate = sched_workspace_recreate || switching;
         sched_need_reserve = true;
     };
-    if (sched_need_reserve || !(ubatch_auto ? pass_covered(p, n_rows) : !switching || p.n_seqs <= ws_cur.n_seqs)) {
+    // (with uploads ahead a pass that streams the experts does not keep a much larger workspace: the memory is worth more to them)
+    const bool tight = n_ws > 0 && ubatch_auto && moe_stream && moe_stream->ahead_size(1, 0) > 0 && (int64_t) n_rows > (int64_t) cpu_batch_max() &&
+        ws_cur.n_rows > n_ws + n_ws/8;
+    if (sched_need_reserve || tight || !(ubatch_auto ? pass_covered(p, n_rows) : !switching || p.n_seqs <= ws_cur.n_seqs)) {
         plan();
     }
     if (kv_grow_step == 0 && !kv_lead) {

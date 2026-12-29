@@ -20,6 +20,9 @@ struct server_prefill_model {
     // (0: all) through the second one too, once when the prompt ends or at a checkpoint (DS4.1: its encoder and its decoder)
     bool    two_parts = false;
     int32_t tail_rows = 0;
+    // a pass that streams the experts is faster with free memory beside its workspace (uploads ahead): each reserves for its own
+    // rows, not for all that fit, and does not keep a workspace that is more than 1/8 larger (llama_ubatch_prepare)
+    bool    tight_ws  = false;
 };
 
 struct server_prefill_media_span {

@@ -610,14 +610,16 @@ struct phase {
 
         pass_price p = oracle.add_pass(c, st.ws_used, n_tokens, share, no_tier);
         p.fits    = n_rows > 0;
-        p.rows_ws = std::max(k, n_rows);
+        const bool tight = oracle.model.tight_ws;
+        p.rows_ws = std::max(k, tight ? (int32_t) std::min<int64_t>((int64_t) k*longest, n_rows) : n_rows);
         c.n_unfit += p.fits ? 0 : 1;
 
         // the reservation (llama_ubatch_prepare): the prompt workspace in place stays if it has the slots and the rows of the pass and
         // its cells fit too. a pass in the decode workspace reserves nothing and leaves none in place
         if (p.prompt_ws) {
             const bool memory = n_rows < std::min<int64_t>(oracle.n_batch_max/k*k, (int64_t) k*left); // it limits the rows
-            if (st.res_k != k || std::min<int64_t>(p.rows, n_rows) > st.res_ub || (memory && st.res_ub > n_rows)) {
+            if (st.res_k != k || std::min<int64_t>(p.rows, n_rows) > st.res_ub || (memory && st.res_ub > n_rows) ||
+                    (tight && p.kind == SERVER_PREFILL_PASS_STREAM && st.res_ub > p.rows_ws + p.rows_ws/8)) {
                 st.res_k  = k;
                 st.res_ub = p.rows_ws;
                 c.n_reservations += 1;
@@ -2375,14 +2377,32 @@ server_prefill_fit server_prefill_timing::fit_ahead(int64_t ahead) const {
     return residual_rows > 0 ? curve_samples_split(v, residual_rows) : server_prefill_curve_samples(v);
 }
 
+static void fit_scale(server_prefill_fit & f, double by) {
+    f.cost.fixed_us = (int64_t) ((double) f.cost.fixed_us * by);
+    f.cost.row_us  *= by;
+    for (auto & k : f.cost.knots) {
+        k[1] = (int64_t) ((double) k[1] * by);
+    }
+}
+
 server_prefill_fit server_prefill_timing::fit(server_prefill_pass_kind kind, int64_t tier_mib) const {
     if (kind != SERVER_PREFILL_PASS_DEC) {
-        // a curve that is not ready: the one with fewer tensors uploaded ahead, then all passes as one
+        // a curve that is not ready: the one with fewer tensors uploaded ahead, by the median of how much faster these passes were (one
+        // tensor fits in a narrow range of rows only, never enough for a curve). without any: all passes as one
         server_prefill_fit by[3];
         for (int n = 0; n < 3; ++n) {
             by[n] = fit_ahead(n);
             if (!by[n].ready) {
                 by[n] = n > 0 ? by[n - 1] : residual_rows > 0 ? curve_samples_split(passes[kind], residual_rows) : server_prefill_curve_samples(passes[kind]);
+                std::vector<double> share;
+                for (const auto & s : passes[kind]) {
+                    if (n > 0 && s.ahead == n && by[n].ready) {
+                        share.push_back((double) s.us / (double) std::max<int64_t>(1, by[n].cost.at(s.rows)));
+                    }
+                }
+                if (share.size() >= 3) {
+                    fit_scale(by[n], std::min(1.0, median_of(share)));
+                }
             }
         }
         if (!by[0].ready || ahead_rows[0] <= 0) {
@@ -2396,12 +2416,7 @@ server_prefill_fit server_prefill_timing::fit(server_prefill_pass_kind kind, int
         s.us = (int64_t) ((double) s.us / (1.0 - saves * (double) s.tier_mib));
     }
     server_prefill_fit f = server_prefill_curve_samples(bare);
-    const double left = 1.0 - saves * (double) std::min(tier_mib, tier_max_mib());
-    f.cost.fixed_us = (int64_t) ((double) f.cost.fixed_us * left);
-    f.cost.row_us  *= left;
-    for (auto & k : f.cost.knots) {
-        k[1] = (int64_t) ((double) k[1] * left);
-    }
+    fit_scale(f, 1.0 - saves * (double) std::min(tier_mib, tier_max_mib()));
     return f;
 }
 
@@ -2486,7 +2501,7 @@ std::string server_prefill_timing::describe(int64_t tier_mib) const {
 
 // the file: a header, then per kind "<kind> <n>" and n lines "rows us tier_mib ahead", then "reserve <n>" and n lines "us",
 // then "decoder <n>" and n lines "us fit_us", then "gap <n>" and n lines "us". A file with another header is ignored
-static const char * const TIMING_HEADER = "prefill-timing 8";
+static const char * const TIMING_HEADER = "prefill-timing 9";
 
 // a section of the file: its tag and count, then count lines of n_vals values (none negative)
 static bool read_section(std::istream & in, const char * tag, size_t n_max, size_t n_vals, std::vector<std::vector<int64_t>> & out) {

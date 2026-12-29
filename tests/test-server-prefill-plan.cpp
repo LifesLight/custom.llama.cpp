@@ -1306,6 +1306,11 @@ static void test_fit() {
             tf.add_pass(SERVER_PREFILL_PASS_STREAM, 4000, us(4000, 1), 0, 1);
             tf.ahead_rows = { 9000, 5000 };
             CHECK_COND(near(tf.fit(SERVER_PREFILL_PASS_STREAM, 0).cost.at(4000), plain.cost.at(4000)));
+            // 3 of them, in a range too narrow for a curve: by how much they were faster
+            tf.add_pass(SERVER_PREFILL_PASS_STREAM, 4400, us(4400, 1), 0, 1);
+            tf.add_pass(SERVER_PREFILL_PASS_STREAM, 5000, us(5000, 1), 0, 1);
+            const auto some = tf.fit(SERVER_PREFILL_PASS_STREAM, 0);
+            CHECK_COND(near(some.cost.at(4000), us(4000, 1)) && near(some.cost.at(6000), us(6000, 1)) && near(some.cost.at(12000), us(12000, 0)));
         }
         {
             // from 3584 rows on the passes stream other experts: a curve on each side, a step between them
@@ -2166,6 +2171,7 @@ static void test_server_loop_fuzz() {
         server_prefill_model model;
         model.pads      = ds || rnd(0, 3) != 0;
         model.two_parts = ds;
+        model.tight_ws  = c % 2 == 1; // uploads ahead: a workspace for each pass
         model.tail_rows = ds ? 2546 : 0;
 
         sim_gpu gpu;
@@ -2406,7 +2412,7 @@ static void test_server_loop_fuzz() {
             } else {
                 int64_t end = 0;
                 int64_t kv  = gpu.kv(p, most, end);
-                if (res.k != k || end > res.cells || std::min(k*most, st.rows_ws) > res.ub || kv + gpu.graph(k, res.ub, res.cells) > gpu.free_bytes) {
+                if (res.k != k || end > res.cells || std::min(k*most, st.rows_ws) > res.ub || (in.model.tight_ws && st.kind == SERVER_PREFILL_PASS_STREAM && res.ub > st.rows_ws + st.rows_ws/8) || kv + gpu.graph(k, res.ub, res.cells) > gpu.free_bytes) {
                     p.rows_max   = st.rows_ws;
                     p.rows_batch = k*most; // its cells are in place before its first ubatch
                     res.k  = k;
@@ -2530,7 +2536,7 @@ static void test_timing_file() {
 
     // 3. a damaged file restores nothing (the samples stay as they were), and the next save replaces it
     {
-        write("prefill-timing 8\nSTREAM 2\n100 2000 0\n");
+        write("prefill-timing 9\nSTREAM 2\n100 2000 0\n");
         server_prefill_timing r;
         r.add_reserve(5);
         CHECK_COND(!r.load(path));
@@ -2538,17 +2544,17 @@ static void test_timing_file() {
         CHECK_COND(a.save(path));
         CHECK_COND(r.load(path) && same(r, a));
         const std::string rest = "DEC 0\nreserve 0\ndecoder 0\ngap 0\n";
-        write(("prefill-timing 8\nSTREAM 1\n100 -2000 0\n" + rest).c_str());
+        write(("prefill-timing 9\nSTREAM 1\n100 -2000 0\n" + rest).c_str());
         CHECK_COND(!r.load(path));
-        write("prefill-timing 8\nSTREAM 4097\n");
+        write("prefill-timing 9\nSTREAM 4097\n");
         CHECK_COND(!r.load(path));
-        write(("prefill-timing 8\nSTREAM 0\n" + rest).c_str());
+        write(("prefill-timing 9\nSTREAM 0\n" + rest).c_str());
         server_prefill_timing e;
         CHECK_COND(e.load(path) && same(e, server_prefill_timing()));
         // every section is needed
-        write("prefill-timing 8\nSTREAM 0\nDEC 0\nreserve 0\ndecoder 0\n");
+        write("prefill-timing 9\nSTREAM 0\nDEC 0\nreserve 0\ndecoder 0\n");
         CHECK_COND(!e.load(path));
-        write("prefill-timing 8\nSTREAM 0\nDEC 0\nreserve 0\ndecoder 1\n700 1000\ngap 2\n300000\n100000\n");
+        write("prefill-timing 9\nSTREAM 0\nDEC 0\nreserve 0\ndecoder 1\n700 1000\ngap 2\n300000\n100000\n");
         CHECK_COND(e.load(path) && e.decoders.size() == 1 && e.decoders[0][1] == 1000 && e.gaps_us.size() == 2 && e.gap_us() == 200000);
         // a file of another version is not restored
         write(("prefill-timing 5\nSTREAM 0\n" + rest).c_str());

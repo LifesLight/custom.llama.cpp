@@ -7227,8 +7227,10 @@ private:
             const int32_t tier_rows = (int32_t) llama_short_batch_max(ctx_tgt);
             const int32_t cpu_rows  = (int32_t) llama_cpu_batch_max(ctx_tgt);
             const int64_t tier_mib  = moe_hot_mib();
+            int64_t       t_solve   = 0;
             {
                 // up to how many rows a pass of these prompts can upload experts ahead now (that changes with the memory)
+                t_solve = ggml_time_us();
                 std::vector<llama_prompt_pass_seq> sq;
                 int64_t n_rows = 0;
                 bool    media  = false;
@@ -7246,6 +7248,7 @@ private:
                     const int64_t most = llama_ubatch_query_ahead(ctx_tgt, &pass, (uint32_t) n_rows, n);
                     prefill_timing.ahead_rows[n - 1] = most > 0 && most >= n_rows ? INT32_MAX : most;
                 }
+                pin.model.tight_ws = prefill_timing.ahead_rows[0] > 0;
             }
             pin.costs = prefill_timing.costs(tier_rows, cpu_rows, tier_mib);
 
@@ -7273,6 +7276,7 @@ private:
             pin.with_greedy = monitor_runs && !prefill_run_open;
             const int64_t t_plan = ggml_time_us();
             const server_prefill_plan plan = server_prefill_plan_solve(pin, oracle);
+            prefill_gap_priced_us += ggml_time_us() - t_solve; // planning takes long once for a group of prompts, not for each pass
             if (plan.steps.empty()) {
                 SRV_WRN("prefill plan: no step for %d prompts, they run unplanned (a planner bug)\n", K);
                 return false;
