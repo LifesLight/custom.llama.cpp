@@ -17,6 +17,9 @@ public:
     bool start();
     void stop();
 
+    // why the playground ended, from the environment: before any thread is started, which could read the environment meanwhile
+    static void take_error();
+
     // after the server ended: if the button was pressed, replaces this process. returns if not, or if that failed
     static void run_playground(char ** argv);
 

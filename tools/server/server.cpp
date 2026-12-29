@@ -1079,6 +1079,10 @@ int llama_server(int argc, char ** argv) {
     // own arguments required by this example
     common_params params;
 
+#ifndef LLAMA_PLAYGROUND
+    server_playground_switch::take_error();
+#endif
+
     common_init();
 
     // start the stream session manager GC right after common init, before any HTTP route can

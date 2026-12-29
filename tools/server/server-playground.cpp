@@ -492,7 +492,8 @@ struct server_playground::impl {
         set_mode(run->req.measure ? MEASURING : RUNNING);
 
         const std::string want = run->req.prompt ? key_of(run->req) : "";
-        if (want != kv_edits) {
+        // (the repeated layers have a KV of their own, llama_pg_set() starts it empty)
+        if (want != kv_edits || (!want.empty() && want != set_edits)) {
             if (prompt.empty()) {
                 throw std::runtime_error("this model reads images in a way that cannot be repeated here");
             }

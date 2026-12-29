@@ -50,18 +50,24 @@ struct server_playground_switch::impl {
     std::thread           t_listen;
 };
 
+static std::string playground_error;
+
+void server_playground_switch::take_error() {
+    if (const char * error = getenv("LLAMA_PLAYGROUND_ERROR")) {
+        playground_error = error;
+#ifndef _WIN32
+        unsetenv("LLAMA_PLAYGROUND_ERROR");
+#endif
+    }
+}
+
 server_playground_switch::server_playground_switch(const common_params & params, std::function<int()> n_running, std::function<void()> stop) :
     pimpl(new impl) {
     pimpl->host      = params.playground_host;
     pimpl->port      = params.playground_port;
     pimpl->n_running = std::move(n_running);
     pimpl->stop      = std::move(stop);
-    if (const char * error = getenv("LLAMA_PLAYGROUND_ERROR")) {
-        pimpl->error = error;
-#ifndef _WIN32
-        unsetenv("LLAMA_PLAYGROUND_ERROR");
-#endif
-    }
+    pimpl->error     = playground_error;
 }
 
 server_playground_switch::~server_playground_switch() {

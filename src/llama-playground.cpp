@@ -233,11 +233,12 @@ llama_playground::picked_rows & llama_playground::picked_by_pass(const llm_graph
     if (picked.count(cur->indexer) > 0) {
         return picked[cur->indexer];
     }
-    if (picked_last >= 0) {
+    if (picked_last >= 0 && picked[picked_last].score->ne[0] == mask->ne[0]) {
         return picked[picked_last]; // the layer was moved before its indexer
     }
+    // (the indexers of an encoder choose among other rows than those of the decoder)
     auto & p = picked[-1];
-    if (!p.score) {
+    if (!p.score || p.score->ne[0] != mask->ne[0]) {
         p.score = build_row_scores(g, mask, LLAMA_PG_OTHER);
         p.n_top = std::min<int64_t>(n_top, mask->ne[0]);
         p.ids   = nullptr;
