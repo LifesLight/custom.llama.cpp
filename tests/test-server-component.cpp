@@ -1841,6 +1841,25 @@ static void test_disk_cache(testing & t) {
         t.assert_true("conflicting pool limit rejected", rejected);
     });
 
+    t.test("a system prompt alone stays beside its chat", [](testing & t) {
+        cache_test_directory dir;
+        server_disk_cache cache(dir.path.u8string(), 65536);
+        auto prompt = cache_test_prompt({1, 2, 3});
+        t.assert_true("system prompt", cache.save("model-a", prompt, 0, 0, 2300, cache_test_write));
+        prompt = cache_test_prompt({1, 2, 3, 4, 5});
+        prompt.n_system = 3;
+        t.assert_true("chat", cache.save("model-a", prompt, 0, 0, 2300, cache_test_write));
+        t.assert_equal("both are there", (size_t) 2, cache_test_count(dir.path));
+        size_t n_read = 0;
+        const auto reader = [&](const std::string &, const server_prompt & meta) { n_read = meta.tokens.size(); };
+        t.assert_true("another chat", cache.load("model-a", server_tokens(llama_tokens{1, 2, 3, 9}, false), 64, false, 0, 1, 0, reader));
+        t.assert_equal("starts from the smaller one", (size_t) 3, n_read);
+        prompt = cache_test_prompt({1, 2, 3, 4, 5, 6});
+        prompt.n_system = 3;
+        t.assert_true("the chat goes on", cache.save("model-a", prompt, 0, 0, 2300, cache_test_write));
+        t.assert_equal("in place of its older state", (size_t) 2, cache_test_count(dir.path));
+    });
+
     t.test("global LRU and pinned reader", [](testing & t) {
         cache_test_directory dir;
         server_disk_cache first(dir.path.u8string(), 6000);

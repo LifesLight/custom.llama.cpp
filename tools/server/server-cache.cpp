@@ -626,7 +626,8 @@ bool server_disk_cache::save(const std::string & cache_key, const server_prompt 
                     it = entries.erase(it); // removed by the LRU
                     continue;
                 }
-                if (dir == entry || older.prompt.tokens.size() >= prompt.tokens.size() ||
+                // (nor the one of the system prompt alone: other chats start there without loading all of this one)
+                if (dir == entry || older.prompt.tokens.size() >= prompt.tokens.size() || (int64_t) older.prompt.tokens.size() == prompt.n_system ||
                         prompt.tokens.get_common_prefix(older.prompt.tokens) != older.prompt.tokens.size() ||
                         server_cache_reusable(prompt, older.prompt.tokens, cache_restored_pos_min(prompt, pos_min, n_swa), n_swa, swa_rollback_win) + 1 < older.prompt.tokens.size()) {
                     ++it;
@@ -722,7 +723,7 @@ bool server_disk_cache::load(const std::string & cache_key, const server_tokens 
     const size_t n_live_eff = n_reusable;
     auto & entries = index_of(cache_key, has_mtmd);
     while (true) {
-        // the snapshots that save more than the live slot, best first (ties: the longer reuse)
+        // the snapshots that save more than the live slot, best first (ties: the longer reuse, then the smaller one)
         struct candidate {
             std::shared_ptr<index_entry> e;
             size_t eff;
@@ -741,7 +742,7 @@ bool server_disk_cache::load(const std::string & cache_key, const server_tokens 
             }
         }
         std::sort(best.begin(), best.end(), [](const candidate & a, const candidate & b) {
-            return a.eff != b.eff ? a.eff > b.eff : a.reuse > b.reuse;
+            return a.eff != b.eff ? a.eff > b.eff : a.reuse != b.reuse ? a.reuse > b.reuse : a.e->prompt.tokens.size() < b.e->prompt.tokens.size();
         });
         bool rerank = false;
         for (const auto & c : best) {

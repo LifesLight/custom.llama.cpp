@@ -3476,7 +3476,7 @@ private:
                 SRV_WRN("purging slot %d with %zu tokens\n", slot.id, slot.prompt.tokens.size());
 
                 if (!keep_kv_handle_on_disk(slot) &&
-                        disk_cache && server_cache_should_save(slot.n_tokens_input_cached(), 0, params_base.cache_disk_min_loss)) {
+                        should_save(slot, 0)) {
                     save_disk_slot(slot);
                 }
                 slot.prompt_clear();
@@ -3519,7 +3519,7 @@ private:
             }
             // the state goes to RAM, the writer thread saves it: the prompt waiting for the memory does not wait for the disk
             const bool saved = disk_cache && slot.n_tokens_input_cached() >= min_reuse(slot.prompt.n_system) &&
-                snap_queue(slot);
+                snap_queue(slot, slot.prompt.tokens.size());
             SLT_INF(slot, "idle slot flushed (%zu tokens, %s) in %.1f ms\n", slot.prompt.tokens.size(),
                     saved ? "copied to RAM for the disk cache" : "not saved", (ggml_time_us() - t_start)/1000.0);
             slot.prompt_clear();
@@ -3637,8 +3637,11 @@ private:
 
         slot.prompt.lora = slot.lora;
 
-        slot.prompt.n_system      = system_tokens(task.params.message_spans);
-        slot.prompt.last_user_pos = task.params.message_spans.last_user_message_pos();
+        // (a kv_append goes on behind the prompt of its chat, which keeps them)
+        if (task.n_kv_append == 0) {
+            slot.prompt.n_system      = system_tokens(task.params.message_spans);
+            slot.prompt.last_user_pos = task.params.message_spans.last_user_message_pos();
+        }
 
         if (!task.tokens.validate(ctx_tgt)) {
             send_error(task, "Prompt contains invalid tokens", ERROR_TYPE_INVALID_REQUEST);
@@ -4463,11 +4466,10 @@ private:
         ckpt_cv.notify_all();
     }
 
-    // copies the state of an idle slot to RAM for the disk cache, the writer thread saves it (snap_write()); the slot can
-    // then be cleared. false: nothing queued
-    bool snap_queue(const server_slot & slot) {
-        if (!ckpt_thread.joinable() || !disk_cache || slot.disk_cache_key.empty() ||
-                slot.prompt.tokens.size() < min_reuse(slot.prompt.n_system)) {
+    // copies the state of a slot between two batches to RAM for the disk cache, the writer thread saves it (snap_write()); an idle
+    // slot can then be cleared. n_tokens: that the state holds (the prompt may have the next batch already). false: nothing queued
+    bool snap_queue(const server_slot & slot, size_t n_tokens) {
+        if (!ckpt_thread.joinable() || !disk_cache || slot.disk_cache_key.empty() || n_tokens < min_reuse(slot.prompt.n_system)) {
             return false;
         }
         auto job = std::make_shared<snap_job>();
@@ -4475,9 +4477,10 @@ private:
             job->id_slot = slot.id;
             job->key     = slot.disk_cache_key;
             job->prompt  = slot.prompt.clone();
+            job->prompt.tokens.keep_first(n_tokens);
             job->pos_min = llama_memory_seq_pos_min(llama_get_memory(ctx_tgt), slot.id);
             job->swa_win = llama_dsv4_swa_rollback_window(ctx_tgt);
-            job->packed  = slot.prompt.tokens.serialize();
+            job->packed  = job->prompt.tokens.serialize();
             if (job->pos_min < 0 || !common_speculative_flush_ced(spec.get(), slot.id)) {
                 return false;
             }
@@ -4568,7 +4571,7 @@ private:
             ofs.close();
             return (bool) ofs;
         }, job.swa_win);
-        SRV_INF("idle slot %d %s the disk cache in %.1f ms (%.1f ms after the flush)\n", job.id_slot,
+        SRV_INF("state of slot %d (%zu tokens) %s the disk cache in %.1f ms (%.1f ms after its copy)\n", job.id_slot, job.prompt.tokens.size(),
                 ok ? "written to" : "NOT written to", (ggml_time_us() - t_start)/1000.0, (ggml_time_us() - job.t_queued)/1000.0);
     }
 
@@ -4724,6 +4727,13 @@ private:
                 "created context checkpoint %d of %d (pos_min = %d, pos_max = %d, n_tokens = %" PRId64 ", size = %.3f MiB)\n",
                 (int) slot.prompt.checkpoints.size(), params_base.n_ctx_checkpoints, cur.pos_min,
                 cur.pos_max, cur.n_tokens, (float) cur.size() / 1024 / 1024);
+
+        // the system prompt alone goes to the disk cache at once: another chat with it finds it there, whatever this one does by then
+        // (not if the state is past it already: late_checkpoints)
+        if (cur.n_tokens == slot.prompt.n_system &&
+                llama_memory_seq_pos_max(llama_get_memory(ctx_tgt), slot.id) + 1 == slot.prompt.tokens.pos_next(cur.n_tokens)) {
+            snap_queue(slot, cur.n_tokens);
+        }
     }
 
     // a model whose state is complete after every batch (recurrent): a checkpoint between batches costs only its copy
@@ -4732,6 +4742,13 @@ private:
     int32_t system_tokens(const common_chat_msg_spans & spans) const {
         const int32_t n = spans.first_user_message_pos();
         return n > 0 && (spans.has_system || n >= std::max(17, params_base.cache_disk_min_reuse)) ? n : 0;
+    }
+
+    // the state of a slot is lost but for n_reusable tokens: whether to save it first. a system prompt too, which costs a pass over the
+    // streamed experts, if it is not on the disk cache since it was computed (create_checkpoint)
+    bool should_save(const server_slot & slot, size_t n_reusable) const {
+        return disk_cache && (server_cache_should_save(slot.n_tokens_input_cached(), n_reusable, params_base.cache_disk_min_loss) ||
+            ((int64_t) n_reusable < slot.prompt.n_system && late_checkpoints()));
     }
 
     // the least tokens worth saving or resuming a state for: --cache-disk-min-reuse, or a whole system prompt
@@ -5467,8 +5484,7 @@ private:
                 n_common   = std::min(n_common,   (size_t) task.n_tokens_shared);
             }
         }
-        if (server_cache_should_save(slot.n_tokens_input_cached(), std::max(n_reusable, n_common),
-                params_base.cache_disk_min_loss)) {
+        if (should_save(slot, std::max(n_reusable, n_common))) {
             save_disk_slot(slot);
         }
         if (!eligible) {
