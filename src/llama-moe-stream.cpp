@@ -495,12 +495,14 @@ struct llama_moe_stream::impl {
 
     // LLAMA_MOE_STREAM_GPU_AHEAD=1: while the GPU computes a layer of a prompt, the first two expert tensors of the next one, or
     // one, are uploaded into a buffer beside the workspace and copied to their place on the device when their matmul is due.
+    // while the matmuls of a layer run, its next tensors go into the parts of the buffer that are free again.
     // a batch that does not leave the memory for it runs without (ahead_open). guarded by mtx, except for what only the thread of the graph changes while no part is open
     static constexpr int    AHEAD_COPIERS = 3;
     static constexpr size_t AHEAD_CHUNK   = 1024*1024;
     struct ahead_part {
         use    u;
         size_t offs = 0;    // in the buffer
+        size_t size = 0;    // the place it takes there, for whole experts
         int    slot = -1;   // its staging buffer
         int    busy = 0;    // uploads in progress
         bool   open = true; // its matmul is not due yet
@@ -519,7 +521,7 @@ struct llama_moe_stream::impl {
     ggml_backend_sched_t        ahead_sched = nullptr;
     ggml_backend_event_t        ahead_ev  = nullptr; // the last copies out of the buffer
     uint64_t                    ahead_gen = 0;
-    std::vector<ahead_part>     ahead_parts;
+    std::deque<ahead_part>      ahead_parts; // a deque: parts are added while others are uploaded
     std::deque<ahead_item>      ahead_todo;
     std::vector<ggml_backend_t> ahead_copies;
     std::vector<std::thread>    ahead_threads;
@@ -594,7 +596,7 @@ struct llama_moe_stream::impl {
     size_t bytes_up_slot    = 0;
     size_t bytes_up_res     = 0;
     size_t bytes_up_hot     = 0; // copied from the banks of the GPU tier
-    size_t bytes_up_ahead   = 0; // uploaded while the GPU computed the layer before
+    size_t bytes_up_ahead   = 0; // uploaded while the GPU computed
     double t_first   = -1.0;
     double t_stalled = 0.0;
     int    n_misses  = 0;
@@ -5090,7 +5092,7 @@ struct llama_moe_stream::impl {
     }
 
     // the matmul of u is due: what is in the buffer of it, the rest is uploaded as usual
-    const ahead_part * ahead_take(const use & u) {
+    const ahead_part * ahead_take(ggml_backend_t backend, const use & u) {
         if (!ahead_t) {
             return nullptr;
         }
@@ -5100,75 +5102,98 @@ struct llama_moe_stream::impl {
             if (!p.open || !(p.u == u)) {
                 continue;
             }
-            p.open = false;
-            ahead_todo.erase(std::remove_if(ahead_todo.begin(), ahead_todo.end(), [&](const ahead_item & it) { return it.part == (int) i; }), ahead_todo.end());
+            const auto mine = [&](const ahead_item & it) { return it.part == (int) i; };
+            if (std::any_of(ahead_todo.begin(), ahead_todo.end(), mine)) {
+                // the place on the device is in use until the matmul before is done: the uploads into the buffer go on until then
+                lk.unlock();
+                ggml_backend_synchronize(backend);
+                lk.lock();
+            }
+            p.open     = false;
+            ahead_hold = true;
+            ahead_todo.erase(std::remove_if(ahead_todo.begin(), ahead_todo.end(), mine), ahead_todo.end());
             cv_done.wait(lk, [&] { return p.busy == 0; });
             return &p;
         }
+        ahead_hold = true;
         return nullptr;
     }
 
-    // after the copies for the tensor at position pos of the order: the buffer is free once all its parts were taken, the
-    // next layer goes into it, as many of its tensors as fit. the rest of this layer is needed at once
+    // after the copies for the tensor at position pos of the order: the next tensors of this layer go into what is free of
+    // the buffer, as many experts as fit. once all of it is free, the next layer, as many whole tensors as fit
     void ahead_aim(ggml_backend_t backend, int pos) {
         if (!ahead_t) {
             return;
         }
         std::unique_lock<std::mutex> lk(mtx);
+        ahead_hold = false;
         if (pos < 0) { // a layer that is not streamed: all of its experts are cached
-            ahead_hold = false;
             cv_done.notify_all();
             return;
         }
-        // after the last upload for this layer the GPU is busy until the next one is due
-        ahead_hold = pos + 1 < (int) order.size() && order[pos + 1].vi == order[pos].vi;
-        cv_done.notify_all();
-        bool open = false;
+        // the uploads from here on start after the copies for this tensor: nothing beside them, and what they read from the buffer stays
+        ahead_gen++;
+        ggml_backend_event_record(ahead_ev, backend);
+
+        // the open parts are the next ones of the order (up to 5 with the residuals), the largest gap between them is used
+        std::vector<std::pair<size_t, size_t>> used;
         for (auto & p : ahead_parts) {
             if (p.open) {
                 p.slot = find_slot(p.u);
-                open   = true;
+                used.push_back({ p.offs, p.offs + p.size });
             }
         }
-        if (open) {
-            return;
-        }
-        size_t q = pos;
-        while (q < order.size() && order[q].vi == order[pos].vi) {
-            q++;
-        }
-        if (q == order.size()) {
-            return;
-        }
-        const int    vi = order[q].vi;
-        const auto & v  = visits[vi];
-        if (v.fc_gen != graph_gen || (int64_t) v.fc_counts.size() != layers[tensors[order[q].t].layer].n_expert) {
-            return; // not predicted
-        }
-        ahead_parts.clear();
-        ahead_todo.clear();
-        size_t used = 0;
-        for (; q < order.size() && order[q].vi == vi; ++q) {
-            const auto & ti   = tensors[order[q].t];
-            const size_t size = ti.expert_size*ti.n_expert;
-            if (used + size > (size_t) ggml_nbytes(ahead_t)) {
-                break;
+        size_t q = pos + 1 + used.size();
+        used.push_back({ ggml_nbytes(ahead_t), 0 });
+        std::sort(used.begin(), used.end());
+        size_t first = 0;
+        size_t end   = 0;
+        size_t prev  = 0;
+        for (const auto & [a, b] : used) {
+            if (a - prev > end - first) {
+                first = prev;
+                end   = a;
             }
-            ahead_part p;
-            p.u    = order[q];
-            p.offs = used;
-            p.slot = find_slot(p.u);
-            p.done.assign(ti.n_expert, 0);
-            for (int32_t e = 0; e < (int32_t) ti.n_expert; ++e) {
-                if (v.fc_counts[e] > 0 && (ti.prefill || !hot_source || !hot_source->holds(layers[ti.layer].il, e, target_dev))) {
-                    ahead_todo.push_back({ (int) ahead_parts.size(), e });
+            prev = b;
+        }
+        // the router selected less than predicted
+        ahead_todo.erase(std::remove_if(ahead_todo.begin(), ahead_todo.end(), [&](const ahead_item & it) {
+            const auto & v = visits[ahead_parts[it.part].u.vi];
+            return v.counts_gen == graph_gen && v.counts[it.e] == 0;
+        }), ahead_todo.end());
+
+        const bool open = used.size() > 1;
+        const bool same = q < order.size() && order[q].vi == order[pos].vi;
+        if (q < order.size() && (same || !open)) {
+            const int    vi    = order[q].vi;
+            const auto & v     = visits[vi];
+            const auto & sel   = v.counts_gen == graph_gen ? v.counts : v.fc_counts;
+            const bool   known = v.counts_gen == graph_gen || v.fc_gen == graph_gen;
+            if (!open) {
+                ahead_parts.clear();
+                ahead_todo.clear();
+            }
+            for (; known && q < order.size() && order[q].vi == vi; ++q) {
+                const auto & ti  = tensors[order[q].t];
+                const size_t fit = std::min<size_t>(ti.n_expert, (end - first)/ti.expert_size);
+                if (fit == 0 || (!same && fit < (size_t) ti.n_expert) || (int64_t) sel.size() != ti.n_expert) {
+                    break;
                 }
+                ahead_part p;
+                p.u    = order[q];
+                p.offs = first;
+                p.size = fit*ti.expert_size;
+                p.slot = find_slot(p.u);
+                p.done.assign(ti.n_expert, 0);
+                for (int32_t e = 0; e < (int32_t) fit; ++e) {
+                    if (sel[e] > 0 && (ti.prefill || !hot_source || !hot_source->holds(layers[ti.layer].il, e, target_dev))) {
+                        ahead_todo.push_back({ (int) ahead_parts.size(), e });
+                    }
+                }
+                first += p.size;
+                ahead_parts.push_back(std::move(p));
             }
-            used += size;
-            ahead_parts.push_back(std::move(p));
         }
-        ahead_gen++;
-        ggml_backend_event_record(ahead_ev, backend);
         cv_done.notify_all();
     }
 
@@ -5258,11 +5283,6 @@ struct llama_moe_stream::impl {
         const std::vector<int32_t> * rd = rd_counts.empty() ? counts : &rd_counts;
         auto is_hot = [&](int64_t e) { return !hot_src.empty() && hot_src[e].first != nullptr; };
 
-        if (ahead_t) {
-            std::lock_guard<std::mutex> lk(mtx);
-            ahead_hold = true;
-        }
-
         int s = -1;
         if (l.streamed() || ti.prefill) {
             if (t_first < 0.0) {
@@ -5321,7 +5341,7 @@ struct llama_moe_stream::impl {
             }
         }
 
-        const ahead_part * ah = ahead_take(u);
+        const ahead_part * ah = ahead_take(backend, u);
 
         // copy [off, off + size) of the tensor, from the cache or from the staging buffer, whole experts
         // except for the padding after the last one, which is zeros if the expert is not available
@@ -6012,7 +6032,7 @@ struct llama_moe_stream::impl {
                 agg.gpu_up_hot > 0 ? format(", %.2f of %.2f GiB of experts copied from the GPU tier", agg.gpu_up_hot/GiB,
                     (agg.gpu_up_slot + agg.gpu_up_res + agg.gpu_up_hot)/GiB).c_str() : "");
         if (agg.gpu_up_ahead > 0) {
-            LLAMA_LOG_INFO("moe_stream: prompt: %.2f of %.2f GiB of experts uploaded while the layer before was computed\n", agg.gpu_up_ahead/GiB,
+            LLAMA_LOG_INFO("moe_stream: prompt: %.2f of %.2f GiB of experts uploaded while the GPU computed\n", agg.gpu_up_ahead/GiB,
                     (agg.gpu_up_slot + agg.gpu_up_res + agg.gpu_up_hot + agg.gpu_up_ahead)/GiB);
         }
         if (agg.gpu_noids > 0) {
