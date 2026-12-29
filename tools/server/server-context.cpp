@@ -6313,9 +6313,24 @@ private:
             for (const auto & kt : f.cost.knots) {
                 knots.push_back(json::array({ kt[0], kt[1] }));
             }
-            json samples = json::array(); // rows, us, the tier (MiB)
+            json samples = json::array(); // rows, us, the tier (MiB), expert tensors uploaded ahead
+            bool any_ahead = false;
             for (const auto & sm : prefill_timing.passes[k]) {
-                samples.push_back(json::array({ sm.rows, sm.us, sm.tier_mib }));
+                samples.push_back(json::array({ sm.rows, sm.us, sm.tier_mib, sm.ahead }));
+                any_ahead = any_ahead || sm.ahead > 0;
+            }
+            // STREAM with uploads ahead: a curve for each number of tensors that has passes (n, line, knots, ready)
+            json ahead = json::array();
+            for (int n = 0; any_ahead && n < 3; ++n) {
+                const server_prefill_fit fa = prefill_timing.fit_ahead(n);
+                if (fa.cost.at(1) <= 0 && fa.cost.at(1024) <= 0) {
+                    continue; // no passes
+                }
+                json kn = json::array();
+                for (const auto & kt : fa.cost.knots) {
+                    kn.push_back(json::array({ kt[0], kt[1] }));
+                }
+                ahead.push_back({ { "n", n }, { "fixed_us", fa.cost.fixed_us }, { "row_us", fa.cost.row_us }, { "knots", kn }, { "ready", fa.ready } });
             }
             kinds.push_back({
                 { "name",     server_prefill_pass_kind_name(kind) },
@@ -6324,6 +6339,7 @@ private:
                 { "knots",    knots },
                 { "ready",    f.ready },
                 { "samples",  samples },
+                { "ahead",    ahead },
             });
         }
         // a plan: its estimate, reservations and steps (type, kind, rows, est us, decoder us, prompts)
@@ -6426,13 +6442,14 @@ private:
             prefill_gap_t0        = ggml_time_us();
             prefill_gap_priced_us = 0;
             if (sample) {
+                const int32_t ahead = p.kind == SERVER_PREFILL_PASS_STREAM ? llama_prefill_ahead(ctx_tgt) : 0;
                 {
                     std::lock_guard<std::mutex> lock(prefill_timing_mutex);
-                    prefill_timing.add_pass(p.kind, p.rows, us - res_us, p.used_mib);
+                    prefill_timing.add_pass(p.kind, p.rows, us - res_us, p.used_mib, ahead);
                     prefill_tier_mib = p.tier_mib;
                 }
-                SRV_INF("prompt pass of %lld rows (%s%s, tier %lld MiB) took %.3f s (+ %.3f s reserving, %s before it): %s\n", (long long) p.rows,
-                        server_prefill_pass_kind_name(p.kind), p.media ? ", media" : "", (long long) p.used_mib,
+                SRV_INF("prompt pass of %lld rows (%s%s%s, tier %lld MiB) took %.3f s (+ %.3f s reserving, %s before it): %s\n", (long long) p.rows,
+                        server_prefill_pass_kind_name(p.kind), ahead > 0 ? string_format(" %d ahead", ahead).c_str() : "", p.media ? ", media" : "", (long long) p.used_mib,
                         (us - res_us)/1e6, res_us/1e6, p.gap_us >= 0 ? string_format("%.3f s", p.gap_us/1e6).c_str() : "-",
                         prefill_timing.describe(moe_hot_mib()).c_str());
             }
@@ -7210,6 +7227,26 @@ private:
             const int32_t tier_rows = (int32_t) llama_short_batch_max(ctx_tgt);
             const int32_t cpu_rows  = (int32_t) llama_cpu_batch_max(ctx_tgt);
             const int64_t tier_mib  = moe_hot_mib();
+            {
+                // up to how many rows a pass of these prompts can upload experts ahead now (that changes with the memory)
+                std::vector<llama_prompt_pass_seq> sq;
+                int64_t n_rows = 0;
+                bool    media  = false;
+                for (int i = 0; i < K; ++i) {
+                    const auto & d = pin.slots[i];
+                    sq.push_back({ active[i]->id, (uint32_t) active[i]->prompt.n_tokens(), (uint32_t) d.swa_replay_len, (uint32_t) d.work_len() });
+                    n_rows += d.work_len();
+                    media   = media || !d.media_spans.empty();
+                }
+                n_rows = std::min<int64_t>(n_rows, llama_n_batch(ctx_tgt));
+                const llama_prompt_pass pass = { sq.data(), K, media, false };
+                llama_ubatch_query_start(ctx_tgt);
+                std::lock_guard<std::mutex> lock(prefill_timing_mutex);
+                for (int n = 1; n <= 2; ++n) {
+                    const int64_t most = llama_ubatch_query_ahead(ctx_tgt, &pass, (uint32_t) n_rows, n);
+                    prefill_timing.ahead_rows[n - 1] = most > 0 && most >= n_rows ? INT32_MAX : most;
+                }
+            }
             pin.costs = prefill_timing.costs(tier_rows, cpu_rows, tier_mib);
 
             // what fits, with the memory that is free now (the questions of the planner and their time: a pass of a size that

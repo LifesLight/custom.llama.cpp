@@ -134,6 +134,7 @@ struct server_prefill_sample {
     int64_t rows     = 0;
     int64_t us       = 0;
     int64_t tier_mib = 0;
+    int64_t ahead    = 0; // STREAM: the expert tensors of the next layer uploaded while a layer was computed (llama_prefill_ahead)
 };
 
 // fixed + per row from samples (Theil-Sen); ready: >= 4 samples, the largest at least twice the smallest
@@ -163,10 +164,13 @@ struct server_prefill_timing {
     int32_t residual_rows = 0;
     // plans with fewer passes below residual_rows come first, whatever they cost (server_prefill_costs::residual_rows). not saved
     bool residual_first = false;
+    // the most rows of a STREAM pass that uploads 1 and 2 expert tensors ahead with the memory as it is now (llama_ubatch_query_ahead):
+    // passes with 0, 1 and 2 have a curve each, STREAM is priced by the one that holds for its rows. 0: none. not saved
+    std::array<int64_t, 2> ahead_rows = { 0, 0 };
 
     bool dirty = false; // a sample was added since the last save
 
-    void add_pass(server_prefill_pass_kind kind, int64_t rows, int64_t us, int64_t tier_mib);
+    void add_pass(server_prefill_pass_kind kind, int64_t rows, int64_t us, int64_t tier_mib, int64_t ahead = 0);
     void add_reserve(int64_t us);
     void add_decoder(int64_t us, int64_t fit_us);
     void add_gap(int64_t us);
@@ -182,6 +186,8 @@ struct server_prefill_timing {
     // the curve of a kind; DEC: (the time without a tier) x (1 - tier_saves x tier_mib). every sample counts, whatever its
     // tier was: with the time it would have taken without one. a tier larger than any measured counts as the largest
     server_prefill_fit fit(server_prefill_pass_kind kind, int64_t tier_mib) const;
+    // STREAM: the curve of the passes that uploaded so many expert tensors ahead
+    server_prefill_fit fit_ahead(int64_t ahead) const;
     int64_t reserve_us() const; // the median of the reservations, 0 without any
     int64_t gap_us() const;     // the median of the gaps, 0 without any
 

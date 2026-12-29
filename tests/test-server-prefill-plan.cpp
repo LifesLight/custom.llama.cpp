@@ -1275,6 +1275,39 @@ static void test_fit() {
         }
         CHECK_COND(tm.passes[SERVER_PREFILL_PASS_STREAM].size() == 3*8);
         {
+            // passes that upload experts ahead are faster: a curve for 0, 1 and 2 tensors, joined where the memory ends
+            server_prefill_timing ta;
+            const auto us = [](int64_t rows, int64_t ahead) { return 20000000 + 2500*rows - ahead*(2000000 + 200*rows); };
+            for (int64_t r : { 700, 1200, 2500, 4000, 7000, 12000 }) {
+                for (int64_t n = 0; n < 3; ++n) {
+                    ta.add_pass(SERVER_PREFILL_PASS_STREAM, r, us(r, n), 0, n);
+                }
+            }
+            CHECK_COND(ta.passes[SERVER_PREFILL_PASS_STREAM].size() == 18);
+            const auto near = [](int64_t a, int64_t b) { return std::llabs(a - b) < b/50; };
+            for (const auto & [one, two] : { std::pair<int64_t, int64_t>{ 0, 0 }, { 9000, 5000 }, { 5000, 0 }, { 5000, 5000 }, { INT32_MAX, 6000 }, { INT32_MAX, INT32_MAX } }) {
+                ta.ahead_rows = { one, two };
+                const auto f = ta.fit(SERVER_PREFILL_PASS_STREAM, 0);
+                CHECK_COND(f.ready);
+                int64_t prev = 0;
+                for (int64_t r = 700; r <= 12000; r += 50) {
+                    const int64_t t = f.cost.at(r);
+                    CHECK_COND(near(t, us(r, r <= two ? 2 : r <= one ? 1 : 0)));
+                    CHECK_COND(t >= prev);
+                    prev = t;
+                }
+            }
+            // too few passes with 1: priced as without
+            server_prefill_timing tf;
+            for (int64_t r : { 700, 1200, 2500, 4000, 7000, 12000 }) {
+                tf.add_pass(SERVER_PREFILL_PASS_STREAM, r, us(r, 0), 0, 0);
+            }
+            const auto plain = tf.fit(SERVER_PREFILL_PASS_STREAM, 0);
+            tf.add_pass(SERVER_PREFILL_PASS_STREAM, 4000, us(4000, 1), 0, 1);
+            tf.ahead_rows = { 9000, 5000 };
+            CHECK_COND(near(tf.fit(SERVER_PREFILL_PASS_STREAM, 0).cost.at(4000), plain.cost.at(4000)));
+        }
+        {
             // from 3584 rows on the passes stream other experts: a curve on each side, a step between them
             server_prefill_timing ts;
             ts.residual_rows = 3584;
@@ -2497,7 +2530,7 @@ static void test_timing_file() {
 
     // 3. a damaged file restores nothing (the samples stay as they were), and the next save replaces it
     {
-        write("prefill-timing 7\nSTREAM 2\n100 2000 0\n");
+        write("prefill-timing 8\nSTREAM 2\n100 2000 0\n");
         server_prefill_timing r;
         r.add_reserve(5);
         CHECK_COND(!r.load(path));
@@ -2505,17 +2538,17 @@ static void test_timing_file() {
         CHECK_COND(a.save(path));
         CHECK_COND(r.load(path) && same(r, a));
         const std::string rest = "DEC 0\nreserve 0\ndecoder 0\ngap 0\n";
-        write(("prefill-timing 7\nSTREAM 1\n100 -2000 0\n" + rest).c_str());
+        write(("prefill-timing 8\nSTREAM 1\n100 -2000 0\n" + rest).c_str());
         CHECK_COND(!r.load(path));
-        write("prefill-timing 7\nSTREAM 4097\n");
+        write("prefill-timing 8\nSTREAM 4097\n");
         CHECK_COND(!r.load(path));
-        write(("prefill-timing 7\nSTREAM 0\n" + rest).c_str());
+        write(("prefill-timing 8\nSTREAM 0\n" + rest).c_str());
         server_prefill_timing e;
         CHECK_COND(e.load(path) && same(e, server_prefill_timing()));
         // every section is needed
-        write("prefill-timing 7\nSTREAM 0\nDEC 0\nreserve 0\ndecoder 0\n");
+        write("prefill-timing 8\nSTREAM 0\nDEC 0\nreserve 0\ndecoder 0\n");
         CHECK_COND(!e.load(path));
-        write("prefill-timing 7\nSTREAM 0\nDEC 0\nreserve 0\ndecoder 1\n700 1000\ngap 2\n300000\n100000\n");
+        write("prefill-timing 8\nSTREAM 0\nDEC 0\nreserve 0\ndecoder 1\n700 1000\ngap 2\n300000\n100000\n");
         CHECK_COND(e.load(path) && e.decoders.size() == 1 && e.decoders[0][1] == 1000 && e.gaps_us.size() == 2 && e.gap_us() == 200000);
         // a file of another version is not restored
         write(("prefill-timing 5\nSTREAM 0\n" + rest).c_str());

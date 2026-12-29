@@ -3158,13 +3158,21 @@ function priceAt(k, rows) {
 // the share of its time without a tier that a DEC pass takes with one of mib (server_prefill_timing::fit)
 const tierLeft = (d, mib) => 1 - d.tier_saves * Math.min(mib, d.tier_max);
 const TIER_COL = ["--t0", "--t1", "--t2", "--t3", "--t4"];
+const AHEAD_COL = ["--t1", "--t2", "--t4"];
 const tierLevel = (d, mib) => d.tier_max > 0 ? clamp(Math.round(4 * mib / d.tier_max), 0, 4) : 0;
 const fmtGiB = (mib) => (mib / 1024).toFixed(1) + " GiB";
 const fmtSec = (us) => (us / 1e6).toFixed(us < 9.95e6 ? 2 : 1);
 
 // the curves of a kind: STREAM one, DEC one for each quarter of the largest tier measured (none ... all of it)
 function planCurves(d, k) {
-  if (k.name !== "DEC") return [{ col: PK_COL[0], at: (r) => priceAt(k, r) }];
+  if (k.name !== "DEC") {
+    if (!(k.ahead || []).length) return [{ col: PK_COL[0], at: (r) => priceAt(k, r) }];
+    // a curve for the passes that uploaded n expert tensors of the next layer ahead: in use from the smallest pass with n (0, 1) up to
+    // the smallest one with fewer. that point moves with the free memory
+    const least = (f) => Math.min(...k.samples.filter((s) => f(s[3])).map((s) => s[0]));
+    return k.ahead.map((a) => ({ col: AHEAD_COL[a.n], n: a.n, ready: a.ready, knots: a.knots, at: (r) => priceAt(a, r),
+      from: a.n < 2 ? least((n) => n === a.n) : 0, to: least((n) => n < a.n) }));
+  }
   const n = d.tier_max > 0 && d.tier_saves > 0 ? [0, 1, 2, 3, 4] : [tierLevel(d, d.tier_max)];
   return n.map((i) => {
     const mib = d.tier_max * i / 4;
@@ -3185,8 +3193,8 @@ function drawPlanFit(c, d, k) {
     g.fillText("no samples", w / 2, h / 2);
     return;
   }
-  const dec = k.name === "DEC", curves = planCurves(d, k), rows = k.samples.map((s) => s[0]);
-  const P = { x0: 52, x1: w - (dec ? 62 : 10), y0: 8, y1: h - 20 };
+  const dec = k.name === "DEC", curves = planCurves(d, k), rows = k.samples.map((s) => s[0]), ahead = !dec && (k.ahead || []).length > 0;
+  const P = { x0: 52, x1: w - (dec || ahead ? 62 : 10), y0: 8, y1: h - 20 };
   const lo = 2 ** Math.floor(Math.log2(Math.min(...rows))), hi = Math.max(2 * lo, Math.max(...rows) * 1.08);
   const top = Math.max(1e3, ...k.samples.map((s) => s[1]), ...curves.map((f) => f.at(hi))) * 1.04;
   const step = [1, 2, 2.5, 5, 10].map((m) => m * 10 ** Math.floor(Math.log10(top / 4))).find((m) => top / m <= 5) || top / 4;
@@ -3214,29 +3222,37 @@ function drawPlanFit(c, d, k) {
   c._fit = { d, k, curves, P, lo, hi, dots: [] };
   for (const s of k.samples) {
     const x = X(s[0]), y = Y(s[1]);
-    g.fillStyle = css(dec ? TIER_COL[tierLevel(d, s[2])] : PK_COL[0]);
+    g.fillStyle = css(dec ? TIER_COL[tierLevel(d, s[2])] : ahead ? AHEAD_COL[s[3]] : PK_COL[0]);
     g.globalAlpha = 0.75;
     g.beginPath(); g.arc(x, y, 3, 0, 2 * Math.PI); g.fill();
     c._fit.dots.push([x, y, s]);
   }
   g.globalAlpha = 1;
-  const xs = [lo, ...(k.knots || []).map((kt) => kt[0]).filter((x) => x > lo && x < hi), hi];
+  const kx = ahead ? curves.flatMap((f) => [...f.knots.map((kt) => kt[0]), f.from, f.to]) : (k.knots || []).map((kt) => kt[0]);
+  const xs = [...new Set([lo, ...kx.filter((x) => x > lo && x < hi), hi])].sort((a, b) => a - b);
   const pts = [];
   for (let i = 0; i + 1 < xs.length; i++) for (let j = 0; j < 8; j++) pts.push(xs[i] * (xs[i + 1] / xs[i]) ** (j / 8)); // (straight in rows, bent here)
   pts.push(hi);
   g.lineWidth = 2; g.lineJoin = "round"; g.setLineDash(k.ready ? [] : [5, 5]);
   for (const f of curves) {
-    g.strokeStyle = css(f.col); g.beginPath();
-    pts.forEach((r, i) => { if (i) g.lineTo(X(r), Y(f.at(r))); else g.moveTo(X(r), Y(f.at(r))); });
-    g.stroke();
+    g.strokeStyle = css(f.col);
+    const line = (p) => {
+      if (p.length < 2) return;
+      g.beginPath(); p.forEach((r, i) => { if (i) g.lineTo(X(r), Y(f.at(r))); else g.moveTo(X(r), Y(f.at(r))); }); g.stroke();
+    };
+    if (!ahead) { line(pts); continue; }
+    g.setLineDash(f.ready ? [] : [5, 5]);
+    const to = Math.max(f.from, f.to);
+    g.globalAlpha = 0.25; line(pts.filter((r) => r <= f.from)); line(pts.filter((r) => r >= to));
+    g.globalAlpha = 1; line(pts.filter((r) => r >= f.from && r <= to));
   }
   g.setLineDash([]); g.lineWidth = 1;
-  if (!dec) return;
-  // the tier at the end of each curve, kept apart
+  if (!dec && !ahead) return;
+  // the tier (the tensors uploaded ahead) at the end of each curve, kept apart
   const lb = curves.map((f) => ({ f, y: Y(f.at(hi)) })).sort((a, b) => a.y - b.y);
   lb.forEach((l, i) => { l.y = Math.max(l.y, i ? lb[i - 1].y + 12 : P.y0); });
   g.textAlign = "left"; g.textBaseline = "middle"; g.fillStyle = css("--fg");
-  for (const l of lb) g.fillText(l.f.mib > 0 ? fmtGiB(l.f.mib) : "no tier", P.x1 + 6, l.y);
+  for (const l of lb) g.fillText(ahead ? (l.f.n ? `${l.f.n} ahead` : "none") : l.f.mib > 0 ? fmtGiB(l.f.mib) : "no tier", P.x1 + 6, l.y);
 }
 
 // the seconds of a DEC pass by its rows and the tier: the curves in numbers, and the tier as it is now
