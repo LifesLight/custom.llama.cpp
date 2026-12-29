@@ -3255,8 +3255,7 @@ function drawPlanFit(c, d, k) {
   for (const l of lb) g.fillText(ahead ? (l.f.n ? `${l.f.n} ahead` : "none") : l.f.mib > 0 ? fmtGiB(l.f.mib) : "no tier", P.x1 + 6, l.y);
 }
 
-// what the rows of a pass take longer for the cells that they attend to (server_prefill_cells_cost): a line for each range of cells (up to 8192,
-// 16384 ..), and the STREAM passes: what they took beyond the curve of their rows. larger dots: more rows
+// server_prefill_cells_cost: a line for each range of cells. dots: what the STREAM passes took beyond the curve of their rows
 function drawPlanLength(c, d) {
   const w = c.parentElement.clientWidth - 16, h = 230, g = sizeCanvas(c, w, h), us = d.cells_us || [], k = d.kinds[0];
   c.style.width = w + "px";
@@ -3265,7 +3264,7 @@ function drawPlanLength(c, d) {
   c._fit = null;
   if (!us.length) {
     g.fillStyle = css("--dim"); g.textAlign = "center"; g.textBaseline = "middle";
-    g.fillText("needs passes of about the same size in short and long chats", w / 2, h / 2);
+    g.fillText("needs similar passes at different chat lengths", w / 2, h / 2);
     return;
   }
   const per = (n) => us[Math.min(Math.max(0, Math.floor(Math.log2(n / 4096))), us.length - 1)] * n * 1000; // us per 1k rows
@@ -3324,7 +3323,7 @@ $("pl-fits").addEventListener("mousemove", (ev) => {
   if (hit) {
     const est = priceAt(f.k, hit[0]) * (f.k.name === "DEC" ? tierLeft(f.d, hit[2]) : 1);
     showTip(ev.clientX, ev.clientY, `<div class="th">${hit[0]} rows · ${fmtMs(hit[1] / 1000)}</div><div class="td">` +
-      (f.k.name === "DEC" ? `${hit[2] > 0 ? "tier " + fmtGiB(hit[2]) : "no tier"}\n` : "") + `the curve: ${fmtMs(est / 1000)}</div>`);
+      (f.k.name === "DEC" ? `${hit[2] > 0 ? "tier " + fmtGiB(hit[2]) : "no tier"}\n` : "") + `curve ${fmtMs(est / 1000)}</div>`);
     return;
   }
   const r = Math.max(1, Math.round(f.lo * (f.hi / f.lo) ** ((x - f.P.x0) / (f.P.x1 - f.P.x0))));
@@ -3475,14 +3474,14 @@ function drawPlan() {
   }
   d.kinds.forEach((k, i) => {
     const card = box.children[i];
-    const what = k.name === "DEC" ? "as a decode step: experts of the GPU tier there, the others on the CPU" : "experts streamed to the GPU";
+    const what = k.name === "DEC" ? "CPU and GPU tier" : "all on the GPU";
     setText(card.firstChild, `${k.name} · ${what} · ${k.samples.length} samples` + (k.ready ? "" : " · not ready") +
-      (k.name === "DEC" && d.tier_saves > 0 ? ` · the tier saves ${(d.tier_saves * 102400).toFixed(1)} % per GiB` : ""));
+      (k.name === "DEC" && d.tier_saves > 0 ? ` · tier saves ${(d.tier_saves * 102400).toFixed(1)} % per GiB` : ""));
     drawPlanFit(card.children[1], d, k);
     if (k.name === "DEC") card.children[2].innerHTML = planTierTable(d, k);
   });
-  const card = box.children[d.kinds.length], cells = d.cells_us || [];
-  setText(card.firstChild, `Chat length · extra time per 1k rows of a STREAM pass by the longest chat in it` + (cells.length ? "" : " · not known yet"));
+  const card = box.children[d.kinds.length];
+  setText(card.firstChild, "Chat length · extra time per 1k rows");
   drawPlanLength(card.children[1], d);
 
   // the runs, the latest first; the one picked (else the latest) below
@@ -3498,8 +3497,7 @@ function drawPlan() {
   $("pl-run").classList.toggle("hidden", !r);
   if (!r) return;
   setText($("pl-run-h"), `${runAt(r)} · ${r.prompts.length} prompts, ${runTok(r)} tokens` +
-    (r.priced ? ` · first plan: ${fmtMs(planEst(r, r.plan.steps) / 1000)}` : "") +
-    (r.prompts.length > r.n_first ? ` · it and greedy: the first ${r.n_first} prompts` : ""));
+    (r.priced ? ` · first plan${r.prompts.length > r.n_first ? ` (${r.n_first} prompts)` : ""}: ${fmtMs(planEst(r, r.plan.steps) / 1000)}` : ""));
   drawPlanRun($("pl-run").querySelector("canvas"), r);
   html = `<tr><th>at</th><th>planned</th><th>rows</th><th>est</th><th>ran</th><th>rows</th><th>took</th><th>DEC up to</th><th>tier MiB</th>` +
     `<th>without tier</th><th>reservation</th><th></th></tr>`;

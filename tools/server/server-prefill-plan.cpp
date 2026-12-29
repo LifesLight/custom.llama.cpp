@@ -30,7 +30,7 @@ static const double  BOUND_WEIGHT  = 1.5;
 static const int64_t GREEDY_EVERY  = 24;
 // the most steps of a table of the least times by rows (rows_cover)
 static const int64_t COVER_STEPS   = 2048;
-// the sizes that the search of one prompt tries: multiples of this many rows, of a multiple of it for more than so many steps
+// solve_solo tries multiples of so many rows (of more, if that were more than so many steps)
 static const int32_t SOLO_STEP     = 256;
 static const int32_t SOLO_STEPS    = 128;
 
@@ -48,13 +48,12 @@ struct ints_hash {
     }
 };
 
-// how a batch pass was priced (the step shows it)
-// what fits of a pass (phase::room): its rows, and how many of them beside the memory to upload 1 and 2 expert tensors ahead
+// what fits of a pass (phase::room): its rows, and those that leave the memory to upload 1 and 2 expert tensors ahead
 struct pass_room {
     int32_t rows = 0;
     std::array<int32_t, 2> ahead = { 0, 0 };
 
-    // the tensors that a workspace for so many rows leaves room for
+    // the tensors uploaded ahead with a workspace for so many rows
     int tensors(int64_t rows_ws) const {
         return rows_ws <= ahead[1] ? 2 : rows_ws <= ahead[0] ? 1 : 0;
     }
@@ -69,6 +68,7 @@ struct pass_env {
     int64_t cells   = 0;     // of the longest of its prompts after it
 };
 
+// how a batch pass was priced (the step shows it)
 struct pass_price {
     server_prefill_pass_kind kind = SERVER_PREFILL_PASS_STREAM;
     int64_t rows      = 0;
@@ -128,8 +128,8 @@ struct cached_oracle {
         return rows;
     }
 
-    // the most rows of the pass in ask (as phase::rows() left it) that leave the memory to upload n expert tensors ahead. that depends on the
-    // cells of all slots together and on those of its longest one: asked once for both in steps, rounded up, with slots that hold as many
+    // the most rows of the pass in ask that leave the memory to upload n expert tensors ahead. only the cells of all slots together and those
+    // of the longest one count: asked once for each step of both, rounded up (as they are, the first to ask would decide for the others)
     int32_t most_ahead(int32_t k, int n) {
         const auto up = [](int64_t x, int64_t step) { return (x + step - 1)/step*step; };
         int64_t cells = 0, longest = 0;
@@ -766,8 +766,7 @@ struct phase {
     }
 };
 
-// the least time of the passes of a phase for so many rows from the state init on, whatever their sizes and their order: a lower
-// bound, except that the memory for uploads ahead counts as it is at init (it shrinks as the prompts grow)
+// a lower bound of the time for so many rows from the state init on, with the memory for uploads ahead as it is there (it shrinks later)
 static rows_cover cover_passes(const phase & ph, const phase_state & init, const std::vector<int> & by_cells, int64_t n, int32_t rows_max, bool rising) {
     const auto & cs = ph.oracle.costs;
     const double own_us = rising && !cs.cells.us.empty() ? *std::min_element(cs.cells.us.begin(), cs.cells.us.end()) : 0.0;
@@ -790,8 +789,7 @@ static rows_cover cover_passes(const phase & ph, const phase_state & init, const
     return res;
 }
 
-// the least time that the tokens of a prompt take for the cells they attend to, whatever the passes are: those of the prompt before each token,
-// or more of them where that is faster
+// the same for the cells that the tokens of a prompt attend to: those before each token, or more where that is faster
 struct cells_least {
     static constexpr int64_t STEP = 256;
     std::vector<int64_t> us; // of all tokens up to i x STEP
@@ -851,9 +849,8 @@ static std::vector<server_prefill_step> node_steps(const phase & ph, const std::
     return res;
 }
 
-// one slot has work: the fastest passes of any size, in steps of SOLO_STEP rows and at the places where something changes (what fits
-// with and without uploads ahead, the limits of DEC and of the residual, pictures), in any order. no steps if one of them does not fit
-// whatever they are
+// one slot has work: the fastest passes of all sizes in steps of SOLO_STEP rows, and of those where the price or what fits changes. no
+// steps if it does not fit
 static server_prefill_plan solve_solo(const phase & ph, const phase_state & init, int idx) {
     const auto & vw = ph.views[idx];
     const auto & costs = ph.oracle.costs;
@@ -2525,7 +2522,7 @@ static void push_last(std::vector<T> & v, const T & x, size_t n_max) {
     }
 }
 
-// x of the least squares A x = y (rows of n values and y): the normal equations, positive definite here (there is a small weight on every x)
+// least squares by the normal equations. rows: n values and y. a small weight on every x keeps them solvable
 static std::vector<double> least_squares(const std::vector<std::vector<double>> & rows, size_t n) {
     std::vector<std::vector<double>> a(n, std::vector<double>(n + 1, 0.0));
     for (const auto & r : rows) {
@@ -2742,8 +2739,8 @@ static void fit_scale(server_prefill_fit & f, double by) {
 }
 
 std::array<server_prefill_fit, 3> server_prefill_timing::fits_ahead() const {
-    // a curve that is not ready: the one with fewer tensors uploaded ahead, by the median of how much faster these passes were (one
-    // tensor fits in a narrow range of rows only, never enough for a curve). without any: all passes as one
+    // a curve that is not ready (one tensor fits in a narrow range of rows only): the one with fewer tensors, by how much faster the
+    // passes were (median). without any: all passes as one
     std::vector<server_prefill_sample> all;
     for (const auto & s : passes[SERVER_PREFILL_PASS_STREAM]) {
         all.push_back(without_cells(s));
