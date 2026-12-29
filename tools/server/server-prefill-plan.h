@@ -114,8 +114,8 @@ struct server_prefill_costs {
     // which takes an unknown part of it; the next solve starts from what is left
     int32_t tier_rows  = 0;
     int32_t cpu_rows   = 0;
-    // passes of at least so many rows add a residual to the experts (llama_prefill_experts_min), 0: none does. with that many rows
-    // waiting no pass is to be smaller (server_prefill_cost::n_plain)
+    // with at least so many rows waiting no pass is to be smaller (server_prefill_cost::n_plain), so that it adds the residual of the
+    // experts (llama_prefill_experts_min), however long that takes. 0: only the time counts
     int32_t residual_rows = 0;
     bool    ready[SERVER_PREFILL_PASS_KINDS] = {}; // the fit of the kind is ready (else it is priced as STREAM)
     // a chunk of the second part costs dec_factor times a pass of its kind and rows (it runs fewer layers than the first;
@@ -161,6 +161,8 @@ struct server_prefill_timing {
     // STREAM passes of at least so many rows also stream a residual of the experts (llama_prefill_experts_min): a curve of their own
     // from there on. 0: none. not saved
     int32_t residual_rows = 0;
+    // plans with fewer passes below residual_rows come first, whatever they cost (server_prefill_costs::residual_rows). not saved
+    bool residual_first = false;
 
     bool dirty = false; // a sample was added since the last save
 

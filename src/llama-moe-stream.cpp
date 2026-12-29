@@ -327,9 +327,9 @@ struct llama_moe_stream::impl {
     // (LLAMA_MOE_STREAM_PREFILL_MIN, 0: never)
     struct residual {
         ggml_tensor * t = nullptr;
-        int     bits    = 0;
-        int     factor  = 1;
-        int32_t steps[4] = {};
+        int     bits_max = 0; // in the file
+        int     bits     = 0; // in use
+        int     factor   = 1;
     };
     int64_t               prefill_min      = 0;
     std::string           prefill_path;
@@ -1027,7 +1027,7 @@ struct llama_moe_stream::impl {
 
     // the residual of the experts for large prompt batches: finer offsets on top of the experts of the model, which stay where they are
     // (cache, GPU tier, file). the tensors are only mapped to give the graph a tensor in host memory, the staging buffers read them like the
-    // others. the first planes of an expert are a coarser residual, only the planes in use are read
+    // others. the first planes of an expert are a coarser residual, only its steps and the planes in use are read
     void load_prefill() {
         const char * path = prefill_path.c_str();
         ggml_context * ctx_file = nullptr;
@@ -1038,8 +1038,8 @@ struct llama_moe_stream::impl {
         if (fi < 0 || gguf_find_key(gguf.get(), "prefill_residual.version") < 0) {
             throw std::runtime_error(format("moe_stream: %s is not a residual file", path));
         }
-        if (const uint32_t v = gguf_get_val_u32(gguf.get(), gguf_find_key(gguf.get(), "prefill_residual.version")); v != 2) {
-            throw std::runtime_error(format("moe_stream: %s is a residual file of version %u, not 2", path, v));
+        if (const uint32_t v = gguf_get_val_u32(gguf.get(), gguf_find_key(gguf.get(), "prefill_residual.version")); v != 3) {
+            throw std::runtime_error(format("moe_stream: %s is a residual file of version %u, not 3", path, v));
         }
         void * p = mmap(nullptr, files[fi].size, PROT_READ, MAP_SHARED | MAP_NORESERVE, files[fi].fd_buffered, 0);
         if (p == MAP_FAILED) {
@@ -1070,16 +1070,15 @@ struct llama_moe_stream::impl {
         if (k_sha < 0 || gguf_get_arr_type(gguf.get(), k_sha) != GGUF_TYPE_STRING || (int64_t) gguf_get_arr_n(gguf.get(), k_sha) != gguf_get_n_tensors(gguf.get())) {
             throw std::runtime_error(format("moe_stream: %s has no hashes of its base", path));
         }
-        // the steps of each tensor: 1 for its first bit alone, 2 for two bits, 4 for three
-        const auto bytes_of = [&](const char * key, int64_t n) {
+        const auto bytes_of = [&](const char * key) {
             const int64_t k = gguf_find_key(gguf.get(), key);
-            if (k < 0 || gguf_get_arr_type(gguf.get(), k) != GGUF_TYPE_UINT8 || (int64_t) gguf_get_arr_n(gguf.get(), k) != n*gguf_get_n_tensors(gguf.get())) {
+            if (k < 0 || gguf_get_arr_type(gguf.get(), k) != GGUF_TYPE_UINT8 || (int64_t) gguf_get_arr_n(gguf.get(), k) != gguf_get_n_tensors(gguf.get())) {
                 throw std::runtime_error(format("moe_stream: %s has no %s", path, key));
             }
             return (const uint8_t *) gguf_get_arr_data(gguf.get(), k);
         };
-        const uint8_t * factors = bytes_of("prefill_residual.factor", 1);
-        const uint8_t * steps   = bytes_of("prefill_residual.steps",  7);
+        const uint8_t * bits_of = bytes_of("prefill_residual.bits");
+        const uint8_t * factors = bytes_of("prefill_residual.factor");
         std::vector<uint8_t> first(64*1024);
 
         size_t bytes = 0;
@@ -1087,36 +1086,42 @@ struct llama_moe_stream::impl {
             std::string name = t->name;
             const size_t dot = name.rfind(".residual");
             const auto it = dot == std::string::npos ? name_idx.end() : name_idx.find(name.substr(0, dot) + ".weight");
-            if (it == name_idx.end() || t->type != GGML_TYPE_I8 || t->ne[2] != tensors[it->second].n_expert ||
-                    t->ne[0]*8 != tensors[it->second].t->ne[0]*tensors[it->second].t->ne[1]) {
+            const int64_t id = gguf_find_tensor(gguf.get(), t->name);
+            const int bits_max = bits_of[id];
+            const auto n_bytes = [&](int n_bits) { // of an expert
+                const ggml_tensor * w = tensors[it->second].t;
+                return (int64_t) ggml_mul_mat_id_residual_steps_size(w->ne[0], bits_max) + n_bits*(w->ne[0]*w->ne[1]/8);
+            };
+            if (it == name_idx.end() || t->type != GGML_TYPE_I8 || bits_max < 1 || bits_max > 3 || factors[id] < 1 ||
+                    t->ne[0] != n_bytes(bits_max) || t->ne[1] != 1 || t->ne[2] != tensors[it->second].n_expert) {
                 throw std::runtime_error(format("moe_stream: %s: %s does not fit the experts of the model", path, t->name));
             }
             const tensor base = tensors[it->second];
-            const int64_t id = gguf_find_tensor(gguf.get(), t->name);
             const size_t  n_first = std::min(first.size(), base.nbytes);
             if (pread_full(files[base.file].fd_buffered, first.data(), n_first, base.file_offs) != (ssize_t) n_first ||
                     hash_sha256_hex(first.data(), n_first) != gguf_get_arr_str(gguf.get(), k_sha, id)) {
                 throw std::runtime_error(format("moe_stream: %s was made for another quant of the model (%s)", path, base.t->name));
             }
             switch (base.t->type) { // what the kernels can add a residual to
-                case GGML_TYPE_IQ2_XXS: case GGML_TYPE_IQ2_S: case GGML_TYPE_IQ3_XXS: case GGML_TYPE_IQ3_S: case GGML_TYPE_IQ4_XS: break;
+                case GGML_TYPE_IQ2_XXS: case GGML_TYPE_IQ2_S: case GGML_TYPE_IQ3_XXS: case GGML_TYPE_IQ3_S: case GGML_TYPE_IQ4_XS:
+                case GGML_TYPE_Q4_K: case GGML_TYPE_Q5_K: break;
                 default: throw std::runtime_error(format("moe_stream: %s: experts of type %s cannot have a residual", path, ggml_type_name(base.t->type)));
             }
             const auto it_most = most.find(ggml_type_name(base.t->type));
-            const int  n_bits  = (int) std::min<int64_t>(t->ne[1], it_most == most.end() ? 3 : it_most->second);
+            const int  n_bits  = std::min(bits_max, it_most == most.end() ? 3 : it_most->second);
             if (n_bits == 0) {
                 continue;
             }
             const size_t offs = gguf_get_data_offset(gguf.get()) + gguf_get_tensor_offset(gguf.get(), id);
-            if (t->ne[1] > 3 || offs + ggml_nbytes(t) > prefill_map_size) {
+            if (offs + ggml_nbytes(t) > prefill_map_size) {
                 throw std::runtime_error(format("moe_stream: %s: bad size of %s", path, t->name));
             }
 
             residual r;
-            r.t      = ggml_new_tensor_3d(prefill_ctx, GGML_TYPE_I8, t->ne[0], n_bits, t->ne[2]);
-            r.bits   = n_bits;
-            r.factor = factors[id];
-            std::copy_n(steps + 7*id + (1 << (n_bits - 1)) - 1, 1 << (n_bits - 1), r.steps);
+            r.t        = ggml_new_tensor_3d(prefill_ctx, GGML_TYPE_I8, n_bytes(n_bits), 1, t->ne[2]);
+            r.bits_max = bits_max;
+            r.bits     = n_bits;
+            r.factor   = factors[id];
             ggml_set_name(r.t, t->name);
             r.t->buffer = prefill_buf;
             r.t->data   = (uint8_t *) p + offs;
@@ -6122,14 +6127,14 @@ bool llama_moe_stream::is_streamed(const ggml_tensor * src) const {
     return pimpl->is_active && pimpl->tensor_idx.count(src) > 0;
 }
 
+bool llama_moe_stream::has_residual(const ggml_tensor * w, int64_t n_tokens) const {
+    return pimpl->is_active && n_tokens >= pimpl->prefill_min && pimpl->prefill_of.count(w) > 0;
+}
+
 void llama_moe_stream::add_residual(ggml_tensor * mm, const ggml_tensor * w) const {
-    if (!pimpl->is_active || mm->src[2]->ne[1] < pimpl->prefill_min) {
-        return;
-    }
-    const auto it = pimpl->prefill_of.find(w);
-    if (it != pimpl->prefill_of.end()) {
-        const auto & r = it->second;
-        ggml_mul_mat_id_set_residual(mm, r.t, r.bits, r.factor, r.steps);
+    if (has_residual(w, mm->src[2]->ne[1])) {
+        const auto & r = pimpl->prefill_of.at(w);
+        ggml_mul_mat_id_set_residual(mm, r.t, r.bits_max, r.bits, r.factor);
     }
 }
 

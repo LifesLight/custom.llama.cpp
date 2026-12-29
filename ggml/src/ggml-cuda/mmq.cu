@@ -204,14 +204,14 @@ void ggml_cuda_mul_mat_q(
     if (const ggml_tensor * r = ids && dst->op == GGML_OP_MUL_MAT_ID ? dst->src[5] : nullptr) {
         GGML_ASSERT(ggml_cuda_mmq_residual_supported(src0->type) && ggml_is_contiguous(src0) && !gate);
         residual.data   = (const uint8_t *) r->data;
-        residual.plane  = r->nb[1];
         residual.stride = r->nb[2];
         residual.bits   = ggml_get_op_params_i32(dst, 4);
         residual.factor = ggml_get_op_params_i32(dst, 5);
         residual.scale  = 1.0f/residual.factor;
-        for (int i = 0; i < 4; ++i) {
-            residual.steps |= (uint32_t) ggml_get_op_params_i32(dst, 6 + i) << (8*i);
-        }
+        residual.ncols  = src0->ne[0];
+        residual.steps  = ((1 << (residual.bits - 1)) - 1)*residual.ncols;
+        residual.planes = ggml_mul_mat_id_residual_steps_size(src0->ne[0], ggml_get_op_params_i32(dst, 6));
+        residual.plane  = src0->ne[0]*src0->ne[1]/8;
     }
 
     GGML_TENSOR_BINARY_OP_LOCALS;

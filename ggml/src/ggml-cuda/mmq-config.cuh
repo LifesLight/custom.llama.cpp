@@ -344,11 +344,13 @@ static __host__ int ggml_cuda_mmq_get_nbytes_shared_x(const ggml_cuda_mmq_config
 // the residual of the experts, see ggml_mul_mat_id_set_residual
 struct mmq_residual_args {
     const uint8_t * data = nullptr;
-    int64_t  plane  = 0;    // bytes of a plane of an expert
     int64_t  stride = 0;    // bytes of an expert
+    int64_t  steps  = 0;    // offset of the steps for that many bits in an expert, a row of ncols bytes for each
+    int64_t  ncols  = 0;
+    int64_t  planes = 0;    // offset of the first plane
+    int64_t  plane  = 0;    // bytes of a plane
     int      bits   = 0;    // the planes used
     int      factor = 1;
-    uint32_t steps  = 0;    // a byte each
     float    scale  = 1.0f; // 1/factor
 };
 

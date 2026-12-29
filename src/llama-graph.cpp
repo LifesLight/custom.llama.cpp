@@ -3078,9 +3078,13 @@ ggml_tensor * llm_graph_context::build_moe_ffn(
     // the experts of this call must be the ones of the tier: a layer can have other experts (e.g. the chunk experts of
     // grovemoe), which are not streamed
     // a prompt that keeps the tier computes its complete layers from it, the others with the experts of the stream;
-    // a batch that the stream computes on the CPU stays there (the numerics of the prompt do not depend on the tier)
+    // a batch that the stream computes on the CPU stays there (the numerics of the prompt do not depend on the tier), and
+    // one that adds a residual to the experts is computed with those of the stream
     bool hot_full = moe_stream != nullptr && moe_cache == nullptr && moe_hot != nullptr && moe_hot->complete(il) &&
         moe_hot_prompt != moe_stream->cpu_path(il, n_tokens);
+    for (ggml_tensor * w : { up_exps, gate_exps, down_exps, gate_up_exps }) {
+        hot_full = hot_full && !(w != nullptr && moe_stream->has_residual(w, n_tokens));
+    }
     for (int device = 0; hot_full && device < moe_hot->n_devices(); ++device) {
         if (moe_hot->n_held(il, device) > 0) {
             for (ggml_tensor * w : { up_exps, gate_exps, down_exps, gate_up_exps }) {

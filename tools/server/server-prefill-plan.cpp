@@ -2368,7 +2368,7 @@ server_prefill_costs server_prefill_timing::costs(int32_t tier_rows, int32_t cpu
     server_prefill_costs c;
     c.tier_rows = tier_rows;
     c.cpu_rows  = cpu_rows;
-    c.residual_rows = residual_rows;
+    c.residual_rows = residual_first ? residual_rows : 0;
     const server_prefill_fit stream = fit(SERVER_PREFILL_PASS_STREAM, tier_mib);
     if (!stream.ready) {
         return c;
@@ -2507,7 +2507,8 @@ bool server_prefill_timing::load(const std::string & path) {
     for (const auto & v : gap) {
         t.gaps_us.push_back(v[0]);
     }
-    t.residual_rows = residual_rows; // not in the file
+    t.residual_rows  = residual_rows; // not in the file
+    t.residual_first = residual_first;
     *this = std::move(t);
     return true;
 }

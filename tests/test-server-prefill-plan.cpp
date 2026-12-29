@@ -1563,6 +1563,9 @@ static void test_residual() {
         CHECK_COND(plan.cost.n_plain == dp[n].first);
         CHECK_COND(plan.cost.est_us <= dp[n].second + dp[n].second/100);
         CHECK_COND(most < 2*limit || n < limit || plan.cost.n_plain == 0);
+        // without the limit only the time counts: never slower than with it
+        const auto free = solve({ make_slot(0, n) }, most, 0, cpu, f, dec);
+        CHECK_COND(free.cost.n_plain == 0 && free.cost.est_us <= plan.cost.est_us + plan.cost.est_us/100);
         n_cut += n >= limit && plan_passes(plan).size() > 1;
     }
     // a picture stays whole: the first pass takes all of it
@@ -2487,7 +2490,9 @@ static void test_timing_file() {
         // the least rows of a residual come from the model, not from the file
         server_prefill_timing r3;
         r3.residual_rows = 1024;
-        CHECK_COND(r3.load(path) && same(r3, a2) && r3.residual_rows == 1024 && r3.costs(0, 0, 0).residual_rows == 1024);
+        CHECK_COND(r3.load(path) && same(r3, a2) && r3.residual_rows == 1024 && r3.costs(0, 0, 0).residual_rows == 0);
+        r3.residual_first = true;
+        CHECK_COND(r3.load(path) && r3.residual_rows == 1024 && r3.costs(0, 0, 0).residual_rows == 1024);
     }
 
     // 3. a damaged file restores nothing (the samples stay as they were), and the next save replaces it

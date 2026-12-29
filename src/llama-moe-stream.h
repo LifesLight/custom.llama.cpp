@@ -144,6 +144,9 @@ public:
     // the cache of the experts of w, nullptr if w is not cached
     ggml_tensor * get_bank(const ggml_tensor * w) const;
 
+    // a batch of so many tokens adds a residual to the experts w
+    bool has_residual(const ggml_tensor * w, int64_t n_tokens) const;
+
     // adds the residual of the experts w to their matmul on the GPU (LLAMA_MOE_STREAM_PREFILL), for a batch of at least
     // LLAMA_MOE_STREAM_PREFILL_MIN tokens
     void add_residual(ggml_tensor * mm, const ggml_tensor * w) const;

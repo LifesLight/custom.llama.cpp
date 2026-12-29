@@ -456,11 +456,11 @@ static __device__ __forceinline__ void ggml_cuda_mmq_write_back(
 // ---------------------------------------------------------------------------------------------
 
 // Adds the residual (ggml_mul_mat_id_set_residual) to the int8 values of an x tile that ggml_cuda_mmq_load_tiles loaded, for all types
-// with their weights in natural order in x_qs. The sums are divided by the factor at the end.
-// data: the residual so that block kbx0 of all experts is at kbx0*QK_K/8 of the first plane.
-template <int I, int sram_stride, int nthreads>
+// with their weights in natural order in x_qs. The sums are divided by the factor at the end, so a shift is multiplied by it here.
+// data: the residual of the expert of the tile. kb0: the block in the rows, kbx: the one of the first row, counted from the first of the expert
+template <ggml_type type, int I, int sram_stride, int nthreads, int bits>
 static __device__ __forceinline__ void ggml_cuda_mmq_add_residual(
-        int * __restrict__ x_qs, const uint8_t * __restrict__ data, const mmq_residual_args & res, const int kbx0, const int stride) {
+        int * __restrict__ x_qs, const uint8_t * __restrict__ data, const mmq_residual_args & res, const int kb0, const int64_t kbx, const int stride) {
     constexpr int warp_size = ggml_cuda_get_physical_warp_size();
     constexpr int nwords    = QK_K/32; // a thread takes 32 weights of a row at a time
     static_assert(I*nwords % nthreads == 0, "bad tile size");
@@ -471,11 +471,20 @@ static __device__ __forceinline__ void ggml_cuda_mmq_add_residual(
         const int i = n / nwords;
         const int w = n % nwords;
 
-        const uint8_t * p    = data + int64_t(kbx0 + i*stride)*(QK_K/8) + w*sizeof(uint32_t);
+        const uint8_t * p    = data + res.planes + (kbx + int64_t(i)*stride)*(QK_K/8) + w*sizeof(uint32_t);
         const uint32_t  sign = *(const uint32_t *) p;
-        const uint32_t  b1   = res.bits > 1 ? *(const uint32_t *) (p +   res.plane) : 0;
-        const uint32_t  b2   = res.bits > 2 ? *(const uint32_t *) (p + 2*res.plane) : 0;
-        const int       hi   = res.bits > 2 ? 4 : 3; // log2 of 8 times the weight of b1 in the index of the step
+        const uint32_t  b1   = bits > 1 ? *(const uint32_t *) (p +   res.plane) : 0;
+        const uint32_t  b2   = bits > 2 ? *(const uint32_t *) (p + 2*res.plane) : 0;
+
+        // the steps of the 32 columns, a row for each value of the index (its first bit is the one of b1)
+        constexpr int nsteps = 1 << (bits - 1);
+        uint4 steps[nsteps][2];
+#pragma unroll
+        for (int m = 0; m < nsteps; ++m) {
+            const uint4 * ps = (const uint4 *) (data + res.steps + m*res.ncols + kb0*QK_K + w*32);
+            steps[m][0] = ps[0];
+            steps[m][1] = ps[1];
+        }
 
         int * t = x_qs + i*sram_stride + w*8;
 #pragma unroll
@@ -484,19 +493,31 @@ static __device__ __forceinline__ void ggml_cuda_mmq_add_residual(
             uint32_t r = 0;
 #pragma unroll
             for (int k = 0; k < 4; ++k) {
-                const int bit   = 4*l + k;
-                const int shift = (((b1 >> bit) & 1) << hi) | (((b2 >> bit) & 1) << 3);
-                const int step  = (res.steps >> shift) & 0xFF;
-                const int v     = int(int8_t(x >> (8*k)))*res.factor + ((sign >> bit) & 1 ? -step : step);
+                const int bit = 4*l + k;
+                const auto step_of = [&](const int m) { return ((&steps[m][l/4].x)[l%4] >> (8*k)) & 0xFF; };
+                int step;
+                if constexpr (bits == 1) {
+                    step = step_of(0);
+                } else if constexpr (bits == 2) {
+                    step = (b1 >> bit) & 1 ? step_of(1) : step_of(0);
+                } else {
+                    step = (b1 >> bit) & 1 ? ((b2 >> bit) & 1 ? step_of(3) : step_of(2)) : ((b2 >> bit) & 1 ? step_of(1) : step_of(0));
+                }
+                const int v = int(int8_t(x >> (8*k)))*res.factor + ((sign >> bit) & 1 ? -step : step);
                 r |= uint32_t(min(max(v, -128), 127) & 0xFF) << (8*k);
             }
             t[l] = r;
+        }
+
+        if constexpr (ggml_cuda_mmq_residual_shift(type)) {
+            half2 * dm = (half2 *) (x_qs + 2*MMQ_TILE_NE_K) + i*sram_stride + w;
+            *dm = make_half2(dm->x, __float2half(__half2float(dm->y)*res.factor));
         }
     }
 }
 
 // has_fusion: x and x_gate are the up and gate weights.
-// has_residual: res_data is the residual of the expert of the tile, see ggml_cuda_mmq_add_residual.
+// has_residual: res_data is the residual of the expert of the tile, kbx_expert its first block in x, see ggml_cuda_mmq_add_residual.
 // dst is a tensor of type type_dst, offset_dst is the offset of the tile in its values.
 template <ggml_type type, int J, bool fallback, bool fixup, ggml_prec prec_src1, bool has_fusion, bool has_residual>
 static __device__ __forceinline__ void mul_mat_q_process_tile(
@@ -506,7 +527,7 @@ static __device__ __forceinline__ void mul_mat_q_process_tile(
         const float * __restrict__ x_scale, const float * __restrict__ gate_scale,
         const int stride_row_x, const int ncols_y, const int stride_col_dst,
         const int tile_x_i_max, const int tile_y_j_sup, const int kb0_start, const int kb0_stop, const ggml_type type_dst,
-        const mmq_residual_args & res, const uint8_t * __restrict__ res_data) {
+        const mmq_residual_args & res, const uint8_t * __restrict__ res_data, const int64_t kbx_expert) {
     static_assert(!(fixup && has_fusion), "the fused gate/up path does not split K");
     static_assert(!(fallback && has_fusion), "the fused gate/up path needs nrows_x % 128 == 0");
 
@@ -553,8 +574,13 @@ static __device__ __forceinline__ void mul_mat_q_process_tile(
 
 #ifdef TURING_MMA_AVAILABLE
         if constexpr (has_residual) {
-            ggml_cuda_mmq_add_residual<I, ggml_cuda_mmq_get_sram_stride(type, J, fallback, prec_src1), nwarps*warp_size>(
-                tile_x, res_data, res, offset_x + kb0, stride_row_x);
+            constexpr int sram_stride = ggml_cuda_mmq_get_sram_stride(type, J, fallback, prec_src1);
+            const int64_t kbx = offset_x - kbx_expert + kb0;
+            switch (res.bits) {
+                case 1:  ggml_cuda_mmq_add_residual<type, I, sram_stride, nwarps*warp_size, 1>(tile_x, res_data, res, kb0, kbx, stride_row_x); break;
+                case 2:  ggml_cuda_mmq_add_residual<type, I, sram_stride, nwarps*warp_size, 2>(tile_x, res_data, res, kb0, kbx, stride_row_x); break;
+                default: ggml_cuda_mmq_add_residual<type, I, sram_stride, nwarps*warp_size, 3>(tile_x, res_data, res, kb0, kbx, stride_row_x); break;
+            }
             __syncthreads();
         }
 #endif // TURING_MMA_AVAILABLE
@@ -773,7 +799,7 @@ static __global__ void mul_mat_q(
         mul_mat_q_process_tile<type, J, fallback, fixup, prec_src1, has_fusion, has_residual>
             (x, x_gate, offset_x, y + offset_y, ids_dst_shared, dst, offset_dst, tmp_fixup, y_scale_tile,
              glu_op, glu_limit, x_scale_tile, gate_scale_tile, stride_row_x, ncols_y, stride_col_dst,
-             tile_x_i_max, col_high - col_low, 0, blocks_per_ne00.z, type_dst, res, res.data + zt*(res.stride - res.plane));
+             tile_x_i_max, col_high - col_low, 0, blocks_per_ne00.z, type_dst, res, res.data + zt*res.stride, zt*(res.plane/(QK_K/8)));
         return;
     }
 
@@ -851,7 +877,7 @@ static __global__ void mul_mat_q(
         mul_mat_q_process_tile<type, J, fallback, fixup, prec_src1, false, has_residual>
             (x, x_gate, offset_x, y + offset_y, ids_dst_shared, dst, offset_dst, tmp_fixup, y_scale_tile,
              glu_op, glu_limit, x_scale_tile, gate_scale, stride_row_x, ncols_y, stride_col_dst,
-             tile_x_i_max, col_high - col_low, kb0_start, kb0_stop, type_dst, res, res.data + zt*(res.stride - res.plane));
+             tile_x_i_max, col_high - col_low, kb0_start, kb0_stop, type_dst, res, res.data + zt*res.stride, zt*(res.plane/(QK_K/8)));
 
         kbc += blocks_per_ne00.z;
         kbc -= fastmodulo(kbc, blocks_per_ne00);
@@ -919,7 +945,7 @@ static __global__ void mul_mat_q(
     mul_mat_q_process_tile<type, J, fallback, fixup, prec_src1, false, has_residual>
         (x, x_gate, offset_x, y + offset_y, ids_dst_shared, dst, offset_dst, tmp_fixup, y_scale_tile,
          glu_op, glu_limit, x_scale_tile, gate_scale, stride_row_x, ncols_y, stride_col_dst,
-         tile_x_i_max, col_high - col_low, kb0_start, kb0_stop, type_dst, res, res.data + zt*(res.stride - res.plane));
+         tile_x_i_max, col_high - col_low, kb0_start, kb0_stop, type_dst, res, res.data + zt*res.stride, zt*(res.plane/(QK_K/8)));
 }
 
 template <ggml_type type, int J, bool fallback, ggml_prec prec_src1>
