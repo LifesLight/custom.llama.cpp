@@ -46,6 +46,12 @@ static std::atomic<int> signal_received{0};
 
 static void signal_handler(int signal) {
     if (is_terminating.test_and_set()) {
+#if !defined (_WIN32)
+        // a service manager and the program between it and the server may both send one: the chats are being saved. they kill what hangs
+        if (signal == SIGTERM) {
+            return;
+        }
+#endif
         // in case it hangs, we can force terminate the server by hitting Ctrl+C twice
         // this is for better developer experience, we can remove when the server is stable enough
         server_signal_exit("Received second interrupt, terminating immediately.\n");
