@@ -1435,6 +1435,10 @@ size_t llama_context::moe_stream_fill(size_t bytes) {
     return moe_stream->fill_free(bytes);
 }
 
+bool llama_context::moe_stream_refilling() const {
+    return moe_stream && moe_stream->refilling();
+}
+
 void llama_context::moe_hot_release() {
     moe_hot_attempted = false;
     if (!moe_hot) {

@@ -7777,6 +7777,10 @@ size_t llama_moe_stream_fill(llama_context * ctx, size_t bytes) {
     return ctx->moe_stream_fill(bytes);
 }
 
+bool llama_moe_stream_refilling(const llama_context * ctx) {
+    return ctx->moe_stream_refilling();
+}
+
 bool llama_moe_hot_enabled(const llama_context * ctx) {
     return ctx->moe_hot_is_enabled();
 }

@@ -2345,6 +2345,11 @@ struct llama_moe_stream::impl {
         return lent;
     }
 
+    // released memory is being taken back, or some of it is still free. what the thread waits for does not count: it may never come
+    bool refilling() const {
+        return free_bytes() > 0 || (grow_running && !grow_waiting && lent_bytes() > 0);
+    }
+
     // between graphs: read the most used experts that are not cached into up to bytes of the free slots, then (lfu)
     // let them replace the least used cached ones, up to the bytes of free slots that the misses took without the
     // admission test. returns the bytes left to do: free slots, released ones while they are taken back, and swaps
@@ -6386,6 +6391,14 @@ size_t llama_moe_stream::fill_free(size_t bytes) {
 #else
     GGML_UNUSED(bytes);
     return 0;
+#endif
+}
+
+bool llama_moe_stream::refilling() const {
+#ifdef __linux__
+    return pimpl->refilling();
+#else
+    return false;
 #endif
 }
 

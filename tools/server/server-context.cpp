@@ -1842,8 +1842,9 @@ private:
     // the monitor reads prefill_timing (prefill_timing_json): the loop changes it under this
     std::mutex prefill_timing_mutex;
     int64_t    prefill_tier_mib = 0; // the tier at the last pass, for the monitor
-    // --suspend-free-ram: from a resume until the RAM it took back is filled again (llama_moe_stream_fill), the experts
-    // come from the disk: the passes, reservations and decoder flushes then are slower than usual and not samples
+    // --suspend-free-ram: from a resume until the RAM it took back is full again, by the misses or while idle
+    // (llama_moe_stream_refilling), more experts come from the disk: the passes, reservations and decoder flushes then are
+    // slower than usual and not samples
     std::atomic<bool> prefill_ram_cold{false};
     struct {
         int64_t t_start_us = -1; // -1: the batch is not a planned pass
@@ -3139,11 +3140,7 @@ private:
                         return false; // not idle after all: again in a moment
                     }
                 }
-                const bool filled = llama_moe_stream_fill(ctx_tgt, REGROW_CHUNK) == 0;
-                if (filled) {
-                    prefill_ram_cold = false;
-                }
-                return filled;
+                return llama_moe_stream_fill(ctx_tgt, REGROW_CHUNK) == 0;
             }, REGROW_IDLE_MS);
         }
 
@@ -6210,6 +6207,10 @@ private:
 
     void update_slots() {
         ckpt_drain(false);
+        if (prefill_ram_cold && !gpu_suspended && !llama_moe_stream_refilling(ctx_tgt)) {
+            prefill_ram_cold = false;
+            SRV_INF("%s", "the RAM taken back after the suspend is full, prompt passes are samples again\n");
+        }
 #ifdef LLAMA_PLAYGROUND
         if (server_playground::get().locked()) {
             if (server_playground::get().step()) {

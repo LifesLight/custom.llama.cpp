@@ -76,6 +76,7 @@ struct llama_context {
     size_t moe_stream_shrink(size_t bytes);
     size_t moe_stream_grow();
     size_t moe_stream_fill(size_t bytes);
+    bool   moe_stream_refilling() const;
     bool moe_hot_is_enabled() const { return moe_hot_enabled; }
     bool moe_hot_is_warming() const;
     size_t moe_hot_bytes() const;

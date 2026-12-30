@@ -103,6 +103,7 @@ public:
     // read the most used experts that are not cached into up to bytes of the free slots. returns the bytes of the
     // free slots left, and of the released ones while they are taken back (0: nothing more to fill)
     size_t fill_free(size_t bytes);
+    bool   refilling() const;
 
     // the experts of the tier changed
     void hot_changed();

@@ -1303,6 +1303,10 @@ extern "C" {
     // the bytes still to fill (0: done). Call between decodes
     LLAMA_API size_t llama_moe_stream_fill(struct llama_context * ctx, size_t bytes);
 
+    // True while released RAM is being taken back or a part of it holds no experts yet. False once it is full, also if some of
+    // it stays released because the available RAM is down to the reserve. Call between decodes
+    LLAMA_API bool llama_moe_stream_refilling(const struct llama_context * ctx);
+
     // The GPU expert tier is enabled (LLAMA_MOE_HOT=1): VRAM freed during decode is used by it
     LLAMA_API bool llama_moe_hot_enabled(const struct llama_context * ctx);
 
