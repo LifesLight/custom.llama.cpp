@@ -148,8 +148,8 @@ LLAMA_API bool llama_kv_grow_due(const struct llama_context * ctx, llama_seq_id 
 // LLAMA_KV_GROW: unmap the KV cells of the sequences that have none in use (they keep them otherwise until the next prompt)
 LLAMA_API void llama_kv_trim(struct llama_context * ctx);
 
-// the states with LLAMA_STATE_SEQ_FLAGS_PARTIAL_ONLY are written as they were before position p1 of seq_id, from cells of the
-// window that are still there, until this is called with p1 = -1. false: the cells are gone, or the memory cannot do it
+// the states of seq_id are written as they were before position p1, from cells of the window that are still there, until this is
+// called with p1 = -1. false: the cells are gone, or the memory cannot do it
 LLAMA_API bool llama_memory_seq_state_end(llama_memory_t mem, llama_seq_id seq_id, llama_pos p1);
 // the tensor data in what llama_state_seq_get_data_ext() writes: size bytes from offset on, in rows of row bytes (a cell each in a KV cache)
 struct llama_state_run {

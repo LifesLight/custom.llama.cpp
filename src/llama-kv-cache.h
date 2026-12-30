@@ -185,6 +185,9 @@ public:
     // implemented for a window that counts tokens (swa_tokens)
     bool set_state_end(llama_seq_id seq_id, llama_pos p1) override;
 
+    // the same for a cache that holds every token, beside one with a window (-1: up to the last one)
+    void set_state_end_full(llama_pos p1) { state_end = p1; }
+
     //
     // llama_kv_cache specific API
     //

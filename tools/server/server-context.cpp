@@ -4760,9 +4760,7 @@ private:
                 cur.pos_max, cur.n_tokens, (float) cur.size() / 1024 / 1024);
 
         // the system prompt alone goes to the disk cache at once: another chat with it finds it there, whatever this one does by then
-        // (not if the state is past it already: late_checkpoints)
-        if (cur.n_tokens == slot.prompt.n_system &&
-                llama_memory_seq_pos_max(llama_get_memory(ctx_tgt), slot.id) + 1 == slot.prompt.tokens.pos_next(cur.n_tokens)) {
+        if (cur.n_tokens == slot.prompt.n_system && cur.pos_max + 1 == slot.prompt.tokens.pos_next(cur.n_tokens)) {
             snap_queue(slot, cur.n_tokens);
         }
     }
@@ -4775,11 +4773,9 @@ private:
         return n > 0 && (spans.has_system || n >= std::max(17, params_base.cache_disk_min_reuse)) ? n : 0;
     }
 
-    // the state of a slot is lost but for n_reusable tokens: whether to save it first. a system prompt too, which costs a pass over the
-    // streamed experts, if it is not on the disk cache since it was computed (create_checkpoint)
+    // the state of a slot is lost but for n_reusable tokens: whether to save it first
     bool should_save(const server_slot & slot, size_t n_reusable) const {
-        return disk_cache && (server_cache_should_save(slot.n_tokens_input_cached(), n_reusable, params_base.cache_disk_min_loss) ||
-            ((int64_t) n_reusable < slot.prompt.n_system && late_checkpoints()));
+        return disk_cache && server_cache_should_save(slot.n_tokens_input_cached(), n_reusable, params_base.cache_disk_min_loss);
     }
 
     // the least tokens worth saving or resuming a state for: --cache-disk-min-reuse, or a whole system prompt
