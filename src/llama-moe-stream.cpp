@@ -167,7 +167,8 @@ struct llama_moe_stream::impl {
 
         std::vector<int> visits; // its visits, in the order of the graph
 
-        bool streamed() const { return n_uniform < n_expert; }
+        // some of its experts have to be read now, also of a layer that fits while its RAM is lent out (shrink_cache)
+        bool streamed() const { return n_uniform < n_expert || n_cached < n_expert; }
     };
 
     // a pass through a layer. a looped model computes some layers twice per graph, the second time with an il of its own
@@ -2522,7 +2523,7 @@ struct llama_moe_stream::impl {
             ready[pi].store(p.n_phys);
             const auto & l0 = layers[p.layers[0]];
             // a window per role, each over its own staging buffer
-            p.window = memfd >= 0 && l0.streamed() && l0.tensors.size() <= slots.size();
+            p.window = memfd >= 0 && l0.n_min < l0.n_expert && l0.tensors.size() <= slots.size();
             p.bank     .assign(l0.tensors.size(), nullptr);
             p.bank_data.assign(l0.tensors.size(), nullptr);
             for (int li : p.layers) {
@@ -2793,7 +2794,7 @@ struct llama_moe_stream::impl {
     // the largest batch of a layer computed on the CPU, hot_max: the limit of the tier's graphs (set_hot_cpu_max)
     int64_t cpu_limit(const layer & l, int64_t hot_max) const {
         const int64_t limit = std::max(cpu_max, hot_max);
-        if (!l.streamed() || l.window) {
+        if (l.n_min >= l.n_expert || l.window) {
             return limit;
         }
         // without a window, all the experts of a batch must fit in the cache
@@ -3988,7 +3989,7 @@ struct llama_moe_stream::impl {
         }
         const auto & t = pf_targets[visit_of_il[il]];
         const int64_t nn = next_n < 0 ? n : next_n;
-        if (t.next < 0 || cpu_path(il, n) || cpu_path(visits[t.next].il, nn) || !layers[visits[t.next].li].streamed()) {
+        if (t.next < 0 || cpu_path(il, n) || cpu_path(visits[t.next].il, nn) || layers[visits[t.next].li].n_uniform >= layers[visits[t.next].li].n_expert) {
             return false;
         }
         out.gate_inp    = t.gate_inp;
@@ -4022,7 +4023,7 @@ struct llama_moe_stream::impl {
         }
         // all its experts are cached, or the busy slots could leave a batch without room (no overflow window)
         const auto & l = layers[visits[t.next].li];
-        if (!l.streamed() || !l.window) {
+        if (l.n_uniform >= l.n_expert || !l.window) {
             return false;
         }
         out.gate_inp    = t.gate_inp;
@@ -4034,7 +4035,7 @@ struct llama_moe_stream::impl {
         out.adapter_b   = t.adapter.bias;
         // the layer after the next one: a batch of all the tokens, like the next one
         const layer * l2 = t.next2 >= 0 ? &layers[visits[t.next2].li] : nullptr;
-        if (l2 && nn == n && cpu_path(l2->il, n) && l2->streamed() && l2->window) {
+        if (l2 && nn == n && cpu_path(l2->il, n) && l2->n_uniform < l2->n_expert && l2->window) {
             out.adapter2     = t.adapter2.gate;
             out.adapter2_b   = t.adapter2.bias;
             out.exp_probs2_b = pf_targets[t.next].exp_probs_b;
