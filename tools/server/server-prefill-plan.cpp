@@ -187,7 +187,6 @@ struct cached_oracle {
             const bool tier = !p.prompt_ws && !ws_used;
             c.n_passes[kind] += 1;
             c.n_no_tier      += kind == SERVER_PREFILL_PASS_DEC && !tier && costs.tier_rows > 0;
-            c.n_plain        += rows < costs.residual_rows;
             c.est_us += costs.gap_us;
             p.us  += kind == SERVER_PREFILL_PASS_STREAM && model.tight_ws ? costs.ahead_us(rows, env.ahead) : costs.pass_us(kind, rows, tier);
             p.kind = std::min(p.kind, kind); // (of several: STREAM if one is)
@@ -903,7 +902,7 @@ static server_prefill_plan solve_solo(const phase & ph, const phase_state & init
     // another way to the place was faster by more than a reservation: this one cannot win any more
     const auto late = [&](const phase_state & st, const server_prefill_cost & g) {
         const auto it = best_us.find(2ll*st.done[idx] + st.ws_used);
-        return costs.priced && it != best_us.end() && g.n_unfit == 0 && costs.residual_rows == 0 && g.est_us > it->second + costs.reserve_us;
+        return costs.priced && it != best_us.end() && g.n_unfit == 0 && g.est_us > it->second + costs.reserve_us;
     };
     std::vector<char> closed(1, 0);
     push(0);
@@ -962,16 +961,6 @@ static server_prefill_plan solve_solo(const phase & ph, const phase_state & init
                 if (sp.start > pos && sp.start - pos <= rows) {
                     add(sp.start - pos);
                 }
-            }
-            if (costs.residual_rows > 0) {
-                // the least that adds the residual of the experts, with all of a picture that starts before it
-                int32_t least = std::min(rows, costs.residual_rows);
-                for (const auto & sp : vw.media_spans) {
-                    if (sp.start < pos + least && sp.start + sp.len > pos + least && sp.start + sp.len - pos <= rows) {
-                        least = sp.start + sp.len - pos;
-                    }
-                }
-                add(least);
             }
         }
         std::sort(cands.begin(), cands.end(), std::greater<int32_t>());
@@ -2188,7 +2177,7 @@ static server_prefill_plan solve_rest(const server_prefill_plan_input & input, c
 
 // another plan is worth it: at least 1 % faster (the prices move a little with every pass), or fewer passes when nothing is priced
 static bool clearly_cheaper(const server_prefill_cost & a, const server_prefill_cost & b) {
-    if (a.n_unfit == b.n_unfit && a.n_plain == b.n_plain && a.est_us > 0 && b.est_us > 0) {
+    if (a.n_unfit == b.n_unfit && a.est_us > 0 && b.est_us > 0) {
         return a.est_us < b.est_us - b.est_us/100;
     }
     return a < b;
@@ -2215,13 +2204,8 @@ server_prefill_plan server_prefill_plan_solve(
     oracle.costs       = input.costs;
     oracle.n_batch_max = n_batch_max;
     oracle.base.resize(input.slots.size());
-    int64_t n_wait = 0;
     for (const auto & s : input.slots) {
         oracle.base.at(s.slot_idx).n_cells = s.cached_tokens;
-        n_wait += s.work_len();
-    }
-    if (n_wait < oracle.costs.residual_rows) {
-        oracle.costs.residual_rows = 0; // too few for it
     }
 
     server_prefill_plan plan = solve_input(input, oracle);
@@ -2795,7 +2779,6 @@ server_prefill_costs server_prefill_timing::costs(int32_t tier_rows, int32_t cpu
     server_prefill_costs c;
     c.tier_rows = tier_rows;
     c.cpu_rows  = cpu_rows;
-    c.residual_rows = residual_first ? residual_rows : 0;
     c.system_rows   = residual_rows > 0 ? std::max({ residual_rows, tier_rows + 1, cpu_rows + 1 }) : 0;
     const server_prefill_fit stream = fit(SERVER_PREFILL_PASS_STREAM, tier_mib);
     if (!stream.ready) {
@@ -2941,7 +2924,6 @@ bool server_prefill_timing::load(const std::string & path) {
         t.gaps_us.push_back(v[0]);
     }
     t.residual_rows  = residual_rows; // not in the file
-    t.residual_first = residual_first;
     t.fit_cells();
     t.ahead_rows     = ahead_rows;
     *this = std::move(t);

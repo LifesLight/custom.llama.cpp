@@ -6380,9 +6380,6 @@ private:
         {
             std::lock_guard<std::mutex> lock(prefill_timing_mutex);
             prefill_timing.residual_rows = (int32_t) llama_prefill_experts_min(ctx_tgt);
-            // the planner keeps the passes large enough for the residual, also when that is slower
-            const char * e = getenv("LLAMA_SERVER_PREFILL_RESIDUAL_FIRST");
-            prefill_timing.residual_first = e && atoi(e) != 0;
         }
         const std::string & st = params_base.prefill_timing_state;
         if (st == "none" || (st.empty() && params_base.model.path.empty())) {
