@@ -85,6 +85,17 @@ struct llama_moe_stream::impl {
         // O_DIRECT alignment of the file offsets and lengths, and of the memory (statx STATX_DIOALIGN)
         size_t dio_off = STREAM_ALIGN;
         size_t dio_mem = STREAM_ALIGN;
+
+        // the last part of every expert is on the second SSD too, at the same offsets: from the first aligned offset at least cut
+        // bytes into the expert, to the aligned end of the expert
+        struct part {
+            size_t  expert_size;
+            int64_t n_expert;
+            size_t  cut;
+        };
+        std::string            path_second;
+        int                    fd_second = -1; // O_DIRECT
+        std::map<size_t, part> parts;          // by the offset of the tensor
     };
 
     struct tensor {
@@ -275,6 +286,7 @@ struct llama_moe_stream::impl {
         uint8_t *    dst;
         wait_group * wg;
         bool         aligned; // offs, len and dst are aligned: read directly, otherwise through a bounce buffer
+        bool         second = false; // the second SSD has it too
         int          slot   = -1; // the staging buffer and the expert, for the reads that can be cancelled
         int          expert = -1;
         bool         prefetch = false; // a prefetch into the cache slot pslot of pool
@@ -453,9 +465,28 @@ struct llama_moe_stream::impl {
     std::mutex               mtx;
     std::condition_variable  cv_jobs;
     std::condition_variable  cv_done;
-    std::deque<job>          jobs;    // reads that are needed now, first
-    std::map<spec_key, job>  spec;    // speculative reads, when there is nothing else to read
-    std::deque<job>          bg_jobs; // reads of the GPU tier transfers, after the prefetches
+    struct reads {
+        std::deque<job>         jobs;    // reads that are needed now, first
+        std::deque<job>         pf_jobs; // prefetches
+        std::deque<job>         bg_jobs; // reads of the GPU tier transfers, after the prefetches
+        std::map<spec_key, job> spec;    // speculative reads, when there is nothing else to read
+    };
+    std::array<reads, 2>     queues;  // [job::second], guarded by mtx
+    // the SSD of the model and the second one (LLAMA_MOE_STREAM_SECOND=DIR), each with its own IO threads. the second one takes what it has,
+    // the first one takes that too when it has nothing else as urgent to read: the faster one reads more, whatever their speeds are
+    struct drive {
+        int    pf_inflight = 0;
+        // time with at least one read in progress, for the profile
+        int    active      = 0;
+        double t0          = 0.0;
+        double busy        = 0.0;
+        double rep_busy    = 0.0;
+        size_t bytes       = 0;
+        size_t rep_bytes   = 0;
+    };
+    std::array<drive, 2>     drives;  // guarded by mtx
+    std::string              second_dir;
+    bool                     second_on = false;
     uint64_t                 spec_seq = 0;
     std::vector<std::thread> workers;
     bool                     stop = false;
@@ -488,7 +519,7 @@ struct llama_moe_stream::impl {
     // prefill forecast (LLAMA_MOE_STREAM_FORECAST=1): for the batches computed on the GPU, the experts of the next
     // layer that its router is predicted to select are read ahead first, instead of the most used ones
     bool fc_on           = false;
-    int  pf_max_inflight = 1; // prefetch reads in progress at most (LLAMA_MOE_STREAM_PREFETCH_INFLIGHT)
+    int  pf_max_inflight = 1; // prefetch reads in progress at most, per SSD (LLAMA_MOE_STREAM_PREFETCH_INFLIGHT)
     int  pf_inflight_env = 1;
     size_t read_chunk = 0; // the size of one read request
     int  n_slots_env     = 3; // staging buffers (LLAMA_MOE_STREAM_SLOTS)
@@ -554,13 +585,6 @@ struct llama_moe_stream::impl {
     std::vector<pf_ctx>                pf_op_ctxs2; // [visits.size()]
     std::vector<ggml_context *>        pf_ctxs;
     std::vector<ggml_backend_buffer_t> pf_bufs;
-    std::deque<job>                    pf_jobs;     // guarded by mtx
-    int                                pf_inflight = 0; // guarded by mtx
-    // time with at least one read in progress (guarded by mtx), for the profile
-    int    io_active   = 0;
-    double io_t0       = 0.0;
-    double io_busy     = 0.0;
-    double rep_io_busy = 0.0;
     std::vector<std::pair<int, int32_t>> busy_list;  // (pool, slot) of the busy slots
     std::vector<std::pair<int, int32_t>> pf_pending; // (pool, slot) of the selected experts whose prefetch is not done
     std::vector<int32_t>               pf_cnt;      // [max n_expert]
@@ -678,6 +702,9 @@ struct llama_moe_stream::impl {
         if (const char * path = getenv("LLAMA_MOE_STREAM_PREFILL")) {
             prefill_path = path;
         }
+        if (const char * path = getenv("LLAMA_MOE_STREAM_SECOND")) {
+            second_dir = path;
+        }
         halflife          = llama_env_double("LLAMA_MOE_STREAM_HALFLIFE", halflife, 1.0, 1e12);
         prompt_weight     = llama_env_double("LLAMA_MOE_STREAM_PROMPT_WEIGHT", prompt_weight, 0.0, 1e12);
         overlap_mode      = llama_env_uint("LLAMA_MOE_STREAM_OVERLAP", overlap_mode, 0, 1) != 0;
@@ -722,6 +749,9 @@ struct llama_moe_stream::impl {
         if (prefill_min > 0 && !prefill_path.empty()) {
             load_prefill();
         }
+        if (!second_dir.empty()) {
+            load_second();
+        }
 
         if (pool_min >= 0.0 && (!model.hdmd.rot.empty() || !model.hdmd.inv.empty())) {
             LLAMA_LOG_WARN("moe_stream: the model has folded Hadamard rotations, the expert cache is not pooled\n");
@@ -765,7 +795,10 @@ struct llama_moe_stream::impl {
         }
 
         for (int i = 0; i < n_threads; ++i) {
-            workers.emplace_back([this] { worker(); });
+            workers.emplace_back([this] { worker(0); });
+            if (second_on) {
+                workers.emplace_back([this] { worker(1); });
+            }
         }
 
         // the experts are only read with O_DIRECT from now on, drop them from the page cache
@@ -789,7 +822,10 @@ struct llama_moe_stream::impl {
         rep_direct = bytes_direct;
         {
             std::lock_guard<std::mutex> lk(mtx);
-            rep_io_busy = io_busy;
+            for (auto & d : drives) {
+                d.rep_busy  = d.busy;
+                d.rep_bytes = d.bytes;
+            }
         }
 
         setup_prefetch(model);
@@ -903,6 +939,9 @@ struct llama_moe_stream::impl {
             if (f.fd_direct >= 0) {
                 close(f.fd_direct);
             }
+            if (f.fd_second >= 0) {
+                close(f.fd_second);
+            }
             if (f.fd_buffered >= 0) {
                 close(f.fd_buffered);
             }
@@ -951,6 +990,72 @@ struct llama_moe_stream::impl {
 
         files.push_back(std::move(f));
         return (int) files.size() - 1;
+    }
+
+    // the files in second_dir with the name of a file of the model hold a part of its experts, NAME.split tells which one
+    // (bench/twossd/mksplit.py). a model without them only uses its own SSD
+    void load_second() {
+        struct stat st;
+        if (stat(second_dir.c_str(), &st) != 0 || !S_ISDIR(st.st_mode)) {
+            throw std::runtime_error(format("LLAMA_MOE_STREAM_SECOND: %s is not a folder", second_dir.c_str()));
+        }
+        size_t bytes = 0;
+        for (size_t fi = 0; fi < files.size(); ++fi) {
+            auto & f = files[fi];
+            const std::string path = second_dir + "/" + f.path.substr(f.path.rfind('/') + 1);
+            std::ifstream list(path + ".split");
+            if (!list) {
+                continue;
+            }
+            const auto fail = [&](const char * what) {
+                throw std::runtime_error(format("moe_stream: %s %s, make it again from %s", path.c_str(), what, f.path.c_str()));
+            };
+            std::string magic;
+            int    version = 0;
+            size_t size    = 0;
+            if (!(list >> magic >> version >> size) || magic != "moe-stream-split" || version != 1 || size != f.size || f.fd_direct < 0) {
+                fail("does not fit the model");
+            }
+            f.path_second = path;
+            f.fd_second   = open(path.c_str(), O_RDONLY | O_CLOEXEC | O_DIRECT);
+            if (f.fd_second < 0) {
+                fail(strerror(errno));
+            }
+            f.dio_off = STREAM_ALIGN; // for both
+            void * mem = nullptr;
+            GGML_ASSERT(posix_memalign(&mem, STREAM_ALIGN, 2*STREAM_ALIGN) == 0);
+            std::unique_ptr<void, decltype(&free)> buf(mem, free);
+
+            std::string name;
+            size_t      offs;
+            file::part  p;
+            while (list >> name >> offs >> p.expert_size >> p.n_expert >> p.cut) {
+                const auto it = name_idx.find(name);
+                if (it == name_idx.end()) {
+                    continue; // not streamed
+                }
+                const auto & ti = tensors[it->second];
+                if (ti.file != (int) fi || ti.file_offs != offs || ti.file_stride != p.expert_size || ti.expert_size != p.expert_size ||
+                        ti.n_expert != p.n_expert || p.cut >= p.expert_size) {
+                    fail("does not fit the model");
+                }
+                // another quant of the same size: a block of an expert from both
+                const size_t at = align_up(offs + p.n_expert/2*p.expert_size + p.cut, STREAM_ALIGN);
+                uint8_t * a = (uint8_t *) mem;
+                if (pread_full(f.fd_direct, a, STREAM_ALIGN, at) != (ssize_t) STREAM_ALIGN ||
+                        pread_full(f.fd_second, a + STREAM_ALIGN, STREAM_ALIGN, at) != (ssize_t) STREAM_ALIGN || memcmp(a, a + STREAM_ALIGN, STREAM_ALIGN) != 0) {
+                    fail("has other weights than the model");
+                }
+                f.parts[offs] = p;
+                bytes += p.n_expert*(p.expert_size - p.cut);
+            }
+        }
+        second_on = bytes > 0;
+        if (second_on) {
+            LLAMA_LOG_INFO("moe_stream: second SSD: %.1f GiB of the experts are in %s\n", bytes/GiB, second_dir.c_str());
+        } else {
+            LLAMA_LOG_INFO("moe_stream: second SSD: nothing of this model in %s, not used\n", second_dir.c_str());
+        }
     }
 
     // find the memory mapped expert tensors in host memory and group them by layer
@@ -3287,16 +3392,51 @@ struct llama_moe_stream::impl {
     // move the queued prefetch reads of a slot to out, as reads needed now
     // call with mtx locked
     void take_pf_jobs(const wait_group * wg, std::vector<job> & out) {
-        std::deque<job> kept;
-        for (auto & j : pf_jobs) {
-            if (j.wg == wg) {
-                j.prefetch = false;
-                out.push_back(j);
-            } else {
-                kept.push_back(j);
+        for (auto & q : queues) {
+            std::deque<job> kept;
+            for (auto & j : q.pf_jobs) {
+                if (j.wg == wg) {
+                    j.prefetch = false;
+                    out.push_back(j);
+                } else {
+                    kept.push_back(j);
+                }
+            }
+            q.pf_jobs.swap(kept);
+        }
+    }
+
+    // queue reads that are needed now, before the others
+    // call with mtx locked
+    void push_first(const std::vector<job> & js) {
+        for (auto it = js.rbegin(); it != js.rend(); ++it) {
+            queues[it->second].jobs.push_front(*it);
+        }
+    }
+
+    // where the read of a range of a file that starts at o ends: a chunk, at an aligned offset, and only what both SSDs have or
+    // only what the first one has
+    size_t read_end(int fi, size_t o, size_t end, bool & second) const {
+        const auto & f = files[fi];
+        size_t e = std::min(end, o + read_chunk);
+        second = false;
+        // the last block of an expert can hold the start of the next one, it counts as that
+        const size_t at = o + STREAM_ALIGN - 1;
+        auto it = f.parts.upper_bound(at);
+        if (it != f.parts.begin()) {
+            const auto & [offs, p] = *--it;
+            const size_t i = (at - offs)/p.expert_size;
+            if (i < (size_t) p.n_expert) {
+                const size_t beg = offs + i*p.expert_size;
+                const size_t cut = align_up(beg + p.cut, STREAM_ALIGN);
+                second = o >= cut;
+                e = std::min(e, second ? align_up(beg + p.expert_size, STREAM_ALIGN) : cut);
             }
         }
-        pf_jobs.swap(kept);
+        if (e < end && align_down(e, f.dio_off) > o) {
+            e = align_down(e, f.dio_off);
+        }
+        return e;
     }
 
     // a prefetch that was not used and whose reads did not start: the expert it replaced gets its slot back
@@ -3437,7 +3577,7 @@ struct llama_moe_stream::impl {
                 take_pf_jobs(&p.slot_wg[s], urgent);
                 pf_pending.emplace_back(l.pool, s);
             }
-            jobs.insert(jobs.begin(), urgent.begin(), urgent.end());
+            push_first(urgent);
         }
         if (!urgent.empty()) {
             cv_jobs.notify_all();
@@ -3700,16 +3840,12 @@ struct llama_moe_stream::impl {
         p.pf_started[s] = 0;
         for (int idx : l.tensors) {
             const auto & ti = tensors[idx];
-            const size_t a   = files[ti.file].dio_off;
             const size_t beg = ti.file_offs + e*ti.expert_size;
             const size_t end = beg + ti.expert_size;
             uint8_t *    dst = ti.bank_data + s*ti.expert_size;
             for (size_t o = beg; o < end; ) {
-                size_t e_end = std::min(end, o + read_chunk);
-                if (e_end < end && align_down(e_end, a) > o) {
-                    e_end = align_down(e_end, a);
-                }
                 job j;
+                const size_t e_end = read_end(ti.file, o, end, j.second);
                 j.file     = ti.file;
                 j.offs     = o;
                 j.len      = e_end - o;
@@ -3719,7 +3855,7 @@ struct llama_moe_stream::impl {
                 j.prefetch = true;
                 j.pool     = l.pool;
                 j.pslot    = s;
-                pf_jobs.push_back(j);
+                queues[j.second].pf_jobs.push_back(j);
                 p.slot_wg[s].pending++;
                 o = e_end;
             }
@@ -3797,6 +3933,21 @@ struct llama_moe_stream::impl {
         }
     }
 
+    // move the queued speculative reads of a staging buffer to out
+    // call with mtx locked
+    void take_spec(int s, std::vector<job> & out) {
+        for (auto & q : queues) {
+            for (auto it = q.spec.begin(); it != q.spec.end(); ) {
+                if (it->second.slot == s) {
+                    out.push_back(it->second);
+                    it = q.spec.erase(it);
+                    continue;
+                }
+                ++it;
+            }
+        }
+    }
+
     // reorder the queued speculative reads of a staging buffer by the current ranking of its layer, without
     // cancelling them (the reads in flight, and the chunks already read, stay as they are)
     void respec(int s) {
@@ -3809,16 +3960,9 @@ struct llama_moe_stream::impl {
         }
         std::lock_guard<std::mutex> lk(mtx);
         std::vector<job> mine;
-        for (auto it = spec.begin(); it != spec.end(); ) {
-            if (it->second.slot == s) {
-                mine.push_back(it->second);
-                it = spec.erase(it);
-                continue;
-            }
-            ++it;
-        }
+        take_spec(s, mine);
         for (const auto & j : mine) {
-            spec.emplace(spec_key(pos[j.expert], spec_seq++), j);
+            queues[j.second].spec.emplace(spec_key(pos[j.expert], spec_seq++), j);
         }
     }
 
@@ -4455,22 +4599,18 @@ struct llama_moe_stream::impl {
     // the reads are split at aligned file offsets, so that only the first and the last read of the range have an
     // unaligned end (see read_job)
     void submit_bounce(int fi, size_t offs, size_t len, uint8_t * dst, wait_group & wg) {
-        const size_t a   = files[fi].dio_off;
         const size_t end = offs + len;
         std::lock_guard<std::mutex> lk(mtx);
         for (size_t o = offs; o < end; ) {
-            size_t e = std::min(end, o + read_chunk);
-            if (e < end && align_down(e, a) > o) {
-                e = align_down(e, a);
-            }
             job j;
+            const size_t e = read_end(fi, o, end, j.second);
             j.file    = fi;
             j.offs    = o;
             j.len     = e - o;
             j.dst     = dst + (o - offs);
             j.wg      = &wg;
             j.aligned = false;
-            jobs.push_back(j);
+            queues[j.second].jobs.push_back(j);
             wg.pending++;
             o = e;
         }
@@ -4504,16 +4644,19 @@ struct llama_moe_stream::impl {
         return done;
     }
 
-    bool read_job(const job & j, uint8_t * bounce) {
+    // d: the SSD to read from
+    bool read_job(const job & j, int d, uint8_t * bounce) {
         const file & f = files[j.file];
+        const int fd = d == 0 ? f.fd_direct : f.fd_second;
+        const std::string & path = d == 0 ? f.path : f.path_second;
 
         // the bytes of the job that are in the file: an aligned range can end past the end of the file
         const size_t need = j.offs < f.size ? std::min(j.len, f.size - j.offs) : 0;
 
-        if (f.fd_direct >= 0) {
+        if (fd >= 0) {
             ssize_t r;
             if (j.aligned) {
-                r = pread_full(f.fd_direct, j.dst, j.len, j.offs);
+                r = pread_full(fd, j.dst, j.len, j.offs);
                 if (r >= 0 && (size_t) r >= need) {
                     bytes_read   += need;
                     bytes_direct += need;
@@ -4530,18 +4673,18 @@ struct llama_moe_stream::impl {
                     r = 0;
                     bool ok = true;
                     if (i0 > j.offs) {
-                        r  = pread_full(f.fd_direct, bounce, a, i0 - a);
+                        r  = pread_full(fd, bounce, a, i0 - a);
                         ok = r == (ssize_t) a;
                         if (ok) {
                             memcpy(j.dst, bounce + (j.offs - (i0 - a)), i0 - j.offs);
                         }
                     }
                     if (ok) {
-                        r  = pread_full(f.fd_direct, d0, i1 - i0, i0);
+                        r  = pread_full(fd, d0, i1 - i0, i0);
                         ok = r == (ssize_t) (i1 - i0);
                     }
                     if (ok && end > i1) {
-                        r  = pread_full(f.fd_direct, bounce, a, i1);
+                        r  = pread_full(fd, bounce, a, i1);
                         ok = r >= (ssize_t) (end - i1);
                         if (ok) {
                             memcpy(d0 + (i1 - i0), bounce, end - i1);
@@ -4555,7 +4698,7 @@ struct llama_moe_stream::impl {
                 } else {
                     const size_t a0 = align_down(j.offs, a);
                     const size_t a1 = align_up(end, a);
-                    r = pread_full(f.fd_direct, bounce, a1 - a0, a0);
+                    r = pread_full(fd, bounce, a1 - a0, a0);
                     if (r >= 0 && a0 + (size_t) r >= end) {
                         memcpy(j.dst, bounce + (j.offs - a0), need);
                         bytes_read += need;
@@ -4564,11 +4707,11 @@ struct llama_moe_stream::impl {
                 }
             }
             if (r < 0 && errno != EINVAL) {
-                LLAMA_LOG_ERROR("moe_stream: read of %zu bytes at %zu of %s failed: %s\n", j.len, j.offs, f.path.c_str(), strerror(errno));
+                LLAMA_LOG_ERROR("moe_stream: read of %zu bytes at %zu of %s failed: %s\n", j.len, j.offs, path.c_str(), strerror(errno));
                 return false;
             }
             if (!warned_dio_fallback.exchange(true)) {
-                LLAMA_LOG_WARN("moe_stream: O_DIRECT read failed for %s, falling back to buffered reads\n", f.path.c_str());
+                LLAMA_LOG_WARN("moe_stream: O_DIRECT read failed for %s, falling back to buffered reads\n", path.c_str());
             }
         }
 
@@ -4582,64 +4725,84 @@ struct llama_moe_stream::impl {
         return true;
     }
 
-    void worker() {
+    // the next read of SSD d, the most urgent one
+    // call with mtx locked
+    bool take_job(int d, job & j) {
+        const auto each = [&](auto && take) {
+            return (d == 0 && take(queues[0])) || take(queues[1]);
+        };
+        const auto front = [&](std::deque<job> & q) {
+            if (q.empty()) {
+                return false;
+            }
+            j = q.front();
+            q.pop_front();
+            return true;
+        };
+        if (each([&](reads & q) { return front(q.jobs); })) {
+            return true;
+        }
+        // prefetch reads only when no read is needed now, and only some at a time, so that the reads
+        // needed by the next batch do not wait long behind them
+        if (!stop && drives[d].pf_inflight < pf_max_inflight && each([&](reads & q) { return front(q.pf_jobs); })) {
+            drives[d].pf_inflight++;
+            pools[j.pool].pf_started[j.pslot] = 1;
+            return true;
+        }
+        if (each([&](reads & q) { return front(q.bg_jobs); })) {
+            return true;
+        }
+        return each([&](reads & q) {
+            if (q.spec.empty()) {
+                return false;
+            }
+            j = q.spec.begin()->second;
+            q.spec.erase(q.spec.begin());
+            return true;
+        });
+    }
+
+    void worker(int d) {
         void * bounce = nullptr;
         if (posix_memalign(&bounce, STREAM_ALIGN, read_chunk + 2*STREAM_ALIGN) != 0) {
             bounce = nullptr;
         }
 
+        std::unique_lock<std::mutex> lk(mtx);
         for (;;) {
             job j;
-            {
-                std::unique_lock<std::mutex> lk(mtx);
-                cv_jobs.wait(lk, [this] { return stop || !jobs.empty() || (!pf_jobs.empty() && pf_inflight < pf_max_inflight) || !bg_jobs.empty() || !spec.empty(); });
-                if (!jobs.empty() || (!stop && !pf_jobs.empty() && pf_inflight < pf_max_inflight) || !bg_jobs.empty() || !spec.empty()) {
-                    if (io_active++ == 0) {
-                        io_t0 = t_now();
-                    }
+            if (!take_job(d, j)) {
+                if (stop) {
+                    break;
                 }
-                if (!jobs.empty()) {
-                    j = jobs.front();
-                    jobs.pop_front();
-                } else if (!stop && !pf_jobs.empty() && pf_inflight < pf_max_inflight) {
-                    // prefetch reads only when no read is needed now, and only some at a time, so that the reads
-                    // needed by the next batch do not wait long behind them
-                    j = pf_jobs.front();
-                    pf_jobs.pop_front();
-                    pf_inflight++;
-                    pools[j.pool].pf_started[j.pslot] = 1;
-                } else if (!bg_jobs.empty()) {
-                    j = bg_jobs.front();
-                    bg_jobs.pop_front();
-                } else if (!spec.empty()) {
-                    j = spec.begin()->second;
-                    spec.erase(spec.begin());
-                } else {
-                    break; // stop
-                }
+                cv_jobs.wait(lk);
+                continue;
             }
-
-            const bool ok = bounce && read_job(j, (uint8_t *) bounce);
-
-            bool pf_done = false;
-            {
-                std::lock_guard<std::mutex> lk(mtx);
-                j.wg->error = j.wg->error || !ok;
-                if (--j.wg->pending == 0) {
-                    cv_done.notify_all();
-                }
-                if (--io_active == 0) {
-                    io_busy += t_now() - io_t0;
-                }
-                if (j.prefetch) {
-                    pf_inflight--;
-                    pf_done = !pf_jobs.empty();
-                }
+            auto & dr = drives[d];
+            if (dr.active++ == 0) {
+                dr.t0 = t_now();
             }
-            if (pf_done) {
-                cv_jobs.notify_one();
+            lk.unlock();
+
+            const bool ok = bounce && read_job(j, d, (uint8_t *) bounce);
+
+            lk.lock();
+            j.wg->error = j.wg->error || !ok;
+            if (--j.wg->pending == 0) {
+                cv_done.notify_all();
+            }
+            dr.bytes += j.len;
+            if (--dr.active == 0) {
+                dr.busy += t_now() - dr.t0;
+            }
+            if (j.prefetch) {
+                dr.pf_inflight--;
+                if (!queues[0].pf_jobs.empty() || !queues[1].pf_jobs.empty()) {
+                    cv_jobs.notify_all();
+                }
             }
         }
+        lk.unlock();
 
         free(bounce);
     }
@@ -4656,27 +4819,29 @@ struct llama_moe_stream::impl {
     size_t cancel_locked(int s, F && drop) {
         auto & sl = slots[s];
         size_t dropped = 0;
-        std::deque<job> kept;
-        for (auto & j : jobs) {
-            if (j.slot == s && drop(j.expert)) {
-                j.wg->pending--;
-                sl.state[j.expert] = EXP_CANCELLED;
-                dropped += j.len;
-                continue;
+        for (auto & q : queues) {
+            std::deque<job> kept;
+            for (auto & j : q.jobs) {
+                if (j.slot == s && drop(j.expert)) {
+                    j.wg->pending--;
+                    sl.state[j.expert] = EXP_CANCELLED;
+                    dropped += j.len;
+                    continue;
+                }
+                kept.push_back(j);
             }
-            kept.push_back(j);
-        }
-        jobs.swap(kept);
-        for (auto it = spec.begin(); it != spec.end(); ) {
-            job & j = it->second;
-            if (j.slot == s && drop(j.expert)) {
-                j.wg->pending--;
-                sl.state[j.expert] = EXP_CANCELLED;
-                dropped += j.len;
-                it = spec.erase(it);
-                continue;
+            q.jobs.swap(kept);
+            for (auto it = q.spec.begin(); it != q.spec.end(); ) {
+                job & j = it->second;
+                if (j.slot == s && drop(j.expert)) {
+                    j.wg->pending--;
+                    sl.state[j.expert] = EXP_CANCELLED;
+                    dropped += j.len;
+                    it = q.spec.erase(it);
+                    continue;
+                }
+                ++it;
             }
-            ++it;
         }
         cv_done.notify_all();
         return dropped;
@@ -4752,11 +4917,12 @@ struct llama_moe_stream::impl {
         }
         sl.state[e] = EXP_PLACED;
 
-        for (size_t o = beg; o < end; o += read_chunk) {
+        for (size_t o = beg; o < end; ) {
             job j;
+            const size_t o_end = read_end(ti.file, o, end, j.second);
             j.file    = ti.file;
             j.offs    = o;
-            j.len     = std::min(read_chunk, end - o);
+            j.len     = o_end - o;
             j.dst     = dst + (o - beg);
             j.wg      = &sl.wg[e];
             j.aligned = true;
@@ -4765,9 +4931,10 @@ struct llama_moe_stream::impl {
             if (rank_e < 0) {
                 head.push_back(j);
             } else {
-                spec.emplace(spec_key(rank_e, spec_seq++), j);
+                queues[j.second].spec.emplace(spec_key(rank_e, spec_seq++), j);
             }
             sl.wg[e].pending++;
+            o = o_end;
         }
     }
 
@@ -4789,7 +4956,7 @@ struct llama_moe_stream::impl {
                 place_locked(s, e, all ? -1 : (int32_t) r, head);
             }
         }
-        jobs.insert(jobs.begin(), head.begin(), head.end());
+        push_first(head);
         cv_jobs.notify_all();
     }
 
@@ -4817,20 +4984,13 @@ struct llama_moe_stream::impl {
             sl.selected = true;
         }
         // the speculative reads left are of selected experts: they are needed now, most used first
-        for (auto it = spec.begin(); it != spec.end(); ) {
-            if (it->second.slot == s) {
-                head.push_back(it->second);
-                it = spec.erase(it);
-                continue;
-            }
-            ++it;
-        }
+        take_spec(s, head);
         for (int64_t e = 0; e < l.n_expert; ++e) {
             if (counts[e] > 0 && (prefill || l.slot_of[e] < 0) && sl.state[e] != EXP_PLACED) {
                 place_locked(s, e, -1, head);
             }
         }
-        jobs.insert(jobs.begin(), head.begin(), head.end());
+        push_first(head);
         cv_jobs.notify_all();
     }
 
@@ -5934,15 +6094,21 @@ struct llama_moe_stream::impl {
                             " the rest reading %.1f GB/s of expert weights) + %.1f between the layers (GPU, transfers) + %.1f before the first"
                             " and after the last MoE layer (incl. sampling)\n",
                             1e3*total, 1e3*cpu, 1e3*waited, prof_bytes/nb/compute/1e9, 1e3*between, 1e3*outside);
-                    double busy;
-                    {
-                        std::lock_guard<std::mutex> lk(mtx);
-                        busy = io_busy + (io_active > 0 ? t_now() - io_t0 : 0.0);
+                    for (int d = 0; d < (second_on ? 2 : 1); ++d) {
+                        double busy;
+                        size_t bytes;
+                        {
+                            std::lock_guard<std::mutex> lk(mtx);
+                            auto & dr = drives[d];
+                            const double now = dr.busy + (dr.active > 0 ? t_now() - dr.t0 : 0.0);
+                            busy  = std::max(now - dr.rep_busy, 1e-9);
+                            bytes = dr.bytes - dr.rep_bytes;
+                            dr.rep_busy  = now;
+                            dr.rep_bytes = dr.bytes;
+                        }
+                        LLAMA_LOG_INFO("moe_stream: profile: the %sSSD was reading %.0f%% of the time, at %.2f GB/s while reading (%.2f GB/s on average)\n",
+                                d == 0 ? "" : "second ", 100.0*std::min(busy/(nb*total), 1.0), bytes/busy/1e9, bytes/(nb*total)/1e9);
                     }
-                    const double dbusy = std::max(busy - rep_io_busy, 1e-9);
-                    rep_io_busy = busy;
-                    LLAMA_LOG_INFO("moe_stream: profile: the SSD was reading %.0f%% of the time, at %.2f GB/s while reading (%.2f GB/s on average)\n",
-                            100.0*std::min(dbusy/(nb*total), 1.0), rd/dbusy/1e9, rd/(nb*total)/1e9);
                     prof_graph_w0 -= prof_cpu + prof_between; // keeps the work of the current graph
                     prof_outside = prof_cpu = prof_between = prof_bytes = 0.0;
                     prof_n_outside = 0;
@@ -6361,22 +6527,18 @@ bool llama_moe_stream::read_expert(int il, int expert, std::vector<uint8_t> & bu
         size_t off = 0;
         for (int idx : l.tensors) {
             const auto & t = m.tensors[idx];
-            const size_t a   = m.files[t.file].dio_off;
             const size_t beg = t.file_offs + expert*t.expert_size;
             const size_t end = beg + t.expert_size;
             for (size_t o = beg; o < end; ) {
-                size_t e = std::min(end, o + m.read_chunk);
-                if (e < end && align_down(e, a) > o) {
-                    e = align_down(e, a);
-                }
                 impl::job j;
+                const size_t e = m.read_end(t.file, o, end, j.second);
                 j.file    = t.file;
                 j.offs    = o;
                 j.len     = e - o;
                 j.dst     = buf.data() + off + (o - beg);
                 j.wg      = &wg;
                 j.aligned = false;
-                m.bg_jobs.push_back(j);
+                m.queues[j.second].bg_jobs.push_back(j);
                 wg.pending++;
                 o = e;
             }
