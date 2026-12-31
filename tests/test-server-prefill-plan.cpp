@@ -1317,6 +1317,21 @@ static void test_fit() {
             CHECK_COND(near(some.cost.at(4000), us(4000, 1)) && near(some.cost.at(6000), us(6000, 1)) && near(some.cost.at(12000), us(12000, 0)));
         }
         {
+            // the passes of one long prompt: the rows fall while the cells grow. a few short ones tell the two apart, since more rows never take
+            // less time (GLM-5.4, 2026-12-31: a curve that may fall gave the cells 3 to 5 times their price)
+            server_prefill_timing tl;
+            const auto us = [](int64_t rows, int64_t cells) { return 65000000 + 11300*rows + (int64_t) (0.093*(double) (rows*cells)); };
+            for (const auto & [r, c] : std::vector<std::pair<int64_t, int64_t>> { { 909, 909 }, { 466, 466 }, { 283, 283 }, { 2069, 20944 }, { 6723, 12466 }, { 5686, 18152 }, { 5120, 23272 },
+                    { 5888, 29160 }, { 5376, 34536 }, { 5120, 39656 }, { 4864, 44520 }, { 4096, 48616 }, { 3840, 52456 }, { 3584, 56040 }, { 3328, 59368 }, { 3072, 62440 }, { 2816, 65256 } }) {
+                tl.add_pass(SERVER_PREFILL_PASS_STREAM, r, us(r, c)*(1000 + (r*7 + c) % 41 - 20)/1000, 0, 0, c); // (up to 2 % off)
+            }
+            const auto cl = tl.costs(0, 0, 0);
+            for (const auto & [r, c] : { std::pair<int64_t, int64_t> { 2069, 20944 }, { 5120, 39656 }, { 2816, 65256 }, { 909, 909 } }) {
+                const double est = (double) cl.price[SERVER_PREFILL_PASS_STREAM].at(r) + cl.cells.per_row(c)*(double) r;
+                CHECK_COND(std::fabs(est/(double) us(r, c) - 1.0) < 0.13); // (16 % without that)
+            }
+        }
+        {
             // rows that attend to more cells take longer, from 32768 on less (selected ones): found from the passes of prompts of different lengths
             server_prefill_timing tc;
             const auto us = [](int64_t rows, int64_t cells, int64_t ahead) {

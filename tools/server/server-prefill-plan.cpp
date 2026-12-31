@@ -2607,7 +2607,23 @@ void server_prefill_timing::fit_cells() {
                 y *= std::sqrt(w[i]);
             }
         }
-        x = least_squares(rows, n);
+        // more rows never take less time: in the passes of one long prompt the rows fall while the cells grow, a curve that may fall gives
+        // the time of the one to the other
+        std::vector<char> flat(n_at, 0);
+        for (bool again = true; again; ) {
+            x     = least_squares(rows, n);
+            again = false;
+            for (size_t i = 0; i + 1 < n_at; ++i) {
+                if (!flat[i] && x[i + 1] < x[i]) {
+                    std::vector<double> r(n + 1, 0.0);
+                    r[i]     = -10.0;
+                    r[i + 1] =  10.0;
+                    rows.push_back(std::move(r));
+                    flat[i] = 1;
+                    again   = true;
+                }
+            }
+        }
         for (size_t i = 0; i < a.size(); ++i) {
             const double e = std::inner_product(x.begin(), x.end(), a[i].begin(), 0.0) - a[i][n];
             w[i] = 0.01/std::max(0.01, std::fabs(e));
