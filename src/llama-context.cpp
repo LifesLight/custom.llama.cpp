@@ -799,6 +799,7 @@ llama_context::llama_context(
                 moe_hot_params.layers          = llama_env_uint("LLAMA_MOE_HOT_LAYERS",       0, 0, 1) != 0;
                 moe_hot_params.max_bytes       = llama_env_uint("LLAMA_MOE_HOT_MAX_MIB",      0, 0, SIZE_MAX/MiB)*MiB;
                 // a prompt keeps the tier beside its workspace and reads its experts from it (0: released per prompt)
+                moe_hot_params.share           = 1.0;
                 moe_hot_params.shrinkable      = llama_env_uint("LLAMA_MOE_HOT_PREFILL",      1, 0, 1) != 0;
                 LLAMA_LOG_INFO("moe_hot: placement: %s, %s%s; prompts %s\n", moe_hot_params.layers ? "whole layers first" : "most used experts",
                         moe_hot_params.spill ? "any GPU" : "the GPU of the layer only",
@@ -7564,6 +7565,18 @@ uint32_t llama_ubatch_query_ahead(llama_context * ctx, const llama_prompt_pass *
 
 int32_t llama_prefill_ahead(const llama_context * ctx) {
     return ctx ? ctx->prefill_ahead() : 0;
+}
+
+int32_t llama_prefill_ahead_max(const llama_context * ctx) {
+    return ctx->prefill_ahead_max();
+}
+
+void llama_set_prefill_ahead_max(llama_context * ctx, int32_t n) {
+    ctx->set_prefill_ahead_max(n);
+}
+
+void llama_moe_hot_share(llama_context * ctx, float share) {
+    ctx->moe_hot_share(share);
 }
 
 void llama_ubatch_query_start(llama_context * ctx) {

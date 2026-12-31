@@ -19,6 +19,7 @@ struct llama_moe_hot_params {
     bool     spill;           // an expert can be on another GPU than its layer (else only on the GPU of its layer)
     bool     layers;          // whole layers first: a layer with all its experts in the tier runs without the CPU
     size_t   max_bytes;       // the most bytes of banks on a GPU, 0 = no limit
+    double   share;           // the share of its memory that the tier takes (llama_moe_hot_share)
     bool     shrinkable;      // the banks can give back memory (sparse device buffers): shrink, regrow
 };
 

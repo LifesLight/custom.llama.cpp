@@ -547,6 +547,7 @@ struct llama_moe_stream::impl {
     };
     bool                        ahead_on   = false;
     int                         ahead_used = 0;     // the tensors the buffer had room for in the last batch on the GPU
+    int                         ahead_max  = 2;
     bool                        ahead_hold = false; // the graph uploads what it needs now: nothing beside it
     ggml_context *              ahead_ctx = nullptr;
     ggml_backend_buffer_t       ahead_buf = nullptr;
@@ -5128,7 +5129,7 @@ struct llama_moe_stream::impl {
     void ahead_open(size_t room) {
         const bool res = std::any_of(order.begin(), order.end(), [&](const use & u) { return tensors[u.t].prefill; });
         size_t size = 0;
-        int    n    = 2;
+        int    n    = ahead_max;
         for (; n > 0; --n) {
             size = ahead_size(n, res);
             if (size > 0 && size <= room) {
@@ -6751,6 +6752,22 @@ size_t llama_moe_stream::ahead_size(int n, int64_t n_tokens) const {
     GGML_UNUSED(n);
     GGML_UNUSED(n_tokens);
     return 0;
+#endif
+}
+
+int llama_moe_stream::ahead_max() const {
+#ifdef __linux__
+    return pimpl->ahead_max;
+#else
+    return 0;
+#endif
+}
+
+void llama_moe_stream::set_ahead_max(int n) {
+#ifdef __linux__
+    pimpl->ahead_max = std::clamp(n, 0, 2);
+#else
+    GGML_UNUSED(n);
 #endif
 }
 

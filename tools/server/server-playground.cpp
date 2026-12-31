@@ -987,7 +987,7 @@ void server_playground::patch(common_params & params) {
     params.speculative = {};
     params.speculative.draft.adaptive_state = "none";
     params.n_parallel         = 1;
-    params.prefill_timing_state.clear();
+    params.prefill_times.clear();
     params.can_suspend        = false;
     params.resume_hook.clear();
     params.sleep_idle_seconds = -1;

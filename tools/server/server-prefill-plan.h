@@ -94,7 +94,7 @@ std::vector<int64_t> server_prefill_ubatches(const std::vector<int32_t> & n_toke
 // no_tier: the pass has media or SWA replay rows, which llama runs in the prompt workspace (up to cpu_rows rows as DEC)
 server_prefill_pass_kind server_prefill_pass_kind_of(int64_t rows, bool no_tier, int32_t tier_rows, int32_t cpu_rows);
 
-// the time of a pass by its rows: a curve through knots (rows, us), straight between them and along the first or last
+// a time by the rows of a pass (or another number): a curve through knots (rows, us), straight between them and along the first or last
 // segment outside them, never below 0. Without knots (fewer than two): the line fixed + per row. With knots, fixed and
 // per row are a line at or below the curve at every rows >= 1 (the A* lower bounds)
 struct server_prefill_pass_cost {
@@ -105,36 +105,22 @@ struct server_prefill_pass_cost {
     int64_t at(int64_t rows) const;
 };
 
-// the extra time of a pass per row and cell of its longest prompt after it: a value for each power of 2 of the cells, since a model may
-// attend to all cells of a short prompt and to selected ones of a long one
-struct server_prefill_cells_cost {
-    std::vector<double> us; // [i]: up to 8192 << i cells, the last one also beyond. empty: not known
-
-    static size_t range_of(int64_t cells) {
-        size_t i = 0;
-        while ((8192ll << i) <= cells) {
-            i++;
-        }
-        return i;
-    }
-
-    double per_row(int64_t cells) const {
-        return us.empty() ? 0.0 : us[std::min(range_of(cells), us.size() - 1)]*(double) cells;
-    }
-};
+// the curve through these knots, made rising: neighbors that fall become their mean (a larger pass never costs less)
+server_prefill_pass_cost server_prefill_curve(std::vector<std::array<int64_t, 2>> knots);
 
 // what the planner prices plans with
 struct server_prefill_costs {
-    // per kind, DEC with the tier as it is now; all 0 while the STREAM fit is not ready (plans then compare by their
-    // passes, see server_prefill_cost)
+    // per kind, DEC with the tier as it is now. not priced: plans compare by their passes (server_prefill_cost)
+    bool    priced     = false;
     server_prefill_pass_cost price[SERVER_PREFILL_PASS_KINDS];
     server_prefill_pass_cost price_no_tier; // DEC with a tier of 0 MiB
-    // STREAM with 0, 1 and 2 expert tensors uploaded ahead. price[STREAM]: one curve through them
+    // tight_ws: STREAM with 0, 1 and 2 expert tensors uploaded ahead
     server_prefill_pass_cost price_ahead[3];
-    bool    priced     = false; // the STREAM fit is ready: the prices are set
     int64_t reserve_us = 0;     // R: a reservation of the prompt workspace
-    int64_t gap_us     = 0;     // G: what a pass costs beyond its curve (server_prefill_timing::gap_us), per pass
-    server_prefill_cells_cost cells; // on top of the curves
+    int64_t gap_us     = 0;     // G: what passes between two of them (checkpoints), for each pass
+    int64_t back_us    = 0;     // back to the decode workspace after passes in the prompt workspace: for a pass there, else for the first token
+    // on top of the curves: 1000 rows take so much longer by the cells of the longest prompt of the pass after it
+    server_prefill_pass_cost cells;
     // the most rows of a DEC pass: in the decode workspace (llama_short_batch_max now, 0: there is no tier), in the
     // prompt workspace (llama_cpu_batch_max). a plan counts on the tier up to its first pass in the prompt workspace,
     // which takes an unknown part of it; the next solve starts from what is left
@@ -142,110 +128,56 @@ struct server_prefill_costs {
     int32_t cpu_rows   = 0;
     // a pass with tokens of a system prompt adds the residual at any size, it reserves for and costs so many rows at least. 0: no residual
     int32_t system_rows = 0;
-    bool    ready[SERVER_PREFILL_PASS_KINDS] = {}; // the fit of the kind is ready (else it is priced as STREAM)
-    // a STREAM pass can take the memory of the weights, for more rows or for the uploads ahead (llama_prompt_pass::ring). what that adds
-    // to its curve: the time that it waits for weights, and the time to take their memory and to read them back. (several such passes in a row do
-    // that once: each is priced as if it did). 0 until measured
+    // a STREAM pass can take the memory of the weights, for more rows or for the uploads ahead (llama_prompt_pass::ring). it then also waits for
+    // weights, and it takes ring_us to take their memory and to read them back: once for several such passes in a row
     bool    ring    = false;
     int64_t ring_us = 0;
-    // a chunk of the second part costs dec_factor times a pass of its kind and rows (it runs fewer layers than the first;
-    // server_prefill_timing::dec_factor)
-    double  dec_factor = 1.0;
+    server_prefill_pass_cost ring_wait[3]; // by the tensors ahead
+    // a chunk of the second part costs so many times a pass of its kind and rows, without tensors ahead (it runs fewer layers than the first)
+    double  dec_factor[SERVER_PREFILL_PASS_KINDS] = { 1.0, 1.0 };
 
-    // the time of a pass; tier: a DEC pass that has the tier as it is now
+    int64_t cells_us(int64_t rows, int64_t n_cells) const { return cells.at(n_cells)*rows/1000; }
+
+    // the time of a pass without uploads ahead; tier: a DEC pass that has the tier as it is now
     int64_t pass_us(server_prefill_pass_kind kind, int64_t rows, bool tier) const {
         return (kind == SERVER_PREFILL_PASS_DEC && !tier ? price_no_tier : price[kind]).at(rows);
     }
 
-    // STREAM with up to so many tensors ahead: more never cost more
-    int64_t ahead_us(int64_t rows, int ahead) const {
-        int64_t us = price_ahead[0].at(rows);
-        for (int n = 1; n <= ahead; ++n) {
-            us = std::min(us, price_ahead[n].at(rows));
+    // STREAM with up to so many tensors ahead: more never cost more. ring: with the memory of the weights
+    int64_t ahead_us(int64_t rows, int ahead, bool ring = false) const {
+        int64_t us = INT64_MAX;
+        for (int n = 0; n <= ahead; ++n) {
+            us = std::min(us, price_ahead[n].at(rows) + (ring ? ring_wait[n].at(rows) : 0));
         }
         return us;
     }
 };
 
-// a measured prompt pass: the rows llama computed, the time of its llama_decode, the GPU tier it computed with (MiB, 0 in
-// the prompt workspace)
-struct server_prefill_sample {
-    int64_t rows     = 0;
-    int64_t us       = 0;
-    int64_t tier_mib = 0;
-    int64_t ahead    = 0; // STREAM: the expert tensors of the next layer uploaded while a layer was computed (llama_prefill_ahead)
-    int64_t cells    = 0; // the cells of its longest prompt after it: what its rows attend to
-    int64_t ring_us  = 0; // it had the memory of the weights: how long it waited for them (not in us), at least 1. 0: it had not
-};
+// what the passes of a model take, measured once for its settings (--prefill-calibrate). the server only reads it
+struct server_prefill_times {
+    std::string settings; // that they were measured with
+    // STREAM with 0, 1 and 2 tensors ahead: the time of a pass by its rows (without the part for the length of its prompt), and how long it waits
+    // for weights when it has their memory
+    server_prefill_pass_cost stream[3];
+    server_prefill_pass_cost ring_wait[3];
+    server_prefill_pass_cost cells; // server_prefill_costs::cells
+    // DEC by the size of the tier (MiB, ascending, the first one 0)
+    std::vector<std::pair<int64_t, server_prefill_pass_cost>> dec;
+    double  dec_factor[SERVER_PREFILL_PASS_KINDS] = { 1.0, 1.0 };
+    int64_t ring_us    = 0;
+    int64_t reserve_us = 0;
+    int64_t gap_us     = 0;
+    int64_t back_us    = 0;
 
-// fixed + per row from samples (Theil-Sen); ready: >= 4 samples, the largest at least twice the smallest
-struct server_prefill_fit {
-    server_prefill_pass_cost cost;
-    bool ready = false;
-};
+    bool empty() const { return dec.empty(); }
 
-server_prefill_fit server_prefill_fit_samples(const std::vector<server_prefill_sample> & samples);
-
-// the curve of a kind (server_prefill_pass_cost::knots): a knot at 1, 2, 4, ... rows from the samples near it, else the
-// line of all of them; ready as that line
-server_prefill_fit server_prefill_curve_samples(const std::vector<server_prefill_sample> & samples);
-
-// the pass times the server measured: the last passes of each kind and size (rows, tier) as they ran, the last reservations, the
-// last runs of the second part for a checkpoint (the time it took, its price at the fits of the passes: dec_factor = 1),
-// the last gaps of the passes (what a pass took beyond its decode: the time since the pass before it and the
-// reservations inside it)
-struct server_prefill_timing {
-    std::vector<server_prefill_sample> passes[SERVER_PREFILL_PASS_KINDS];
-    std::vector<int64_t> reserves_us;
-    std::vector<std::array<int64_t, 2>> decoders;
-    std::vector<int64_t> gaps_us;
-    std::vector<int64_t> ring_switches_us; // the time to take the memory of the weights and to read them back
-
-    // STREAM passes of at least so many rows also stream a residual of the experts (llama_prefill_experts_min): a curve of their own
-    // from there on. 0: none. not saved
-    int32_t residual_rows = 0;
-    // the most rows of a STREAM pass that uploads 1 and 2 expert tensors ahead with the memory as it is now (llama_ubatch_query_ahead):
-    // passes with 0, 1 and 2 have a curve each, STREAM is priced by the one that holds for its rows. 0: none. not saved
-    std::array<int64_t, 2> ahead_rows = { 0, 0 };
-
-    // fitted from the STREAM passes, not saved. the curves are of the times without it
-    server_prefill_cells_cost cells;
-    void   fit_cells();
-    server_prefill_sample without_cells(server_prefill_sample s) const;
-
-    bool dirty = false; // a sample was added since the last save
-
-    void add_pass(server_prefill_pass_kind kind, int64_t rows, int64_t us, int64_t tier_mib, int64_t ahead = 0, int64_t cells = 0, int64_t ring_us = 0);
-    void add_reserve(int64_t us);
-    void add_decoder(int64_t us, int64_t fit_us);
-    void add_gap(int64_t us);
-    void add_ring_switch(int64_t us);
-    int64_t ring_us() const; // what the memory of the weights costs a pass: the medians of the wait and of the way there and back, 0 without any
-
-    // the median of took / priced over those runs, 1 with fewer than 3
-    double dec_factor() const;
-
-    // DEC: the share of the time without a tier that each MiB of it saves (0: not known yet), from the passes of about as
-    // many rows with different tiers
-    double tier_saves() const;
-    int64_t tier_max_mib() const; // the largest tier of the samples
-
-    // the curve of a kind; DEC: (the time without a tier) x (1 - tier_saves x tier_mib). every sample counts, whatever its
-    // tier was: with the time it would have taken without one. a tier larger than any measured counts as the largest
-    server_prefill_fit fit(server_prefill_pass_kind kind, int64_t tier_mib) const;
-    // STREAM: the curve of the passes that uploaded so many expert tensors ahead
-    server_prefill_fit fit_ahead(int64_t ahead) const;
-    std::array<server_prefill_fit, 3> fits_ahead() const; // of 0, 1 and 2, what is not ready from the others
-    int64_t reserve_us() const; // the median of the reservations, 0 without any
-    int64_t gap_us() const;     // the median of the gaps, 0 without any
-
-    // a kind not ready is priced like a STREAM pass of the same rows; nothing priced while STREAM is not ready
+    // DEC with a tier of so many MiB: between the two sizes next to it
+    server_prefill_pass_cost dec_at(int64_t tier_mib) const;
     server_prefill_costs costs(int32_t tier_rows, int32_t cpu_rows, int64_t tier_mib) const;
-    std::string describe(int64_t tier_mib) const;
 
-    // the samples in a file (next to the model), so that a server started for one task plans its first prompts with them
+    // a text file, next to the model
     bool load(const std::string & path);
-    bool save(const std::string & path);
+    bool save(const std::string & path) const;
 };
 
 // the cost of a plan: the passes that cannot run, the estimated time, then (when nothing is priced or at an equal estimate) the
@@ -314,9 +246,7 @@ struct server_prefill_step {
     int64_t rows   = 0; // server_prefill_ubatches
     int64_t est_us = 0; // the pass alone (no reservation, no second part)
     int64_t dec_us = 0; // the second part that runs after it, in the same llama_decode (CKPT: all of it)
-    // CKPT: its second part at dec_factor 1 when every kind it was priced as has a ready fit, else 0: what the
-    // flush is a sample of (server_prefill_timing::add_decoder)
-    int64_t dec_fit_us = 0;
+    int64_t before_us = 0; // between the pass before it and this one: its reservation, server_prefill_costs::gap_us, ring_us and back_us
 
     // For DEDUP_COPY: source leader slot_idx and uncached prefix length to copy.
     int32_t src_slot_idx = -1;
@@ -346,6 +276,7 @@ struct server_prefill_plan_input {
     // the prompt workspace in place (llama_ubatch_reserved): its ubatch and the slots it is reserved for, 0: none
     int32_t res_seqs   = 0;
     int32_t res_ubatch = 0;
+    bool    ring_on    = false; // the last pass had the memory of the weights, they are not back yet
     // what is left of the plan before, for the slots above: it stays unless another plan is clearly faster, so that the passes run as
     // they were shown. ignored when it is no plan for them any more (a prompt came or went, a pass does not fit)
     std::vector<server_prefill_step> rest;

@@ -215,6 +215,8 @@ public:
     // upload the first n (1 or 2) expert tensors of the next layer while it computes, 0 if off. it takes 2 if they fit, else 1
     size_t             ahead_size(int n, int64_t n_tokens) const;
     int                ahead_used() const; // how many the last batch on the GPU took
+    int                ahead_max() const;    // no more than so many
+    void               set_ahead_max(int n);
     ggml_backend_dev_t ahead_dev() const;
     void end_graph(bool success = true);
 

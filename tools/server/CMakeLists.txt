@@ -31,6 +31,8 @@ add_library(${TARGET} STATIC
     server-schema.h
     server-prefill-plan.cpp
     server-prefill-plan.h
+    server-prefill-calibrate.cpp
+    server-prefill-calibrate.h
     server-slot-sched.cpp
     server-slot-sched.h
 )

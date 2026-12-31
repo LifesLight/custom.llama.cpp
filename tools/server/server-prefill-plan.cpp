@@ -76,6 +76,8 @@ struct pass_env {
     bool    no_tier = false; // media or SWA replay rows (server_prefill_pass_kind_of)
     int     ahead   = 0;     // the expert tensors that it uploads ahead (pass_room)
     bool    ring    = false; // it has the memory of the weights
+    bool    ring_on = false; // the pass before it had it too
+    bool    back    = false; // the prompt workspace is in place
     bool    system  = false; // it has tokens of a system prompt (server_prefill_costs::system_rows)
     int64_t cells   = 0;     // of the longest of its prompts after it
 };
@@ -86,6 +88,7 @@ struct pass_price {
     int64_t rows      = 0;
     int64_t us        = 0;
     int64_t dec_us    = 0;    // the second part of the model after it
+    int64_t before_us = 0;    // server_prefill_step::before_us
     int32_t rows_ws   = 0;
     bool    prompt_ws = true; // it runs in the prompt workspace
     bool    ring      = false;
@@ -98,6 +101,7 @@ struct pass_price {
         step.rows      = rows;
         step.est_us    = us;
         step.dec_us    = dec_us;
+        step.before_us = before_us;
         step.rows_ws   = rows_ws;
         step.ring      = ring;
         step.system    = system;
@@ -116,6 +120,7 @@ struct cached_oracle {
     std::vector<int64_t> ask_key; // (no allocation when the answer is known)
     std::unordered_map<std::vector<int64_t>, int32_t, ints_hash> cache;
     std::unordered_map<std::vector<int64_t>, int32_t, ints_hash> ahead_rows; // most_ahead
+    bool    ring_early  = false; // a pass takes the memory of the weights also if only it and those after it together save what that costs
     bool    greedy_only = false; // the phases take the greedy passes (no DP, no search): server_prefill_plan::greedy
     int64_t n_states = 0; // the search states of the solve so far
     int64_t n_tries  = 0; // the passes its searches tried
@@ -191,11 +196,13 @@ struct cached_oracle {
         p.rows      = cut.empty() ? (int64_t) n_tokens.size() * *hi : std::accumulate(cut.begin(), cut.end(), (int64_t) 0);
         p.system    = env.system;
         p.ring      = env.ring;
-        p.us        = env.ring ? costs.ring_us : 0;
         p.prompt_ws = env.no_tier || env.system || p.rows > costs.tier_rows;
+        p.before_us = (env.ring && !env.ring_on ? costs.ring_us : 0) + (env.back && !p.prompt_ws ? costs.back_us : 0);
+        // (the way back to the decode workspace counts when a plan leaves it: it comes after the last pass at the latest)
+        c.est_us   += (env.ring && !env.ring_on ? costs.ring_us : 0) + (!env.back && p.prompt_ws ? costs.back_us : 0);
         p.kind = SERVER_PREFILL_PASS_DEC;
         const auto add = [&](int64_t rows) {
-            p.us += costs.priced ? (int64_t) (costs.cells.per_row(env.cells)*(double) rows) : 0;
+            p.us += costs.priced ? costs.cells_us(rows, env.cells) : 0;
             if (env.system) {
                 rows = std::max<int64_t>(rows, costs.system_rows);
             }
@@ -203,8 +210,10 @@ struct cached_oracle {
             const bool tier = !p.prompt_ws && !ws_used;
             c.n_passes[kind] += 1;
             c.n_no_tier      += kind == SERVER_PREFILL_PASS_DEC && !tier && costs.tier_rows > 0;
-            c.est_us += costs.gap_us;
-            p.us  += kind == SERVER_PREFILL_PASS_STREAM && model.tight_ws ? costs.ahead_us(rows, env.ahead) : costs.pass_us(kind, rows, tier);
+            p.before_us += costs.gap_us;
+            c.est_us    += costs.gap_us;
+            p.us  += kind == SERVER_PREFILL_PASS_STREAM && model.tight_ws ? costs.ahead_us(rows, env.ahead, env.ring) :
+                costs.pass_us(kind, rows, tier) + (env.ring ? costs.ring_wait[0].at(rows) : 0);
             p.kind = std::min(p.kind, kind); // (of several: STREAM if one is)
         };
         if (cut.empty()) {
@@ -443,7 +452,7 @@ static server_prefill_cost second_part_cost(
     const auto add_chunk = [&](server_prefill_cost & c, int64_t rows) {
         const server_prefill_pass_kind kind = tier ? SERVER_PREFILL_PASS_DEC : server_prefill_pass_kind_of(rows, true, 0, cs.cpu_rows);
         c.n_passes[kind] += 1;
-        c.est_us += (int64_t) (cs.dec_factor * (double) cs.pass_us(kind, rows, tier));
+        c.est_us += (int64_t) (cs.dec_factor[kind] * (double) cs.pass_us(kind, rows, tier));
     };
 
     if (bp.size() == 2) {
@@ -585,15 +594,16 @@ struct phase_state {
     int32_t res_k   = 0;         // the prompt workspace in place: its slots and its ubatch, 0: none known
     int32_t res_ub  = 0;
     bool    ws_used = false;     // a pass took the prompt workspace
+    bool    ring    = false;     // the last pass had the memory of the weights
 
     bool operator==(const phase_state & o) const {
-        return done == o.done && res_k == o.res_k && res_ub == o.res_ub && ws_used == o.ws_used;
+        return done == o.done && res_k == o.res_k && res_ub == o.res_ub && ws_used == o.ws_used && ring == o.ring;
     }
 };
 
 struct phase_state_hash {
     size_t operator()(const phase_state & q) const {
-        size_t h = hash_ints(hash_ints(hash_ints(0, q.res_k), q.res_ub), q.ws_used);
+        size_t h = hash_ints(hash_ints(hash_ints(0, q.res_k), q.res_ub), q.ws_used + 2*q.ring);
         for (int32_t v : q.done) {
             h = hash_ints(h, v);
         }
@@ -698,14 +708,14 @@ struct phase {
     }
 
     // whether a pass of n rows takes the memory of the weights: it does not fit beside them, or the uploads ahead save more time. rows: what it
-    // costs (a small one of a system prompt more than its own)
-    bool takes_ring(const pass_room & room, int64_t n, int64_t rows) const {
+    // costs (a small one of a system prompt more than its own). on: the pass before it had it too
+    bool takes_ring(const pass_room & room, int64_t n, int64_t rows, bool on) const {
         if (n > room.own.rows || n > room.ring.rows) {
             return room.ring.rows > room.own.rows;
         }
         const auto & cs = oracle.costs;
         return oracle.model.tight_ws && rows > std::max(cs.tier_rows, cs.cpu_rows) &&
-            cs.ahead_us(rows, room.ring.tensors(rows)) + cs.ring_us < cs.ahead_us(rows, room.own.tensors(rows));
+            cs.ahead_us(rows, room.ring.tensors(rows), true) + (on || oracle.ring_early ? 0 : cs.ring_us) < cs.ahead_us(rows, room.own.tensors(rows));
     }
 
     // no fewer than any pass of k slots takes after the state done: the slots that hold the fewest cells, as if they took no more
@@ -745,7 +755,7 @@ struct phase {
         const int32_t longest = *std::max_element(n_tokens.begin(), n_tokens.end());
         const bool    system  = has_system(st.done, pass);
         const int64_t rows    = std::max<int64_t>((int64_t) k*longest, system ? oracle.costs.system_rows : 0);
-        const bool    ring    = takes_ring(room, (int64_t) k*longest, rows);
+        const bool    ring    = takes_ring(room, (int64_t) k*longest, rows, st.ring);
         const auto &  fit     = ring ? room.ring : room.own;
         const int32_t n_rows  = fit.rows;
         bool    no_tier = false; // media or SWA replay
@@ -767,7 +777,8 @@ struct phase {
         const bool    reserve = st.res_k != k || std::min<int64_t>(rows, rows_ws) > st.res_ub || (memory && st.res_ub > n_rows) ||
             (tight && rows > oracle.costs.cpu_rows);
 
-        pass_price p = oracle.add_pass(c, st.ws_used, n_tokens, { share, no_tier, fit.tensors(rows_ws), ring, system, cells_after(st.done, pass, n_tokens) });
+        pass_price p = oracle.add_pass(c, st.ws_used, n_tokens, { share, no_tier, fit.tensors(rows_ws), ring, st.ring, st.res_k != 0, system, cells_after(st.done, pass, n_tokens) });
+        st.ring   = ring && p.prompt_ws;
         p.fits    = n_rows > 0;
         p.rows_ws = rows_ws;
         c.n_unfit += p.fits ? 0 : 1;
@@ -778,7 +789,8 @@ struct phase {
             st.res_k  = k;
             st.res_ub = rows_ws;
             c.n_reservations += 1;
-            c.est_us += oracle.costs.reserve_us;
+            c.est_us    += oracle.costs.reserve_us;
+            p.before_us += oracle.costs.reserve_us;
         }
 
         std::vector<int32_t> due;
@@ -813,9 +825,8 @@ struct phase {
 };
 
 // a lower bound of the time for so many rows from the state init on, with the memory for uploads ahead as it is there (it shrinks later)
-static rows_cover cover_passes(const phase & ph, const phase_state & init, const std::vector<int> & by_cells, int64_t n, int32_t rows_max, bool rising) {
+static rows_cover cover_passes(const phase & ph, const phase_state & init, const std::vector<int> & by_cells, int64_t n, int32_t rows_max) {
     const auto & cs = ph.oracle.costs;
-    const double own_us = rising && !cs.cells.us.empty() ? *std::min_element(cs.cells.us.begin(), cs.cells.us.end()) : 0.0;
     const int32_t small_rows = std::max(cs.tier_rows, cs.cpu_rows);
     pass_room most;
     for (int k = 1; k <= (int) by_cells.size(); ++k) {
@@ -832,45 +843,31 @@ static rows_cover cover_passes(const phase & ph, const phase_state & init, const
     }
     rows_cover res;
     res.init(n, std::max(rows_max, small_rows), [&](int64_t rows) {
-        const auto by = [&](const pass_fit & fit) {
-            return ph.oracle.model.tight_ws ? cs.ahead_us(rows, fit.tensors(rows)) : cs.price[SERVER_PREFILL_PASS_STREAM].at(rows);
+        const auto by = [&](const pass_fit & fit, bool ring) {
+            return ph.oracle.model.tight_ws ? cs.ahead_us(rows, fit.tensors(rows), ring) : cs.price[SERVER_PREFILL_PASS_STREAM].at(rows) + (ring ? cs.ring_wait[0].at(rows) : 0);
         };
-        int64_t us = by(most.own);
+        int64_t us = by(most.own, false);
         if (cs.ring) {
-            us = rows > most.own.rows ? by(most.ring) + cs.ring_us : std::min(us, by(most.ring) + cs.ring_us);
+            const int64_t with = by(most.ring, true); // (the switch: only once)
+            us = rows > most.own.rows ? with : std::min(us, with);
         }
         if (rows <= small_rows) {
             us = std::min({ us, cs.price[SERVER_PREFILL_PASS_DEC].at(rows), cs.price_no_tier.at(rows) });
         }
-        // (the rows of a pass attend to all of its cells: half of its own ones are beyond cells_least)
-        return us + cs.gap_us + (int64_t) (0.5*own_us*(double) (rows*rows)/(double) by_cells.size());
+        return us + cs.gap_us;
     });
     return res;
 }
 
-// the same for the cells that the tokens of a prompt attend to: those before each token, or more where that is faster
+// the same for the cells that the tokens of a prompt attend to: at least those before each token
 struct cells_least {
     static constexpr int64_t STEP = 256;
     std::vector<int64_t> us; // of all tokens up to i x STEP
-    bool rising = true;      // more cells never take less time
 
-    void init(const server_prefill_cells_cost & cells, int64_t n_max) {
+    void init(const server_prefill_costs & costs, int64_t n_max) {
         us.assign(n_max/STEP + 2, 0);
-        std::vector<double> row(us.size());
-        double least = cells.per_row(n_max + STEP);
-        for (int64_t p = 8192; !cells.us.empty() && p < 8192ll << cells.us.size(); p *= 2) {
-            // (from the start of a later range on)
-            least  = p > n_max ? std::min(least, cells.per_row(p)) : least;
-            rising = rising && cells.per_row(p) >= cells.per_row(p - 1);
-        }
-        for (int64_t i = (int64_t) us.size() - 1; i >= 0; --i) {
-            least  = std::min(least, cells.per_row(i*STEP));
-            row[i] = least;
-        }
-        double sum = 0.0;
         for (size_t i = 1; i < us.size(); ++i) {
-            sum  += row[i - 1]*(double) STEP;
-            us[i] = (int64_t) sum;
+            us[i] = us[i - 1] + costs.cells_us(STEP, (int64_t) (i - 1)*STEP);
         }
     }
 
@@ -942,13 +939,13 @@ static server_prefill_plan solve_solo(const phase & ph, const phase_state & init
     rows_cover  left_us;
     cells_least left_cells;
     if (costs.priced) {
-        left_cells.init(costs.cells, vw.cells_at(end));
-        left_us = cover_passes(ph, init, { idx }, end - beg, ph.rows_bound_any(init.done, { idx }, 1), left_cells.rising);
+        left_cells.init(costs, vw.cells_at(end));
+        left_us = cover_passes(ph, init, { idx }, end - beg, ph.rows_bound_any(init.done, { idx }, 1));
     }
 
     std::vector<phase_node> nodes = { { init, {}, -1, {}, {} } };
     std::unordered_map<phase_state, int32_t, phase_state_hash> node_of = { { init, 0 } };
-    std::unordered_map<int64_t, int64_t> best_us; // by the place and ws_used: the least time to it, whatever the workspace in place
+    std::unordered_map<int64_t, int64_t> best_us; // by the place, ring and ws_used: the least time to it, whatever the workspace in place
     using item = std::pair<server_prefill_cost, int32_t>;
     // (of equal ones the first found: the larger pass first)
     const auto cmp = [](const item & a, const item & b) { return b.first < a.first || (!(a.first < b.first) && a.second > b.second); };
@@ -959,10 +956,10 @@ static server_prefill_plan solve_solo(const phase & ph, const phase_state & init
         order.est_us += costs.priced ? left_us.at(end - pos) + left_cells.at(vw.cells_at(pos), vw.cells_at(end)) : 0;
         pq.push({ order, id });
     };
-    // another way to the place was faster by more than a reservation: this one cannot win any more
+    // another way to the place was faster by more than the reservations that the workspace in place can save: this one cannot win any more
     const auto late = [&](const phase_state & st, const server_prefill_cost & g) {
-        const auto it = best_us.find(2ll*st.done[idx] + st.ws_used);
-        return costs.priced && it != best_us.end() && g.n_unfit == 0 && g.est_us > it->second + costs.reserve_us;
+        const auto it = best_us.find(4ll*st.done[idx] + 2*st.ring + st.ws_used);
+        return costs.priced && it != best_us.end() && g.n_unfit == 0 && g.est_us > it->second + costs.reserve_us + costs.back_us;
     };
     std::vector<char> closed(1, 0);
     push(0);
@@ -1048,7 +1045,7 @@ static server_prefill_plan solve_solo(const phase & ph, const phase_state & init
             if (late(nst, nc)) {
                 continue;
             }
-            const auto [at, is_new] = best_us.emplace(2ll*nst.done[idx] + nst.ws_used, nc.est_us);
+            const auto [at, is_new] = best_us.emplace(4ll*nst.done[idx] + 2*nst.ring + nst.ws_used, nc.est_us);
             at->second = std::min(at->second, nc.est_us);
             const auto it = node_of.find(nst);
             if (it != node_of.end()) {
@@ -1158,8 +1155,8 @@ static server_prefill_plan greedy_passes(const phase & ph, const phase_state & f
             const bool    c_sys  = ph.has_system(st.done, c_pass);
             const int64_t c_own  = (int64_t) c_adv.size() * *std::max_element(c_adv.begin(), c_adv.end());
             const int64_t c_rows = std::max<int64_t>(c_own, c_sys ? ph.oracle.costs.system_rows : 0);
-            const bool    ring   = ph.takes_ring(room, c_own, c_rows);
-            ph.oracle.add_pass(c_cost, c_ws, c_adv, { share, c_nt, (ring ? room.ring : room.own).tensors(c_rows), ring,
+            const bool    ring   = ph.takes_ring(room, c_own, c_rows, st.ring);
+            ph.oracle.add_pass(c_cost, c_ws, c_adv, { share, c_nt, (ring ? room.ring : room.own).tensors(c_rows), ring, st.ring, st.res_k != 0,
                 c_sys, ph.cells_after(st.done, c_pass, c_adv) });
             const double rate = (double) c_cost.est_us / (double) c_tok;
             if (pass.empty() || rate < best_rate || (rate == best_rate && c_tok > best_tok)) {
@@ -1265,7 +1262,7 @@ static server_prefill_plan solve_search(const phase & ph, const phase_state & in
         slot_dec_lb_max[i] = (dl + du_per_s - 1) / du_per_s;
     }
 
-    // the least time of the tokens left: of the prompt passes, each with its gap, and of the chunks of the second part
+    // the least time of the tokens left: of the prompt passes, and of the chunks of the second part
     rows_cover  enc_cover;
     cells_least enc_cells;
     rows_cover dec_cover;
@@ -1282,14 +1279,12 @@ static server_prefill_plan solve_search(const phase & ph, const phase_state & in
         for (int i = 0; i < K; ++i) {
             most_cells = std::max(most_cells, views[i].cells_at(phase_end[i]));
         }
-        enc_cells.init(cs.cells, most_cells);
-        enc_cover = cover_passes(ph, init, by_cells, n_enc, max_rows_any, enc_cells.rising);
+        enc_cells.init(cs, most_cells);
+        enc_cover = cover_passes(ph, init, by_cells, n_enc, max_rows_any);
         dec_cover.init(n_dec, max_dec_ub, [&](int64_t rows) {
-            int64_t us = cs.price[SERVER_PREFILL_PASS_STREAM].at(rows);
-            if (rows <= small_rows) {
-                us = std::min({ us, cs.price[SERVER_PREFILL_PASS_DEC].at(rows), cs.price_no_tier.at(rows) });
-            }
-            return (int64_t) (cs.dec_factor * (double) us);
+            const double us = cs.dec_factor[SERVER_PREFILL_PASS_STREAM] * (double) cs.price[SERVER_PREFILL_PASS_STREAM].at(rows);
+            return (int64_t) (rows > small_rows ? us :
+                std::min(us, cs.dec_factor[SERVER_PREFILL_PASS_DEC] * (double) std::min(cs.price[SERVER_PREFILL_PASS_DEC].at(rows), cs.price_no_tier.at(rows))));
         });
     }
 
@@ -1359,12 +1354,12 @@ static server_prefill_plan solve_search(const phase & ph, const phase_state & in
         // without a row limit for DEC every pass, and every chunk of the second part, is a STREAM pass
         const auto & cs = oracle.costs;
         server_prefill_pass_cost ps = cs.price[SERVER_PREFILL_PASS_STREAM];
-        for (int n = 0; n < 3 && cs.ring && oracle.model.tight_ws; ++n) {
-            // (the memory of the weights can leave room for uploads ahead at any size)
+        for (int n = 0; n < 3 && oracle.model.tight_ws; ++n) {
             ps.fixed_us = std::min(ps.fixed_us, cs.price_ahead[n].fixed_us);
             ps.row_us   = std::min(ps.row_us,   cs.price_ahead[n].row_us);
         }
         const int32_t small_rows = std::max(cs.tier_rows, cs.cpu_rows);
+        const double  dec_factor = std::min(cs.dec_factor[0], cs.dec_factor[1]);
         lb.n_passes[SERVER_PREFILL_PASS_STREAM] = small_rows > 0 ? n_long : enc_lb + dec_lb;
         lb.n_passes[SERVER_PREFILL_PASS_DEC]    = std::max<int64_t>(0, enc_lb + dec_lb - lb.n_passes[SERVER_PREFILL_PASS_STREAM]);
         lb.total_real_tokens = rem_sum + dec_real_lb;
@@ -1382,10 +1377,10 @@ static server_prefill_plan solve_search(const phase & ph, const phase_state & in
             if (long_rows > 0) {
                 lb.est_us = std::max(lb.est_us, n_long*ps.fixed_us + (int64_t) (ps.row_us * (double) long_rows));
             }
-            lb.est_us += (int64_t) (cs.dec_factor * (double) (dec_lb*s_min));
+            lb.est_us += (int64_t) (dec_factor * (double) (dec_lb*s_min));
         } else {
             lb.est_us = enc_lb*ps.fixed_us + (int64_t) (ps.row_us * (double) rem_sum) +
-                (int64_t) (cs.dec_factor * ((double) (dec_lb*ps.fixed_us) + ps.row_us * (double) dec_real_lb));
+                (int64_t) (dec_factor * ((double) (dec_lb*ps.fixed_us) + ps.row_us * (double) dec_real_lb));
         }
         // every plan from here runs at least enc_lb passes, each with its gap
         lb.est_us += enc_lb*cs.gap_us;
@@ -1769,11 +1764,23 @@ static server_prefill_plan solve_search(const phase & ph, const phase_state & in
     return res;
 }
 
-// the prompt workspace in place before a pass: its slots and its ubatch, 0: none known
+// the prompt workspace in place before a pass: its slots and its ubatch, 0: none, -1: for something else
 struct pass_res {
-    int32_t k  = 0;
-    int32_t ub = 0;
+    int32_t k    = 0;
+    int32_t ub   = 0;
+    bool    ring = false;
 };
+
+// that after a checkpoint or a copy that comes after a plan. the passes that follow are solved on their own and count their reservation again,
+// since the cheapest passes before it would depend on the one they leave
+static pass_res res_after(const server_prefill_plan & plan, pass_res res) {
+    for (const auto & st : plan.steps) {
+        if (st.type == SERVER_PREFILL_STEP_BATCH) {
+            res = { st.prompt_ws ? -1 : 0, 0, st.ring };
+        }
+    }
+    return res;
+}
 
 // Compute a single optimal phase plan moving active slots from start_w[i] to goal_w[i], choosing freely when to finish slots
 // together vs hold back the tails of a model in two parts.
@@ -1786,7 +1793,7 @@ static server_prefill_plan solve_phase_search(
         bool                                ws_before,
         pass_res                            res_before) {
     const phase       ph   = { views, goal_w, flushed_base_w, oracle, (int) views.size() };
-    const phase_state init = { start_w, res_before.k, res_before.ub, ws_before };
+    const phase_state init = { start_w, res_before.k, res_before.ub, ws_before, res_before.ring };
 
     std::vector<int> work; // the slots that have some
     for (int i = 0; i < ph.K; ++i) {
@@ -1818,7 +1825,7 @@ static server_prefill_plan solve_phase_optimal(
         cached_oracle                     & oracle,
         bool                                ws_before,
         pass_res                            res_before) {
-    std::vector<int64_t> key = { (int64_t) views.size(), ws_before, res_before.k, res_before.ub };
+    std::vector<int64_t> key = { (int64_t) views.size(), ws_before, res_before.k, res_before.ub, res_before.ring };
     for (size_t i = 0; i < views.size(); ++i) {
         const auto & v = views[i];
         key.insert(key.end(), { v.slot_idx, v.cached_tokens, v.swa_replay_len, v.total_tokens, v.can_split, v.has_media,
@@ -1844,9 +1851,7 @@ static void append_plan(server_prefill_plan & dst, const server_prefill_plan & s
     dst.ws_used  = dst.ws_used || src.ws_used;
 }
 
-// the checkpoint step of the slots ck_ids at end_w after plan: a model in two parts runs the second one for it. The passes after
-// it are solved on their own and count their reservation again ({}): also after a checkpoint of a recurrent model, which
-// leaves the workspace in place, since the cheapest passes before it would depend on the reservation they leave
+// the checkpoint step of the slots ck_ids at end_w after plan: a model in two parts runs the second one for it
 static void append_ckpt(server_prefill_plan & plan, const std::vector<slot_work_view> & views, const std::vector<int> & ck_ids,
         const std::vector<int32_t> & flushed_at, const std::vector<int32_t> & end_w, cached_oracle & oracle) {
     std::vector<int32_t> due(views.size(), 0);
@@ -1861,11 +1866,6 @@ static void append_ckpt(server_prefill_plan & plan, const std::vector<slot_work_
     }
     const server_prefill_cost c = second_part_cost(views, end_w, due, oracle, plan.ws_used);
     st.dec_us = c.est_us;
-    bool fits_ready = oracle.costs.priced && oracle.costs.dec_factor > 0.0;
-    for (int k = 0; k < SERVER_PREFILL_PASS_KINDS; ++k) {
-        fits_ready = fits_ready && (c.n_passes[k] == 0 || oracle.costs.ready[k]);
-    }
-    st.dec_fit_us = fits_ready ? (int64_t) ((double) c.est_us / oracle.costs.dec_factor) : 0;
     plan.steps.push_back(std::move(st));
     plan.cost += c;
 }
@@ -1907,8 +1907,12 @@ static server_prefill_plan solve_prompts(
             flushed[i] = end_w[i];
             after[i]++;
         }
-        append_plan(plan, solve_prompts(views, end_w, goal_w, flushed, after, oracle, plan.ws_used, {}));
+        append_plan(plan, solve_prompts(views, end_w, goal_w, flushed, after, oracle, plan.ws_used, res_after(plan, res_before)));
         return plan;
+    };
+
+    const auto hold_w = [&](int i) { // almost to the end of slot i
+        return std::max(start_w[i], goal_w[i] - (goal_w[i] == views[i].work_len() ? slot_hold_tokens(views[i], goal_w[i]) : 0));
     };
 
     // the slots with a checkpoint go there, the others wait
@@ -1924,13 +1928,34 @@ static server_prefill_plan solve_prompts(
         now.ws_used = ws_before;
         consider(through_ckpt(std::move(now), due_now, start_w));
     }
+    // those with the end of a system prompt before them go there. the others wait, or come along that far
+    std::vector<int> early;
+    int32_t far = 0;
+    for (int i : due) {
+        if (next[i] + 1 < views[i].ckpt_w.size() && views[i].ckpt_w[next[i] + 1] <= goal_w[i]) {
+            early.push_back(i);
+            far = std::max(far, ckpt_w[i] - start_w[i]);
+        }
+    }
+    far = far > 0 ? std::max(far, oracle.costs.system_rows/K) : 0; // (a small pass costs as much as one of system_rows)
+    for (int32_t along : { 0, far }) {
+        std::vector<int32_t> early_w = ckpt_w;
+        for (int i = 0; i < K; ++i) {
+            if (std::find(early.begin(), early.end(), i) == early.end()) {
+                const bool is_due = std::find(due.begin(), due.end(), i) != due.end();
+                early_w[i] = start_w[i] + views[i].clamp_advance(start_w[i], std::min(along, is_due ? ckpt_w[i] - start_w[i] : hold_w(i) - start_w[i]));
+            }
+        }
+        if (far > 0 && (int) early.size() < K) {
+            consider(through_ckpt(solve_phase_optimal(views, start_w, early_w, flushed_w, oracle, ws_before, res_before), early, early_w));
+        }
+    }
     // the others come along, almost to their ends
     if ((int) due.size() < K) {
         std::vector<int32_t> joint_w = ckpt_w;
         for (int i = 0; i < K; ++i) {
             if (std::find(due.begin(), due.end(), i) == due.end()) {
-                const int32_t hold = goal_w[i] == views[i].work_len() ? slot_hold_tokens(views[i], goal_w[i]) : 0;
-                joint_w[i] = std::max(start_w[i], goal_w[i] - hold);
+                joint_w[i] = hold_w(i);
             }
         }
         consider(through_ckpt(solve_phase_optimal(views, start_w, joint_w, flushed_w, oracle, ws_before, res_before), due, joint_w));
@@ -1975,7 +2000,7 @@ static server_prefill_plan solve_input(const server_prefill_plan_input & input, 
     };
 
     // 1. Exact solve without uncached prefix dedup.
-    const pass_res res_in = { input.res_seqs, input.res_ubatch };
+    const pass_res res_in = { input.res_seqs, input.res_ubatch, input.ring_on };
     best_plan = solve_slots(input.slots, init_deferred, nullptr, oracle, false, res_in);
 
     // 2. Evaluate candidate shared-prefix deduplications via STEP_DEDUP_COPY (both initial
@@ -2146,7 +2171,7 @@ static server_prefill_plan solve_input(const server_prefill_plan_input & input, 
             }
         }
 
-        auto suffix_plan = solve_slots(post_slots, post_deferred, nullptr, oracle, plan_d.ws_used, plan_d.steps.empty() ? res_in : pass_res{});
+        auto suffix_plan = solve_slots(post_slots, post_deferred, nullptr, oracle, plan_d.ws_used, res_after(plan_d, res_in));
         append_plan(plan_d, suffix_plan);
 
         if (plan_d.cost < best_plan.cost) {
@@ -2178,7 +2203,8 @@ static server_prefill_plan solve_rest(const server_prefill_plan_input & input, c
     }
 
     server_prefill_plan plan;
-    pass_res res = { input.res_seqs, input.res_ubatch };
+    const pass_res res_in = { input.res_seqs, input.res_ubatch, input.ring_on };
+    pass_res res = res_in;
     for (size_t j = 0; j < input.rest.size(); ++j) {
         const auto & st = input.rest[j];
         std::vector<int> ids;
@@ -2202,7 +2228,7 @@ static server_prefill_plan solve_rest(const server_prefill_plan_input & input, c
                 slots[i] = slot_after(slots[i], st.copy_tokens);
                 start(i, deferred);
             }
-            res = {};
+            res = res_after(plan, res_in);
             continue;
         }
         if (st.type == SERVER_PREFILL_STEP_CKPT) {
@@ -2216,7 +2242,7 @@ static server_prefill_plan solve_rest(const server_prefill_plan_input & input, c
                     flushed[i] = done[i];
                     next[i]++;
                 }
-                res = {};
+                res = res_after(plan, res_in);
             }
             continue;
         }
@@ -2242,10 +2268,10 @@ static server_prefill_plan solve_rest(const server_prefill_plan_input & input, c
                 return {};
             }
         }
-        phase_state ps = { done, res.k, res.ub, plan.ws_used };
+        phase_state ps = { done, res.k, res.ub, plan.ws_used, res.ring };
         const pass_price price = ph.run(ps, plan.cost, ids, st.n_tokens_per, room);
         done         = ps.done;
-        res          = { ps.res_k, ps.res_ub };
+        res          = { ps.res_k, ps.res_ub, ps.ring };
         plan.ws_used = ps.ws_used;
         plan.steps.push_back(ph.step(ids, st.n_tokens_per, done, price));
     }
@@ -2291,6 +2317,16 @@ server_prefill_plan server_prefill_plan_solve(
     }
 
     server_prefill_plan plan = solve_input(input, oracle);
+    if (oracle.costs.ring && std::count_if(plan.steps.begin(), plan.steps.end(), [](const server_prefill_step & st) { return st.kind == SERVER_PREFILL_PASS_STREAM && !st.ring; }) > 1) {
+        oracle.ring_early = true;
+        oracle.phases.clear();
+        server_prefill_plan early = solve_input(input, oracle);
+        if (early.cost < plan.cost) {
+            plan = std::move(early);
+        }
+        oracle.ring_early = false;
+        oracle.phases.clear();
+    }
     if (!input.rest.empty()) {
         server_prefill_plan rest = solve_rest(input, oracle);
         if (!rest.steps.empty() && !clearly_cheaper(plan.cost, rest.cost)) {
@@ -2341,49 +2377,6 @@ server_prefill_pass_kind server_prefill_pass_kind_of(int64_t rows, bool no_tier,
     return rows <= cpu_rows || (!no_tier && rows <= tier_rows) ? SERVER_PREFILL_PASS_DEC : SERVER_PREFILL_PASS_STREAM;
 }
 
-// the middle value (of an even count: the mean of the two in the middle)
-static double median_of(std::vector<double> v) {
-    std::sort(v.begin(), v.end());
-    const size_t n = v.size();
-    return n % 2 ? v[n/2] : 0.5*(v[n/2 - 1] + v[n/2]);
-}
-
-// Theil-Sen: the slope is the median of the slopes between the samples whose rows differ by >= 25 %, the fixed time the
-// median of what is left of each sample. Medians ignore up to about a quarter of bad samples (a pass slowed down by
-// something else), no other outlier rule
-server_prefill_fit server_prefill_fit_samples(const std::vector<server_prefill_sample> & samples) {
-    server_prefill_fit f;
-    if (samples.empty()) {
-        return f;
-    }
-    int64_t lo = samples[0].rows;
-    int64_t hi = samples[0].rows;
-    for (const auto & s : samples) {
-        lo = std::min(lo, s.rows);
-        hi = std::max(hi, s.rows);
-    }
-    f.ready = samples.size() >= 4 && hi >= 2*lo;
-
-    std::vector<double> slopes;
-    for (size_t i = 0; i < samples.size(); ++i) {
-        for (size_t j = i + 1; j < samples.size(); ++j) {
-            const auto & a = samples[i];
-            const auto & b = samples[j];
-            if (4*std::max(a.rows, b.rows) >= 5*std::min(a.rows, b.rows)) {
-                slopes.push_back((double) (b.us - a.us) / (double) (b.rows - a.rows));
-            }
-        }
-    }
-    const double slope = slopes.empty() ? 0.0 : std::max(0.0, median_of(slopes));
-    std::vector<double> fixed;
-    for (const auto & s : samples) {
-        fixed.push_back((double) s.us - slope*(double) s.rows);
-    }
-    f.cost.row_us   = slope;
-    f.cost.fixed_us = (int64_t) std::max(0.0, median_of(fixed));
-    return f;
-}
-
 int64_t server_prefill_pass_cost::at(int64_t rows) const {
     if (knots.size() < 2) {
         return fixed_us + (int64_t) (row_us * (double) rows);
@@ -2399,52 +2392,12 @@ int64_t server_prefill_pass_cost::at(int64_t rows) const {
     return std::max<int64_t>(0, (int64_t) v);
 }
 
-// the time of a pass is not a line in its rows: a pass of a few rows reads few experts, more rows read more of them
-// until a pass reads all it can (GLM: 46 rows cost 11x what 4 rows cost, 300 rows 2.8x what 46 cost). A knot at each
-// power of 2 from half the fewest rows to twice the most: the Theil-Sen line of the samples within x3 of its rows (x9
-// when those do not make a ready line) at its rows; no knot where neither does. The knots are made monotone (adjacent
-// ones that fall are averaged: a larger pass never costs less)
-static void curve_from_knots(server_prefill_fit & f, std::vector<std::array<int64_t, 2>> knots);
-
-server_prefill_fit server_prefill_curve_samples(const std::vector<server_prefill_sample> & samples) {
-    server_prefill_fit f = server_prefill_fit_samples(samples);
-    if (samples.empty()) {
-        return f;
+server_prefill_pass_cost server_prefill_curve(std::vector<std::array<int64_t, 2>> knots) {
+    server_prefill_pass_cost c;
+    if (knots.size() < 2) {
+        c.fixed_us = knots.empty() ? 0 : knots[0][1];
+        return c;
     }
-    int64_t lo = samples[0].rows;
-    int64_t hi = samples[0].rows;
-    for (const auto & s : samples) {
-        lo = std::min(lo, s.rows);
-        hi = std::max(hi, s.rows);
-    }
-    std::vector<std::array<int64_t, 2>> knots;
-    std::vector<server_prefill_sample> near;
-    for (int64_t r = 1; r <= 2*hi; r *= 2) {
-        if (2*r < lo) {
-            continue;
-        }
-        for (int64_t w : { 3, 9 }) {
-            near.clear();
-            for (const auto & s : samples) {
-                if (s.rows*w >= r && s.rows <= r*w) {
-                    near.push_back(s);
-                }
-            }
-            const server_prefill_fit nf = server_prefill_fit_samples(near);
-            if (nf.ready) {
-                knots.push_back({ r, nf.cost.at(r) });
-                break;
-            }
-        }
-    }
-    if (knots.size() >= 2) {
-        curve_from_knots(f, std::move(knots));
-    }
-    return f;
-}
-
-// the curve of f through the knots
-static void curve_from_knots(server_prefill_fit & f, std::vector<std::array<int64_t, 2>> knots) {
     // pool adjacent violators: blocks of knots that share the mean of their times
     std::vector<std::array<int64_t, 3>> blocks; // sum of us, knots, first knot
     for (size_t i = 0; i < knots.size(); ++i) {
@@ -2461,639 +2414,150 @@ static void curve_from_knots(server_prefill_fit & f, std::vector<std::array<int6
             knots[i][1] = b[0] / b[1];
         }
     }
-    f.cost.knots = std::move(knots);
+    c.knots = std::move(knots);
     // the line below the curve: the least slope of its segments through its time at 1 row (the curve less that line
     // does not fall from 1 row on). Where the curve stops at 0 below its first knot, or the line would start below 0:
     // through 0 with at most the slope to its time at 1 row
-    const auto & k = f.cost.knots;
+    const auto & k = c.knots;
     double slope = std::numeric_limits<double>::max();
     for (size_t i = 1; i < k.size(); ++i) {
         slope = std::min(slope, (double) (k[i][1] - k[i - 1][1]) / (double) (k[i][0] - k[i - 1][0]));
     }
     const double at1 = (double) k[0][1] - (double) (k[1][1] - k[0][1]) * (double) (k[0][0] - 1) / (double) (k[1][0] - k[0][0]);
     if (at1 >= slope) {
-        f.cost.fixed_us = (int64_t) (at1 - slope);
-        f.cost.row_us   = slope;
+        c.fixed_us = (int64_t) (at1 - slope);
+        c.row_us   = slope;
     } else {
-        f.cost.fixed_us = 0;
-        f.cost.row_us   = std::max(0.0, std::min(slope, at1));
+        c.fixed_us = 0;
+        c.row_us   = std::max(0.0, std::min(slope, at1));
     }
-}
-
-// a curve below split and another one from split on, each from its own samples. one curve while a side is not ready
-static server_prefill_fit curve_samples_split(const std::vector<server_prefill_sample> & samples, int64_t split) {
-    server_prefill_fit f = server_prefill_curve_samples(samples);
-    std::vector<server_prefill_sample> side[2];
-    for (const auto & s : samples) {
-        side[s.rows >= split].push_back(s);
-    }
-    const server_prefill_fit lo = server_prefill_curve_samples(side[0]);
-    const server_prefill_fit hi = server_prefill_curve_samples(side[1]);
-    if (split < 3 || !lo.ready || !hi.ready) {
-        return f;
-    }
-    std::vector<std::array<int64_t, 2>> knots;
-    for (const auto & k : lo.cost.knots) {
-        if (k[0] < split - 1) {
-            knots.push_back(k);
-        }
-    }
-    if (knots.empty()) {
-        knots.push_back({ 1, lo.cost.at(1) });
-    }
-    knots.push_back({ split - 1, lo.cost.at(split - 1) });
-    knots.push_back({ split,     hi.cost.at(split) });
-    for (const auto & k : hi.cost.knots) {
-        if (k[0] > split) {
-            knots.push_back(k);
-        }
-    }
-    if (knots.back()[0] == split) {
-        knots.push_back({ 2*split, hi.cost.at(2*split) });
-    }
-    curve_from_knots(f, std::move(knots));
-    return f;
-}
-
-// one curve from several: part i holds up to its last row, the last one from there on
-static server_prefill_fit curves_join(const std::vector<std::pair<int64_t, server_prefill_fit>> & parts) {
-    server_prefill_fit f = parts.back().second;
-    std::vector<std::array<int64_t, 2>> knots;
-    int64_t from = 1;
-    for (size_t i = 0; i < parts.size(); ++i) {
-        const auto & cost = parts[i].second.cost;
-        const bool   last = i + 1 == parts.size() || parts[i].first >= INT32_MAX;
-        const int64_t to  = last ? std::max(2*from, cost.knots.empty() ? 0 : cost.knots.back()[0]) : parts[i].first;
-        if (to < from) {
-            continue;
-        }
-        knots.push_back({ from, cost.at(from) });
-        for (const auto & k : cost.knots) {
-            if (k[0] > from && k[0] < to) {
-                knots.push_back(k);
-            }
-        }
-        if (to > from) {
-            knots.push_back({ to, cost.at(to) });
-        }
-        if (last) {
-            break;
-        }
-        from = to + 1;
-    }
-    curve_from_knots(f, std::move(knots));
-    return f;
-}
-
-// the samples kept: the last 8 passes of a kind in each size class (rows 1, 2-3, 4-7, ...: the many short passes of a
-// chat do not push out the few long ones the curve needs), the last 16 reservations, decoder flushes and gaps
-static const size_t PASS_PER_SIZE   = 8;
-static const size_t PASS_SAMPLES    = 512*PASS_PER_SIZE; // the most a file may hold
-static const size_t RESERVE_SAMPLES = 16;
-static const size_t DECODER_SAMPLES = 16;
-static const size_t GAP_SAMPLES     = 16;
-static const size_t RING_SAMPLES    = 16;
-
-// (the class of the rows, the one of the tier: none, then steps of 2 GiB, so that the passes with the usual tier do not
-// push out the few with another one, and the expert tensors uploaded ahead)
-static std::array<int64_t, 3> size_class(const server_prefill_sample & s) {
-    int c = 0;
-    for (int64_t rows = s.rows; rows > 1; rows >>= 1) {
-        ++c;
-    }
-    return { c, (s.tier_mib + 2047) / 2048, s.ahead };
-}
-
-// a pass sample, and the oldest of its size class out when the class holds more than PASS_PER_SIZE
-static void push_pass(std::vector<server_prefill_sample> & v, const server_prefill_sample & x) {
-    v.push_back(x);
-    size_t n = 0;
-    for (const auto & s : v) {
-        n += size_class(s) == size_class(x);
-    }
-    if (n > PASS_PER_SIZE) {
-        for (auto it = v.begin(); it != v.end(); ++it) {
-            if (size_class(*it) == size_class(x)) {
-                v.erase(it);
-                break;
-            }
-        }
-    }
-}
-
-template <typename T>
-static void push_last(std::vector<T> & v, const T & x, size_t n_max) {
-    v.push_back(x);
-    if (v.size() > n_max) {
-        v.erase(v.begin(), v.end() - n_max);
-    }
-}
-
-// least squares by the normal equations. rows: n values and y. a small weight on every x keeps them solvable
-static std::vector<double> least_squares(const std::vector<std::vector<double>> & rows, size_t n) {
-    std::vector<std::vector<double>> a(n, std::vector<double>(n + 1, 0.0));
-    for (const auto & r : rows) {
-        for (size_t i = 0; i < n; ++i) {
-            for (size_t j = 0; r[i] != 0.0 && j <= n; ++j) {
-                a[i][j] += r[i]*r[j];
-            }
-        }
-    }
-    for (size_t k = 0; k < n; ++k) {
-        for (size_t i = k + 1; i < n; ++i) {
-            const double f = a[i][k]/a[k][k];
-            for (size_t j = k; j <= n; ++j) {
-                a[i][j] -= f*a[k][j];
-            }
-        }
-    }
-    std::vector<double> x(n, 0.0);
-    for (size_t k = n; k-- > 0; ) {
-        double v = a[k][n];
-        for (size_t j = k + 1; j < n; ++j) {
-            v -= a[k][j]*x[j];
-        }
-        x[k] = v/a[k][k];
-    }
-    return x;
-}
-
-void server_prefill_timing::fit_cells() {
-    const auto & v = passes[SERVER_PREFILL_PASS_STREAM];
-    cells.us.clear();
-    int     n_pairs   = 0;
-    int64_t rows_min  = INT64_MAX, rows_max = 1, cells_max = 0;
-    for (size_t i = 0; i < v.size(); ++i) {
-        rows_min  = std::min(rows_min,  v[i].rows);
-        rows_max  = std::max(rows_max,  v[i].rows);
-        cells_max = std::max(cells_max, v[i].cells);
-        for (size_t j = i + 1; j < v.size(); ++j) {
-            const auto [c0, c1] = std::minmax(v[i].cells, v[j].cells);
-            n_pairs += 2*std::max(v[i].rows, v[j].rows) <= 3*std::min(v[i].rows, v[j].rows) && c0 > 0 && c1 >= c0 + std::max<int64_t>(4096, c0/2);
-        }
-    }
-    if (n_pairs < 3) {
-        return;
-    }
-    // seconds of a pass = a curve of its rows (straight between powers of 2) + a line of its rows for each number of tensors uploaded ahead +
-    // rows x cells x the value of the range of its cells. relative errors, large ones count less (they are outliers)
-    std::vector<int64_t> at = { rows_min };
-    while (2*at.back() < rows_max) {
-        at.push_back(2*at.back());
-    }
-    at.push_back(std::max(rows_max, rows_min + 1));
-    const size_t n_at    = at.size();
-    const size_t n_range = server_prefill_cells_cost::range_of(cells_max) + 1;
-    const size_t n       = n_at + 4 + n_range;
-    std::vector<char> seen(n_range, 0);
-    std::vector<std::vector<double>> a;
-    for (const auto & s : v) {
-        std::vector<double> r(n + 1, 0.0);
-        size_t i = 0;
-        while (i + 2 < n_at && s.rows > at[i + 1]) {
-            i++;
-        }
-        const double t = (double) (s.rows - at[i])/(double) (at[i + 1] - at[i]);
-        r[i]     = 1.0 - t;
-        r[i + 1] = t;
-        if (s.ahead > 0) {
-            r[n_at + 2*(s.ahead - 1)]     = 1.0;
-            r[n_at + 2*(s.ahead - 1) + 1] = (double) s.rows/1e4;
-        }
-        const size_t range = server_prefill_cells_cost::range_of(s.cells);
-        r[n_at + 4 + range] = (double) (s.rows*s.cells)/1e8;
-        seen[range] = 1;
-        r[n] = (double) s.us/1e6;
-        for (double & x : r) {
-            x /= std::max(1e-3, (double) s.us/1e6);
-        }
-        a.push_back(std::move(r));
-    }
-    std::vector<std::vector<double>> rest; // a little weight against values without passes: near 0, those of the ranges near each other
-    for (size_t i = 0; i < n; ++i) {
-        std::vector<double> r(n + 1, 0.0);
-        r[i] = 1e-3;
-        rest.push_back(r);
-        if (i >= n_at + 4 && i + 1 < n) {
-            r[i]     =  0.02;
-            r[i + 1] = -0.02;
-            rest.push_back(r);
-        }
-    }
-    std::vector<double> x;
-    std::vector<double> w(a.size(), 1.0);
-    for (int iter = 0; iter < 8; ++iter) {
-        auto rows = rest;
-        for (size_t i = 0; i < a.size(); ++i) {
-            rows.push_back(a[i]);
-            for (double & y : rows.back()) {
-                y *= std::sqrt(w[i]);
-            }
-        }
-        // more rows never take less time: in the passes of one long prompt the rows fall while the cells grow, a curve that may fall gives
-        // the time of the one to the other
-        std::vector<char> flat(n_at, 0);
-        for (bool again = true; again; ) {
-            x     = least_squares(rows, n);
-            again = false;
-            for (size_t i = 0; i + 1 < n_at; ++i) {
-                if (!flat[i] && x[i + 1] < x[i]) {
-                    std::vector<double> r(n + 1, 0.0);
-                    r[i]     = -10.0;
-                    r[i + 1] =  10.0;
-                    rows.push_back(std::move(r));
-                    flat[i] = 1;
-                    again   = true;
-                }
-            }
-        }
-        for (size_t i = 0; i < a.size(); ++i) {
-            const double e = std::inner_product(x.begin(), x.end(), a[i].begin(), 0.0) - a[i][n];
-            w[i] = 0.01/std::max(0.01, std::fabs(e));
-        }
-    }
-    for (size_t i = 0; i < n_range; ++i) {
-        cells.us.push_back(std::max(0.0, x[n_at + 4 + i]/1e2)); // (us per row and cell)
-    }
-    for (size_t i = n_range - 1; i-- > 0; ) {
-        cells.us[i] = seen[i] ? cells.us[i] : cells.us[i + 1];
-    }
-}
-
-server_prefill_sample server_prefill_timing::without_cells(server_prefill_sample s) const {
-    s.us = std::max<int64_t>(s.us/4, s.us - (int64_t) (cells.per_row(s.cells)*(double) s.rows));
-    return s;
-}
-
-void server_prefill_timing::add_pass(server_prefill_pass_kind kind, int64_t rows, int64_t us, int64_t tier_mib, int64_t ahead, int64_t cells, int64_t ring_us) {
-    push_pass(passes[kind], { rows, us, tier_mib, ahead, cells, ring_us });
-    fit_cells();
-    dirty = true;
-}
-
-void server_prefill_timing::add_gap(int64_t us) {
-    push_last(gaps_us, std::max<int64_t>(0, us), GAP_SAMPLES);
-    dirty = true;
-}
-
-void server_prefill_timing::add_ring_switch(int64_t us) {
-    push_last(ring_switches_us, std::max<int64_t>(0, us), RING_SAMPLES);
-    dirty = true;
-}
-
-int64_t server_prefill_timing::ring_us() const {
-    const auto median = [](const std::vector<int64_t> & v) {
-        return v.empty() ? 0 : (int64_t) median_of(std::vector<double>(v.begin(), v.end()));
-    };
-    std::vector<int64_t> waits;
-    for (const auto & s : passes[SERVER_PREFILL_PASS_STREAM]) {
-        if (s.ring_us > 0) {
-            waits.push_back(s.ring_us);
-        }
-    }
-    return median(waits) + median(ring_switches_us);
-}
-
-int64_t server_prefill_timing::gap_us() const {
-    if (gaps_us.empty()) {
-        return 0;
-    }
-    return (int64_t) median_of(std::vector<double>(gaps_us.begin(), gaps_us.end()));
-}
-
-void server_prefill_timing::add_reserve(int64_t us) {
-    push_last(reserves_us, us, RESERVE_SAMPLES);
-    dirty = true;
-}
-
-void server_prefill_timing::add_decoder(int64_t us, int64_t fit_us) {
-    if (fit_us > 0) {
-        push_last(decoders, { us, fit_us }, DECODER_SAMPLES);
-        dirty = true;
-    }
-}
-
-double server_prefill_timing::dec_factor() const {
-    if (decoders.size() < 3) {
-        return 1.0;
-    }
-    std::vector<double> r;
-    for (const auto & d : decoders) {
-        r.push_back((double) d[0] / (double) d[1]);
-    }
-    std::sort(r.begin(), r.end());
-    const size_t n = r.size();
-    return n % 2 ? r[n/2] : 0.5 * (r[n/2 - 1] + r[n/2]);
-}
-
-int64_t server_prefill_timing::tier_max_mib() const {
-    int64_t m = 0;
-    for (const auto & s : passes[SERVER_PREFILL_PASS_DEC]) {
-        m = std::max(m, s.tier_mib);
-    }
-    return m;
-}
-
-// a tier never counts as saving more than this share of the time
-static const double TIER_SAVES_MAX = 0.95;
-
-double server_prefill_timing::tier_saves() const {
-    const auto & v = passes[SERVER_PREFILL_PASS_DEC];
-    const int64_t mib_max = tier_max_mib();
-    // two passes: t0*(1 - s*m0) and t0*(1 - s*m1) give s without t0. the median over the pairs whose rows are within 1.5x
-    // and whose tiers differ by at least a quarter of the largest
-    std::vector<double> est;
-    for (size_t i = 0; i < v.size(); ++i) {
-        for (size_t j = i + 1; j < v.size(); ++j) {
-            const auto & a = v[i].tier_mib <= v[j].tier_mib ? v[i] : v[j];
-            const auto & b = v[i].tier_mib <= v[j].tier_mib ? v[j] : v[i];
-            if (4*(b.tier_mib - a.tier_mib) < mib_max || b.tier_mib == a.tier_mib ||
-                    2*std::max(a.rows, b.rows) > 3*std::min(a.rows, b.rows)) {
-                continue;
-            }
-            const double den = (double) a.us * (double) b.tier_mib - (double) b.us * (double) a.tier_mib;
-            est.push_back(den > 0.0 ? (double) (a.us - b.us) / den : 0.0);
-        }
-    }
-    if (est.size() < 4) {
-        return 0.0;
-    }
-    return std::clamp(median_of(est), 0.0, TIER_SAVES_MAX / (double) mib_max);
-}
-
-server_prefill_fit server_prefill_timing::fit_ahead(int64_t ahead) const {
-    std::vector<server_prefill_sample> v;
-    for (const auto & s : passes[SERVER_PREFILL_PASS_STREAM]) {
-        if (s.ahead == ahead) {
-            v.push_back(without_cells(s));
-        }
-    }
-    return residual_rows > 0 ? curve_samples_split(v, residual_rows) : server_prefill_curve_samples(v);
-}
-
-static void fit_scale(server_prefill_fit & f, double by) {
-    f.cost.fixed_us = (int64_t) ((double) f.cost.fixed_us * by);
-    f.cost.row_us  *= by;
-    for (auto & k : f.cost.knots) {
-        k[1] = (int64_t) ((double) k[1] * by);
-    }
-}
-
-std::array<server_prefill_fit, 3> server_prefill_timing::fits_ahead() const {
-    // a curve that is not ready (one tensor fits in a narrow range of rows only): the one with fewer tensors, by how much faster the
-    // passes were (median). without any: all passes as one
-    std::vector<server_prefill_sample> all;
-    for (const auto & s : passes[SERVER_PREFILL_PASS_STREAM]) {
-        all.push_back(without_cells(s));
-    }
-    std::array<server_prefill_fit, 3> by;
-    for (int n = 0; n < 3; ++n) {
-        by[n] = fit_ahead(n);
-        if (by[n].ready) {
-            continue;
-        }
-        by[n] = n > 0 ? by[n - 1] : residual_rows > 0 ? curve_samples_split(all, residual_rows) : server_prefill_curve_samples(all);
-        std::vector<double> share;
-        for (const auto & s : all) {
-            if (n > 0 && s.ahead == n && by[n].ready) {
-                share.push_back((double) s.us / (double) std::max<int64_t>(1, by[n].cost.at(s.rows)));
-            }
-        }
-        if (share.size() >= 3) {
-            fit_scale(by[n], std::min(1.0, median_of(share)));
-        }
-    }
-    return by;
-}
-
-server_prefill_fit server_prefill_timing::fit(server_prefill_pass_kind kind, int64_t tier_mib) const {
-    if (kind != SERVER_PREFILL_PASS_DEC) {
-        const auto by = fits_ahead();
-        if (!by[0].ready || ahead_rows[0] <= 0) {
-            return by[0];
-        }
-        return curves_join({ { ahead_rows[1], by[2] }, { std::max(ahead_rows[0], ahead_rows[1]), by[1] }, { INT64_MAX, by[0] } });
-    }
-    const double saves = tier_saves();
-    std::vector<server_prefill_sample> bare = passes[kind];
-    for (auto & s : bare) {
-        s    = without_cells(s);
-        s.us = (int64_t) ((double) s.us / (1.0 - saves * (double) s.tier_mib));
-    }
-    server_prefill_fit f = server_prefill_curve_samples(bare);
-    fit_scale(f, 1.0 - saves * (double) std::min(tier_mib, tier_max_mib()));
-    return f;
-}
-
-int64_t server_prefill_timing::reserve_us() const {
-    if (reserves_us.empty()) {
-        return 0;
-    }
-    return (int64_t) median_of(std::vector<double>(reserves_us.begin(), reserves_us.end()));
-}
-
-server_prefill_costs server_prefill_timing::costs(int32_t tier_rows, int32_t cpu_rows, int64_t tier_mib) const {
-    server_prefill_costs c;
-    c.tier_rows = tier_rows;
-    c.cpu_rows  = cpu_rows;
-    c.system_rows   = residual_rows > 0 ? std::max({ residual_rows, tier_rows + 1, cpu_rows + 1 }) : 0;
-    const server_prefill_fit stream = fit(SERVER_PREFILL_PASS_STREAM, tier_mib);
-    if (!stream.ready) {
-        return c;
-    }
-    c.priced = true;
-    for (int k = 0; k < SERVER_PREFILL_PASS_KINDS; ++k) {
-        const server_prefill_fit f = fit((server_prefill_pass_kind) k, tier_mib);
-        c.price[k] = f.ready ? f.cost : stream.cost;
-        c.ready[k] = f.ready;
-    }
-    const auto by = fits_ahead();
-    for (int n = 0; n < 3; ++n) {
-        c.price_ahead[n] = by[n].cost;
-    }
-    c.price_no_tier = c.ready[SERVER_PREFILL_PASS_DEC] ? fit(SERVER_PREFILL_PASS_DEC, 0).cost : stream.cost;
-    c.reserve_us = reserve_us();
-    c.gap_us     = gap_us();
-    c.cells      = cells;
-    c.dec_factor = dec_factor();
-    c.ring_us    = ring_us();
     return c;
 }
 
-std::string server_prefill_timing::describe(int64_t tier_mib) const {
-    std::string res;
-    for (int k = 0; k < SERVER_PREFILL_PASS_KINDS; ++k) {
-        const auto kind = (server_prefill_pass_kind) k;
-        char buf[128];
-        if (passes[k].empty()) {
-            snprintf(buf, sizeof(buf), "%s -", server_prefill_pass_kind_name(kind));
-        } else {
-            const server_prefill_fit f = fit(kind, tier_mib);
-            if (f.cost.knots.empty()) {
-                snprintf(buf, sizeof(buf), "%s %.2f s + %.2f ms/row (%zu%s)", server_prefill_pass_kind_name(kind),
-                        f.cost.fixed_us/1e6, f.cost.row_us/1e3, passes[k].size(), f.ready ? "" : ", not ready");
-            } else {
-                // the curve: rows:seconds at each knot
-                std::string kn;
-                for (const auto & kt : f.cost.knots) {
-                    char kb[48];
-                    snprintf(kb, sizeof(kb), " %lld:%.2f", (long long) kt[0], kt[1]/1e6);
-                    kn += kb;
-                }
-                snprintf(buf, sizeof(buf), " s (%zu%s)", passes[k].size(), f.ready ? "" : ", not ready");
-                res += std::string(k > 0 ? ", " : "") + server_prefill_pass_kind_name(kind) + kn + buf;
-                continue;
-            }
-        }
-        res += std::string(k > 0 ? ", " : "") + buf;
+server_prefill_pass_cost server_prefill_times::dec_at(int64_t tier_mib) const {
+    size_t i = 1;
+    while (i < dec.size() && dec[i].first < tier_mib) {
+        ++i;
     }
-    if (const double saves = tier_saves(); saves > 0.0) {
-        char buf[64];
-        snprintf(buf, sizeof(buf), ", the tier saves %.1f %% per GiB", 100.0*1024.0*saves);
-        res += buf;
+    if (i >= dec.size()) {
+        return dec.empty() ? server_prefill_pass_cost() : dec.back().second;
     }
-    if (!gaps_us.empty()) {
-        char buf[64];
-        snprintf(buf, sizeof(buf), ", gap %.2f s (%zu)", gap_us()/1e6, gaps_us.size());
-        res += buf;
+    const auto & [mib0, a] = dec[i - 1];
+    const auto & [mib1, b] = dec[i];
+    const double t = std::clamp((double) (tier_mib - mib0)/(double) (mib1 - mib0), 0.0, 1.0);
+    std::vector<std::array<int64_t, 2>> knots;
+    for (const auto & k : a.knots) {
+        knots.push_back({ k[0], (int64_t) ((1.0 - t)*(double) k[1] + t*(double) b.at(k[0])) });
     }
-    if (!reserves_us.empty()) {
-        char buf[64];
-        snprintf(buf, sizeof(buf), ", reservation %.2f s (%zu)", reserve_us()/1e6, reserves_us.size());
-        res += buf;
-    }
-    if (!decoders.empty()) {
-        char buf[64];
-        snprintf(buf, sizeof(buf), ", decoder x%.2f (%zu)", dec_factor(), decoders.size());
-        res += buf;
-    }
-    if (!ring_switches_us.empty()) {
-        char buf[64];
-        snprintf(buf, sizeof(buf), ", ring + %.2f s (%zu)", ring_us()/1e6, ring_switches_us.size());
-        res += buf;
-    }
-    return res;
+    return server_prefill_curve(std::move(knots));
 }
 
-// the file: a header, then per kind "<kind> <n>" and n lines "rows us tier_mib ahead cells ring_us", then "reserve <n>" and n lines "us",
-// then "decoder <n>" and n lines "us fit_us", then "gap <n>" and n lines "us", then
-// "ring <n>" and n lines "us" (ring_switches_us). A file with another header is ignored
-static const char * const TIMING_HEADER = "prefill-timing 11";
+server_prefill_costs server_prefill_times::costs(int32_t tier_rows, int32_t cpu_rows, int64_t tier_mib) const {
+    server_prefill_costs c;
+    c.tier_rows = tier_rows;
+    c.cpu_rows  = cpu_rows;
+    if (empty()) {
+        return c;
+    }
+    c.priced = true;
+    for (int n = 0; n < 3; ++n) {
+        c.price_ahead[n] = stream[n];
+        c.ring_wait[n]   = ring_wait[n];
+    }
+    c.price[SERVER_PREFILL_PASS_STREAM] = stream[0];
+    c.price[SERVER_PREFILL_PASS_DEC]    = dec_at(tier_mib);
+    c.price_no_tier = dec[0].second;
+    c.reserve_us    = reserve_us;
+    c.gap_us        = gap_us;
+    c.back_us       = back_us;
+    c.cells         = cells;
+    std::copy(std::begin(dec_factor), std::end(dec_factor), c.dec_factor);
+    c.ring_us       = ring_us;
+    return c;
+}
 
-// a section of the file: its tag and count, then count lines of n_vals values (none negative)
-static bool read_section(std::istream & in, const char * tag, size_t n_max, size_t n_vals, std::vector<std::vector<int64_t>> & out) {
-    std::string line;
-    std::string t;
+// the file: a line for each part. "stream <tensors ahead> <n>" and "dec <MiB of the tier> <n>": n pairs of rows and us follow in the line
+static const char * const TIMES_HEADER = "prefill-times 1";
+
+static void write_curve(std::ostream & out, const char * name, int64_t key, const server_prefill_pass_cost & c) {
+    out << name << " " << key << " " << c.knots.size();
+    for (const auto & k : c.knots) {
+        out << " " << k[0] << " " << k[1];
+    }
+    out << "\n";
+}
+
+static bool read_curve(std::istream & in, server_prefill_pass_cost & c) {
     size_t n = 0;
-    if (!std::getline(in, line)) {
+    if (!(in >> n) || n < 2 || n > 1000) {
         return false;
     }
-    std::istringstream hs(line);
-    if (!(hs >> t >> n) || t != tag || n > n_max) {
-        return false;
-    }
+    std::vector<std::array<int64_t, 2>> knots(n);
     for (size_t i = 0; i < n; ++i) {
-        std::vector<int64_t> v(n_vals);
-        if (!std::getline(in, line)) {
+        if (!(in >> knots[i][0] >> knots[i][1]) || knots[i][1] < 0 || knots[i][0] <= (i ? knots[i - 1][0] : 0)) {
             return false;
         }
-        std::istringstream ss(line);
-        for (auto & x : v) {
-            if (!(ss >> x) || x < 0) {
-                return false;
-            }
-        }
-        out.push_back(std::move(v));
     }
+    c = server_prefill_curve(std::move(knots));
     return true;
 }
 
-bool server_prefill_timing::load(const std::string & path) {
+bool server_prefill_times::load(const std::string & path) {
     std::ifstream in(path);
     std::string line;
-    if (path.empty() || !in || !std::getline(in, line) || line != TIMING_HEADER) {
+    if (path.empty() || !in || !std::getline(in, line) || line != TIMES_HEADER) {
         return false;
     }
-    server_prefill_timing t;
-    for (int k = 0; k < SERVER_PREFILL_PASS_KINDS; ++k) {
-        std::vector<std::vector<int64_t>> rows;
-        if (!read_section(in, server_prefill_pass_kind_name((server_prefill_pass_kind) k), PASS_SAMPLES, 6, rows)) {
+    server_prefill_times t;
+    int n_stream = 0;
+    while (std::getline(in, line)) {
+        std::istringstream ls(line);
+        std::string what;
+        int64_t key = 0;
+        bool ok = (bool) (ls >> what);
+        if (what == "settings") {
+            std::getline(ls >> std::ws, t.settings);
+        } else if (what == "stream" || what == "wait") {
+            ok = ls >> key && key >= 0 && key < 3 && read_curve(ls, (what == "stream" ? t.stream : t.ring_wait)[key]);
+            n_stream += what == "stream";
+        } else if (what == "dec") {
+            t.dec.push_back({});
+            ok = ls >> key && key >= 0 && (t.dec.size() == 1 ? key == 0 : key > t.dec[t.dec.size() - 2].first) && read_curve(ls, t.dec.back().second);
+            t.dec.back().first = key;
+        } else if (what == "cells") {
+            ok = ls >> key && read_curve(ls, t.cells);
+        } else {
+            ok = what == "second" ? ls >> t.dec_factor[0] >> t.dec_factor[1] && std::min(t.dec_factor[0], t.dec_factor[1]) > 0.0 : what == "ring" ? ls >> t.ring_us && t.ring_us >= 0 : what == "between" && ls >> t.reserve_us >> t.gap_us >> t.back_us && std::min({ t.reserve_us, t.gap_us, t.back_us }) >= 0;
+        }
+        if (!ok) {
             return false;
         }
-        for (const auto & v : rows) {
-            t.passes[k].push_back({ std::max<int64_t>(1, v[0]), v[1], v[2], std::min<int64_t>(v[3], 2), v[4], v[5] });
-        }
     }
-    std::vector<std::vector<int64_t>> res;
-    if (!read_section(in, "reserve", RESERVE_SAMPLES, 1, res)) {
+    if (n_stream != 3 || t.dec.empty()) {
         return false;
     }
-    for (const auto & v : res) {
-        t.reserves_us.push_back(v[0]);
-    }
-    std::vector<std::vector<int64_t>> dec;
-    if (!read_section(in, "decoder", DECODER_SAMPLES, 2, dec)) {
-        return false;
-    }
-    for (const auto & v : dec) {
-        if (v[1] > 0) {
-            t.decoders.push_back({ v[0], v[1] });
-        }
-    }
-    std::vector<std::vector<int64_t>> gap;
-    if (!read_section(in, "gap", GAP_SAMPLES, 1, gap)) {
-        return false;
-    }
-    for (const auto & v : gap) {
-        t.gaps_us.push_back(v[0]);
-    }
-    std::vector<std::vector<int64_t>> switches;
-    if (!read_section(in, "ring", RING_SAMPLES, 1, switches)) {
-        return false;
-    }
-    for (const auto & v : switches) {
-        t.ring_switches_us.push_back(v[0]);
-    }
-    t.residual_rows  = residual_rows; // not in the file
-    t.fit_cells();
-    t.ahead_rows     = ahead_rows;
     *this = std::move(t);
     return true;
 }
 
-bool server_prefill_timing::save(const std::string & path) {
-    if (path.empty()) {
-        return false;
-    }
+bool server_prefill_times::save(const std::string & path) const {
     const std::string tmp = path + ".tmp";
     {
-        std::ofstream out(tmp);
-        if (!out) {
-            return false;
-        }
-        out << TIMING_HEADER << "\n";
-        for (int k = 0; k < SERVER_PREFILL_PASS_KINDS; ++k) {
-            out << server_prefill_pass_kind_name((server_prefill_pass_kind) k) << " " << passes[k].size() << "\n";
-            for (const auto & s : passes[k]) {
-                out << s.rows << " " << s.us << " " << s.tier_mib << " " << s.ahead << " " << s.cells << " " << s.ring_us << "\n";
+        std::ofstream out(tmp, std::ios::trunc);
+        out << TIMES_HEADER << "\nsettings " << settings << "\n";
+        for (int n = 0; n < 3; ++n) {
+            write_curve(out, "stream", n, stream[n]);
+            if (!ring_wait[n].knots.empty()) {
+                write_curve(out, "wait", n, ring_wait[n]);
             }
         }
-        out << "reserve " << reserves_us.size() << "\n";
-        for (int64_t us : reserves_us) {
-            out << us << "\n";
+        for (const auto & [mib, c] : dec) {
+            write_curve(out, "dec", mib, c);
         }
-        out << "decoder " << decoders.size() << "\n";
-        for (const auto & d : decoders) {
-            out << d[0] << " " << d[1] << "\n";
+        if (!cells.knots.empty()) {
+            write_curve(out, "cells", 0, cells);
         }
-        out << "gap " << gaps_us.size() << "\n";
-        for (int64_t us : gaps_us) {
-            out << us << "\n";
-        }
-        out << "ring " << ring_switches_us.size() << "\n";
-        for (int64_t us : ring_switches_us) {
-            out << us << "\n";
-        }
+        out << "second " << dec_factor[0] << " " << dec_factor[1] << "\nring " << ring_us << "\nbetween " << reserve_us << " " << gap_us << " " << back_us << "\n";
         if (!out.flush()) {
             return false;
         }
@@ -3102,6 +2566,5 @@ bool server_prefill_timing::save(const std::string & path) {
         std::remove(tmp.c_str());
         return false;
     }
-    dirty = false;
     return true;
 }

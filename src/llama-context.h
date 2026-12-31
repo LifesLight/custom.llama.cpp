@@ -68,6 +68,7 @@ struct llama_context {
 
     // free the GPU expert tier, rebuilt by the next small batch
     void moe_hot_release();
+    void moe_hot_share(double share);
     void workspace_shrink();
     void prompt_workspace_release();
     bool device_room(ggml_backend_dev_t dev, size_t bytes);
@@ -808,6 +809,8 @@ public:
     void ring_end();
     uint32_t ubatch_query_ahead(const llama_prompt_pass & pass, uint32_t n_rows_max, int n);
     int32_t  prefill_ahead() const { return moe_stream ? moe_stream->ahead_used() : 0; }
+    int32_t  prefill_ahead_max() const { return moe_stream && moe_stream->ahead_size(1, 0) > 0 ? moe_stream->ahead_max() : 0; }
+    void     set_prefill_ahead_max(int32_t n) { if (moe_stream) { moe_stream->set_ahead_max(n); } }
     uint32_t ubatch_prepare(const llama_prompt_pass & pass, uint32_t n_rows, uint32_t n_rows_ws);
     uint32_t ubatch_reserved(uint32_t * n_seqs) const;
     int32_t  ubatch_measure(uint32_t n_cells, uint32_t n_ubatch, ggml_backend_dev_t * devs, size_t * sizes, int32_t n_max);

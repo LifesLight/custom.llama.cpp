@@ -926,6 +926,14 @@ static int server_run_instance(common_params & params, server_role & role, commo
         return 1;
     }
 
+    if (!params.prefill_calibrate.empty()) {
+        const bool ok = ctx_server.prefill_calibrate();
+        ctx_http.stop();
+        ctx_http.join();
+        clean_up();
+        return ok ? 0 : 1;
+    }
+
     routes.update_meta(ctx_server);
     ctx_http.is_ready.store(true);
 
@@ -964,7 +972,7 @@ static int server_run_instance(common_params & params, server_role & role, commo
         live_monitor = std::make_unique<server_monitor>(params, [&ctx_server](const server_monitor::ctx_fn & fn) {
             return ctx_server.with_llama_context(fn);
         }, [&ctx_server]() {
-            return ctx_server.prefill_timing_json();
+            return ctx_server.prefill_json();
         });
         if (!live_monitor->start()) {
             live_monitor.reset();

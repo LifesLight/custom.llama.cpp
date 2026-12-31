@@ -1505,6 +1505,11 @@ void llama_context::moe_hot_release() {
     sched_reserve_now();
 }
 
+void llama_context::moe_hot_share(double share) {
+    moe_hot_params.share = std::clamp(share, 0.0, 1.0);
+    moe_hot_release();
+}
+
 size_t llama_context::moe_hot_bytes() const {
     size_t n = 0;
     for (ggml_backend_t backend : backend_ptrs) {

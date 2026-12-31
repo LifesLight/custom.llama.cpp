@@ -647,6 +647,10 @@ extern "C" {
     LLAMA_API uint32_t llama_ubatch_query_ahead(struct llama_context * ctx, const struct llama_prompt_pass * pass, uint32_t n_rows_max, int32_t n);
     // how many the last prompt batch on the GPU uploaded so (0, 1, 2)
     LLAMA_API int32_t  llama_prefill_ahead     (const struct llama_context * ctx);
+
+    // The most expert tensors that a pass uploads ahead if there is memory for them, 0: that is off. Setting it (0 to 2, default 2) is for measuring
+    LLAMA_API int32_t llama_prefill_ahead_max    (const struct llama_context * ctx);
+    LLAMA_API void    llama_set_prefill_ahead_max(struct llama_context * ctx, int32_t n);
     // before the queries of a plan: they count on the device memory that is free now
     LLAMA_API void llama_ubatch_query_start(struct llama_context * ctx);
     // makes room for the next batch, n_rows rows of the pass, before it is built. n_rows_ws: the rows to reserve for, for the
@@ -1316,6 +1320,10 @@ extern "C" {
 
     // The GPU expert tier is enabled (LLAMA_MOE_HOT=1): VRAM freed during decode is used by it
     LLAMA_API bool llama_moe_hot_enabled(const struct llama_context * ctx);
+
+    // To measure passes: the GPU expert tier takes this share of the memory it could have (1: all of it, 0: there is none). The one in place is
+    // freed, the next small decode batch builds it again. Call between decodes
+    LLAMA_API void llama_moe_hot_share(struct llama_context * ctx, float share);
 
     // The device memory the GPU expert tier holds now (all GPUs), 0 without a tier
     LLAMA_API size_t llama_moe_hot_bytes(const struct llama_context * ctx);
@@ -2042,7 +2050,7 @@ extern "C" {
         LLAMA_MONITOR_EV_HOT            = 11, // GPU expert tier transfers since the previous report: n[0] experts promoted, n[1] failed, n[2] experts seeded, n[3] MiB RAM to GPU of the seeding; x[0] bytes RAM to GPU (without the seeding), x[1] bytes GPU to RAM, x[2] bytes file to RAM
         LLAMA_MONITOR_EV_DRAFT          = 12, // (server) a draft verified, after the ubatch that computed it: n[0] tokens drafted, n[1] accepted
         LLAMA_MONITOR_EV_SLOT           = 13, // (server/ctx) the part of a slot (flags) in a batch. kind 0 prompt, 1 decode, 2 ubatch slice; kind 0/1: n[0] tokens, n[1] prompt done / generated, n[2] prompt total, n[3] prompt cached, x[0] SWA replay tokens; kind 2: n[0] tokens, n[1] padded, n[2] outputs, n[3] ubatch kind, x[0] SWA replay tokens
-        LLAMA_MONITOR_EV_PASS           = 14, // (server) a planned prompt pass, after its decode (from the batch built; dur_us with the reservations inside it). kind: the kind it ran as (server_prefill_pass_kind: 0 STREAM, 1 DEC); flags: bits 0-1 the planned kind, bit 2 ws_used before it, bit 3 media, bit 4 ends a CED prompt, bit 5 not a sample (a CED end, or media without mixed media); n[0] rows, n[1] planned rows, n[2] tier_rows, n[3] cpu_rows; x[0] planned us, x[1] tier MiB, x[2] us of its reservation (0: none)
+        LLAMA_MONITOR_EV_PASS           = 14, // (server) a planned prompt pass, after its decode (from the batch built; dur_us with the reservations inside it). kind: the kind it ran as (server_prefill_pass_kind: 0 STREAM, 1 DEC); flags: bits 0-1 the planned kind, bit 2 ws_used before it, bit 3 media, bit 4 ends a CED prompt; n[0] rows, n[1] planned rows, n[2] tier_rows, n[3] cpu_rows; x[0] planned us, x[1] tier MiB, x[2] us of its reservation (0: none)
     };
 
     enum llama_monitor_ubatch_kind {

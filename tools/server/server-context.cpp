@@ -14,6 +14,7 @@
 #include "server-task.h"
 #include "server-queue.h"
 #include "server-realtime.h"
+#include "server-prefill-calibrate.h"
 #include "server-prefill-plan.h"
 #include "server-schema.h"
 #include "server-slot-sched.h"
@@ -1731,7 +1732,6 @@ private:
             // misses fill it, and the most used experts fill the rest when idle (on_idle)
             gpu_suspend_release();
             llama_moe_stream_grow(ctx_tgt);
-            prefill_ram_cold = true;
         }
         queue_tasks.pop_all_deferred_tasks();
         return nullptr;
@@ -1834,18 +1834,15 @@ private:
         return (int64_t) (e ? atoi(e) : 200) * 1000;
     }();
 
-    // the planned prompt passes (add_planned_prefill_step) are timed: the planner estimates the next ones from them
-    // (notes/planner-v2.md)
-    server_prefill_timing prefill_timing;
-    // the file the pass times are saved to (--prefill-timing-state)
-    std::string prefill_timing_path;
-    // the monitor reads prefill_timing (prefill_timing_json): the loop changes it under this
-    std::mutex prefill_timing_mutex;
-    int64_t    prefill_tier_mib = 0; // the tier at the last pass, for the monitor
-    // --suspend-free-ram: from a resume until the RAM it took back is full again, by the misses or while idle
-    // (llama_moe_stream_refilling), more experts come from the disk: the passes, reservations and decoder flushes then are
-    // slower than usual and not samples
-    std::atomic<bool> prefill_ram_cold{false};
+    // what the prompt passes take, for the planner (notes/planner-v2.md): measured once with --prefill-calibrate, only read here
+    server_prefill_times prefill_times;
+    std::string prefill_times_changed; // the settings that are not those they were measured with
+    // the monitor reads what the loop changes (prefill_json): under this
+    std::mutex prefill_mutex;
+    int64_t prefill_tier_mib = 0;      // the tier at the last pass
+    int32_t prefill_residual_rows = 0; // STREAM passes of so many rows also stream the residual of the experts, 0: none
+    std::array<int32_t, 6> prefill_fits = {}; // the rows that fitted at the last plan with 0, 1 and 2 tensors ahead, then the same with the memory of the weights
+    // the planned prompt pass that runs, for the monitor and the log
     struct {
         int64_t t_start_us = -1; // -1: the batch is not a planned pass
         int64_t rows       = 0;
@@ -1853,10 +1850,9 @@ private:
         int64_t tier_mib   = 0;     // the GPU tier there is
         int64_t used_mib   = 0;     // the one the pass computes with (0 in the prompt workspace)
         int64_t res_us0    = 0;     // llama_reserve_us at the start: a reservation inside the decode is not the pass
-        bool    media      = false; // a sample only with mixed media (mtmd_mixed_causal)
-        bool    ced_end    = false; // not a sample: it runs the second part of the model too
-        bool    one_ubatch = true;  // else not a sample either
-        // for the monitor: the plan's step, the limits before the pass, its reservation
+        bool    media      = false;
+        bool    ced_end    = false; // it runs the second part of the model too
+        // the plan's step, the limits before the pass, its reservation
         server_prefill_pass_kind plan_kind = SERVER_PREFILL_PASS_STREAM;
         int64_t plan_rows  = 0;
         int64_t plan_us    = 0;
@@ -1864,20 +1860,13 @@ private:
         int32_t cpu_rows   = 0;
         int64_t reserve_us = 0;
         int64_t plan_dec_us = 0; // the CED decoder of plan_us
+        int64_t plan_before_us = 0;
         std::vector<std::array<int32_t, 2>> slots; // slot id, tokens in the pass
-        int64_t cells      = 0;     // of its longest prompt after it
-        int64_t gap_us     = -1;    // the time since the pass before it in the run, less what the plan prices on its own
         bool    ring       = false; // it has the memory of the weights
     } prefill_pass;
-    // LLAMA_WEIGHT_RING: the times of llama_weight_ring_us that are samples already
-    int64_t ring_seen[3] = { 0, 0, 0 };
-    int64_t ring_on_us   = 0; // of the weights that are not back yet
-    // the gap of the next pass: when the last pass of the run ended (-1: none, or something not planned ran since), the
-    // time of the steps since then that the plan prices on their own (CED checkpoint flushes)
-    int64_t prefill_gap_t0       = -1;
-    int64_t prefill_gap_priced_us = 0;
-
-    // the last prefill runs, for the monitor (--monitor-port; under prefill_timing_mutex): a run is the prompts planned
+    int64_t ring_seen[3] = { 0, 0, 0 }; // ring_us_new
+    bool    prefill_ring_on = false;    // the last pass had the memory of the weights
+    // the last prefill runs, for the monitor (--monitor-port; under prefill_mutex): a run is the prompts planned
     // together until none is pending, with its first plan, the greedy plan then and the passes as they ran
     struct prefill_run {
         int64_t t_start_us = 0;
@@ -1885,12 +1874,11 @@ private:
         std::vector<std::array<int32_t, 7>> prompts;
         int32_t n_first = 0;      // the prompts of the first plan (later ones joined the run)
         bool    priced  = false;
-        int64_t gap_us  = 0;      // G of the first plan: its time per pass beyond the curve
         server_prefill_plan plan; // the first plan (and its greedy_steps), the slot_idxs of its steps are indices of prompts
         struct pass {
             // offset from t_start_us, time, kind (3: a checkpoint's decoder flush), planned kind, rows, planned rows,
-            // planned us, reservation us, event flags, the most rows with the tier, tier MiB, the most rows without it, the CED decoder of the planned us
-            std::array<int64_t, 13> v;
+            // planned us, reservation us, event flags, the most rows with the tier, tier MiB, the most rows without it, the CED decoder of the planned us, planned us before it
+            std::array<int64_t, 14> v;
             std::vector<std::array<int32_t, 2>> rows; // index of the prompt, tokens (a flush: its decoder rows)
         };
         std::vector<pass> passes;
@@ -1902,7 +1890,7 @@ private:
         }
 
         // rows: slot id, tokens
-        void add_pass(const std::array<int64_t, 13> & v, std::vector<std::array<int32_t, 2>> rows) {
+        void add_pass(const std::array<int64_t, 14> & v, std::vector<std::array<int32_t, 2>> rows) {
             for (auto & r : rows) {
                 r[0] = prompt_of(r[0]);
             }
@@ -1912,12 +1900,11 @@ private:
     std::deque<prefill_run> prefill_runs;
     bool prefill_run_open = false;
 
-    // the plan in force, under prefill_timing_mutex: its steps that are not done, the first one runs. the slot_idxs of the steps are
+    // the plan in force, under prefill_mutex: its steps that are not done, the first one runs. the slot_idxs of the steps are
     // slot ids. every solve gets it back (server_prefill_plan_input::rest)
     struct prefill_plan_left {
         std::vector<server_prefill_step> steps;
         int64_t t_step_us = 0; // since when the first one runs
-        int64_t gap_us    = 0;
         bool    priced    = false;
     } prefill_left;
 
@@ -1932,19 +1919,19 @@ private:
                 st.src_slot_idx = active[st.src_slot_idx]->id;
             }
         }
-        std::lock_guard<std::mutex> lock(prefill_timing_mutex);
+        std::lock_guard<std::mutex> lock(prefill_mutex);
         auto & left = prefill_left;
         const bool same = left.priced == costs.priced && std::equal(steps.begin(), steps.end(), left.steps.begin(), left.steps.end(),
             [](const auto & a, const auto & b) {
                 return a.type == b.type && a.kind == b.kind && a.slot_idxs == b.slot_idxs && a.n_tokens_per == b.n_tokens_per;
             });
-        left = { std::move(steps), ggml_time_us(), costs.gap_us, costs.priced };
+        left = { std::move(steps), ggml_time_us(), costs.priced };
         return !same;
     }
 
     // what is left of it, for these slots. empty: one of its prompts is gone
     std::vector<server_prefill_step> prefill_left_of(const std::vector<server_slot *> & active) {
-        std::lock_guard<std::mutex> lock(prefill_timing_mutex);
+        std::lock_guard<std::mutex> lock(prefill_mutex);
         std::vector<server_prefill_step> steps = prefill_left.steps;
         bool all = true;
         const auto to_idx = [&](int32_t & id) {
@@ -1962,7 +1949,7 @@ private:
     }
 
     void prefill_left_step_done() {
-        std::lock_guard<std::mutex> lock(prefill_timing_mutex);
+        std::lock_guard<std::mutex> lock(prefill_mutex);
         if (!prefill_left.steps.empty()) {
             prefill_left.steps.erase(prefill_left.steps.begin());
             prefill_left.t_step_us = ggml_time_us();
@@ -1976,12 +1963,12 @@ private:
             return 0;
         }
         {
-            std::lock_guard<std::mutex> lock(prefill_timing_mutex);
+            std::lock_guard<std::mutex> lock(prefill_mutex);
             int64_t sum = 0;
             int64_t us  = -1; // with the last step of the slot
             for (size_t i = 0; prefill_left.priced && i < prefill_left.steps.size(); ++i) {
                 const auto & st = prefill_left.steps[i];
-                const int64_t step_us = st.est_us + st.dec_us + (i > 0 && st.type == SERVER_PREFILL_STEP_BATCH ? prefill_left.gap_us : 0);
+                const int64_t step_us = st.before_us + st.est_us + st.dec_us;
                 sum += i > 0 ? step_us : std::max<int64_t>(0, step_us - (ggml_time_us() - prefill_left.t_step_us));
                 if (std::find(st.slot_idxs.begin(), st.slot_idxs.end(), slot.id) != st.slot_idxs.end()) {
                     us = sum;
@@ -2002,15 +1989,11 @@ private:
         }
     }
 
-    // no prompt that has started is left: the next one begins a run, without a gap since the last pass
+    // no prompt that has started is left: the next one begins a run
     void prefill_run_end() {
-        prefill_gap_t0 = -1;
-        {
-            std::lock_guard<std::mutex> lock(prefill_timing_mutex);
-            prefill_run_open = false;
-            prefill_left     = {};
-        }
-        prefill_timing_save();
+        std::lock_guard<std::mutex> lock(prefill_mutex);
+        prefill_run_open = false;
+        prefill_left     = {};
     }
 
     int64_t moe_hot_mib() const {
@@ -2022,22 +2005,15 @@ private:
         return llama_reserve_us(ctx_tgt) + (ctx_dft ? llama_reserve_us(ctx_dft) : 0);
     }
 
-    // LLAMA_WEIGHT_RING, since the last call: the time that a pass waited for weights, and the time that taking and giving back their memory
-    // took (a sample when they are back)
+    // LLAMA_WEIGHT_RING, since the last call: the time that a pass waited for weights, and the time that taking and giving back their memory took
     std::array<int64_t, 2> ring_us_new() {
         int64_t now[3];
         if (!llama_weight_ring_us(ctx_tgt, &now[0], &now[1], &now[2])) {
             return { 0, 0 };
         }
-        const int64_t wait = now[0] - ring_seen[0], on = now[1] - ring_seen[1], off = now[2] - ring_seen[2];
+        const int64_t wait = now[0] - ring_seen[0], sw = now[1] - ring_seen[1] + now[2] - ring_seen[2];
         std::copy(now, now + 3, ring_seen);
-        ring_on_us += on;
-        if (off > 0) {
-            std::lock_guard<std::mutex> lock(prefill_timing_mutex);
-            prefill_timing.add_ring_switch(ring_on_us + off);
-            ring_on_us = 0;
-        }
-        return { wait, on + off };
+        return { wait, sw };
     }
 
     // the slots with a prompt to process (new or in progress), in the order of their ids
@@ -3097,7 +3073,7 @@ private:
         }
 
         if (!is_resume) {
-            prefill_timing_init();
+            prefill_times_init();
         }
 
         model_name = server_get_model_name(params_base);
@@ -6225,10 +6201,6 @@ private:
 
     void update_slots() {
         ckpt_drain(false);
-        if (prefill_ram_cold && !gpu_suspended && !llama_moe_stream_refilling(ctx_tgt)) {
-            prefill_ram_cold = false;
-            SRV_INF("%s", "the RAM taken back after the suspend is full, prompt passes are samples again\n");
-        }
 #ifdef LLAMA_PLAYGROUND
         if (server_playground::get().locked()) {
             if (server_playground::get().step()) {
@@ -6348,9 +6320,6 @@ private:
                 // TODO @ngxson : maybe handle n_batch == 1 here instead of inside decode()
 
                 batch.render(off, n_tokens);
-                if (prefill_pass.t_start_us < 0) {
-                    prefill_gap_t0 = -1; // a decode that is not a planned pass: the next pass has no gap
-                }
                 const decode_status status = decode(n_batch, off);
 #ifdef DEBUG_TIMINGS
                 llama_synchronize(ctx_tgt);
@@ -6394,81 +6363,120 @@ private:
         }
     }
 
-    void prefill_timing_init() {
-        {
-            std::lock_guard<std::mutex> lock(prefill_timing_mutex);
-            prefill_timing.residual_rows = (int32_t) llama_prefill_experts_min(ctx_tgt);
-        }
-        const std::string & st = params_base.prefill_timing_state;
-        if (st == "none" || (st.empty() && params_base.model.path.empty())) {
-            return;
-        }
-        prefill_timing_path = st.empty() ? params_base.model.path + ".prefill-timing" : st;
-        std::lock_guard<std::mutex> lock(prefill_timing_mutex);
-        if (prefill_timing.load(prefill_timing_path)) {
-            SRV_INF("prompt pass times restored from %s: %s\n", prefill_timing_path.c_str(), prefill_timing.describe(moe_hot_mib()).c_str());
-        } else {
-            SRV_INF("no saved prompt pass times in %s\n", prefill_timing_path.c_str());
-        }
+    std::string prefill_times_path() const {
+        return params_base.prefill_times.empty() ? params_base.model.path + ".prefill-times" : params_base.prefill_times;
     }
 
-    // the prompts are done: the pass times they added are saved
-    void prefill_timing_save() {
-#ifdef LLAMA_PLAYGROUND
-        return;
-#endif
-        if (prefill_timing_path.empty() || !prefill_timing.dirty) {
-            return;
+    // what decides how long a pass takes, as "name=value" separated by spaces
+    std::string prefill_settings() const {
+        std::ostringstream out;
+        out << "model=" << std::filesystem::path(params_base.model.path).filename().string() << " -b=" << params_base.n_batch << " -ngl=" << params_base.n_gpu_layers << " -ts=";
+        for (size_t i = 0; i < llama_max_devices() && i < 4; ++i) {
+            out << (i ? "," : "") << params_base.tensor_split[i];
         }
-        if (!prefill_timing.save(prefill_timing_path)) {
-            SRV_WRN("cannot save the prompt pass times to %s\n", prefill_timing_path.c_str());
-            prefill_timing.dirty = false; // warned once per batch of prompts
+        out << " -ctk=" << ggml_type_name(params_base.cache_type_k) << " -ctv=" << ggml_type_name(params_base.cache_type_v) << " -t=" << params_base.cpuparams.n_threads;
+        for (const char * name : { "LLAMA_WEIGHT_RING", "LLAMA_MOE_HOT", "LLAMA_MOE_STREAM_CPU_MAX", "LLAMA_MOE_STREAM_SLOTS", "LLAMA_MOE_STREAM_GPU_AHEAD", "LLAMA_MOE_STREAM_FORECAST", "LLAMA_MOE_STREAM_OVERLAP",
+                "LLAMA_MOE_STREAM_OVERLAP_DOWN", "LLAMA_MOE_STREAM_PREFILL", "LLAMA_MOE_STREAM_PREFILL_MIN", "LLAMA_MOE_STREAM_SECOND" }) {
+            const char * v = getenv(name);
+            out << " " << name << "=" << (v ? std::filesystem::path(v).filename().string() : "");
         }
+        return out.str();
     }
 
-    // for the monitor (any thread): the samples of each kind with its fit, the reservations and R
-    std::string prefill_timing_json() {
-        std::lock_guard<std::mutex> lock(prefill_timing_mutex);
-        json kinds = json::array();
-        for (int k = 0; k < SERVER_PREFILL_PASS_KINDS; ++k) {
-            const auto kind = (server_prefill_pass_kind) k;
-            // DEC: the curve without a tier. with one of m MiB (up to tier_max) it is that x (1 - tier_saves x m)
-            const server_prefill_fit f = prefill_timing.fit(kind, 0);
-            json knots = json::array();
-            for (const auto & kt : f.cost.knots) {
-                knots.push_back(json::array({ kt[0], kt[1] }));
-            }
-            json samples = json::array(); // rows, us without the part for the length of the prompts (as the curves), the tier (MiB), expert tensors uploaded ahead, that length, us, the wait for weights (0: they were in place)
-            bool any_ahead = false;
-            for (const auto & pass : prefill_timing.passes[k]) {
-                const auto sm = prefill_timing.without_cells(pass);
-                samples.push_back(json::array({ sm.rows, sm.us, sm.tier_mib, sm.ahead, sm.cells, pass.us, sm.ring_us }));
-                any_ahead = any_ahead || sm.ahead > 0;
-            }
-            // STREAM with uploads ahead: a curve for each number of tensors that has passes (n, line, knots, ready)
-            json ahead = json::array();
-            for (int n = 0; any_ahead && n < 3; ++n) {
-                const server_prefill_fit fa = prefill_timing.fit_ahead(n);
-                if (fa.cost.at(1) <= 0 && fa.cost.at(1024) <= 0) {
-                    continue; // no passes
-                }
-                json kn = json::array();
-                for (const auto & kt : fa.cost.knots) {
-                    kn.push_back(json::array({ kt[0], kt[1] }));
-                }
-                ahead.push_back({ { "n", n }, { "fixed_us", fa.cost.fixed_us }, { "row_us", fa.cost.row_us }, { "knots", kn }, { "ready", fa.ready } });
-            }
-            kinds.push_back({
-                { "name",     server_prefill_pass_kind_name(kind) },
-                { "fixed_us", f.cost.fixed_us },
-                { "row_us",   f.cost.row_us },
-                { "knots",    knots },
-                { "ready",    f.ready },
-                { "samples",  samples },
-                { "ahead",    ahead },
-            });
+    void prefill_times_init() {
+        const std::string path = prefill_times_path();
+        std::lock_guard<std::mutex> lock(prefill_mutex);
+        prefill_residual_rows = (int32_t) llama_prefill_experts_min(ctx_tgt);
+        if (path == "none" || !params_base.prefill_calibrate.empty()) {
+            return;
         }
-        // a plan: its estimate, reservations and steps (type, kind, rows, est us, decoder us, prompts)
+        if (!prefill_times.load(path)) {
+            if (planned_prefill()) {
+                SRV_WRN("no times of prompt passes in %s: prompts run in as few passes as possible (--prefill-calibrate measures them)\n", path.c_str());
+            }
+            return;
+        }
+        std::istringstream was(prefill_times.settings), is(prefill_settings());
+        std::set<std::string> old { std::istream_iterator<std::string>(was), {} };
+        for (std::string x; is >> x; ) {
+            prefill_times_changed += old.count(x) ? "" : (prefill_times_changed.empty() ? "" : ", ") + x;
+        }
+        if (!prefill_times_changed.empty()) {
+            SRV_WRN("the times of the prompt passes were measured with other settings, please calibrate again (--prefill-calibrate). now: %s\n", prefill_times_changed.c_str());
+        }
+        SRV_INF("times of prompt passes: %s\n", path.c_str());
+    }
+
+    // --prefill-calibrate: measures them with this model and these settings
+    bool prefill_calibrate() {
+        std::ifstream in(params_base.prefill_calibrate, std::ios::binary);
+        const std::string text((std::istreambuf_iterator<char>(in)), {});
+        if (text.empty()) {
+            SRV_ERR("cannot read the text %s\n", params_base.prefill_calibrate.c_str());
+            return false;
+        }
+        const std::string path = prefill_times_path();
+        if (!std::ofstream(path, std::ios::app)) { // (not after an hour)
+            SRV_ERR("cannot write %s\n", path.c_str());
+            return false;
+        }
+        if (mctx != nullptr && mmproj_on_demand()) { // (as while prompts run)
+            mtmd_release_device_memory(mctx);
+        }
+        // what happens around the passes of the prompt of a slot
+        server_slot & slot = slots[0];
+        server_prefill_hooks hooks;
+        hooks.clear      = [&]() { slot.mem.seq_rm(slot.id, -1, -1); };
+        hooks.decoded    = [&](const common_batch & batch) { return !spec || common_speculative_process(spec.get(), batch); };
+        hooks.reserve_us = [&]() { return reserve_us_all(); };
+        hooks.between    = [&](int32_t n_tokens) {
+            if (params_base.n_ctx_checkpoints > 0 && rs_free_checkpoints()) {
+                common_prompt_checkpoint ckpt;
+                ckpt.update_pos(n_tokens, n_tokens - 1, n_tokens - 1);
+                ckpt.update_tgt(ctx_tgt, slot.id, LLAMA_STATE_SEQ_FLAGS_PARTIAL_ONLY);
+                ckpt.update_dft(ctx_dft, slot.id, LLAMA_STATE_SEQ_FLAGS_PARTIAL_ONLY);
+            }
+        };
+        server_prefill_times times;
+        if (!server_prefill_calibrate(ctx_tgt, common_tokenize(vocab, text, false, false), prefill_model(), hooks, times)) {
+            SRV_ERR("%s", "the calibration failed\n");
+            return false;
+        }
+        times.settings = prefill_settings();
+        if (!times.save(path)) {
+            SRV_ERR("cannot write %s\n", path.c_str());
+            return false;
+        }
+        SRV_INF("times of prompt passes saved to %s\n", path.c_str());
+        return true;
+    }
+
+    // for the monitor (any thread): the curves of each kind, what fits, the last runs
+    std::string prefill_json() {
+        std::lock_guard<std::mutex> lock(prefill_mutex);
+        const auto & times = prefill_times;
+        const auto knots_json = [](const server_prefill_pass_cost & c, const server_prefill_pass_cost & more, int64_t us) {
+            json a = json::array();
+            for (const auto & k : c.knots) {
+                a.push_back(json::array({ k[0], k[1] + more.at(k[0]) + us }));
+            }
+            return a;
+        };
+        json stream = json::array();
+        json dec    = json::array();
+        for (int n = 0; n < 3 && !times.empty(); ++n) {
+            if (n == 0 || times.stream[n].knots != times.stream[n - 1].knots) {
+                stream.push_back({ { "n", n }, { "ring", false }, { "knots", knots_json(times.stream[n], {}, 0) }, { "fits", prefill_fits[n] } });
+                if (times.ring_us > 0) {
+                    stream.push_back({ { "n", n }, { "ring", true }, { "knots", knots_json(times.stream[n], times.ring_wait[n], times.ring_us) }, { "fits", prefill_fits[3 + n] } });
+                }
+            }
+        }
+        for (const auto & [mib, c] : times.dec) {
+            dec.push_back({ { "mib", mib }, { "knots", knots_json(c, {}, 0) } });
+        }
+        json kinds = json::array({ json { { "name", "STREAM" }, { "curves", stream } }, json { { "name", "DEC" }, { "curves", dec } } });
+        // a plan: its estimate, reservations and steps (type, kind, rows, est us, decoder us, prompts, us before it)
         const auto slots_json = [](const std::vector<std::array<int32_t, 2>> & sl) {
             json a = json::array();
             for (const auto & x : sl) {
@@ -6483,7 +6491,7 @@ private:
                 for (size_t j = 0; j < st.slot_idxs.size(); ++j) {
                     sl.push_back({ st.slot_idxs[j], j < st.n_tokens_per.size() ? st.n_tokens_per[j] : 0 });
                 }
-                js.push_back(json::array({ st.type, st.kind, st.rows, st.est_us, st.dec_us, slots_json(sl) }));
+                js.push_back(json::array({ st.type, st.kind, st.rows, st.est_us, st.dec_us, slots_json(sl), st.before_us }));
             }
             return json { { "est_us", cost.est_us }, { "n_res", cost.n_reservations }, { "steps", js } };
         };
@@ -6520,7 +6528,6 @@ private:
                 { "age_us",  now - it->t_start_us },
                 { "open",    open },
                 { "priced",  it->priced },
-                { "gap_us",  it->gap_us },
                 { "n_first", it->n_first },
                 { "prompts", prompts },
                 { "plan",    plan_json(it->plan.steps, it->plan.cost) },
@@ -6533,23 +6540,21 @@ private:
         }
         return json {
             { "kinds",      kinds },
-            { "reserves",   prefill_timing.reserves_us },
-            { "reserve_us", prefill_timing.reserve_us() },
-            { "dec_factor", prefill_timing.dec_factor() },
-            { "dec_n",      prefill_timing.decoders.size() },
-            { "gaps",       prefill_timing.gaps_us },
-            { "gap_us",     prefill_timing.gap_us() },
-            { "cells_us",   prefill_timing.cells.us },
-            { "ring_us",    prefill_timing.ring_us() },
+            { "reserve_us", times.reserve_us },
+            { "gap_us",     times.gap_us },
+            { "back_us",    times.back_us },
+            { "dec_factor", json::array({ times.dec_factor[0], times.dec_factor[1] }) },
+            { "cells",      knots_json(times.cells, {}, 0) },
+            { "ring_us",    times.ring_us },
             { "tier_mib",   prefill_tier_mib },
-            { "tier_max",   prefill_timing.tier_max_mib() },
-            { "residual_rows", prefill_timing.residual_rows },
-            { "tier_saves", prefill_timing.tier_saves() },
+            { "residual_rows", prefill_residual_rows },
+            { "settings",   times.settings },
+            { "changed",    prefill_times_changed },
             { "runs",       runs },
         }.dump();
     }
 
-    // the decode of a planned prompt pass is over: its time is a sample of the kind it ran as (ok = it ran in one decode)
+    // the decode of a planned prompt pass is over (ok = it ran in one decode)
     void prefill_pass_done(bool ok) {
         const auto & p = prefill_pass;
         if (p.t_start_us < 0) {
@@ -6557,38 +6562,24 @@ private:
         }
         if (ok) {
             llama_synchronize(ctx_tgt);
-            const int64_t us    = ggml_time_us() - p.t_start_us;
-            const int64_t res_us = reserve_us_all() - p.res_us0;
+            const int64_t us      = ggml_time_us() - p.t_start_us;
+            const int64_t res_us  = reserve_us_all() - p.res_us0;
             const auto    ring_us = ring_us_new();
-            const int64_t own_us = us - res_us - ring_us[0] - ring_us[1];
-            const bool    cold   = prefill_ram_cold;
-            const bool    sample = !p.ced_end && p.one_ubatch && (!p.media || mtmd_mixed_causal) && !cold;
-            if (p.gap_us >= 0 && !cold) {
-                // what the pass took beyond its decode: the gap before it and the reservations inside it (any pass, a
-                // CED end or media one too: the plan adds G to each)
-                std::lock_guard<std::mutex> lock(prefill_timing_mutex);
-                prefill_timing.add_gap(p.gap_us + res_us);
+            const int     ahead   = p.kind == SERVER_PREFILL_PASS_STREAM ? llama_prefill_ahead(ctx_tgt) : 0;
+            prefill_ring_on = p.ring;
+            {
+                std::lock_guard<std::mutex> lock(prefill_mutex);
+                prefill_tier_mib = p.tier_mib;
             }
-            prefill_gap_t0        = ggml_time_us();
-            prefill_gap_priced_us = 0;
-            if (sample) {
-                const int32_t ahead = p.kind == SERVER_PREFILL_PASS_STREAM ? llama_prefill_ahead(ctx_tgt) : 0;
-                {
-                    std::lock_guard<std::mutex> lock(prefill_timing_mutex);
-                    prefill_timing.add_pass(p.kind, p.rows, own_us, p.used_mib, ahead, p.cells, p.ring ? std::max<int64_t>(1, ring_us[0]) : 0);
-                    prefill_tier_mib = p.tier_mib;
-                }
-                SRV_INF("prompt pass of %lld rows (%s%s%s%s, tier %lld MiB) took %.3f s (+ %.3f s reserving, %s before it): %s\n", (long long) p.rows,
-                        server_prefill_pass_kind_name(p.kind), ahead > 0 ? string_format(" %d ahead", ahead).c_str() : "", p.media ? ", media" : "",
-                        p.ring ? string_format(", ring: + %.3f s waiting for weights", ring_us[0]/1e6).c_str() : "", (long long) p.used_mib,
-                        own_us/1e6, res_us/1e6, p.gap_us >= 0 ? string_format("%.3f s", p.gap_us/1e6).c_str() : "-",
-                        prefill_timing.describe(moe_hot_mib()).c_str());
-            }
+            SRV_INF("prompt pass of %lld rows (%s%s%s%s, tier %lld MiB) took %.3f s, planned %.3f s (+ %.3f s reserving, %.3f s switching weights)\n", (long long) p.rows,
+                    server_prefill_pass_kind_name(p.kind), ahead > 0 ? string_format(" %d ahead", ahead).c_str() : "", p.media ? ", media" : "",
+                    p.ring ? string_format(", ring: waited %.3f s for weights", ring_us[0]/1e6).c_str() : "", (long long) p.used_mib,
+                    (us - res_us - ring_us[1])/1e6, p.plan_us/1e6, (p.reserve_us + res_us)/1e6, ring_us[1]/1e6);
 
             llama_monitor_event ev = {};
             ev.type   = LLAMA_MONITOR_EV_PASS;
             ev.kind   = (uint8_t) p.kind;
-            ev.flags  = (uint16_t) (p.plan_kind | p.media << 3 | p.ced_end << 4 | !sample << 5 | cold << 6);
+            ev.flags  = (uint16_t) (p.plan_kind | p.media << 3 | p.ced_end << 4);
             ev.t_us   = p.t_start_us;
             ev.dur_us = us;
             ev.n[0]   = (int32_t) p.rows;
@@ -6600,10 +6591,10 @@ private:
             ev.x[2]   = p.reserve_us;
             llama_monitor_emit(ctx_tgt, &ev);
             if (prefill_run_open) {
-                std::lock_guard<std::mutex> lock(prefill_timing_mutex);
+                std::lock_guard<std::mutex> lock(prefill_mutex);
                 auto & run = prefill_runs.back();
                 run.add_pass({ p.t_start_us - run.t_start_us, us, p.kind, p.plan_kind, p.rows, p.plan_rows, p.plan_us,
-                               p.reserve_us, ev.flags, p.tier_rows, p.tier_mib, p.cpu_rows, p.plan_dec_us }, p.slots);
+                               p.reserve_us, ev.flags, p.tier_rows, p.tier_mib, p.cpu_rows, p.plan_dec_us, p.plan_before_us }, p.slots);
                 for (const auto & r : run.passes.back().rows) {
                     run.prompts[r[0]][5] -= r[1];
                 }
@@ -6614,11 +6605,10 @@ private:
             // the last prompt: its time, not that of the first decode step
             llama_weight_ring_end(ctx_tgt);
             ring_us_new();
+            prefill_ring_on = false;
         }
         if (ok) {
             prefill_left_step_done();
-        } else {
-            prefill_gap_t0 = -1;
         }
         prefill_pass.t_start_us = -1;
     }
@@ -7251,6 +7241,7 @@ private:
                 uint32_t res_seqs = 0;
                 pin.res_ubatch = (int32_t) llama_ubatch_reserved(ctx_tgt, &res_seqs);
                 pin.res_seqs   = (int32_t) res_seqs;
+                pin.ring_on    = prefill_ring_on;
             }
             const int K = (int) active.size();
             pin.slots.reserve(K);
@@ -7364,31 +7355,8 @@ private:
             const int32_t tier_rows = (int32_t) llama_short_batch_max(ctx_tgt);
             const int32_t cpu_rows  = (int32_t) llama_cpu_batch_max(ctx_tgt);
             const int64_t tier_mib  = moe_hot_mib();
-            int64_t       t_solve   = 0;
-            {
-                // up to how many rows a pass of these prompts can upload experts ahead now (that changes with the memory)
-                t_solve = ggml_time_us();
-                std::vector<llama_prompt_pass_seq> sq;
-                int64_t n_rows = 0;
-                bool    media  = false;
-                for (int i = 0; i < K; ++i) {
-                    const auto & d = pin.slots[i];
-                    sq.push_back({ active[i]->id, (uint32_t) active[i]->prompt.n_tokens(), (uint32_t) d.swa_replay_len, (uint32_t) d.work_len() });
-                    n_rows += d.work_len();
-                    media   = media || !d.media_spans.empty();
-                }
-                n_rows = std::min<int64_t>(n_rows, llama_n_batch(ctx_tgt));
-                llama_prompt_pass pass = { sq.data(), K, media, false, false };
-                llama_ubatch_query_start(ctx_tgt);
-                std::lock_guard<std::mutex> lock(prefill_timing_mutex);
-                for (int n = 1; n <= 2; ++n) {
-                    const int64_t most = llama_ubatch_query_ahead(ctx_tgt, &pass, (uint32_t) n_rows, n);
-                    prefill_timing.ahead_rows[n - 1] = most > 0 && most >= n_rows ? INT32_MAX : most;
-                }
-                pass.ring = true;
-                pin.model.tight_ws = prefill_timing.ahead_rows[0] > 0 || llama_ubatch_query_ahead(ctx_tgt, &pass, (uint32_t) n_rows, 1) > 0;
-            }
-            pin.costs = prefill_timing.costs(tier_rows, cpu_rows, tier_mib);
+            pin.model.tight_ws = llama_prefill_ahead_max(ctx_tgt) > 0;
+            pin.costs = prefill_times.costs(tier_rows, cpu_rows, tier_mib);
             {
                 int64_t wait, on, off;
                 pin.costs.ring = pin.costs.priced && llama_weight_ring_us(ctx_tgt, &wait, &on, &off);
@@ -7417,20 +7385,35 @@ private:
 
             const bool monitor_runs = params_base.monitor_port > 0;
             pin.with_greedy = monitor_runs && !prefill_run_open;
+            if (monitor_runs) {
+                server_prefill_pass all; // of all prompts
+                for (const auto & d : pin.slots) {
+                    all.slots.push_back({ d.cached_tokens, d.swa_replay_len, d.work_len() });
+                    all.media = all.media || !d.media_spans.empty();
+                }
+                all.rows_max = (int32_t) llama_n_batch(ctx_tgt);
+                std::array<int32_t, 6> fits = {};
+                for (int i = 0; i < 6; ++i) {
+                    all.ring  = i >= 3;
+                    all.ahead = i % 3;
+                    fits[i]   = (all.ring && !pin.costs.ring) || (all.ahead > 0 && !pin.model.tight_ws) ? 0 : oracle(all);
+                }
+                std::lock_guard<std::mutex> lock(prefill_mutex);
+                prefill_fits = fits;
+            }
             const int64_t t_plan = ggml_time_us();
             const server_prefill_plan plan = server_prefill_plan_solve(pin, oracle);
-            prefill_gap_priced_us += ggml_time_us() - t_solve; // planning takes long once for a group of prompts, not for each pass
             if (plan.steps.empty()) {
                 SRV_WRN("prefill plan: no step for %d prompts, they run unplanned (a planner bug)\n", K);
                 return false;
             }
             if (monitor_runs) {
-                std::lock_guard<std::mutex> lock(prefill_timing_mutex);
+                std::lock_guard<std::mutex> lock(prefill_mutex);
                 if (!prefill_run_open) {
                     if (prefill_runs.size() == 16) {
                         prefill_runs.pop_front();
                     }
-                    prefill_runs.push_back({ ggml_time_us(), {}, K, pin.costs.priced, pin.costs.gap_us, plan, {} });
+                    prefill_runs.push_back({ ggml_time_us(), {}, K, pin.costs.priced, plan, {} });
                     prefill_run_open = true;
                 }
                 auto & prompts = prefill_runs.back().prompts;
@@ -7469,7 +7452,7 @@ private:
                 }
                 SRV_INF("prefill plan: %d prompts,%s, %s (%lld passes, %lld reservations), tier %lld MiB, DEC up to %d rows (%d without the tier), "
                         "planned in %.0f ms (%lld states, %lld tries, %lld queries in %.0f ms)%s\n", K, desc.c_str(),
-                        pin.costs.priced ? string_format("est %.1f s", plan.cost.est_us/1e6).c_str() : "not priced (STREAM not ready)",
+                        pin.costs.priced ? string_format("est %.1f s", plan.cost.est_us/1e6).c_str() : "not priced (no calibration)",
                         (long long) plan.cost.total_passes(), (long long) plan.cost.n_reservations, (long long) tier_mib,
                         std::max(tier_rows, cpu_rows), cpu_rows, (ggml_time_us() - t_plan)/1000.0,
                         (long long) plan.n_states, (long long) plan.n_tries, (long long) n_query, t_query/1000.0, plan.kept ? ", goes on as planned" : "");
@@ -7493,7 +7476,6 @@ private:
             // it (passes in the decode workspace, decoder flushes, copies) still have the whole tier. solved again with
             // what the encode left
             if (step.type == SERVER_PREFILL_STEP_BATCH && step.prompt_ws && preencode_pending()) {
-                prefill_gap_t0 = -1;
                 continue;
             }
 
@@ -7591,30 +7573,18 @@ private:
                     }
                     int32_t rc_flush = 0;
                     const int64_t t_flush = ggml_time_us();
-                    const int64_t res0    = reserve_us_all();
                     queue_tasks.yield_to_queue([&]() {
                         rc_flush = llama_ced_flush_deferred(ctx_tgt, flush_seqs.data(), (int32_t) flush_seqs.size());
                     });
-                    // the flush is a sample of the decoder factor (its time against its price at the fits of the passes)
-                    const bool dec_sample = rc_flush == 0 && step.dec_fit_us > 0 && !prefill_ram_cold;
                     if (rc_flush == 0) {
-                        // (also the gap of the next pass: the flush is not part of it)
                         llama_synchronize(ctx_tgt);
                         const int64_t us = ggml_time_us() - t_flush;
-                        const auto    ring_us = ring_us_new();
-                        std::lock_guard<std::mutex> lock(prefill_timing_mutex);
-                        if (dec_sample) {
-                            // a reservation the flush made is not the decoder (as with the passes)
-                            const int64_t dec_us = us - (reserve_us_all() - res0) - ring_us[0] - ring_us[1];
-                            prefill_timing.add_decoder(dec_us, step.dec_fit_us);
-                            SRV_INF("CED decoder flush took %.3f s, priced %.3f s at the pass fits: decoder x%.2f (%zu)\n", dec_us/1e6,
-                                    step.dec_fit_us/1e6, prefill_timing.dec_factor(), prefill_timing.decoders.size());
-                        }
+                        std::lock_guard<std::mutex> lock(prefill_mutex);
+                        SRV_INF("CED decoder flush took %.3f s, planned %.3f s\n", us/1e6, step.dec_us/1e6);
                         if (prefill_run_open) {
                             auto & run = prefill_runs.back();
-                            run.add_pass({ t_flush - run.t_start_us, us, 3, 3, 0, 0, step.dec_us, 0, 0, 0, 0, 0, step.dec_us }, std::move(flush_rows));
+                            run.add_pass({ t_flush - run.t_start_us, us, 3, 3, 0, 0, step.dec_us, 0, 0, 0, 0, 0, step.dec_us, 0 }, std::move(flush_rows));
                         }
-                        prefill_gap_priced_us += us;
                     }
                     decode_task_ids.clear();
                     decode_task_cancelled.clear();
@@ -7658,7 +7628,6 @@ private:
                     const auto * chunk = itok.find_chunk(cidx).get();
                     const bool is_causal = mtmd_mixed_causal && !mtmd_decode_use_non_causal(s0.mctx, chunk);
                     if (!is_causal) {
-                        prefill_gap_t0 = -1; // not a planned pass: the next pass has no gap
                         metrics_pre_decode();
                         auto embd = resolve_mtmd_embd(s0, cidx);
                         if (!embd) {
@@ -7716,10 +7685,9 @@ private:
             const int32_t pass_tier_rows = (int32_t) llama_short_batch_max(ctx_tgt);
             const int32_t pass_cpu_rows  = (int32_t) llama_cpu_batch_max(ctx_tgt);
             const int64_t pass_tier_mib  = moe_hot_mib();
-            bool          pass_ced = false; // it ends a prompt of a model in two parts, so it also runs the second one: not a sample
+            bool          pass_ced = false; // it ends a prompt of a model in two parts, so it also runs the second one
 
-            // the reservation of the prompt workspace for the pass, when it makes one, is a sample of its own (not a part
-            // of the pass)
+            // the reservation of the prompt workspace for the pass, when it makes one, is not a part of the pass
             int64_t reserve_us = 0;
             const uint32_t n_res = llama_n_reserves(ctx_tgt);
             const int64_t  t_res = ggml_time_us();
@@ -7730,13 +7698,7 @@ private:
             const uint32_t n_ubatch = llama_ubatch_prepare(ctx_tgt, &pass, (uint32_t) std::max((int32_t) bslots.size()*max_per, step.system ? step.rows_ws : 0),
                     (uint32_t) step.rows_ws);
             if (n_ubatch > 0 && llama_n_reserves(ctx_tgt) != n_res) {
-                const int64_t switch_us = ring_us_new()[1];
-                prefill_gap_priced_us += switch_us;
-                reserve_us = ggml_time_us() - t_res - switch_us;
-                if (!prefill_ram_cold) {
-                    std::lock_guard<std::mutex> lock(prefill_timing_mutex);
-                    prefill_timing.add_reserve(reserve_us);
-                }
+                reserve_us = ggml_time_us() - t_res - ring_us_new()[1];
             }
             const int32_t per_slot_cap = (int32_t) (n_ubatch / bslots.size());
             if (per_slot_cap < std::min(max_per, step.rows_ws/(int32_t) bslots.size())) {
@@ -7744,8 +7706,7 @@ private:
                 SRV_WRN("planned %zu x %d tokens, the memory takes %d of each now%s\n", bslots.size(), max_per, per_slot_cap, replanned ? "" : ": planning again");
                 if (!replanned) {
                     replanned = true;
-                    prefill_gap_t0 = -1;
-                    continue;
+                        continue;
                 }
                 if (per_slot_cap == 0) {
                     give_up(**std::max_element(bslots.begin(), bslots.end(), [](const auto * a, const auto * b) {
@@ -7757,7 +7718,6 @@ private:
 
             std::vector<int32_t> n_built; // the tokens of each prompt in the pass as built
             std::vector<std::array<int32_t, 2>> pass_slots; // for the monitor
-            int64_t pass_cells = 0;
             for (size_t j = 0; j < bslots.size(); ++j) {
                 server_slot & slot = *bslots[j];
                 const auto & input_tokens = slot.task->tokens;
@@ -7832,11 +7792,9 @@ private:
                     pass_ced = pass_ced || model.two_parts;
                 }
                 n_built.push_back(batch.size() - prev_sz);
-                pass_cells = std::max<int64_t>(pass_cells, slot.prompt.n_tokens());
                 pass_slots.push_back({ slot.id, batch.size() - prev_sz });
             }
-            // the pass is timed from here to the end of its decode (update_slots), without the reservations inside it: a
-            // sample unless it runs more than that ubatch. media as llama sees it: the batch as built has embedding rows
+            // the pass is timed from here to the end of its decode (update_slots). media as llama sees it: the batch as built has embedding rows
             const bool    pass_media = batch.has_embd();
             const auto    ubatches   = server_prefill_ubatches(n_built, std::max(1, per_slot_cap), model.pads);
             const int64_t pass_rows  = std::accumulate(ubatches.begin(), ubatches.end(), (int64_t) 0);
@@ -7844,15 +7802,10 @@ private:
             const server_prefill_pass_kind pass_kind = step.system ? SERVER_PREFILL_PASS_STREAM : server_prefill_pass_kind_of(pass_rows, no_tier, pass_tier_rows, pass_cpu_rows);
             // the prompt workspace computes without the tier
             const int64_t used_mib   = no_tier || step.system || pass_rows > pass_tier_rows ? 0 : pass_tier_mib;
-            // (a small pass of a system prompt streams the residual, as the other passes of so few rows do not: not a sample)
-            const bool    small_sys  = step.system && pass_rows < (int64_t) llama_prefill_experts_min(ctx_tgt);
             const int64_t t_pass = ggml_time_us();
-            // the gap: since the last pass of the run, less the reservation of the prompt workspace for this one (R) and
-            // the checkpoint flushes in between (priced as decoders)
-            const int64_t gap_us = prefill_gap_t0 >= 0 ? t_pass - prefill_gap_t0 - reserve_us - prefill_gap_priced_us : -1;
-            prefill_pass = { t_pass, pass_rows, pass_kind, pass_tier_mib, used_mib, reserve_us_all(), pass_media, pass_ced, ubatches.size() == 1 && !small_sys,
+            prefill_pass = { t_pass, pass_rows, pass_kind, pass_tier_mib, used_mib, reserve_us_all(), pass_media, pass_ced,
                              step.kind, step.rows, step.est_us + step.dec_us, pass_tier_rows, pass_cpu_rows, reserve_us,
-                             step.dec_us, std::move(pass_slots), pass_cells, gap_us, step.ring };
+                             step.dec_us, step.before_us, std::move(pass_slots), step.ring };
             return true;
         }
         // every solve ran a copy or a checkpoint step and none a pass: one of them makes no progress
@@ -9434,8 +9387,12 @@ llama_context * server_context::get_llama_context() const {
     return impl->ctx_tgt;
 }
 
-std::string server_context::prefill_timing_json() {
-    return impl->prefill_timing_json();
+std::string server_context::prefill_json() {
+    return impl->prefill_json();
+}
+
+bool server_context::prefill_calibrate() {
+    return impl->prefill_calibrate();
 }
 
 bool server_context::with_llama_context(const std::function<void(llama_context *, uint64_t, bool)> & fn) {

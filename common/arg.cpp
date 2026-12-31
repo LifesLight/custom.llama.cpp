@@ -1746,14 +1746,21 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
         }
     ).set_env("LLAMA_ARG_CHECKPOINT_USER_SPLIT").set_examples({LLAMA_EXAMPLE_SERVER}));
     add_opt(common_arg(
-        {"--prefill-timing-state"}, "FNAME",
-        "file the prompt planner saves the pass times it measured to, and restores them from at startup, so that the\n"
-        "first prompts of a new server are planned with them,\n"
-        "'none' to disable (default: next to the model file, with .prefill-timing appended)",
+        {"--prefill-times"}, "FNAME",
+        "file with the times of prompt passes that the prompt planner uses, written by --prefill-calibrate,\n"
+        "'none' to plan without (default: next to the model file, with .prefill-times appended)",
         [](common_params & params, const std::string & value) {
-            params.prefill_timing_state = value;
+            params.prefill_times = value;
         }
-    ).set_env("LLAMA_ARG_PREFILL_TIMING_STATE").set_examples({LLAMA_EXAMPLE_SERVER}));
+    ).set_env("LLAMA_ARG_PREFILL_TIMES").set_examples({LLAMA_EXAMPLE_SERVER}));
+    add_opt(common_arg(
+        {"--prefill-calibrate"}, "FNAME",
+        "measure how long prompt passes take with this model and these settings, write --prefill-times and exit.\n"
+        "FNAME: a text of several MB like the prompts of real chats. nothing else may use the GPUs meanwhile, it can take hours",
+        [](common_params & params, const std::string & value) {
+            params.prefill_calibrate = value;
+        }
+    ).set_env("LLAMA_ARG_PREFILL_CALIBRATE").set_examples({LLAMA_EXAMPLE_SERVER}));
     add_opt(common_arg(
         {"-cram", "--cache-ram"}, "N",
         string_format("set the maximum cache size in MiB (default: %d, 0 for decision models, -1 - no limit, 0 - disable)"

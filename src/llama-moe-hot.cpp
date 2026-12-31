@@ -239,7 +239,7 @@ struct llama_moe_hot::impl {
             device & d = devices.emplace_back();
             d.backend = backend;
             d.dev     = dev;
-            d.budget  = free > params.headroom ? free - params.headroom : 0;
+            d.budget  = free > params.headroom ? (size_t) (params.share*(double) (free - params.headroom)) : 0;
             if (params.max_bytes > 0) {
                 d.budget = std::min(d.budget, params.max_bytes);
             }
