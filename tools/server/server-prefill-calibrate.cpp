@@ -14,8 +14,8 @@ static const int32_t CELLS_ROWS = 12288;  // the passes of the long prompt
 static const int32_t CELLS_MAX  = 131072; // its length, less if it takes more than CELLS_MINUTES
 static const double  CELLS_MINUTES = 10.0;
 static const int     DEC_CHATS  = 3;
-static const int32_t DEC_WARM   = 128;    // the tokens of a chat before its passes count, and as many single steps:
-static const int     DEC_STEPS  = 16;     // the tier takes the experts that it uses
+static const int32_t DEC_WARM   = 128;    // the tokens of a chat before its passes count, and then as many decode steps, for the tier to take the
+                                          // experts of this chat: its choice forgets in 12 to 48 decoded tokens (LLAMA_MOE_STREAM_HALFLIFE)
 
 static double median(std::vector<double> v) {
     std::sort(v.begin(), v.end());
@@ -54,7 +54,7 @@ curve_points server_prefill_measure_curve(const std::function<int64_t(int64_t)> 
     return res;
 }
 
-server_prefill_pass_cost server_prefill_measure_cells(int64_t rows, const curve_points & passes) {
+server_prefill_pass_cost server_prefill_measure_cells(int64_t rows, const curve_points & passes, int64_t n_ctx) {
     if (passes.size() < 2) {
         return {};
     }
@@ -65,6 +65,12 @@ server_prefill_pass_cost server_prefill_measure_cells(int64_t rows, const curve_
     curve_points res = { { 1, 0 } };
     for (const auto & p : passes) {
         res.push_back({ p[0], (int64_t) std::max(0.0, (first + (double) (p[1] - a[1]))*1000.0/(double) rows) });
+    }
+    res = server_prefill_curve(std::move(res)).knots;
+    if (n_ctx > res.back()[0]) { // as steep as the upper half of the points (the last two alone: noise)
+        const auto & mid  = res[res.size()/2];
+        const auto   last = res.back();
+        res.push_back({ n_ctx, last[1] + (last[1] - mid[1])*(n_ctx - last[0])/std::max<int64_t>(1, last[0] - mid[0]) });
     }
     return server_prefill_curve(std::move(res));
 }
@@ -259,7 +265,7 @@ bool server_prefill_calibrate(llama_context * ctx, const std::vector<llama_token
             }
             LOG_INF("calibrate: %5.1f min: STREAM, %d ahead, %d rows, prompt of %6d tokens: %8.3f s\n", minutes(), p.ahead, rows, r.held, p.us/1e6);
         }
-        times.cells = server_prefill_measure_cells(rows, points);
+        times.cells = server_prefill_measure_cells(rows, points, llama_n_ctx_seq(ctx));
     }
     for (int n = 0; n < 3; ++n) {
         // (a number that never fits: as with fewer)
@@ -297,17 +303,20 @@ bool server_prefill_calibrate(llama_context * ctx, const std::vector<llama_token
     };
     for (int chat = 0; chat < DEC_CHATS; ++chat) {
         r.new_prompt();
-        if (r.run(std::max(1, std::min(DEC_WARM, cpu_rows)), 0, false).us < 0 || !steps(DEC_STEPS)) {
+        if (r.run(std::max(1, std::min(DEC_WARM, cpu_rows)), 0, false).us < 0 || !steps(DEC_WARM)) {
             return false;
         }
         std::vector<int> order(n_tiers);
         std::iota(order.begin(), order.end(), 0);
         std::shuffle(order.begin(), order.end(), rng);
         for (int k : order) {
+            if (!steps(DEC_WARM/4)) { // (the text went on)
+                return false;
+            }
             if (n_tiers > 1) {
                 llama_moe_hot_share(ctx, (float) k/(float) (n_tiers - 1));
             }
-            if (!steps(DEC_STEPS/4)) {
+            if (!steps(4)) {
                 return false;
             }
             std::shuffle(sizes.begin(), sizes.end(), rng);
@@ -354,7 +363,7 @@ bool server_prefill_calibrate(llama_context * ctx, const std::vector<llama_token
             r.new_prompt();
             const bool ring = r.ring;
             r.ring = false;
-            const bool ok = steps(DEC_STEPS) && r.run(lo, 2, true).us >= 0;
+            const bool ok = steps(16) && r.run(lo, 2, true).us >= 0;
             const int64_t t = ggml_time_us();
             const pass_result p = ok ? r.run(4, 0, false) : pass_result();
             r.ring = ring;

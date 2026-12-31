@@ -2303,9 +2303,10 @@ static void test_measure() {
         for (int64_t cells = 12288; cells <= 131072; cells += 12288) {
             passes.push_back({ cells, (int64_t) (us(cells)*noise(0)) });
         }
-        const auto c = server_prefill_measure_cells(12288, passes);
-        for (int64_t cells : { 12288, 20000, 31000, 40000, 60000, 100000 }) {
-            CHECK_COND(std::fabs((double) c.at(cells)*12.288 - (us(cells) - 30e6)) < 0.04*us(cells));
+        const auto c = server_prefill_measure_cells(12288, passes, 524288);
+        CHECK_COND(c.knots.back()[0] == 524288);
+        for (int64_t cells : { 12288, 20000, 31000, 40000, 60000, 100000, 300000, 524288 }) {
+            CHECK_COND(std::fabs((double) c.at(cells)*12.288 - (us(cells) - 30e6)) < (cells > 131072 ? 0.1 : 0.04)*us(cells));
         }
     }
     std::printf("  [PASS] calibration tests\n");

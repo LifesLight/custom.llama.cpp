@@ -13,8 +13,9 @@
 // neighbors, all three are measured again. sample measures a pass of so many rows (us, below 0: it failed). no points: a pass failed
 std::vector<std::array<int64_t, 2>> server_prefill_measure_curve(const std::function<int64_t(int64_t rows)> & sample, int64_t lo, int64_t hi, double step);
 
-// server_prefill_costs::cells from the passes of one long prompt, each of so many rows: its cells after the pass, and its time
-server_prefill_pass_cost server_prefill_measure_cells(int64_t rows, const std::vector<std::array<int64_t, 2>> & passes);
+// server_prefill_costs::cells from the passes of one long prompt, each of so many rows: its cells after the pass, and its time. from the last
+// one up to n_ctx cells: a line
+server_prefill_pass_cost server_prefill_measure_cells(int64_t rows, const std::vector<std::array<int64_t, 2>> & passes, int64_t n_ctx);
 
 // what the server does around a pass of a prompt of sequence 0, beside llama: it is part of what a prompt takes
 struct server_prefill_hooks {
