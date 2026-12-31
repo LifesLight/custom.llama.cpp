@@ -200,6 +200,9 @@ bool server_prefill_calibrate(llama_context * ctx, const std::vector<llama_token
         SRV_ERR("%s", "the GPU tier stays empty, its passes cannot be measured\n");
         return false;
     }
+    if (llama_moe_hot_enabled(ctx)) {
+        llama_moe_hot_share(ctx, 1.0f); // (empty again: prompts keep it, and STREAM is measured without)
+    }
 
     // 1. STREAM by the rows, with 2, 1 and 0 tensors ahead. with the memory of the weights: then 2 have room at most sizes. (the first pass also fills
     // the caches: it is measured twice)
@@ -233,6 +236,10 @@ bool server_prefill_calibrate(llama_context * ctx, const std::vector<llama_token
             if (a < b && server_prefill_measure_curve(sample, a, b, n == 2 ? 2.0 : 3.0).empty()) {
                 return false;
             }
+        }
+        if (n == 2 && best.empty() && r.most_rows(0, n) > lo) {
+            SRV_ERR("%s", "passes with room for 2 tensors ahead upload none\n");
+            return false;
         }
         for (const auto & [rows, p] : best) {
             stream[n].push_back({ rows, p.us });
