@@ -507,20 +507,18 @@ bool llama_context::pass_graphs_fit(const prompt_pass & p, uint32_t n_rows, uint
             return res > 0;
         }
         if (ahead_query > 0) {
-            // what is left for the uploads ahead only decides how fast a pass is: between two sizes that were measured the graphs grow with
-            // the rows, near enough for it
+            // what is left for the uploads ahead only decides how fast a pass is: between two sizes that were measured for the same cells the
+            // graphs grow with the rows, near enough for it. Not beyond them, and not from a batch that the CPU computes
             const pass_graph_bytes * lo = nullptr;
             const pass_graph_bytes * hi = nullptr;
-            const auto dist = [&](const pass_graph_bytes * m) { return std::llabs((int64_t) m->n_rows - (int64_t) rows); };
             for (const auto & m : known) {
-                lo = !lo || dist(&m) < dist(lo) ? &m : lo;
-            }
-            for (const auto & m : known) {
-                if (4*std::llabs((int64_t) m.n_rows - (int64_t) lo->n_rows) >= lo->n_rows && (!hi || dist(&m) < dist(hi))) {
-                    hi = &m;
+                if (m.n_cells != cells || m.n_rows <= cpu_batch_max()) {
+                    continue;
                 }
+                lo = m.n_rows < rows && (!lo || m.n_rows > lo->n_rows) ? &m : lo;
+                hi = m.n_rows > rows && (!hi || m.n_rows < hi->n_rows) ? &m : hi;
             }
-            if (hi) {
+            if (lo && hi) {
                 const auto bytes = [&](const pass_graph_bytes & m, size_t i) {
                     size_t most = 0;
                     for (const ws_graph_bytes * b : m.graphs) {
