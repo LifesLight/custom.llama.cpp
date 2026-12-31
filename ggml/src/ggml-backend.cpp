@@ -1324,6 +1324,8 @@ struct ggml_backend_sched {
     ggml_backend_sched_copy_callback callback_copy;
     void * callback_copy_user_data;
 
+    struct ggml_backend_sched_weights weights; // group == NULL: all in place
+
     ggml_backend_sched_realloc_callback callback_realloc;
     void * callback_realloc_user_data;
 
@@ -2535,11 +2537,72 @@ static void ggml_backend_sched_copy_early(ggml_backend_sched_t sched, int split_
     }
 }
 
+struct ggml_backend_sched_visit {
+    int split_id;
+    int node; // of the split
+};
+
+// the visits of the graph to the groups of its weights (ggml_backend_sched_weights). false: it cannot run so
+static bool ggml_backend_sched_get_visits(ggml_backend_sched_t sched, const struct ggml_backend_sched_weights * weights, std::vector<ggml_backend_sched_visit> & visits, std::vector<int> & groups, std::vector<ggml_backend_t> & backends) {
+    const auto group = [&](const struct ggml_tensor * t) {
+        t = t != NULL && t->view_src != NULL ? t->view_src : t;
+        return t != NULL && t->buffer != NULL && t->buffer->usage == GGML_BACKEND_BUFFER_USAGE_WEIGHTS ?
+            weights->group(t, weights->user_data) : -1;
+    };
+    int last[GGML_SCHED_MAX_BACKENDS];
+    std::fill_n(last, GGML_SCHED_MAX_BACKENDS, -1);
+    for (int split_id = 0; split_id < sched->n_splits; split_id++) {
+        struct ggml_backend_sched_split * split = &sched->splits[split_id];
+        for (int i = 0; i < split->n_inputs; i++) {
+            if (group(split->inputs[i].tensor) >= 0) {
+                return false;
+            }
+        }
+        for (int i = 0; i < split->graph.n_nodes; i++) {
+            if (ggml_is_view_op(split->graph.nodes[i]->op)) {
+                continue; // reads nothing, and lies in the split before it, whatever its backend
+            }
+            int cur = -1;
+            for (int j = 0; j < GGML_MAX_SRC; j++) {
+                const int g = group(split->graph.nodes[i]->src[j]);
+                if (g >= 0 && cur >= 0 && g != cur) {
+                    return false;
+                }
+                cur = g >= 0 ? g : cur;
+            }
+            if (cur >= 0 && cur != last[split->backend_id]) {
+                last[split->backend_id] = cur;
+                visits.push_back({ split_id, i });
+                groups.push_back(cur);
+                backends.push_back(sched->backends[split->backend_id]);
+            }
+        }
+    }
+    return true;
+}
+
 static enum ggml_status ggml_backend_sched_compute_splits(ggml_backend_sched_t sched) {
     GGML_ASSERT(sched);
     struct ggml_backend_sched_split * splits = sched->splits;
 
     int prev_backend_id = -1;
+
+    std::vector<ggml_backend_sched_visit> visits;
+    size_t n_visited = 0;
+    struct weights_scope {
+        const struct ggml_backend_sched_weights * w = NULL;
+        ~weights_scope() { if (w) { w->end(w->user_data); } }
+    } weights;
+    if (sched->weights.group != NULL) {
+        std::vector<int> groups;
+        std::vector<ggml_backend_t> backends;
+        if (sched->callback_eval || !ggml_backend_sched_get_visits(sched, &sched->weights, visits, groups, backends)) {
+            GGML_LOG_ERROR("%s: the weights of this graph cannot take turns\n", __func__);
+            return GGML_STATUS_FAILED;
+        }
+        weights.w = &sched->weights;
+        weights.w->begin(groups.data(), backends.data(), (int) groups.size(), weights.w->user_data);
+    }
 
     for (int split_id = 0; split_id < sched->n_splits; split_id++) {
         struct ggml_backend_sched_split * split = &splits[split_id];
@@ -2592,12 +2655,25 @@ static enum ggml_status ggml_backend_sched_compute_splits(ggml_backend_sched_t s
             }
         }
 
-        const auto compute_nodes = [&](int i0, int i1) {
+        const auto compute_range = [&](int i0, int i1) {
             if (i0 >= i1) {
                 return GGML_STATUS_SUCCESS;
             }
             struct ggml_cgraph gv = ggml_graph_view(&split->graph, i0, i1);
             return ggml_backend_graph_compute_async(split_backend, &gv);
+        };
+        const auto compute_nodes = [&](int i0, int i1) {
+            for (; n_visited < visits.size() && visits[n_visited].split_id == split_id && visits[n_visited].node < i1; n_visited++) {
+                const enum ggml_status ec = compute_range(i0, visits[n_visited].node);
+                if (ec != GGML_STATUS_SUCCESS) {
+                    return ec;
+                }
+                i0 = std::max(i0, visits[n_visited].node);
+                if (!sched->weights.visit((int) n_visited, sched->weights.user_data)) {
+                    return GGML_STATUS_FAILED;
+                }
+            }
+            return compute_range(i0, i1);
         };
 
         if (copy_early && std::max(split->n_early_nodes[0], split->n_early_nodes[1]) > 0) {
@@ -2632,7 +2708,7 @@ static enum ggml_status ggml_backend_sched_compute_splits(ggml_backend_sched_t s
                 return ec;
             }
         } else if (!sched->callback_eval) {
-            enum ggml_status ec = ggml_backend_graph_compute_async(split_backend, &split->graph);
+            enum ggml_status ec = visits.empty() ? ggml_backend_graph_compute_async(split_backend, &split->graph) : compute_nodes(0, n_nodes);
             if (ec != GGML_STATUS_SUCCESS) {
                 return ec;
             }
@@ -2985,6 +3061,22 @@ void ggml_backend_sched_set_copy_callback(ggml_backend_sched_t sched, ggml_backe
     GGML_ASSERT(sched);
     sched->callback_copy = callback;
     sched->callback_copy_user_data = user_data;
+}
+
+void ggml_backend_sched_set_weights(ggml_backend_sched_t sched, const struct ggml_backend_sched_weights * weights) {
+    GGML_ASSERT(sched);
+    sched->weights = weights != NULL ? *weights : ggml_backend_sched_weights {};
+}
+
+int ggml_backend_sched_get_weight_visits(ggml_backend_sched_t sched, const struct ggml_backend_sched_weights * weights, int * groups, int n_max) {
+    std::vector<ggml_backend_sched_visit> visits;
+    std::vector<int> all;
+    std::vector<ggml_backend_t> backends;
+    if (sched->callback_eval || !ggml_backend_sched_get_visits(sched, weights, visits, all, backends)) {
+        return -1;
+    }
+    std::copy_n(all.begin(), std::min((size_t) n_max, all.size()), groups);
+    return (int) all.size();
 }
 
 void ggml_backend_sched_set_realloc_callback(ggml_backend_sched_t sched, ggml_backend_sched_realloc_callback callback, void * user_data) {

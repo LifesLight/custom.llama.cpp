@@ -2014,6 +2014,52 @@ static bool ggml_backend_cuda_buffer_sparse_swap(ggml_backend_buffer_t buffer, c
     return true;
 }
 
+static bool ggml_backend_cuda_buffer_sparse_share(ggml_backend_buffer_t buffer, const size_t * triples, size_t n_triples) {
+    std::lock_guard<std::mutex> lock(cuda_suspend_mutex);
+    auto * sparse = cuda_sparse_state(buffer);
+    if (!sparse) {
+        return false;
+    }
+    auto & state = *sparse;
+    auto * ctx = (ggml_backend_cuda_buffer_context *) buffer->context;
+    ggml_cuda_set_device(ctx->device);
+
+    std::vector<bool> out(state.committed.size()), in(state.committed.size());
+    std::vector<size_t> from(state.committed.size());
+    for (size_t i = 0; i < n_triples; ++i) {
+        const size_t a = triples[3*i + 0]/state.chunk;
+        const size_t b = triples[3*i + 1]/state.chunk;
+        for (size_t c = 0; c < triples[3*i + 2]/state.chunk; ++c) {
+            GGML_ASSERT(state.committed[b + c] && !in[a + c]);
+            out [a + c] = state.committed[a + c] || state.zeroed[a + c];
+            in  [a + c] = true;
+            from[a + c] = b + c;
+        }
+    }
+    std::vector<CUmemGenericAllocationHandle> handles;
+    for (size_t c = 0; c < in.size(); ++c) {
+        if (in[c]) {
+            GGML_ASSERT(!in[from[c]]);
+            CUmemGenericAllocationHandle handle;
+            CU_CHECK(cuMemRetainAllocationHandle(&handle, reinterpret_cast<void *>(state.address + from[c]*state.chunk)));
+            handles.push_back(handle);
+        }
+    }
+    cuda_device_wait();
+    state.for_runs(out, [&](size_t offset, size_t size) { state.unmap_range(offset, size); });
+    state.map_set(ctx->device, in, handles);
+    cuda_suspend_buffer::release_chunks(handles);
+    for (size_t c = 0; c < in.size(); ++c) {
+        if (in[c]) {
+            // (as a chunk of zeros: mapped, without memory of its own)
+            state.committed[c] = false;
+            state.zeroed[c]    = true;
+        }
+    }
+    state.drop_backup();
+    return true;
+}
+
 static size_t ggml_backend_cuda_buffer_sparse_committed(ggml_backend_buffer_t buffer) {
     if (!ggml_backend_buffer_is_cuda(buffer)) {
         return 0;
@@ -5261,6 +5307,9 @@ static void * ggml_backend_cuda_reg_get_proc_address(ggml_backend_reg_t reg, con
     }
     if (strcmp(name, "ggml_backend_cuda_buffer_sparse_swap") == 0) {
         return (void *)ggml_backend_cuda_buffer_sparse_swap;
+    }
+    if (strcmp(name, "ggml_backend_cuda_buffer_sparse_share") == 0) {
+        return (void *)ggml_backend_cuda_buffer_sparse_share;
     }
     if (strcmp(name, "ggml_backend_cuda_buffer_sparse_committed") == 0) {
         return (void *)ggml_backend_cuda_buffer_sparse_committed;

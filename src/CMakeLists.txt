@@ -33,6 +33,7 @@ set(LLAMA_CORE_SOURCES
     llama-moe-stream.cpp
     llama-monitor.cpp
     llama-moe-hot.cpp
+    llama-weight-ring.cpp
     llama-memory-hybrid.cpp
     llama-memory-hybrid-iswa.cpp
     llama-memory-hybrid-idx.cpp

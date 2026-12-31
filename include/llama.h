@@ -635,6 +635,7 @@ extern "C" {
         int32_t n_seqs;
         bool media; // it has embedding rows
         bool tail;  // the second part of the prompts, for a model that runs them in two (DS4.1: its decoder)
+        bool ring;  // most of the weights on the GPUs give their memory to it and are read again while it runs (llama_weight_ring)
     } llama_prompt_pass;
 
     // the most rows (of all its sequences) that fit in the device memory for such a pass, up to n_rows_max. fewer rows fit
@@ -662,6 +663,12 @@ extern "C" {
     LLAMA_API uint32_t llama_n_reserves(const struct llama_context * ctx);
     // the time those reservations took so far (us): the part of a llama_decode that went to reserving buffers
     LLAMA_API int64_t  llama_reserve_us(const struct llama_context * ctx);
+    // LLAMA_WEIGHT_RING: whether prompt passes can take the memory of the weights (llama_prompt_pass::ring), and what that cost so far (us):
+    // the time that they waited for weights, and the times to take their memory (on) and to read all of them back (off). those two are not
+    // in llama_reserve_us, but in the llama_ubatch_prepare or llama_decode that did it
+    LLAMA_API bool     llama_weight_ring_us(const struct llama_context * ctx, int64_t * waited, int64_t * on, int64_t * off);
+    // the prompts are done: read them back now, not in the first decode step
+    LLAMA_API void     llama_weight_ring_end(struct llama_context * ctx);
     // device memory left free during the prompt processing for an allocation outside of the context (e.g. a
     // vision projector), on top of ubatch_auto_margin
     LLAMA_API void llama_set_device_reserve(struct llama_context * ctx, ggml_backend_dev_t dev, size_t size);

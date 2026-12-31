@@ -68,6 +68,7 @@ struct server_prefill_pass {
     int32_t rows_max   = 0;
     int32_t rows_batch = 0;     // it runs in several ubatches of so many rows in all (a picture longer than what fits), 0: in one
     int32_t ahead      = 0;     // with the memory to upload so many expert tensors ahead (server_prefill_model::tight_ws)
+    bool    ring       = false; // with the memory of the weights (server_prefill_costs::ring)
 };
 
 // the most rows of the pass in one ubatch that fit in the device memory (all its slots together, each padded to the longest) beside
@@ -142,6 +143,11 @@ struct server_prefill_costs {
     // a pass with tokens of a system prompt adds the residual at any size, it reserves for and costs so many rows at least. 0: no residual
     int32_t system_rows = 0;
     bool    ready[SERVER_PREFILL_PASS_KINDS] = {}; // the fit of the kind is ready (else it is priced as STREAM)
+    // a STREAM pass can take the memory of the weights, for more rows or for the uploads ahead (llama_prompt_pass::ring). what that adds
+    // to its curve: the time that it waits for weights, and the time to take their memory and to read them back. (several such passes in a row do
+    // that once: each is priced as if it did). 0 until measured
+    bool    ring    = false;
+    int64_t ring_us = 0;
     // a chunk of the second part costs dec_factor times a pass of its kind and rows (it runs fewer layers than the first;
     // server_prefill_timing::dec_factor)
     double  dec_factor = 1.0;
@@ -169,6 +175,7 @@ struct server_prefill_sample {
     int64_t tier_mib = 0;
     int64_t ahead    = 0; // STREAM: the expert tensors of the next layer uploaded while a layer was computed (llama_prefill_ahead)
     int64_t cells    = 0; // the cells of its longest prompt after it: what its rows attend to
+    int64_t ring_us  = 0; // it had the memory of the weights: how long it waited for them (not in us), at least 1. 0: it had not
 };
 
 // fixed + per row from samples (Theil-Sen); ready: >= 4 samples, the largest at least twice the smallest
@@ -192,6 +199,7 @@ struct server_prefill_timing {
     std::vector<int64_t> reserves_us;
     std::vector<std::array<int64_t, 2>> decoders;
     std::vector<int64_t> gaps_us;
+    std::vector<int64_t> ring_switches_us; // the time to take the memory of the weights and to read them back
 
     // STREAM passes of at least so many rows also stream a residual of the experts (llama_prefill_experts_min): a curve of their own
     // from there on. 0: none. not saved
@@ -207,10 +215,12 @@ struct server_prefill_timing {
 
     bool dirty = false; // a sample was added since the last save
 
-    void add_pass(server_prefill_pass_kind kind, int64_t rows, int64_t us, int64_t tier_mib, int64_t ahead = 0, int64_t cells = 0);
+    void add_pass(server_prefill_pass_kind kind, int64_t rows, int64_t us, int64_t tier_mib, int64_t ahead = 0, int64_t cells = 0, int64_t ring_us = 0);
     void add_reserve(int64_t us);
     void add_decoder(int64_t us, int64_t fit_us);
     void add_gap(int64_t us);
+    void add_ring_switch(int64_t us);
+    int64_t ring_us() const; // what the memory of the weights costs a pass: the medians of the wait and of the way there and back, 0 without any
 
     // the median of took / priced over those runs, 1 with fewer than 3
     double dec_factor() const;
@@ -295,6 +305,7 @@ struct server_prefill_step {
     int32_t rows_ws     = 0;     // the ubatch to reserve if the pass makes a reservation: for the passes after it too
     bool    fits        = true;  // false: the device memory does not take the cells of its slot, not even when it runs alone
     bool    need_output = false;
+    bool    ring        = false; // it takes the memory of the weights
     bool    system      = false; // it streams the residual of the experts whatever its rows (server_prefill_costs::system_rows)
 
     // how the plan priced it

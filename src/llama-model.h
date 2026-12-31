@@ -1071,6 +1071,9 @@ struct llama_model {
 
     const struct ggml_tensor * get_tensor(const char * name) const;
 
+    // LLAMA_WEIGHT_RING: nullptr without it
+    struct llama_weight_ring * weight_ring() const;
+
     // the layer that the graph computes after layer il, -1 after the last one
     virtual int layer_next(int il) const;
 

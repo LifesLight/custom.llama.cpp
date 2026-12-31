@@ -402,6 +402,7 @@ private:
         uint32_t              n_longest = 0; // the rows of the longest prompt to its end
         bool                  media  = false;
         bool                  tail   = false; // the second part of the prompts (llama_graph_parts): it adds no cells
+        bool                  ring   = false; // it takes the memory of the weights (llama_weight_ring)
     };
 
     // whether each sequence has a stream of its own
@@ -438,6 +439,7 @@ private:
         uint32_t n_rows_all  = 0; // of a ubatch that runs both parts at once
         uint32_t n_cells     = 0; // 0: the full context
         std::vector<uint32_t> caps; // the cells of each sequence then: their memory stays free
+        bool ring = false; // it has the memory of the weights
         // for the log
         uint32_t from = 0;
         uint32_t end  = 0;
@@ -500,7 +502,8 @@ private:
 
     // the device memory that the workspace may take while each sequence maps the cells of caps, per backend (INT64_MAX for the
     // host). with_tier: the tier gives up its own
-    std::vector<int64_t> ws_budget(const std::vector<uint32_t> & caps, bool with_tier);
+    // ring: the weights give up theirs
+    std::vector<int64_t> ws_budget(const std::vector<uint32_t> & caps, bool with_tier, bool ring = false);
     // what it starts from. everything that this context moves between the workspace, the cells and the tier stays in the sum:
     // read once per decode and per plan of the server
     struct device_memory {
@@ -522,6 +525,13 @@ private:
     };
     bool workspace_for(const prompt_pass & p, uint32_t n_rows, ws_mode mode, uint32_t n_ws = 0);
     void workspace_large(const prompt_pass & p, uint32_t n_rows, uint32_t n_ws);
+
+    // while the compute buffers are freed, before anything else can take their memory: the weights give up theirs for a prompt workspace
+    // that wants it, for any other one they are read again first. throws if they do not fit
+    void ring_set(bool on);
+    bool ring_own = false; // the prompt workspace of this context has the memory of the weights
+    // what can be allocated on a device: the memory that the weights need again is not free
+    size_t dev_free(ggml_backend_dev_t dev) const;
     void sched_reserve_now();
 
     // the sequences of the graphs of the current workspace
@@ -793,6 +803,9 @@ public:
     uint32_t n_ubatch_max() const { return ubatch_auto ? ubatch_max : cparams.n_ubatch; }
     uint32_t ubatch_query(const llama_prompt_pass & pass, uint32_t n_rows_max, uint32_t n_rows_batch);
     void     ubatch_query_start() { dev_mem.reset(); }
+    // LLAMA_WEIGHT_RING: the prompt passes of this context may take the memory of the weights
+    bool ring_offered() const;
+    void ring_end();
     uint32_t ubatch_query_ahead(const llama_prompt_pass & pass, uint32_t n_rows_max, int n);
     int32_t  prefill_ahead() const { return moe_stream ? moe_stream->ahead_used() : 0; }
     uint32_t ubatch_prepare(const llama_prompt_pass & pass, uint32_t n_rows, uint32_t n_rows_ws);

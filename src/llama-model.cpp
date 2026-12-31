@@ -1,5 +1,7 @@
 #include "llama-model.h"
 
+#include "llama-weight-ring.h"
+
 #include "llama-arch.h"
 #include "llama-ext.h"
 #include "llama-hparams.h"
@@ -1501,6 +1503,9 @@ struct llama_model::impl {
     // contexts where the model tensors metadata is stored as well as the corresponding buffers:
     std::vector<std::pair<ggml_context_ptr, std::vector<ggml_backend_buffer_ptr>>> ctxs_bufs;
 
+    // the weights on the GPUs can lend their memory to the prompts (LLAMA_WEIGHT_RING). goes before the buffers
+    std::unique_ptr<llama_weight_ring> weight_ring;
+
     // bytes of the tensors that are read on demand from the mapped file
     size_t lazy_size = 0;
 
@@ -1884,6 +1889,10 @@ void llama_model_base::load_prec_policy(llama_model_loader & ml) {
     prec_policy.load(ml, *this);
 }
 
+llama_weight_ring * llama_model::weight_ring() const {
+    return pimpl->weight_ring.get();
+}
+
 bool llama_model_base::load_tensors(llama_model_loader & ml) {
     const auto & split_mode   = params.split_mode;
     const bool use_mlock      = params.load_mode == LLAMA_LOAD_MODE_MLOCK || params.load_mode == LLAMA_LOAD_MODE_MMAP_MLOCK;
@@ -2079,6 +2088,10 @@ bool llama_model_base::load_tensors(llama_model_loader & ml) {
     //     across disjoint ranges of a file (see get_mapping_ranges)
     pimpl->ctxs_bufs.reserve(ml.ctx_map.size() * ml.files.size());
 
+    const char * env_ring  = getenv("LLAMA_WEIGHT_RING");
+    const bool   with_ring = env_ring && atoi(env_ring) != 0;
+    std::vector<ggml_context *> ring_ctxs; // whose buffers can lend their memory
+
     for (auto & [ctx_key, ctx_ptr] : ml.ctx_map) {
         ggml_backend_buffer_type_t buft = ctx_key.buft;
         ggml_context * ctx = ctx_ptr.get();
@@ -2133,14 +2146,22 @@ bool llama_model_base::load_tensors(llama_model_loader & ml) {
                 }
             }
         } else {
-            ggml_backend_buffer_t buf;
+            ggml_backend_buffer_t buf = nullptr;
             if (ml.no_alloc) {
                 buf = ggml_backend_buft_alloc_buffer(buft, /*size =*/ 0); // dummy buffer
                 for (ggml_tensor * t = ggml_get_first_tensor(ctx); t != nullptr; t = ggml_get_next_tensor(ctx, t)) {
                     t->buffer = buf; // set dummy buffer for weights so that the backend scheduler won't try to allocate them
                 }
             } else {
-                buf = ggml_backend_alloc_ctx_tensors_from_buft(ctx, buft); // real buffer
+                if (with_ring && is_default_buft && !ggml_backend_buft_is_host(buft)) {
+                    buf = llama_weight_ring::alloc(ctx, buft);
+                    if (buf) {
+                        ring_ctxs.push_back(ctx);
+                    }
+                }
+                if (!buf) {
+                    buf = ggml_backend_alloc_ctx_tensors_from_buft(ctx, buft); // real buffer
+                }
             }
             if (buf == nullptr) {
                 throw std::runtime_error(format("unable to allocate %s buffer", ggml_backend_buft_name(buft)));
@@ -2219,6 +2240,20 @@ bool llama_model_base::load_tensors(llama_model_loader & ml) {
     for (auto & [ctx, bufs] : ctx_bufs) {
         if (!ml.load_all_data(ctx, bufs, use_mlock ? &pimpl->mlock_mmaps : NULL, params.progress_callback, params.progress_callback_user_data)) {
             return false;
+        }
+    }
+
+    if (!ring_ctxs.empty()) {
+        pimpl->weight_ring = std::make_unique<llama_weight_ring>();
+        for (ggml_context * ctx : ring_ctxs) {
+            for (ggml_tensor * t = ggml_get_first_tensor(ctx); t != nullptr; t = ggml_get_next_tensor(ctx, t)) {
+                const auto * w = ml.get_weight(ggml_get_name(t));
+                int il = -1;
+                if (sscanf(ggml_get_name(t), "blk.%d.", &il) != 1) {
+                    il = -1;
+                }
+                pimpl->weight_ring->add(t, il, w ? ml.fnames.at(w->idx) : "", w ? w->offs : 0);
+            }
         }
     }
 

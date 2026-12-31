@@ -10,6 +10,7 @@
 #include "llama-ext.h"
 #include "llama-impl.h"
 #include "llama-model.h"
+#include "llama-weight-ring.h"
 
 #include <algorithm>
 #include <cinttypes>
@@ -66,6 +67,7 @@ llama_context::prompt_pass llama_context::pass_make(const llama_prompt_pass & in
     prompt_pass p;
     p.media = in.media;
     p.tail  = in.tail;
+    p.ring  = in.ring && ring_offered();
     p.cells.assign(cparams.n_seq_max, 0);
     const bool streams = has_streams();
     if (streams) {
@@ -131,7 +133,8 @@ llama_context::prompt_pass llama_context::pass_of_batch(bool media) const {
             seqs.push_back(r);
         }
     }
-    prompt_pass p = pass_make({ seqs.data(), (int32_t) seqs.size(), media, false });
+    // (llama_ubatch_prepare decided about the memory of the weights)
+    prompt_pass p = pass_make({ seqs.data(), (int32_t) seqs.size(), media, false, ws_cur.ring });
     if (!has_streams() && !p.seqs.empty()) {
         // a token of several sequences is one row
         p.seqs[0].left = (uint32_t) b.n_tokens;
@@ -376,7 +379,7 @@ const llama_context::device_memory & llama_context::device_memory_get() {
         ggml_backend_dev_t dev = ggml_backend_get_device(backend_ptrs[i]);
         const auto it_kv  = kv.find(ggml_backend_dev_buffer_type(dev));
         const auto it_res = ubatch_dev_reserve.find(dev);
-        dev_mem->avail[i] = (int64_t) device_free(dev) +
+        dev_mem->avail[i] = (int64_t) device_free(dev) - (int64_t) (model.weight_ring() ? model.weight_ring()->missing(dev) : 0) +
             (int64_t) (sched ? ggml_backend_sched_get_buffer_size(sched.get(), backend_ptrs[i]) : 0) +
             (int64_t) (it_kv != kv.end() ? it_kv->second : 0) -
             (int64_t) ubatch_margin - (int64_t) (it_res != ubatch_dev_reserve.end() ? it_res->second : 0);
@@ -393,7 +396,7 @@ const llama_context::device_memory & llama_context::device_memory_get() {
     return *dev_mem;
 }
 
-std::vector<int64_t> llama_context::ws_budget(const std::vector<uint32_t> & caps, bool with_tier) {
+std::vector<int64_t> llama_context::ws_budget(const std::vector<uint32_t> & caps, bool with_tier, bool ring) {
     const device_memory & mem = device_memory_get();
     std::vector<int64_t> res = mem.avail;
     const llama_memory_bytes kv = llama_memory_caps_bytes(kv_split(caps));
@@ -404,6 +407,7 @@ std::vector<int64_t> llama_context::ws_budget(const std::vector<uint32_t> & caps
         const auto it = kv.find(ggml_backend_dev_buffer_type(ggml_backend_get_device(backend_ptrs[i])));
         res[i] -= it != kv.end() ? (int64_t) it->second : 0;
         res[i] += with_tier ? mem.tier[i] : 0;
+        res[i] += ring ? (int64_t) model.weight_ring()->gain(ggml_backend_get_device(backend_ptrs[i])) : 0;
         if (ahead_query > 0 && ggml_backend_get_device(backend_ptrs[i]) == moe_stream->ahead_dev()) {
             // (a pass planned right up to the limit would miss it for a few MiB)
             res[i] -= (int64_t) moe_stream->ahead_size(ahead_query, cparams.n_batch) + 128*1024*1024;
@@ -456,7 +460,14 @@ bool llama_context::pass_fits(const prompt_pass & p, uint32_t n_rows, uint32_t n
         for (const auto & s : p.seqs) {
             end = std::max(end, s.cells + (p.tail || s.left < s.replay ? 0 : s.left - s.replay));
         }
-        return pass_graphs_fit(p, n_rows, n_cells, std::min(cparams.n_ctx_seq, end), ws_budget(caps, true));
+        if (p.ring) {
+            // the generation after it has the weights and the same cells
+            ws_need(whole_graphs(p.n_seqs, small_tokens(p.n_seqs), true), p.n_seqs, ws_cells(n_cells), need);
+            if (!all_fit(need, ws_budget(caps, true))) {
+                return false;
+            }
+        }
+        return pass_graphs_fit(p, n_rows, n_cells, std::min(cparams.n_ctx_seq, end), ws_budget(caps, true, p.ring));
     }
     return all_fit(need, ws_budget(caps, true));
 }
@@ -604,12 +615,48 @@ uint32_t llama_context::pass_rows(const prompt_pass & p, uint32_t n_max, uint32_
     if (!ubatch_auto) {
         return n_max;
     }
-    uint32_t & near = rows_near[{ p.n_seqs, 2*ahead_query + p.tail }];
+    uint32_t & near = rows_near[{ p.n_seqs, 4*ahead_query + 2*p.ring + p.tail }];
     const uint32_t res = most_rows(n_max, (uint32_t) pad_to(WS_ROWS, p.n_seqs), p.n_seqs, near, [&](uint32_t n) { return pass_fits(p, n, n_batch); });
     if (res < n_max) {
         near = res;
     }
     return res;
+}
+
+//
+// the memory of the weights
+//
+
+bool llama_context::ring_offered() const {
+    const auto * ring = model.weight_ring();
+    return ring && ring->planned() && ubatch_auto && sched_decode_workspace > 0 && moe_stream && !cparams.cb_eval;
+}
+
+void llama_context::ring_set(bool on) {
+    auto * ring = model.weight_ring();
+    if (on) {
+        ring_own = true;
+        ring->start();
+    } else if (ring_own) {
+        // the prompt mapped its cells while the weights were out: the tier, which kept its size then, makes room for both
+        for (auto * backend : backend_ptrs) {
+            ggml_backend_dev_t dev = ggml_backend_get_device(backend);
+            const size_t missing = ring->missing(dev);
+            const size_t free    = missing > 0 ? device_free(dev) : 0;
+            if (moe_hot && missing > free && moe_hot->shrink(dev, missing - free) < missing - free) {
+                moe_hot_give_up("the weights need their memory again");
+            }
+        }
+        if (!ring->stop()) {
+            throw std::runtime_error("the weights are not back on the GPUs");
+        }
+        ring_own = false;
+    }
+}
+
+size_t llama_context::dev_free(ggml_backend_dev_t dev) const {
+    const size_t free = device_free(dev);
+    return free - std::min(free, model.weight_ring() ? model.weight_ring()->missing(dev) : 0);
 }
 
 //
@@ -627,7 +674,7 @@ llama_context::prompt_ws llama_context::ws_startup() const {
 uint32_t llama_context::ws_rows_tail(const prompt_ws & ws, const std::vector<uint32_t> & caps) {
     const llama_graph_parts parts = memory->get_graph_parts(cparams);
     const uint64_t n_max = std::min<uint64_t>((uint64_t) parts.n_tail_max*ws.n_seqs, ws.n_rows + (uint64_t) parts.n_tail_due*ws.n_seqs);
-    const std::vector<int64_t> budget = ws_budget(caps, true);
+    const std::vector<int64_t> budget = ws_budget(caps, true, ws.ring);
     return std::max(ws.n_seqs, most_rows((uint32_t) (n_max/ws.n_seqs*ws.n_seqs), (uint32_t) pad_to(WS_ROWS, ws.n_seqs), ws.n_seqs, 0, [&](uint32_t n) {
         std::vector<int64_t> need;
         ws_need({ pass_graph(LLAMA_GRAPH_PART_TAIL, ws.n_seqs, n) }, ws.n_seqs, ws.n_cells, need);
@@ -667,6 +714,7 @@ llama_context::prompt_ws llama_context::pass_workspace(const prompt_pass & p, ui
     prompt_ws ws;
     ws.n_seqs     = p.n_seqs;
     ws.n_rows_min = n_min;
+    ws.ring       = p.ring;
     for (const auto & s : p.seqs) {
         ws.from = std::max(ws.from, s.cells);
         ws.end  = std::max(ws.end, s.cells + (s.left > s.replay ? s.left - s.replay : 0));
@@ -701,7 +749,7 @@ llama_context::prompt_ws llama_context::pass_workspace(const prompt_pass & p, ui
         const uint32_t n_cells = ws_cells(pass_ends(p, n, ws.n_rows, caps));
         if (!take) {
             ws_need(graphs, p.n_seqs, n_cells, need);
-            if (!all_fit(need, ws_budget(caps, true))) {
+            if (!all_fit(need, ws_budget(caps, true, p.ring))) {
                 return false;
             }
         }
@@ -729,7 +777,7 @@ llama_context::prompt_ws llama_context::pass_workspace(const prompt_pass & p, ui
 }
 
 bool llama_context::pass_covered(const prompt_pass & p, uint32_t n_rows) {
-    if (sched_workspace_small || ws_cur.n_rows == 0 || (p.tail ? p.n_seqs > ws_cur.n_seqs : p.n_seqs != ws_cur.n_seqs)) {
+    if (sched_workspace_small || ws_cur.n_rows == 0 || ws_cur.ring != p.ring || (p.tail ? p.n_seqs > ws_cur.n_seqs : p.n_seqs != ws_cur.n_seqs)) {
         return false;
     }
     const uint32_t have = p.tail ? ws_cur.n_rows_tail : ws_cur.n_rows;
@@ -852,8 +900,8 @@ void llama_context::kv_request(const std::vector<uint32_t> & want, const std::ve
 void llama_context::kv_room(const llama_memory_caps & caps) {
     const auto grows = caps_growth(caps);
     const auto fits = [&]() {
-        return std::all_of(grows.begin(), grows.end(), [](const auto & it) {
-            return it.second <= 0 || it.second <= (int64_t) device_free(ggml_backend_buft_get_device(it.first));
+        return std::all_of(grows.begin(), grows.end(), [&](const auto & it) {
+            return it.second <= 0 || it.second <= (int64_t) dev_free(ggml_backend_buft_get_device(it.first));
         });
     };
     // the workspace of a prompt that was cancelled first, then the tier gives what is missing, else both all they can
@@ -886,7 +934,7 @@ void llama_context::kv_op(const char * what, const std::function<void()> & op) {
         for (const auto & [buft, n] : caps_growth(asked)) {
             if (n > 0) {
                 LLAMA_LOG_ERROR("kv_op: no memory%s: %.1f MiB more on %s, %.1f MiB are free\n", what, n/1048576.0,
-                        ggml_backend_buft_name(buft), device_free(ggml_backend_buft_get_device(buft))/1048576.0);
+                        ggml_backend_buft_name(buft), dev_free(ggml_backend_buft_get_device(buft))/1048576.0);
             }
         }
         throw;
@@ -1212,6 +1260,12 @@ uint32_t llama_context::ubatch_prepare(const llama_prompt_pass & pass, uint32_t 
     return workspace_for(p, n_rows, WS_AUTO, n_rows_ws) ? cparams.n_ubatch : 0;
 }
 
+void llama_context::ring_end() {
+    if (ring_own) {
+        prompt_workspace_release();
+    }
+}
+
 uint32_t llama_context::ubatch_reserved(uint32_t * n_seqs) const {
     const bool held = ubatch_auto && !cparams.training && !sched_workspace_small && !sched_need_reserve;
     if (n_seqs) {
@@ -1390,7 +1444,7 @@ void llama_context::prompt_workspace_release() {
 
 bool llama_context::device_room(ggml_backend_dev_t dev, size_t bytes) {
     dev_mem.reset();
-    if (bytes <= device_free(dev)) {
+    if (bytes <= dev_free(dev)) {
         return true;
     }
     if (hot_ctx() && !cparams.training) {
@@ -1398,14 +1452,14 @@ bool llama_context::device_room(ggml_backend_dev_t dev, size_t bytes) {
         prompt_workspace_release();
         const size_t before = moe_hot_bytes();
         moe_hot_room({ { ggml_backend_dev_buffer_type(dev), (int64_t) bytes } }, true);
-        if (bytes <= device_free(dev)) {
+        if (bytes <= dev_free(dev)) {
             LLAMA_LOG_INFO("moe_hot: the tier gives %.0f MiB for %.0f MiB on %s\n", (before - moe_hot_bytes())/1048576.0,
                     bytes/1048576.0, ggml_backend_dev_name(dev));
             return true;
         }
     }
     workspace_shrink();
-    return bytes <= device_free(dev);
+    return bytes <= dev_free(dev);
 }
 
 //
@@ -1498,7 +1552,7 @@ void llama_context::moe_hot_fit(const std::vector<ws_graph> & graphs, uint32_t n
         hc->synchronize();
     }
     dev_mem.reset();
-    const std::vector<int64_t> budget = ws_budget(caps, false);
+    const std::vector<int64_t> budget = ws_budget(caps, false, model.weight_ring() && model.weight_ring()->on());
     std::vector<int64_t> need;
     ws_need(graphs, n_seqs, n_cells, need);
     if (hc == this) {
@@ -1602,7 +1656,7 @@ void llama_context::moe_hot_regrow() {
         if (moe_hot->shrunk_bytes(dev) == 0) {
             continue;
         }
-        const size_t free = device_free(dev);
+        const size_t free = dev_free(dev);
         if (free <= moe_hot_params.headroom) {
             continue;
         }
@@ -1627,7 +1681,7 @@ void llama_context::moe_hot_room(const std::map<ggml_backend_buffer_type_t, int6
         if (n <= 0 || !dev) {
             continue;
         }
-        const int64_t over = n + (int64_t) (headroom ? hc->moe_hot_params.headroom : 0) - (int64_t) device_free(dev);
+        const int64_t over = n + (int64_t) (headroom ? hc->moe_hot_params.headroom : 0) - (int64_t) dev_free(dev);
         if (over > 0) {
             synchronize();
             hc->synchronize();

@@ -10,6 +10,7 @@
 #include "llama-memory.h"
 #include "llama-mmap.h"
 #include "llama-model.h"
+#include "llama-weight-ring.h"
 #include "llama-moe-cache.h"
 #include "llama-ext.h"
 #include "llama-sampler.h"
@@ -1266,6 +1267,11 @@ void llama_context::sched_reserve() {
         moe_hot_drop = false;
         sched_workspace_recreate = false;
     }
+    if (auto * ring = model.weight_ring()) {
+        const int64_t t0 = ring->start_us() + ring->stop_us();
+        ring_set(!small && ws.ring);
+        t_sched_reserve_us -= ring->start_us() + ring->stop_us() - t0; // (has a price of its own: llama_weight_ring_us)
+    }
 
     if (moe_hot && !moe_hot_graph) {
         // no transfer of the tier runs during a prompt: they share the RAM cache of the stream with its batches
@@ -1367,6 +1373,9 @@ void llama_context::sched_reserve() {
         for (size_t i = 0; i < sizes.size(); ++i) {
             sizes[i] = std::max(sizes[i], sz[i]);
         }
+        if (auto * ring = model.weight_ring(); ring && !ring->planned() && !small && cparams.ctx_type == LLAMA_CONTEXT_TYPE_DEFAULT) {
+            ring->use(sched.get());
+        }
         if (g.part == LLAMA_GRAPH_PART_ALL) {
             graph_has_logits = get_gf_res_reserve()->get_logits() != nullptr;
         }
@@ -1451,6 +1460,10 @@ void llama_context::sched_reserve() {
         ws.n_rows_tail = fewer(ws.n_rows_tail, n_seqs);
         ws.n_rows_all  = std::min(ws.n_rows_all, std::max(n_seqs, ws.n_rows_tail));
         LLAMA_LOG_WARN("%s: ubatch_auto: the compute buffers of n_ubatch = %u failed to allocate, trying %u\n", __func__, n_prev, ws.n_rows);
+    }
+
+    if (auto * ring = model.weight_ring(); ring && !ring->planned() && !small && cparams.ctx_type == LLAMA_CONTEXT_TYPE_DEFAULT) {
+        ring->plan();
     }
 
     const uint32_t n_tokens = ws.n_rows;
@@ -1538,7 +1551,7 @@ void llama_context::sched_reserve() {
         std::vector<int64_t> budget;
         std::map<ggml_backend_buffer_type_t, int64_t> kv;
         if (log_prefill) {
-            budget = ws_budget(ws.caps.empty() ? caps : ws.caps, true);
+            budget = ws_budget(ws.caps.empty() ? caps : ws.caps, true, ws.ring);
             kv     = kv_growth(ws.caps.empty() ? caps : ws.caps);
         }
         std::string mem;
@@ -2303,7 +2316,7 @@ int llama_context::ced_flush_decoder_run(const std::vector<ced_flush_req> & reqs
         }
         // a short flush runs in the small workspace, grown for its rows, with the tier (short_batch), unless a prompt workspace
         // is in place
-        const prompt_pass pass = pass_make({ seqs.data(), (int32_t) seqs.size(), false, true });
+        const prompt_pass pass = pass_make({ seqs.data(), (int32_t) seqs.size(), false, true, ws_cur.ring });
         if (!workspace_for(pass, pass_left(pass), sched_workspace_small ? WS_AUTO : WS_LARGE)) {
             return -2;
         }
@@ -3228,7 +3241,7 @@ int llama_context::dsv4_swa_rollback_replay(
         } guard(kv_dsv4, seq_id, target_pos);
 
         const llama_prompt_pass_seq seq = { seq_id, std::max(memory->get_seq_cells_end(seq_id), (uint32_t) target_pos + 1), n_total, n_total };
-        if (!workspace_for(pass_make({ &seq, 1, batch_inp.n_embd > 0, false }), std::min(n_total, cparams.n_batch), WS_LARGE)) {
+        if (!workspace_for(pass_make({ &seq, 1, batch_inp.n_embd > 0, false, false }), std::min(n_total, cparams.n_batch), WS_LARGE)) {
             kv_dsv4->seq_rm(seq_id, -1, -1);
             return -2;
         }
@@ -5807,6 +5820,10 @@ ggml_status llama_context::graph_compute(
 
     copy_experts.reset();
 
+    // (also in the context of a draft, which computes with the same weights)
+    const auto * ring = model.weight_ring();
+    ggml_backend_sched_set_weights(sched.get(), ring && ring->on() ? ring->callbacks() : nullptr);
+
     auto status = ggml_backend_sched_graph_compute_async(sched.get(), gf);
     if (status == GGML_STATUS_ABORTED) {
         LLAMA_LOG_INFO("%s: ggml_backend_sched_graph_compute_async aborted\n", __func__);
@@ -7787,6 +7804,21 @@ bool llama_moe_hot_enabled(const llama_context * ctx) {
 
 uint32_t llama_n_reserves(const llama_context * ctx) {
     return ctx ? ctx->n_reserves() : 0;
+}
+
+bool llama_weight_ring_us(const llama_context * ctx, int64_t * waited, int64_t * on, int64_t * off) {
+    if (!ctx->ring_offered()) {
+        return false;
+    }
+    const auto * ring = ctx->get_model().weight_ring();
+    *waited = ring->waited_us();
+    *on     = ring->start_us();
+    *off    = ring->stop_us();
+    return true;
+}
+
+void llama_weight_ring_end(llama_context * ctx) {
+    ctx->ring_end();
 }
 
 int64_t llama_reserve_us(const llama_context * ctx) {

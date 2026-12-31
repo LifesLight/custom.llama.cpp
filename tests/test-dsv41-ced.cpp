@@ -1126,7 +1126,7 @@ static void run_suite_for_device(ggml_backend_dev_t dev, const char * dev_name, 
             auto ctx_ref = make_ctx(model.get(), false, 128, 256, 1, 0, true);
             auto ctx_ced = make_ctx(model.get(), true,  128, 256, 1, 0, true);
             const llama_prompt_pass_seq seq  = { 0, 0, 0, 200 };
-            const llama_prompt_pass     pass = { &seq, 1, false, false };
+            const llama_prompt_pass     pass = { &seq, 1, false, false, false };
             llama_ubatch_prepare(ctx_ref.get(), &pass, 128, 0);
             llama_ubatch_prepare(ctx_ced.get(), &pass, 128, 0);
             std::vector<float> l_ref, l_ced;
@@ -1220,7 +1220,7 @@ static void run_suite_for_device(ggml_backend_dev_t dev, const char * dev_name, 
             auto ctx_q = make_ctx(model.get(), true, 128, 256, 1, 0, true);
             const auto with = [](uint32_t n_cells, uint32_t n_left, bool tail, const auto & fn) {
                 const llama_prompt_pass_seq seq  = { 0, n_cells, 0, n_left };
-                const llama_prompt_pass     pass = { &seq, 1, false, tail };
+                const llama_prompt_pass     pass = { &seq, 1, false, tail, false };
                 return fn(&pass);
             };
             const auto query = [&](const llama_prompt_pass * p) { return llama_ubatch_query(ctx_q.get(), p, 1024, 0); };

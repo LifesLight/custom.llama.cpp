@@ -285,6 +285,9 @@ extern "C" {
     // the memory of two ranges changes places, without a copy and without more memory (n_pairs times offset, offset, size:
     // the offsets at the start of chunks, the size is rounded up to whole chunks)
     typedef bool (*ggml_backend_cuda_buffer_sparse_swap_t)(ggml_backend_buffer_t buffer, const size_t * pairs, size_t n_pairs);
+    // ranges give up their memory and show that of others: n_triples times the offset, the offset of the one it shows (committed)
+    // and the size, all of whole chunks. commit gives them memory of their own again
+    typedef bool (*ggml_backend_cuda_buffer_sparse_share_t)(ggml_backend_buffer_t buffer, const size_t * triples, size_t n_triples);
     // the bytes mapped, the size for a buffer that is not sparse
     typedef size_t (*ggml_backend_cuda_buffer_sparse_committed_t)(ggml_backend_buffer_t buffer);
 
@@ -435,6 +438,25 @@ extern "C" {
 
     // Set a callback to be called when the compute buffers of a graph are being reallocated
     GGML_API void                 ggml_backend_sched_set_realloc_callback(ggml_backend_sched_t sched, ggml_backend_sched_realloc_callback callback, void * user_data);
+
+    // Weights that take turns in the same memory. Each tensor of a weight buffer belongs to a group of them, or to none (-1): then it
+    // is always in place. A visit: the nodes of a backend in a row that read one group
+    struct ggml_backend_sched_weights {
+        int  (*group)(const struct ggml_tensor * t, void * user_data);
+        // before the graph runs: all of its visits in their order
+        void (*begin)(const int * groups, const ggml_backend_t * backends, int n_visits, void * user_data);
+        // before the nodes of a visit are queued (those of all visits before it are): returns once its group is in place, false on failure
+        bool (*visit)(int i, void * user_data);
+        // all nodes are queued
+        void (*end)(void * user_data);
+        void * user_data;
+    };
+
+    // NULL: all weights are in place
+    GGML_API void                 ggml_backend_sched_set_weights(ggml_backend_sched_t sched, const struct ggml_backend_sched_weights * weights);
+    // the visits of the last graph (split or reserved) to the groups of weights: how many, the first n_max in groups.
+    // -1: it cannot run so, a node reads two groups or a split copies one to another backend
+    GGML_API int                  ggml_backend_sched_get_weight_visits(ggml_backend_sched_t sched, const struct ggml_backend_sched_weights * weights, int * groups, int n_max);
 
     //
     // Meta backend
