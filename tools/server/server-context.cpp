@@ -1863,6 +1863,7 @@ private:
         int64_t plan_before_us = 0;
         std::vector<std::array<int32_t, 2>> slots; // slot id, tokens in the pass
         bool    ring       = false; // it has the memory of the weights
+        int32_t plan_ahead = 0;     // server_prefill_step::ahead
     } prefill_pass;
     int64_t ring_seen[3] = { 0, 0, 0 }; // ring_us_new
     bool    prefill_ring_on = false;    // the last pass had the memory of the weights
@@ -6476,7 +6477,7 @@ private:
             dec.push_back({ { "mib", mib }, { "knots", knots_json(c, {}, 0) } });
         }
         json kinds = json::array({ json { { "name", "STREAM" }, { "curves", stream } }, json { { "name", "DEC" }, { "curves", dec } } });
-        // a plan: its estimate, reservations and steps (type, kind, rows, est us, decoder us, prompts, us before it)
+        // a plan: its estimate, reservations and steps (type, kind, rows, est us, decoder us, prompts, us before it, tensors ahead + 4 with the memory of the weights)
         const auto slots_json = [](const std::vector<std::array<int32_t, 2>> & sl) {
             json a = json::array();
             for (const auto & x : sl) {
@@ -6491,7 +6492,7 @@ private:
                 for (size_t j = 0; j < st.slot_idxs.size(); ++j) {
                     sl.push_back({ st.slot_idxs[j], j < st.n_tokens_per.size() ? st.n_tokens_per[j] : 0 });
                 }
-                js.push_back(json::array({ st.type, st.kind, st.rows, st.est_us, st.dec_us, slots_json(sl), st.before_us }));
+                js.push_back(json::array({ st.type, st.kind, st.rows, st.est_us, st.dec_us, slots_json(sl), st.before_us, st.ahead | st.ring << 2 }));
             }
             return json { { "est_us", cost.est_us }, { "n_res", cost.n_reservations }, { "steps", js } };
         };
@@ -6579,7 +6580,7 @@ private:
             llama_monitor_event ev = {};
             ev.type   = LLAMA_MONITOR_EV_PASS;
             ev.kind   = (uint8_t) p.kind;
-            ev.flags  = (uint16_t) (p.plan_kind | p.media << 3 | p.ced_end << 4);
+            ev.flags  = (uint16_t) (p.plan_kind | p.media << 3 | p.ced_end << 4 | ahead << 5 | p.ring << 7 | p.plan_ahead << 8);
             ev.t_us   = p.t_start_us;
             ev.dur_us = us;
             ev.n[0]   = (int32_t) p.rows;
@@ -7805,7 +7806,7 @@ private:
             const int64_t t_pass = ggml_time_us();
             prefill_pass = { t_pass, pass_rows, pass_kind, pass_tier_mib, used_mib, reserve_us_all(), pass_media, pass_ced,
                              step.kind, step.rows, step.est_us + step.dec_us, pass_tier_rows, pass_cpu_rows, reserve_us,
-                             step.dec_us, step.before_us, std::move(pass_slots), step.ring };
+                             step.dec_us, step.before_us, std::move(pass_slots), step.ring, step.ahead };
             return true;
         }
         // every solve ran a copy or a checkpoint step and none a pass: one of them makes no progress

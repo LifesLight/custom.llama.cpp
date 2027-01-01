@@ -238,6 +238,7 @@ struct server_prefill_step {
     bool    fits        = true;  // false: the device memory does not take the cells of its slot, not even when it runs alone
     bool    need_output = false;
     bool    ring        = false; // it takes the memory of the weights
+    int32_t ahead       = 0;     // STREAM: the expert tensors it uploads ahead
     bool    system      = false; // it streams the residual of the experts whatever its rows (server_prefill_costs::system_rows)
 
     // how the plan priced it

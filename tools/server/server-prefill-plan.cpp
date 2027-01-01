@@ -92,6 +92,7 @@ struct pass_price {
     int32_t rows_ws   = 0;
     bool    prompt_ws = true; // it runs in the prompt workspace
     bool    ring      = false;
+    int32_t ahead     = 0;
     bool    system    = false;
     bool    fits      = true;
 
@@ -104,6 +105,7 @@ struct pass_price {
         step.before_us = before_us;
         step.rows_ws   = rows_ws;
         step.ring      = ring;
+        step.ahead     = kind == SERVER_PREFILL_PASS_STREAM ? ahead : 0;
         step.system    = system;
         step.fits      = fits;
     }
@@ -196,6 +198,7 @@ struct cached_oracle {
         p.rows      = cut.empty() ? (int64_t) n_tokens.size() * *hi : std::accumulate(cut.begin(), cut.end(), (int64_t) 0);
         p.system    = env.system;
         p.ring      = env.ring;
+        p.ahead     = env.ahead;
         p.prompt_ws = env.no_tier || env.system || p.rows > costs.tier_rows;
         p.before_us = (env.ring && !env.ring_on ? costs.ring_us : 0) + (env.back && !p.prompt_ws ? costs.back_us : 0);
         // (the way back to the decode workspace counts when a plan leaves it: it comes after the last pass at the latest)

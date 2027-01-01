@@ -37,6 +37,10 @@
   --c-slot-wait: #2c3036;
   --p-cpu: #d6d9de;
   --p-gpu: #4974ad;
+  --p-s0: #58759e;
+  --p-s1: #7c9fca;
+  --p-s2: #b3c9e2;
+  --p-ring: #c2a25e;
   --mark-save: #c2a25e;
   --mark-rest: #62a3b0;
   --ssd-dim: #6d5136;
@@ -84,6 +88,8 @@ canvas, button, select, .hsplit, .vsplit { user-select: none; }
   background: transparent; border: 0; color: var(--dim); font: 11px/1 var(--sans);
   padding: 4px 9px; cursor: pointer; white-space: nowrap;
 }
+.seg button i { display: inline-block; width: 8px; height: 8px; margin-right: 5px; }
+.seg button i.ring { height: 2px; vertical-align: middle; }
 .seg button + button { border-left: 1px solid var(--rule-hi); }
 .seg button:hover, .tbtn:hover { color: var(--fg-hi); }
 .seg button.on, .tbtn.on { color: var(--fg-hi); background: var(--elev-hi); }
@@ -462,6 +468,10 @@ const REJ_SHADE = "rgba(15, 16, 19, 0.5)"; // over the rejected drafts of a deco
 const PK = ["STREAM", "DEC"];
 const PK_COL = ["--p-gpu", "--gpu"];
 const passPlanned = (e) => e.fl & 3;
+// a STREAM pass: the expert tensors uploaded ahead (0 to 2), + 4 with the memory of the weights (ring)
+const passRan = (fl) => fl >> 5 & 7, passPlan = (fl) => fl >> 8 & 3 | fl >> 5 & 4;
+const passName = (k, how) => PK[k] + (k === 0 ? ` · ${how & 3} ahead${how & 4 ? " · ring" : ""}` : "");
+const passCol = (k, how) => k === 0 ? `--p-s${how & 3}` : PK_COL[k];
 const markColor = (e) => css(e.k === 1 || e.k === 3 ? "--mark-rest" : "--mark-save");
 // a mark is where the state was saved or is back: the end of the event (a DS4.1 save runs the decoder rows still
 // owed first, which can take seconds)
@@ -2346,8 +2356,8 @@ function hitTrack(x, y) {
 function passLines(e) {
   const pk = passPlanned(e);
   const rows = [
-    ["planned", `${PK[pk]} ${e.n[1]} rows · ` + (e.x[0] > 0 ? fmtMs(e.x[0] / 1000) : "not priced")],
-    ["ran", `${PK[e.k]} ${e.n[0]} rows · ${fmtMs(dur(e))}` + ((e.fl & 8) ? " · media" : "")],
+    ["planned", `${passName(pk, passPlan(e.fl))} · ${e.n[1]} rows · ` + (e.x[0] > 0 ? fmtMs(e.x[0] / 1000) : "not priced")],
+    ["ran", `${passName(e.k, passRan(e.fl))} · ${e.n[0]} rows · ${fmtMs(dur(e))}` + ((e.fl & 8) ? " · media" : "")],
     ["tier", (e.n[2] > 0 ? `${e.n[2]} rows, ${e.x[1]} MiB` : "none")],
     ["without the tier", `up to ${e.n[3]} rows`],
   ];
@@ -3170,12 +3180,12 @@ function planPicked(d, k) {
 
 // the buttons that pick it
 function planButtons(d, k) {
-  const on = planPicked(d, k), btn = (key, v, name, is) => `<button data-${key}="${v}" class="${is ? "on" : ""}">${name}</button>`;
+  const on = planPicked(d, k), btn = (key, v, name, is, mark = "") => `<button data-${key}="${v}" class="${is ? "on" : ""}">${mark}${name}</button>`;
   if (k.curves.length < 2) return "";
   if (k.name === "DEC") return `<div class="seg">${k.curves.map((c, i) => btn("tier", i, c.mib ? fmtGiB(c.mib) : "No tier", c === on)).join("")}</div>`;
   const ns = [...new Set(k.curves.map((c) => c.n))];
-  return `<div class="seg">${ns.map((n) => btn("ahead", n, `${n} ahead`, n === on.n)).join("")}</div>` +
-    (k.curves.some((c) => c.ring) ? `<div class="seg">${btn("ring", 1, "Ring", on.ring)}</div>` : "");
+  return `<div class="seg">${ns.map((n) => btn("ahead", n, `${n} ahead`, n === on.n, `<i style="background:var(--p-s${n})"></i>`)).join("")}</div>` +
+    (k.curves.some((c) => c.ring) ? `<div class="seg">${btn("ring", 1, "Ring", on.ring, `<i class="ring" style="background:var(--p-ring)"></i>`)}</div>` : "");
 }
 
 // the curves of a kind by the rows of a pass (log)
@@ -3220,8 +3230,8 @@ function drawPlanFit(c, d, k) {
   c._fit = { picked, P, lo, hi, range };
   g.lineJoin = "round";
   for (const f of [...curves.filter((x) => x !== picked), picked]) {
-    g.strokeStyle = css(f === picked ? PK_COL[dec ? 1 : 0] : "--dim");
-    g.globalAlpha = f === picked ? 1 : 0.3; g.lineWidth = f === picked ? 2.5 : 1.5;
+    g.strokeStyle = css(!dec ? passCol(0, f.n) : f === picked ? PK_COL[1] : "--dim");
+    g.globalAlpha = f === picked ? 1 : dec ? 0.3 : 0.45; g.lineWidth = f === picked ? 2.5 : 1.5;
     const [from, to] = curveRange(k, f);
     if (to <= from) continue;
     const xs = [from, ...f.knots.map((kt) => kt[0]).filter((x) => x > from && x < to), to];
@@ -3295,7 +3305,7 @@ $("pl-fits").addEventListener("mouseleave", hideTip);
 // a run (the prompts planned together): its prompts (slot, tokens to compute, cached, media tokens and SWA replay rows
 // among those to compute, tokens left), the passes as they ran (offset, time, kind, planned kind, rows, planned rows,
 // planned us, reservation us, flags, tier rows, tier MiB, CPU rows, the CED decoder of the planned us, [prompt, tokens]...)
-// and the steps of its plans (type, kind, rows, est us, decoder us, [prompt, tokens]...)
+// and the steps of its plans (type, kind, rows, est us, decoder us, [prompt, tokens]..., us before it, how: passRan)
 // left: the steps of the plan in force that are not done (a run that is open), the first one runs since left_us
 const runLeft = (r) => (r.left ? r.left.steps : []).filter((st) => st[3] + st[4] > 0);
 // the time from the start of the first pass (before it: the planning and its reservation) to the end of the last, or to now
@@ -3312,14 +3322,14 @@ const runTok = (r) => { // "12k of 18k": it still runs, or was stopped
   return (done > 0 && done < n ? fmtTok(done) + " of " : "") + fmtTok(n);
 };
 const runAt = (r) => new Date(PL.t - r.age_us / 1000).toLocaleTimeString();
-const runKind = (k) => k === 3 ? "ckpt" : PK[k];               // 3: a checkpoint's decoder flush
-const runCol = (k) => css(k === 3 ? "--dim" : PK_COL[k]);
+const runKind = (k, how) => k === 3 ? "ckpt" : passName(k, how); // 3: a checkpoint's decoder flush
+const runCol = (k, how) => css(k === 3 ? "--dim" : passCol(k, how));
 const estMs = (r, us) => r.priced ? fmtMs(us / 1000) : "-";
 
 // the run as three timelines of its prompts on one time axis, like the slots of the timeline: the greedy plan and the
 // plan (the passes that ran and, pale, those it has left), both at their estimates back to back, then the passes that ran
 // as long as they took. a pass is a cell on each of its prompts, its rows filled and its padding hatched; grey: a CED
-// decoder flush (+ced: the pass runs the decoder of the prompts it ends)
+// decoder flush (+ced: the pass runs the decoder of the prompts it ends). a line below: with the memory of the weights (ring)
 function drawPlanRun(c, r) {
   const n = r.prompts.length, RH = 13, GW = 118, HH = 16, CH = HH + n * RH + 8;
   const w = c.parentElement.clientWidth - 16, h = 3 * CH + 10, g = sizeCanvas(c, w, h);
@@ -3356,9 +3366,13 @@ function drawPlanRun(c, r) {
     g.globalAlpha = 1;
     if (ly >= 0 && g.measureText(txt).width + 6 < bw) { g.fillStyle = css(pale ? "--fg" : "--bg"); g.fillText(txt, xa + 3, ly + (RH - 2) / 2); }
   };
-  const pass = (y0, t, d, kind, rows, sl, sfx = "") => {
+  const pass = (y0, t, d, kind, how, rows, sl, sfx = "") => {
     const pad = sl.length && rows >= sl.length * most(sl) ? most(sl) : 0;
-    cells(y0, t, d, sl, css(PK_COL[kind]), pad, `${PK[kind][0]} ${label(sl)}${sfx}`);
+    cells(y0, t, d, sl, runCol(kind, how), pad, `${PK[kind][0]} ${label(sl)}${sfx}`);
+    if (kind !== 0 || !(how & 4)) return;
+    g.globalAlpha = pale ? 0.45 : 1; g.fillStyle = css("--p-ring");
+    for (const [i] of sl) g.fillRect(X(t), y0 + (i + 1) * RH - 3, Math.max(1, X(t + d) - X(t) - 1), 2);
+    g.globalAlpha = 1;
   };
   const title = (y0, name, txt) => {
     g.fillStyle = css("--fg-hi"); g.fillText(name, 0, y0 - HH / 2);
@@ -3379,7 +3393,7 @@ function drawPlanRun(c, r) {
     let t = 0, n = 0;
     for (const st of steps) {
       const sl = st[5];
-      if (st[0] === 0) { t += n++ ? st[6] : 0; pass(yG, t, st[3] + st[4], st[1], st[2], sl, st[4] > 0 ? " +ced" : ""); }
+      if (st[0] === 0) { t += n++ ? st[6] : 0; pass(yG, t, st[3] + st[4], st[1], st[7], st[2], sl, st[4] > 0 ? " +ced" : ""); }
       else cells(yG, t, st[4], sl, css("--dim"), 0, `ced ${decRows(sl)}`);
       t += st[3] + st[4];
     }
@@ -3387,12 +3401,12 @@ function drawPlanRun(c, r) {
     for (const p of r.passes) {
       const sl = p[14] || [];
       if (p[2] === 3) cells(yP, t, p[6], sl, css("--dim"), 0, `ced ${decRows(sl)}`);
-      else { t += n++ ? p[13] : 0; pass(yP, t, p[6], p[3], p[5], sl, p[12] > 0 ? " +ced" : ""); }
+      else { t += n++ ? p[13] : 0; pass(yP, t, p[6], p[3], passPlan(p[8]), p[5], sl, p[12] > 0 ? " +ced" : ""); }
       t += p[6];
     }
     pale = true;
     for (const st of left) {
-      if (st[0] === 0) { t += n++ ? st[6] : 0; pass(yP, t, st[3] + st[4], st[1], st[2], st[5], st[4] > 0 ? " +ced" : ""); }
+      if (st[0] === 0) { t += n++ ? st[6] : 0; pass(yP, t, st[3] + st[4], st[1], st[7], st[2], st[5], st[4] > 0 ? " +ced" : ""); }
       else cells(yP, t, st[4], st[5], css("--dim"), 0, `ced ${decRows(st[5])}`);
       t += st[3] + st[4];
     }
@@ -3402,14 +3416,14 @@ function drawPlanRun(c, r) {
   if (left.length) { // the pass that runs, up to now
     const st = left[0], at = r.age_us - r.left_us - t0;
     pale = true;
-    if (st[0] === 0) pass(yR, at, r.left_us, st[1], st[2], st[5]);
+    if (st[0] === 0) pass(yR, at, r.left_us, st[1], st[7], st[2], st[5]);
     else cells(yR, at, r.left_us, st[5], css("--dim"), 0, `ced ${decRows(st[5])}`);
     pale = false;
   }
   for (const p of r.passes) {
     const sl = p[14] || [];
     if (p[2] === 3) cells(yR, p[0] - t0, p[1], sl, css("--dim"), 0, `ced ${decRows(sl)}`);
-    else pass(yR, p[0] - t0, p[1], p[2], p[4], sl, (p[8] & 16) ? " +ced" : "");
+    else pass(yR, p[0] - t0, p[1], p[2], passRan(p[8]), p[4], sl, (p[8] & 16) ? " +ced" : "");
   }
 }
 
@@ -3460,13 +3474,13 @@ function drawPlan() {
     `<th>without tier</th><th>reservation</th><th></th></tr>`;
   for (const p of r.passes) {
     const e = { fl: p[8] };
-    html += `<tr><td>+${fmtMs((p[0] - runT0(r)) / 1000)}</td><td>${runKind(p[3])}</td><td>${p[3] === 3 ? "" : p[5]}</td><td>${p[6] > 0 ? fmtMs(p[6] / 1000) : "-"}</td>` +
-      `<td><i style="background:${runCol(p[2])}"></i>${runKind(p[2])}</td><td>${p[2] === 3 ? "" : p[4]}</td><td>${fmtMs(p[1] / 1000)}</td>` +
+    html += `<tr><td>+${fmtMs((p[0] - runT0(r)) / 1000)}</td><td>${runKind(p[3], passPlan(p[8]))}</td><td>${p[3] === 3 ? "" : p[5]}</td><td>${p[6] > 0 ? fmtMs(p[6] / 1000) : "-"}</td>` +
+      `<td><i style="background:${runCol(p[2], passRan(p[8]))}"></i>${runKind(p[2], passRan(p[8]))}</td><td>${p[2] === 3 ? "" : p[4]}</td><td>${fmtMs(p[1] / 1000)}</td>` +
       (p[2] === 3 ? "<td></td><td></td><td></td>" : `<td>${p[9]}</td><td>${p[10]}</td><td>${p[11]}</td>`) +
       `<td>${p[7] > 0 ? fmtMs(p[7] / 1000) : ""}</td><td>${esc([(e.fl & 16) ? "decoder" : "", (e.fl & 8) ? "media" : ""].filter(Boolean).join(" · "))}</td></tr>`;
   }
   runLeft(r).forEach((st, i) => {
-    html += `<tr class="left"><td>${i ? "" : "now"}</td><td>${runKind(st[0] === 0 ? st[1] : 3)}</td><td>${st[0] === 0 ? st[2] : ""}</td>` +
+    html += `<tr class="left"><td>${i ? "" : "now"}</td><td>${runKind(st[0] === 0 ? st[1] : 3, st[7])}</td><td>${st[0] === 0 ? st[2] : ""}</td>` +
       `<td>${fmtMs((st[3] + st[4]) / 1000)}</td><td></td><td></td><td>${i ? "" : fmtMs(r.left_us / 1000) + " …"}</td><td colspan="5"></td></tr>`;
   });
   $("pl-tbl").innerHTML = html;
