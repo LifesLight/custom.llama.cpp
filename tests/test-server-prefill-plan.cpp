@@ -2343,9 +2343,30 @@ static void test_times_file() {
     CHECK_COND(same(a, b));
     // DEC between two sizes of the tier, and with a larger one than any measured
     CHECK_COND(b.dec_at(0).at(64) == 8000000 && b.dec_at(4000).at(64) == 6000000 && b.dec_at(8000).at(64) == 4000000 && b.dec_at(20000).at(64) == 4000000);
-    const auto c = b.costs(640, 640, 4000);
+    const auto c = b.costs(640, 640, 4000, 0);
     CHECK_COND(c.priced && c.price[SERVER_PREFILL_PASS_DEC].at(64) == 6000000 && c.price_no_tier.at(64) == 8000000);
-    CHECK_COND(c.ahead_us(4096, 2) == 24000000 && c.ahead_us(16384, 2, true) == 53500000 && !server_prefill_times().costs(640, 640, 0).priced);
+    CHECK_COND(c.ahead_us(4096, 2) == 24000000 && c.ahead_us(16384, 2, true) == 53500000 && !server_prefill_times().costs(640, 640, 0, 0).priced);
+    // as the server plans: the last 8 tokens of a system prompt stream the residual, whatever its limit, also without a calibration.
+    // not behind the system prompt, and not without a residual file
+    for (const auto & t : { b, server_prefill_times() }) {
+        for (const auto & [residual, n_system] : { std::pair { 1, 108 }, { 2048, 108 }, { 1, 100 }, { 0, 108 } }) {
+            server_prefill_plan_input in;
+            in.costs = t.costs(56, 640, 4000, residual);
+            server_prefill_slot_desc d;
+            d.slot_idx      = 0;
+            d.slot_id       = 0;
+            d.cached_tokens = 100;
+            d.total_tokens  = 120;
+            d.system_tokens = n_system;
+            d.ckpts         = { 108 };
+            in.slots        = { d };
+            const auto plan = server_prefill_plan_solve(in, [](const server_prefill_pass & q) { return q.rows_max; });
+            const auto & st = plan.steps.at(0);
+            const bool system = residual > 0 && n_system > 100;
+            CHECK_COND(st.type == SERVER_PREFILL_STEP_BATCH && st.system == system && st.kind == (system ? SERVER_PREFILL_PASS_STREAM : SERVER_PREFILL_PASS_DEC));
+            CHECK_COND(!system || st.rows_ws >= std::max(residual, 641));
+        }
+    }
     // a damaged file, or the one of an older version, changes nothing
     const auto write = [&](const char * text) {
         std::FILE * f = std::fopen(path.c_str(), "w");

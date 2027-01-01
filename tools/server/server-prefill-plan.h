@@ -173,7 +173,8 @@ struct server_prefill_times {
 
     // DEC with a tier of so many MiB: between the two sizes next to it
     server_prefill_pass_cost dec_at(int64_t tier_mib) const;
-    server_prefill_costs costs(int32_t tier_rows, int32_t cpu_rows, int64_t tier_mib) const;
+    // residual_rows: the least rows of a pass that adds the residual (llama_prefill_experts_min), 0: no residual
+    server_prefill_costs costs(int32_t tier_rows, int32_t cpu_rows, int64_t tier_mib, int32_t residual_rows) const;
 
     // a text file, next to the model
     bool load(const std::string & path);

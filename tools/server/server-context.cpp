@@ -7371,7 +7371,7 @@ private:
             const int32_t cpu_rows  = (int32_t) llama_cpu_batch_max(ctx_tgt);
             const int64_t tier_mib  = moe_hot_mib();
             pin.model.tight_ws = llama_prefill_ahead_max(ctx_tgt) > 0;
-            pin.costs = prefill_times.costs(tier_rows, cpu_rows, tier_mib);
+            pin.costs = prefill_times.costs(tier_rows, cpu_rows, tier_mib, prefill_residual_rows);
             {
                 int64_t wait, on, off;
                 pin.costs.ring = pin.costs.priced && llama_weight_ring_us(ctx_tgt, &wait, &on, &off);

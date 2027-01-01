@@ -2455,10 +2455,12 @@ server_prefill_pass_cost server_prefill_times::dec_at(int64_t tier_mib) const {
     return server_prefill_curve(std::move(knots));
 }
 
-server_prefill_costs server_prefill_times::costs(int32_t tier_rows, int32_t cpu_rows, int64_t tier_mib) const {
+server_prefill_costs server_prefill_times::costs(int32_t tier_rows, int32_t cpu_rows, int64_t tier_mib, int32_t residual_rows) const {
     server_prefill_costs c;
     c.tier_rows = tier_rows;
     c.cpu_rows  = cpu_rows;
+    // (more than DEC takes: the residual is only added in a STREAM pass)
+    c.system_rows = residual_rows > 0 ? std::max({ residual_rows, tier_rows + 1, cpu_rows + 1 }) : 0;
     if (empty()) {
         return c;
     }
