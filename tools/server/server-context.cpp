@@ -4780,10 +4780,11 @@ private:
 
     // a model whose state is complete after every batch (recurrent): a checkpoint between batches costs only its copy
     // the tokens of the system prompt, 0: none. its end always gets a checkpoint of its own (a batch cut: a pass over the streamed experts), the
-    // same for every model. a request without one has some text of the chat template there: only when that is worth it (--cache-disk-min-reuse)
+    // same for every model. a request without one has some text of the chat template there (GLM: the reasoning effort): with a residual file it
+    // counts too, every later token attends to it. else only when that is worth it (--cache-disk-min-reuse)
     int32_t system_tokens(const common_chat_msg_spans & spans) const {
         const int32_t n = spans.first_user_message_pos();
-        return n > 0 && (spans.has_system || n >= std::max(17, params_base.cache_disk_min_reuse)) ? n : 0;
+        return n > 0 && (spans.has_system || prefill_residual_rows > 0 || n >= std::max(17, params_base.cache_disk_min_reuse)) ? n : 0;
     }
 
     // the state of a slot is lost but for n_reusable tokens: whether to save it first
