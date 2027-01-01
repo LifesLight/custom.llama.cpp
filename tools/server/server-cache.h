@@ -88,6 +88,9 @@ public:
     bool save(const std::string & cache_key, const server_prompt & prompt, llama_pos pos_min, int32_t n_swa, uint64_t reserve_bytes,
               const std::function<bool(const std::string &)> & write_state, uint32_t swa_rollback_win = 0);
 
+    // the state of these tokens is saved already: it stays in use (LRU), as if it was saved again
+    bool has(const std::string & cache_key, const server_prompt & prompt);
+
     // read_state gets the state file and the prompt of the entry, whose checkpoints name their files on the pool.
     // false: no entry helps. A failure throws
     bool load(const std::string & cache_key, const server_tokens & input, size_t n_ctx, bool has_mtmd,

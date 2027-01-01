@@ -4477,6 +4477,7 @@ private:
                 return true;
             }
         }
+        const int64_t t_start = ggml_time_us();
         auto job = std::make_shared<snap_job>();
         try {
             job->id_slot = slot.id;
@@ -4486,13 +4487,25 @@ private:
             job->pos_min = llama_memory_seq_pos_min(llama_get_memory(ctx_tgt), slot.id);
             job->swa_win = llama_dsv4_swa_rollback_window(ctx_tgt);
             job->packed  = job->prompt.tokens.serialize();
-            if (job->pos_min < 0 || !common_speculative_flush_ced(spec.get(), slot.id)) {
+            if (job->pos_min < 0) {
+                return false;
+            }
+            // (a switch saves the state of a kv_append handle, then the chat: the same state)
+            if (disk_cache->has(job->key, job->prompt)) {
+                return true;
+            }
+            if (!common_speculative_flush_ced(spec.get(), slot.id)) {
                 return false;
             }
             job->state_size = llama_state_seq_get_size_ext(ctx_tgt, slot.id, LLAMA_STATE_SEQ_FLAGS_NONE);
             // (1 GiB stays free for the rest of the system)
             const size_t ram = llama_get_memory_available();
-            if (job->state_size < 8 || (ram > 0 && ram < job->state_size + (1ull << 30))) {
+            if (job->state_size < 8) {
+                return false;
+            }
+            if (ram > 0 && ram < job->state_size + (1ull << 30)) {
+                SLT_WRN(slot, "no RAM to save the state in the background: it takes %.2f GiB and 1 GiB stays free, %.2f GiB are available. writing it now\n",
+                        job->state_size/1073741824.0, ram/1073741824.0);
                 return false;
             }
             job->state.reset(new uint8_t[job->state_size]);
@@ -4510,6 +4523,7 @@ private:
             return false;
         }
         job->t_queued = ggml_time_us();
+        SLT_INF(slot, "copied the state (%zu tokens, %.1f MiB) to RAM in %.1f ms\n", n_tokens, job->state_size/1048576.0, (job->t_queued - t_start)/1000.0);
         ckpt_job cj;
         cj.info = std::make_shared<snap_info>(snap_info { job->key, job->prompt.clone(), job->pos_min });
         cj.snap = std::move(job);

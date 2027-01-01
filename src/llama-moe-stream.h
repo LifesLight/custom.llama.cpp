@@ -58,6 +58,9 @@ public:
     llama_moe_stream(const llama_model & model, const std::vector<ggml_backend_t> & backends, const llama_moe_stream_params & params);
     ~llama_moe_stream();
 
+    // the RAM the cache can still take (Linux): MemAvailable with the evictable ZFS ARC, within the cgroup limits
+    static size_t ram_available();
+
     // false if there is nothing to stream (no memory mapped experts)
     bool active() const;
 

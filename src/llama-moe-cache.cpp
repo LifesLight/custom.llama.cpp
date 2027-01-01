@@ -1,4 +1,5 @@
 #include "llama-moe-cache.h"
+#include "llama-moe-stream.h"
 
 #include "llama-ext.h"
 #include "llama-graph.h"
@@ -3236,7 +3237,11 @@ std::map<ggml_backend_buffer_type_t, size_t> llama_moe_cache::memory_breakdown()
 }
 
 size_t llama_get_memory_available() {
+#if defined(__linux__)
+    return llama_moe_stream::ram_available();
+#else
     return llama_moe_cache_mem_available();
+#endif
 }
 
 uint32_t llama_model_moe_cache_borrow_n_tokens(const llama_model * model, ggml_backend_dev_t dev) {

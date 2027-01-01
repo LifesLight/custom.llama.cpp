@@ -1889,6 +1889,9 @@ static void test_disk_cache(testing & t) {
             t.assert_true("save", cache.save("model-a", prompt, 0, 0, 2300, writer));
             t.assert_true("duplicate", cache.save("model-a", prompt, 0, 0, 2300, writer));
             t.assert_equal("one payload write", (size_t) 1, writes);
+            t.assert_true("saved already", cache.has("model-a", prompt));
+            t.assert_true("not for another model", !cache.has("model-b", prompt));
+            t.assert_true("not with one more token", !cache.has("model-a", cache_test_prompt({1, 2, 3, 4})));
         }
         server_disk_cache cache(dir.path.u8string());
         t.assert_equal("adopt pool quota", (uint64_t) 65536, cache.limit());

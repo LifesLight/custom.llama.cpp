@@ -593,6 +593,39 @@ bool server_disk_cache::make_room(uint64_t needed, const std::string & keep) {
     return total <= limit_bytes - needed;
 }
 
+static fs::path cache_snapshot_path(const fs::path & root, const std::string & cache_key, const std::vector<char> & packed) {
+    const auto identity = cache_key + ":" + hash_sha256_hex(packed.data(), packed.size());
+    return root / hash_sha256_hex(identity.data(), identity.size());
+}
+
+// under the pool lock: a complete snapshot is there, it stays in use (LRU)
+static bool cache_keep_snapshot(const fs::path & entry, const server_prompt & prompt) {
+    if (!cache_regular(entry / "meta.json")) {
+        return false;
+    }
+    try {
+        const auto meta = cache_read_json(entry / "meta.json");
+        if (cache_file_ok(entry / "state.bin") && fs::file_size(entry / "state.bin") == meta.at("state_bytes").get<uint64_t>()) {
+            cache_read_prompt(entry, meta, prompt.tokens.has_mtmd);
+            cache_touch(entry);
+            cache_touch_checkpoints(prompt);
+            return true;
+        }
+    } catch (const std::exception & error) {
+        SRV_WRN("invalid disk cache entry: %s\n", error.what());
+    }
+    return false;
+}
+
+bool server_disk_cache::has(const std::string & cache_key, const server_prompt & prompt) {
+#ifdef LLAMA_PLAYGROUND
+    return false;
+#endif
+    const fs::path root = fs::u8path(path);
+    cache_lock lock(root / ".lock");
+    return cache_keep_snapshot(cache_snapshot_path(root, cache_key, prompt.tokens.serialize()), prompt);
+}
+
 bool server_disk_cache::save(const std::string & cache_key, const server_prompt & prompt, llama_pos pos_min, int32_t n_swa, uint64_t reserve_bytes,
                              const std::function<bool(const std::string &)> & write_state, uint32_t swa_rollback_win) {
 #ifdef LLAMA_PLAYGROUND
@@ -613,24 +646,12 @@ bool server_disk_cache::save(const std::string & cache_key, const server_prompt 
             return false;
         }
         reserve_bytes += 2 * packed.size();
-        const auto prompt_hash = hash_sha256_hex(packed.data(), packed.size());
-        const auto identity = cache_key + ":" + prompt_hash;
-        entry = root / hash_sha256_hex(identity.data(), identity.size());
+        entry = cache_snapshot_path(root, cache_key, packed);
         {
             cache_lock lock(root / ".lock");
             if (fs::exists(entry)) {
-                if (cache_regular(entry / "meta.json")) {
-                    try {
-                        const auto meta = cache_read_json(entry / "meta.json");
-                        if (cache_file_ok(entry / "state.bin") && fs::file_size(entry / "state.bin") == meta.at("state_bytes").get<uint64_t>()) {
-                            cache_read_prompt(entry, meta, prompt.tokens.has_mtmd);
-                            cache_touch(entry);
-                            cache_touch_checkpoints(prompt);
-                            return true;
-                        }
-                    } catch (const std::exception & error) {
-                        SRV_WRN("replacing invalid disk cache entry: %s\n", error.what());
-                    }
+                if (cache_keep_snapshot(entry, prompt)) {
+                    return true;
                 }
                 cache_lock abandoned(entry / ".lock", false);
                 if (!abandoned) {

@@ -159,7 +159,7 @@ struct llama_state_run {
 };
 LLAMA_API std::vector<llama_state_run> llama_state_seq_get_runs(llama_context * ctx, llama_seq_id seq_id, llama_state_seq_flags flags);
 
-// RAM that the system can give without swapping: MemAvailable, or less under a cgroup memory limit, 0 if unknown
+// RAM that the system can give without swapping: MemAvailable and what the ZFS ARC gives back, or less under a cgroup memory limit, 0 if unknown
 LLAMA_API size_t llama_get_memory_available();
 
 // the ubatches of up to this many tokens leave the compute buffer of dev to the MoE cache of the model, which keeps experts in it until a larger ubatch runs

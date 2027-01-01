@@ -6225,6 +6225,10 @@ struct llama_moe_stream::impl {
 llama_moe_stream::llama_moe_stream(const llama_model & model, const std::vector<ggml_backend_t> & backends, const llama_moe_stream_params & params)
     : pimpl(std::make_unique<impl>(model, backends, params)) {}
 
+size_t llama_moe_stream::ram_available() {
+    return impl::ram_available();
+}
+
 llama_moe_stream::~llama_moe_stream() = default;
 
 bool llama_moe_stream::active() const {
