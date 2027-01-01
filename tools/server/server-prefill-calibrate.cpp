@@ -13,9 +13,12 @@ using curve_points = std::vector<std::array<int64_t, 2>>;
 static const int32_t CELLS_ROWS = 12288;  // the passes of the long prompt
 static const int32_t CELLS_MAX  = 131072; // its length, less if it takes more than CELLS_MINUTES
 static const double  CELLS_MINUTES = 10.0;
-static const int     DEC_CHATS  = 3;
+static const int     DEC_CHATS  = 4;      // each with half of its passes beside a full GPU tier, half without
+static const int     DEC_ROUNDS = 5;      // the passes of a size in such a half, 2 of the large ones
+static const int32_t DEC_LARGE  = 256;
 static const int32_t DEC_WARM   = 128;    // the tokens of a chat before its passes count, and then as many decode steps, for the tier to take the
                                           // experts of this chat: its choice forgets in 12 to 48 decoded tokens (LLAMA_MOE_STREAM_HALFLIFE)
+static const int     DEC_STEPS  = 4;      // the decode steps between two passes: a prompt comes after an answer
 
 static double median(std::vector<double> v) {
     std::sort(v.begin(), v.end());
@@ -290,13 +293,14 @@ bool server_prefill_calibrate(llama_context * ctx, const std::vector<llama_token
     times.reserve_us = (int64_t) median(r.reserves);
     times.gap_us     = (int64_t) median(r.gaps);
 
-    // 3. DEC by the rows and the size of the GPU tier. it depends on which experts a chat uses: the median over chats, each with every size of the tier
+    // 3. DEC by the rows, without a GPU tier and with all of it. what a pass takes depends on the experts that its text uses and where they are: many
+    // passes, each after a few decode steps as a message comes after an answer, every other one with text from elsewhere
     std::vector<int32_t> sizes;
     for (int32_t rows = 1; 2*rows <= cpu_rows; rows *= 4) {
         sizes.push_back(rows);
     }
     sizes.push_back(std::max(1, cpu_rows));
-    const int n_tiers = llama_moe_hot_enabled(ctx) ? 5 : 1;
+    const int n_tiers = llama_moe_hot_enabled(ctx) ? 2 : 1;
     std::vector<std::map<int32_t, std::vector<double>>> dec(n_tiers);
     std::vector<std::vector<double>> mib(n_tiers);
     std::mt19937 rng(1);
@@ -313,33 +317,39 @@ bool server_prefill_calibrate(llama_context * ctx, const std::vector<llama_token
         if (r.run(std::max(1, std::min(DEC_WARM, cpu_rows)), 0, false).us < 0 || !steps(DEC_WARM)) {
             return false;
         }
-        std::vector<int> order(n_tiers);
-        std::iota(order.begin(), order.end(), 0);
-        std::shuffle(order.begin(), order.end(), rng);
-        for (int k : order) {
-            if (!steps(DEC_WARM/4)) { // (the text went on)
-                return false;
-            }
+        for (int half = 0; half < n_tiers; ++half) {
+            const int k = n_tiers > 1 ? (chat + half) % 2 : 0;
             if (n_tiers > 1) {
-                llama_moe_hot_share(ctx, (float) k/(float) (n_tiers - 1));
+                llama_moe_hot_share(ctx, (float) k);
             }
-            if (!steps(4)) {
+            if (!steps(DEC_WARM/4)) {
                 return false;
             }
-            std::shuffle(sizes.begin(), sizes.end(), rng);
-            std::string all;
-            for (int32_t rows : sizes) {
-                const double m = llama_moe_hot_bytes(ctx)/1048576.0;
-                const pass_result p = r.run(rows, 0, false);
-                if (p.us < 0) {
-                    return false;
+            for (int round = 0; round < DEC_ROUNDS; ++round) {
+                std::shuffle(sizes.begin(), sizes.end(), rng);
+                std::string all;
+                for (int32_t rows : sizes) {
+                    if (rows >= DEC_LARGE && round >= 2) {
+                        continue;
+                    }
+                    if (!steps(DEC_STEPS)) {
+                        return false;
+                    }
+                    if (round % 2) {
+                        r.at = rng() % (text.size() - rows);
+                    }
+                    const double m = llama_moe_hot_bytes(ctx)/1048576.0;
+                    const pass_result p = r.run(rows, 0, false);
+                    if (p.us < 0) {
+                        return false;
+                    }
+                    dec[k][rows].push_back((double) (p.us - times.cells.at(r.held)*rows/1000));
+                    mib[k].push_back(m);
+                    llama_short_workspace_release(ctx);
+                    all += string_format(" %d: %.3f", rows, p.us/1e6);
                 }
-                dec[k][rows].push_back((double) (p.us - times.cells.at(r.held)*rows/1000));
-                mib[k].push_back(m);
-                llama_short_workspace_release(ctx);
-                all += string_format(" %d: %.3f", rows, p.us/1e6);
+                LOG_INF("calibrate: %5.1f min: DEC, chat %d, tier %6.0f MiB, %s, s by rows:%s\n", minutes(), chat + 1, median(mib[k]), round % 2 ? "other text" : "same text", all.c_str());
             }
-            LOG_INF("calibrate: %5.1f min: DEC, chat %d, tier %6.0f MiB, s by rows:%s\n", minutes(), chat + 1, median(mib[k]), all.c_str());
         }
     }
     if (n_tiers > 1) {
@@ -366,7 +376,7 @@ bool server_prefill_calibrate(llama_context * ctx, const std::vector<llama_token
     }
     {
         std::vector<double> us;
-        for (int i = 0; i < 2 && r.most_rows(0, 0) > cpu_rows; ++i) {
+        for (int i = 0; i < 3 && r.most_rows(0, 0) > cpu_rows; ++i) {
             r.new_prompt();
             const bool ring = r.ring;
             r.ring = false;
