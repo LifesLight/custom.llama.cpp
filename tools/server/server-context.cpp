@@ -7612,6 +7612,18 @@ private:
                         }
                         return true;
                     }
+                    if (rc_flush == -2) {
+                        // no memory for it: as for a pass that does not fit, the idle slots first, then one of its prompts
+                        if (!flushed) {
+                            flushed = true;
+                            flush_idle_slots();
+                        } else {
+                            give_up(**std::max_element(flush_slots.begin(), flush_slots.end(), [](const auto * a, const auto * b) {
+                                return a->prompt.n_tokens() < b->prompt.n_tokens();
+                            }));
+                        }
+                        continue;
+                    }
                     if (rc_flush != 0) {
                         throw std::runtime_error(string_format("CED decoder flush failed for system checkpoint (rc=%d)", rc_flush));
                     }

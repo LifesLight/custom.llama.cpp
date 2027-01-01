@@ -353,6 +353,14 @@ public:
     ggml_tensor * engram_keep = nullptr;    // 0 for embedding (image) tokens; only in mixed ubatches
     ggml_tensor * router_bias_ids = nullptr;
     ggml_tensor * cand_pin = nullptr;
+    // the window cells that each token sees, n_swa of them at most (the cache also holds the rows of the last prompt pass), read from
+    // the window mask [n_kv, tokens, 1, n_stream]: of the whole model or the encoder, and of the decoder
+    struct window {
+        ggml_tensor * full = nullptr;
+        ggml_tensor * ids  = nullptr;       // [n_win, tokens, 1, n_stream] I32
+        ggml_tensor * mask = nullptr;       // the same shape, F16
+    };
+    window win[2];
     ggml_tensor * ced_inp_h   = nullptr;    // DEC_ONLY: [n_embd, hc_mult, n_tokens] F32
     ggml_tensor * ced_inp_pre = nullptr;    // DEC_ONLY: [hc_mult, n_tokens] F32
     ggml_tensor * ced_out_ids = nullptr;    // [n_outputs] I32 relative to ced_in_start
@@ -397,6 +405,39 @@ void llm_graph_input_dsv41::set_input(const llama_ubatch * ubatch) {
             if (engram_ids[e]->buffer) {
                 ggml_backend_tensor_set(engram_ids[e], ids[e].data(), 0, ids[e].size()*sizeof(int32_t));
             }
+        }
+    }
+
+    for (const auto & w : win) {
+        if (!w.ids || !w.ids->buffer) {
+            continue;
+        }
+        GGML_ASSERT(w.full->buffer && ggml_backend_buffer_is_host(w.full->buffer)); // (set before this input)
+        const int64_t n_kv   = w.full->ne[0];
+        const int64_t n_win  = w.ids->ne[0];
+        const int64_t n_rows = ggml_nrows(w.ids);
+        const ggml_fp16_t hidden = ggml_fp32_to_fp16(-INFINITY);
+        std::vector<int32_t>     ids (n_win*n_rows);
+        std::vector<ggml_fp16_t> mask(n_win*n_rows, hidden);
+        for (int64_t i = 0; i < n_rows; ++i) {
+            const ggml_fp16_t * row = (const ggml_fp16_t *) w.full->data + i*n_kv;
+            int64_t n    = 0;
+            int32_t free = 0; // a hidden cell for the rest
+            for (int64_t c = 0; c < n_kv; ++c) {
+                if (row[c] == hidden) {
+                    free = (int32_t) c;
+                    continue;
+                }
+                GGML_ASSERT(n < n_win);
+                ids [i*n_win + n] = (int32_t) c;
+                mask[i*n_win + n] = row[c];
+                n++;
+            }
+            std::fill(ids.begin() + i*n_win + n, ids.begin() + (i + 1)*n_win, free);
+        }
+        ggml_backend_tensor_set(w.ids, ids.data(), 0, ggml_nbytes(w.ids));
+        if (w.mask->buffer) {
+            ggml_backend_tensor_set(w.mask, mask.data(), 0, ggml_nbytes(w.mask));
         }
     }
 
@@ -1011,19 +1052,35 @@ ggml_tensor * llama_model_deepseek41::graph::build_attention41(
         ggml_tensor * k_idxs_k = (ks > 0 && k_idxs->ne[0] > nk) ? ggml_view_1d(ctx0, k_idxs, nk, (size_t) ks * ggml_element_size(k_idxs)) : k_idxs;
         ggml_build_forward_expand(gf, inp_attn->mctx->cpy_k(ctx0, kv, k_idxs_k, il));
 
-        ggml_tensor * raw_k    = llama_dsv4_kv_f16(ctx0, inp_attn->mctx->get_k(ctx0, il));
+        ggml_tensor * raw_all  = inp_attn->mctx->get_k(ctx0, il);
         ggml_tensor * raw_mask = raw_mask_o ? raw_mask_o : inp_attn->self_attn_mask.raw;
 
         const int64_t k_sel    = top_k->ne[0];
-        const int64_t n_raw    = raw_k->ne[2];
+        const int64_t n_raw    = raw_all->ne[2];
 
-        // few queries per stream: attend over [window | top-k rows of the query], one FA stream per query; same keys and mask as dense, different key order
-        // several queries in several streams (batched decode with drafts) copy each stream's window once per query; no quantized copy kernel for that
-        const bool gather = sparse && cparams.flash_attn && raw_mask->type == GGML_TYPE_F16 && comp_mask->type == GGML_TYPE_F16 &&
-                ((n_stream == 1 && nt <= LLAMA_DSV4_GATHER_SEQ_TOKENS) || nt == n_stream ||
-                 (nt <= LLAMA_DSV4_GATHER_SEQ_TOKENS*n_stream && nt/n_stream <= LLAMA_DSV4_GATHER_SEQ_TOKENS && !ggml_is_quantized(raw_k->type)));
+        // few queries per stream: attend over [window rows | top-k rows] of the query, one FA stream per query; same keys and mask as dense, different key order
+        const auto & win  = window_of[k_idxs_dec ? 1 : 0];
+        const bool gather = sparse && win.first && comp_mask->type == GGML_TYPE_F16 &&
+                nt <= LLAMA_DSV4_GATHER_SEQ_TOKENS*n_stream;
 
         if (gather) {
+            const ggml_type type_k = ggml_is_quantized(raw_all->type) ? GGML_TYPE_F16 : raw_all->type;
+
+            // the rows of each query from a cache [E, 1, n_rows, n_stream]: [E, 1, n, nt] in F32 (get_rows dequantizes)
+            const auto rows_of = [&](ggml_tensor * k, int64_t n_rows, ggml_tensor * ids) {
+                const int64_t n = ids->ne[0];
+                ggml_tensor * src = ggml_view_4d(ctx0, k, n_embd_head, n_rows, 1, n_stream, k->nb[2], k->nb[3], k->nb[3], 0);
+                ggml_tensor * res = ggml_get_rows(ctx0, src, ggml_reshape_3d(ctx0, ids, n*(nt/n_stream), 1, n_stream));
+                return ggml_reshape_4d(ctx0, res, n_embd_head, 1, n, nt);
+            };
+            // the rows of the queries from os on
+            const auto from_os = [&](ggml_tensor * t) {
+                if (os > 0) {
+                    t = ggml_cont(ctx0, ggml_view_4d(ctx0, t, t->ne[0], nt/n_stream, 1, n_stream, t->nb[1], t->nb[2], t->nb[3], (size_t) os*t->nb[1]));
+                }
+                return ggml_reshape_2d(ctx0, t, t->ne[0], nt);
+            };
+
             // ggml_top_k returns the rows in no fixed order and FA sums the keys in that order: sort them so the result is deterministic
             ggml_tensor *& sel = gather_sel_of[{topk_src, os}];
             if (!sel) {
@@ -1037,48 +1094,22 @@ ggml_tensor * llama_model_deepseek41::graph::build_attention41(
             // built once per (storage, top-k, o_start) tuple
             ggml_tensor *& comp_k = gather_k_of[{rd, topk_src, os}];
             if (!comp_k) {
-                if (n_stream == 1) {
-                    ggml_tensor * src_rows = ggml_view_3d(ctx0, comp_all, n_embd_head, n_comp, 1, comp_all->nb[2], comp_all->nb[3], 0);
-                    comp_k = ggml_get_rows(ctx0, src_rows, ggml_reshape_1d(ctx0, sel, k_sel*nt));
-                } else {
-                    // row ids per stream: [k_sel*tokens of the stream, 1, n_stream]
-                    ggml_tensor * src_rows = ggml_view_4d(ctx0, comp_all, n_embd_head, n_comp, 1, n_stream,
-                            comp_all->nb[2], comp_all->nb[3], comp_all->nb[3], 0);
-                    comp_k = ggml_get_rows(ctx0, src_rows, ggml_reshape_3d(ctx0, sel, k_sel*(nt/n_stream), 1, n_stream));
-                }
-                comp_k = ggml_reshape_4d(ctx0, comp_k, n_embd_head, 1, k_sel, nt); // F32 (get_rows dequantizes)
+                comp_k = rows_of(comp_all, n_comp, sel);
                 if (k_rot) {
                     // quantized K cache: the window is stored rotated, the compressed rows are not
                     comp_k = llama_mul_mat_hadamard(ctx0, comp_k, k_rot);
                 }
-                if (comp_k->type != raw_k->type) {
-                    comp_k = ggml_cast(ctx0, comp_k, raw_k->type); // exact: rows are raw_k->type values
+                if (comp_k->type != type_k) {
+                    comp_k = ggml_cast(ctx0, comp_k, type_k);
                 }
                 cb(comp_k, "comp_k_sel", il);
             }
 
-            if (n_stream == 1 && nt > 1) {
-                if (ggml_is_quantized(raw_k->type)) {
-                    // no REPEAT kernel for quantized types: byte-exact copies by doubling concats
-                    ggml_tensor * rep = nullptr;
-                    ggml_tensor * pw  = raw_k;
-                    for (int64_t n = nt; n > 0; n >>= 1) {
-                        if (n & 1) {
-                            rep = rep ? ggml_concat(ctx0, rep, pw, 3) : pw;
-                        }
-                        if (n > 1) {
-                            pw = ggml_concat(ctx0, pw, pw, 3);
-                        }
-                    }
-                    raw_k = rep;
-                } else {
-                    raw_k = ggml_repeat_4d(ctx0, raw_k, n_embd_head, 1, n_raw, nt);
-                }
-            } else if (n_stream > 1 && nt > n_stream) {
-                // [E, n_raw, 1, n_stream] -> one window per query of its stream: [E, n_raw, tokens, n_stream] = [E, 1, n_raw, nt]
-                ggml_tensor * w = ggml_view_4d(ctx0, raw_k, n_embd_head, n_raw, 1, n_stream, raw_k->nb[2], raw_k->nb[3], raw_k->nb[3], 0);
-                raw_k = ggml_reshape_4d(ctx0, ggml_repeat_4d(ctx0, w, n_embd_head, n_raw, nt/n_stream, n_stream), n_embd_head, 1, n_raw, nt);
+            ggml_tensor * raw_k = rows_of(raw_all, n_raw, from_os(win.first));
+            if (raw_k->type != type_k) {
+                raw_k = ggml_cast(ctx0, raw_k, type_k);
             }
+            cb(raw_k, "raw_k_sel", il);
             ggml_tensor * k_all = ggml_concat(ctx0, raw_k, comp_k, 2);
 
             // window mask, then the comp mask at the selected rows (-inf where top-k picked an invisible row); one per (top-k source, o_start)
@@ -1086,13 +1117,14 @@ ggml_tensor * llama_model_deepseek41::graph::build_attention41(
             if (!kq_mask) {
                 ggml_tensor * sel_mask = ggml_get_rows(ctx0, ggml_reshape_3d(ctx0, comp_mask, 1, n_comp, nt), sel);
                 sel_mask = ggml_cast(ctx0, ggml_reshape_4d(ctx0, sel_mask, k_sel, 1, 1, nt), GGML_TYPE_F16);
-                kq_mask = ggml_concat(ctx0, ggml_reshape_4d(ctx0, raw_mask, raw_mask->ne[0], 1, 1, nt), sel_mask, 0);
+                kq_mask = ggml_concat(ctx0, ggml_reshape_4d(ctx0, from_os(win.second), win.second->ne[0], 1, 1, nt), sel_mask, 0);
                 cb(kq_mask, "comp_kq_mask_sel", il);
             }
 
             out = build_attn_mha(q, k_all, k_all, kq_mask, nullptr, nullptr, nullptr, layer.attn_sinks, nullptr, 0, kq_scale, il);
         } else {
             // dense attention over [window | all compressed rows], selection applied as a mask
+            ggml_tensor * raw_k  = llama_dsv4_kv_f16(ctx0, raw_all);
             ggml_tensor * comp_k = ggml_view_4d(ctx0, comp_all, n_embd_head, 1, n_comp, n_stream,
                     comp_all->nb[1], comp_all->nb[2], comp_all->nb[3], 0);
             if (k_rot) {
@@ -1182,6 +1214,24 @@ llama_model_deepseek41::graph::graph(const llm_graph_params & params) :
     inp41->ced_tail_keep_max  = ced.tail_keep_max;
     inp41->ced_comp_read_only = ced.comp_read_only;
     inp41->ced_n_outputs      = n_outputs;
+
+    window_of[0] = window_of[1] = { nullptr, nullptr };
+    for (int i = 0; i < 2; ++i) {
+        auto & w = inp41->win[i];
+        w.full = i == 0 ? inp_dsv4->get_raw()->self_attn_mask.raw : inp_dsv4->get_raw()->self_attn_mask_dec.raw;
+        if (!w.full || w.full->type != GGML_TYPE_F16 || !cparams.flash_attn || !cparams.causal_attn) {
+            continue;
+        }
+        // (a multiple of 256, as the cells of the caches: the CUDA kernel for these heads takes no other number of keys)
+        const int64_t n_win = std::min<int64_t>(w.full->ne[0], GGML_PAD(hparams.n_swa, 256));
+        w.ids  = ggml_new_tensor_4d(ctx0, GGML_TYPE_I32, n_win, w.full->ne[1], 1, w.full->ne[3]);
+        w.mask = ggml_new_tensor_4d(ctx0, GGML_TYPE_F16, n_win, w.full->ne[1], 1, w.full->ne[3]);
+        ggml_set_input(w.ids);
+        ggml_set_input(w.mask);
+        cb(w.ids,  i == 0 ? "window_ids"  : "window_ids_dec",  -1);
+        cb(w.mask, i == 0 ? "window_mask" : "window_mask_dec", -1);
+        window_of[i] = { w.ids, w.mask };
+    }
 
     const int64_t hc = hparams.dsv4_hc_mult;
     ggml_tensor * inpL     = nullptr;

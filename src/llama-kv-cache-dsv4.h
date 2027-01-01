@@ -9,9 +9,9 @@
 #include <unordered_map>
 #include <vector>
 
-// DS4.1 attention of a ubatch with up to this many tokens per stream gathers the keys per query (the window repeated
-// for each query, plus its top-k rows): its memory grows with the tokens and the window cells in view, so a workspace
-// reserved for more tokens per stream (the dense path) does not hold it
+// DS4.1 attention of a ubatch with up to this many tokens per stream gathers the keys of each query (the
+// window cells it sees and its top-k rows): another graph than that of more tokens per stream (the dense path), so a
+// workspace reserved for those does not have to hold it
 static constexpr uint32_t LLAMA_DSV4_GATHER_SEQ_TOKENS = 32;
 
 enum llama_dsv4_ced_mode {

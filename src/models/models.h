@@ -1610,6 +1610,7 @@ struct llama_model_deepseek41 : public llama_model_deepseek4 {
         std::map<std::tuple<int32_t, int32_t, int32_t>, ggml_tensor *> gather_k_of;
         std::map<std::pair<int32_t, int32_t>, ggml_tensor *> gather_sel_of;
         std::map<std::pair<int32_t, int32_t>, ggml_tensor *> gather_mask_of;
+        std::pair<ggml_tensor *, ggml_tensor *> window_of[2]; // llm_graph_input_dsv41::win: the ids and the mask
     };
 
     std::unique_ptr<llm_graph_context> build_arch_graph(const llm_graph_params & params) const override;
